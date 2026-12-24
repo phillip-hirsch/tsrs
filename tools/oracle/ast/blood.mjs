@@ -35,9 +35,9 @@ main(() => {
         write(list, made.stdout);
         const files = made.stdout.split("\n").filter(Boolean);
         requireValue(files.length, `${name}: no files to compare`);
-        // Two files that share a path would leave one of them out, also where the file system ignores case.
-        const paths = new Set(files.map((line) => line.split("\t")[0].toLowerCase()));
-        requireValue(paths.size === files.length, `${name}: two files share a path`);
+        // Two units written to one file (names can differ in case or Unicode form) would leave one of them out.
+        const inodes = new Set(files.map((line) => fs.statSync(line.split("\t")[0]).ino));
+        requireValue(inodes.size === files.length, `${name}: two units share a file`);
         const out = path.join(OUT, `out-${name}`);
         process.stdout.write(compare(list, "--diffs", "3", "--out", out).stdout);
         // When both parsers fail on a file, the driver counts it as identical.
