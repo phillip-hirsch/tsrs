@@ -331,7 +331,15 @@ pub fn Parser.parse_type(mut p: Parser) -> ast.NodeId {
         return function_type;
     }
     let pos = p.node_pos();
-    let type_node = p.parse_union_type_or_higher();
+    let type_node = if p.token is .Identifier | .StringKeyword | .NumberKeyword | .BooleanKeyword | .AnyKeyword | .VoidKeyword {
+        // The common types start with a constituent and mostly end after it.
+        let constituent = p.parse_type_operator_or_higher();
+        if p.token is .AmpersandToken { constituent = p.parse_union_or_intersection_type_rest(.AmpersandToken, pos, constituent); }
+        if p.token is .BarToken { constituent = p.parse_union_or_intersection_type_rest(.BarToken, pos, constituent); }
+        constituent
+    } else {
+        p.parse_union_type_or_higher()
+    };
     if !p.in_disallow_conditional_types_context()
         && !p.has_preceding_line_break()
         && p.parse_optional(.ExtendsKeyword)
@@ -387,19 +395,22 @@ priv fn Parser.parse_union_or_intersection_type(
     } else {
         p.parse_constituent_type(is_union_type)
     };
-    if p.token == operator || has_leading_operator {
-        let start = p.node_stack.len();
-        p.node_stack.push(type_node);
-        while p.parse_optional(operator) {
-            let t = p.parse_function_or_constructor_type_to_error(is_union_type);
-            p.node_stack.push(t);
-        }
-        let end = p.node_pos();
-        let list = p.finish_node_list(start, core.new_text_range(pos, end));
-        type_node = p.create_union_or_intersection_type_node(operator, list);
-        p.finish_node(type_node, pos);
+    if p.token != operator && !has_leading_operator { return type_node; }
+    p.parse_union_or_intersection_type_rest(operator, pos, type_node)
+}
+
+/// The constituents after the first one, and the node for all of them.
+priv fn Parser.parse_union_or_intersection_type_rest(mut p: Parser, operator: ast.Kind, pos: u32, first: ast.NodeId) -> ast.NodeId {
+    let start = p.node_stack.len();
+    p.node_stack.push(first);
+    while p.parse_optional(operator) {
+        let t = p.parse_function_or_constructor_type_to_error(operator == .BarToken);
+        p.node_stack.push(t);
     }
-    type_node
+    let end = p.node_pos();
+    let list = p.finish_node_list(start, core.new_text_range(pos, end));
+    let type_node = p.create_union_or_intersection_type_node(operator, list);
+    p.finish_node(type_node, pos)
 }
 
 /// A member of a union type, or of an intersection type.
@@ -809,17 +820,19 @@ pub fn Parser.parse_right_side_of_dot(
 pub fn Parser.new_identifier(mut p: Parser, text: core.Text) -> ast.NodeId {
     p.identifier_count += 1;
     let id = p.ast.new_identifier(text);
-    if p.ast.text_is(text, "await") {
+    if text.count == 5 && p.ast.text_is(text, "await") {
         p.statement_has_await_identifier = true;
     }
     id
 }
 
+@cold
 pub fn Parser.create_missing_identifier(mut p: Parser) -> ast.NodeId {
     let pos = p.node_pos();
     p.create_missing_identifier_at(pos)
 }
 
+@cold
 pub fn Parser.create_missing_identifier_at(mut p: Parser, pos: u32) -> ast.NodeId {
     let node = p.new_identifier(core.Text.EMPTY);
     p.finish_node_with_end(node, pos, pos)
@@ -839,7 +852,9 @@ pub fn Parser.re_scan_less_than_token(mut p: Parser) -> ast.Kind {
     p.token
 }
 
+@inline
 pub fn Parser.re_scan_greater_than_token(mut p: Parser) -> ast.Kind {
+    if p.token != .GreaterThanToken { return p.token; }
     p.token = p.scanner.re_scan_greater_than_token();
     p.report_scan_errors();
     p.token

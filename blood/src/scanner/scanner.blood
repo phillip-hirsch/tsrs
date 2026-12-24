@@ -43,22 +43,6 @@ pub struct ScanError {
     pub args: Vec<str>
 }
 
-/// `keyword_hash` requires `s.len() >= 2`.
-@inline
-priv fn keyword_hash(s: [u8]) -> u32 {
-    let x = s.len().to_u32() | s[0].to_u32() << 8 | s[1].to_u32() << 16 | s[s.len() - 1].to_u32() << 24;
-    x.wrapping_mul(KEYWORD_HASH_MULTIPLIER) >> 24
-}
-
-/// The keyword `s` spells, or `.Unknown`.
-pub fn lookup_keyword(s: [u8]) -> ast.Kind {
-    if s.len() >= 2 && s.len() <= 11 && s[0] >= 'a' && s[0] <= 'z' {
-        let h = keyword_hash(s);
-        if s.eq(KEYWORD_TEXTS[h]) { return KEYWORD_KINDS[h]; }
-    }
-    .Unknown
-}
-
 @derive(Copy)
 pub struct ScannerState {
     pub pos: u32 // Current position in text (and ending position of current token)
@@ -88,7 +72,8 @@ pub struct SavedScannerState {
 }
 
 pub struct Scanner {
-    pub bytes: Vec<u8> // the whole file; owned, because Blood 0.0.22 passes no struct with views to a function value
+    bytes: Vec<u8> // the whole file and `PADDING` zeros; owned, because Blood 0.0.22 passes no struct with views to a function value
+    base: u32 // where the text starts in `Ast.source`, for the values this scanner makes
     text_end: u32 // Go `len(s.text)`: the end of the bytes to scan, which may be inside a character
     end: u32
     language_variant: core.LanguageVariant
@@ -101,11 +86,15 @@ pub struct Scanner {
     pub pool: Vec<u8> // the token values that are not slices of the source
 }
 
+/// The zeros after the text. They end every run of white space or identifier bytes, and `scan` reads 16 bytes at once.
+priv const PADDING: [u8; 16] = [0; 16];
+
 pub fn Scanner.new(text: [u8]) -> Scanner {
-    Scanner {
-        bytes: text.to_vec(),
-        text_end: text.len().to_u32(),
-        end: text.len().to_u32(),
+    let s = Scanner {
+        bytes: [],
+        base: 0,
+        text_end: 0,
+        end: 0,
         language_variant: .Standard,
         script_target: core.ScriptTarget.NONE,
         on_error: false,
@@ -114,11 +103,43 @@ pub fn Scanner.new(text: [u8]) -> Scanner {
         state: START,
         comment_directives: [],
         pool: [],
-    }
+    };
+    s.reset(text);
+    s
 }
 
+/// Makes this a new scanner of `text`, in the memory of the last one.
+pub fn Scanner.reset(mut s: Scanner, text: [u8]) {
+    s.bytes.clear();
+    s.bytes.reserve_u8(text.len() + PADDING.len());
+    s.bytes.push_bytes(text);
+    s.bytes.push_bytes(PADDING);
+    s.base = 0;
+    s.text_end = text.len().to_u32();
+    s.end = s.text_end;
+    s.language_variant = .Standard;
+    s.script_target = core.ScriptTarget.NONE;
+    s.on_error = false;
+    s.errors.clear();
+    s.skip_trivia = true;
+    s.state = START;
+    s.comment_directives.clear();
+    s.pool.clear();
+}
+
+/// Makes the values of the tokens count from `base`.
+pub fn Scanner.set_base(mut s: Scanner, base: u32) { s.base = base; }
+
+/// The byte after the current token, which may be past the end of the scanned text.
+@inline
+pub fn Scanner.next_byte(s: Scanner) -> u8 { s.bytes[s.state.pos.to_u64()] }
+
 /// The bytes of a value that this scanner made.
-pub fn Scanner.value(s: Scanner, t: core.Text) -> [u8] { t.bytes_in(s.bytes, s.pool) }
+pub fn Scanner.value(s: Scanner, t: core.Text) -> [u8] {
+    if t.count == 0 { return []; }
+    if t.is_pooled() { return t.bytes_in([], s.pool); }
+    core.Text { at: t.at - s.base, count: t.count }.bytes_in(s.bytes, [])
+}
 
 /// Keeps computed bytes as a value.
 pub fn Scanner.keep(mut s: Scanner, bytes: [u8]) -> core.Text { core.intern(mut s.pool, bytes) }
@@ -170,10 +191,16 @@ pub fn Scanner.mark(s: Scanner) -> ScannerState {
     s.state
 }
 
+/// Drops the items from `len` on, of which there are mostly none.
+@inline
+pub fn truncate<T>(mut v: Vec<T>, len: u64) {
+    if v.len() > len { v.truncate(len); }
+}
+
 /// Restores a snapshot without changing text. Use `restore_state` after `set_text`.
 pub fn Scanner.rewind(mut s: Scanner, state: ScannerState) {
     s.state = state;
-    s.comment_directives.truncate(state.comment_directives_len);
+    truncate(mut s.comment_directives, state.comment_directives_len);
 }
 
 /// Moves the token state and directive buffer out before a temporary text change.
@@ -281,7 +308,7 @@ pub fn Scanner.set_text_end(mut s: Scanner, end: u32) {
 }
 
 /// Scans the whole file again after `set_text_end`.
-pub fn Scanner.restore_text(mut s: Scanner) { s.set_text_end(s.bytes.len().to_u32()); }
+pub fn Scanner.restore_text(mut s: Scanner) { s.set_text_end((s.bytes.len() - PADDING.len()).to_u32()); }
 
 pub fn Scanner.set_language_variant(mut s: Scanner, language_variant: core.LanguageVariant) {
     s.language_variant = language_variant;
@@ -298,10 +325,12 @@ pub fn Scanner.language_version(s: Scanner) -> core.ScriptTarget {
     s.script_target
 }
 
+@cold
 pub fn Scanner.error(mut s: Scanner, diagnostic: diagnostics.Message) {
     s.error_at(diagnostic, s.state.pos, 0, []);
 }
 
+@cold
 pub fn Scanner.error_at(mut s: Scanner, diagnostic: diagnostics.Message, pos: u32, length: u32, args: [str]) {
     if s.on_error { s.errors.push(ScanError { message: diagnostic, start: pos, length, args: args.to_vec() }); }
 }
@@ -323,6 +352,7 @@ pub fn Scanner.char_at(s: Scanner, offset: u32) -> Option<u8> {
     .Some(s.bytes[pos])
 }
 
+@inline
 priv fn Scanner.char_and_size(s: Scanner) -> (u32, u32) {
     // Fast path: a single ASCII byte.
     if s.state.pos < s.end {
@@ -331,6 +361,11 @@ priv fn Scanner.char_and_size(s: Scanner) -> (u32, u32) {
             return (b.to_u32(), 1);
         }
     }
+    s.decode_char()
+}
+
+@inline(never)
+priv fn Scanner.decode_char(s: Scanner) -> (u32, u32) {
     let (r, size) = stringutil.decode_rune(s.text()[core.min(s.state.pos.to_u64(), s.text_end.to_u64())..]);
     (r, size.to_u32())
 }
@@ -345,6 +380,20 @@ priv fn Scanner.scan_ascii_while(mut s: Scanner, pred: u8 -> bool) {
     let text = s.text();
     while pos < end && text[pos] < 0x80 && pred(text[pos]) { pos += 1; }
     s.state.pos = pos.to_u32();
+}
+
+/// Skips the ASCII bytes of a comment up to a line break or `stop`.
+@inline
+priv fn Scanner.scan_comment_text(mut s: Scanner, stop: u8) {
+    let pos = s.state.pos.to_u64();
+    let end = s.end.to_u64();
+    let bytes = s.bytes[..];
+    while pos < end {
+        let run = comment_run(std.simd.u8x16.load(bytes, pos), stop).to_u64();
+        pos += run;
+        if run < 16 { break; }
+    }
+    if pos > s.state.pos.to_u64() { s.state.pos = std.num.min(pos, end).to_u32(); }
 }
 
 /// Go `s.scanASCIIWhile` with a table for the predicate, false from 0x80.
@@ -363,7 +412,7 @@ priv fn Scanner.scan_jsdoc_text(mut s: Scanner, in_backticks: bool) {
     s.scan_table_while(IS_JSDOC_TEXT);
 }
 
-pub fn Scanner.slice(s: Scanner, start: u32, end: u32) -> core.Text { core.Text { at: start, count: end - start } }
+pub fn Scanner.slice(s: Scanner, start: u32, end: u32) -> core.Text { core.Text { at: s.base + start, count: end - start } }
 
 /// Go `a + b` for two parts of a token value: still a source slice when `b` directly follows `a` there.
 priv fn Scanner.concat_value(mut s: Scanner, a: core.Text, b: core.Text) -> core.Text {
@@ -376,7 +425,82 @@ priv fn Scanner.concat_value(mut s: Scanner, a: core.Text, b: core.Text) -> core
     s.keep(out)
 }
 
+@overflow(wrap)
 pub fn Scanner.scan(mut s: Scanner) -> ast.Kind {
+    if !s.skip_trivia { return s.scan_any(); }
+    s.state.full_start_pos = s.state.pos;
+    s.state.token_flags = ast.TokenFlags.None;
+    loop {
+        let start = s.state.pos.to_u64();
+        let pos = start;
+        let end = s.end.to_u64();
+        let bytes = s.bytes[..];
+        // The zeros after the text end these loops, so only a line break has to check that it is still in the text.
+        let byte = bytes[pos];
+        while byte <= ' ' {
+            if byte == ' ' || byte == '\t' || byte == 0x0B || byte == 0x0C {
+                pos += 1;
+            } else if (byte == '\n' || byte == '\r') && pos < end {
+                s.state.token_flags |= ast.TokenFlags.PrecedingLineBreak;
+                pos += 1;
+                // Most of the white space in a file is indentation.
+                loop {
+                    let run = (std.bytes.load_u64_le(bytes, pos) ^ 0x2020_2020_2020_2020).trailing_zeros() / 8;
+                    pos += run;
+                    if run < 8 { break; }
+                }
+            } else {
+                break;
+            }
+            byte = bytes[pos];
+        }
+        if pos >= end {
+            // The start is past the end only after a `reset_pos` there.
+            let pos = std.num.max(start, end).to_u32();
+            s.state.pos = pos;
+            s.state.token_start = pos;
+            s.state.token = .EndOfFile;
+            return .EndOfFile;
+        }
+        s.state.token_start = pos.to_u32();
+        let kind = START_KINDS[byte];
+        if kind == .Identifier {
+            let count = identifier_run(std.simd.u8x16.load(bytes, pos)).to_u64();
+            if count == 16 {
+                while IS_ASCII_IDENTIFIER_PART[bytes[pos + count]] { count += 1; }
+            }
+            let next = bytes[pos + count];
+            if pos + count > end {
+                count = end - pos;
+            } else if (next >= 0x80 || next == '\\') && pos + count < end {
+                // The generic scanner handles a Unicode continuation or escape from the original start, including
+                // malformed escapes and diagnostic positions.
+                s.state.pos = pos.to_u32();
+                let token = s.scan_identifier_slow();
+                s.state.token = token;
+                return token;
+            }
+            let token = identifier_kind(bytes, pos, count);
+            s.state.pos = (pos + count).to_u32();
+            s.state.token_value = core.Text { at: s.base + pos.to_u32(), count: count.to_u32() };
+            s.state.token = token;
+            return token;
+        }
+        if kind != .Unknown {
+            s.state.pos = pos.to_u32() + 1;
+            s.state.token = kind;
+            return kind;
+        }
+        s.state.pos = pos.to_u32();
+        if s.scan_byte(byte) is .Some(token) {
+            s.state.token = token;
+            return token;
+        }
+    }
+}
+
+/// `scan` one byte at a time, also for a scanner that keeps trivia. The tests compare the two.
+pub fn Scanner.scan_any(mut s: Scanner) -> ast.Kind {
     s.state.full_start_pos = s.state.pos;
     s.state.token_flags = ast.TokenFlags.None;
     loop {
@@ -447,7 +571,7 @@ priv fn Scanner.scan_byte(mut s: Scanner, byte: u8) -> Option<ast.Kind> {
         '}' => s.scan_simple(.CloseBraceToken)
         '~' => s.scan_simple(.TildeToken)
         '@' => s.scan_simple(.AtToken)
-        '\\' => s.scan_byte_identifier_slow()
+        '\\' => .Some(s.scan_identifier_slow())
         '#' => s.scan_byte_hash()
         _ => s.scan_byte_default()
     }
@@ -615,7 +739,7 @@ priv fn Scanner.scan_byte_slash(mut s: Scanner) -> Option<ast.Kind> {
         s.state.pos += 2;
 
         loop {
-            s.scan_ascii_while({ b => b != '\n' && b != '\r' });
+            s.scan_comment_text('\n');
             let (ch1, size) = s.char_and_size();
             if size == 0 || stringutil.is_line_break(ch1) {
                 break;
@@ -638,7 +762,7 @@ priv fn Scanner.scan_byte_slash(mut s: Scanner) -> Option<ast.Kind> {
         let comment_closed = false;
         let last_line_start = s.state.token_start;
         loop {
-            s.scan_ascii_while({ b => b != '*' && b != '\n' && b != '\r' });
+            s.scan_comment_text('*');
             let (ch1, size) = s.char_and_size();
             if size == 0 {
                 break;
@@ -711,6 +835,19 @@ priv fn Scanner.scan_multi_line_comment_tail(mut s: Scanner) -> (bool, u32) {
 }
 
 priv fn Scanner.scan_byte_number(mut s: Scanner) -> Option<ast.Kind> {
+    // A plain integer of at most 15 digits is its own canonical spelling.
+    let start = s.state.pos.to_u64();
+    let bytes = s.bytes[..];
+    let pos = start + 1;
+    while bytes[pos] >= '0' && bytes[pos] <= '9' { pos += 1; }
+    let next = bytes[pos];
+    if pos < s.end.to_u64() && pos - start <= 15 && (bytes[start] != '0' || pos == start + 1)
+        && next < 0x80 && next != '.' && next != '\\' && !IS_ASCII_IDENTIFIER_PART[next]
+    {
+        s.state.token_value = core.Text { at: s.base + s.state.pos, count: (pos - start).to_u32() };
+        s.state.pos = pos.to_u32();
+        return .Some(.NumericLiteral);
+    }
     let ch = s.char();
     if ch is .Some('0') {
         if s.char_at(1) is .Some('X') || s.char_at(1) is .Some('x') {
@@ -894,17 +1031,17 @@ priv fn Scanner.scan_byte_identifier(mut s: Scanner) -> Option<ast.Kind> {
     // The generic scanner handles a Unicode continuation or escape from the
     // original start, including malformed escapes and diagnostic positions.
     s.state.pos = start;
-    s.scan_byte_identifier_slow()
+    .Some(s.scan_identifier_slow())
 }
 
-priv fn Scanner.scan_byte_identifier_slow(mut s: Scanner) -> Option<ast.Kind> {
-    let token = if s.scan_identifier(0, .Standard) {
+@inline(never)
+priv fn Scanner.scan_identifier_slow(mut s: Scanner) -> ast.Kind {
+    if s.scan_identifier(0, .Standard) {
         get_identifier_token(s.value(s.state.token_value))
     } else {
         s.scan_invalid_character();
-        ast.Kind.Unknown
-    };
-    .Some(token)
+        .Unknown
+    }
 }
 
 priv fn Scanner.scan_byte_hash(mut s: Scanner) -> Option<ast.Kind> {
@@ -2376,6 +2513,7 @@ priv fn Scanner.scan_big_int_suffix(mut s: Scanner) -> ast.Kind {
     .NumericLiteral
 }
 
+@cold
 priv fn Scanner.scan_invalid_character(mut s: Scanner) {
     let (_, size) = s.char_and_size();
     s.error_at(diagnostics.INVALID_CHARACTER, s.state.pos, size, []);
@@ -2403,14 +2541,6 @@ priv fn has_jsdoc_tag(text: [u8], tag: [u8]) -> bool {
     if text.len() == tag.len() { return true; }
     let ch = text[tag.len()];
     ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '}' || ch == '*'
-}
-
-pub fn get_identifier_token(str: [u8]) -> ast.Kind {
-    let keyword = lookup_keyword(str);
-    if keyword != .Unknown {
-        return keyword;
-    }
-    .Identifier
 }
 
 pub fn is_valid_identifier(s: [u8]) -> bool {
@@ -2450,5 +2580,3 @@ pub fn token_is_identifier_or_keyword(token: ast.Kind) -> bool { token >= .Ident
 
 pub fn token_to_string(token: ast.Kind) -> str { TOKEN_TEXTS[token.to_u32()].clone() }
 
-/// Keywords with more than two letters, for spelling suggestions.
-pub fn get_viable_keyword_suggestions() -> Vec<str> { [k.clone() for k in KEYWORDS if k.len() > 2] }

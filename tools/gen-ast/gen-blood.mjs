@@ -299,12 +299,15 @@ function genFactory(out, n) {
         before.push("    a.text_count += 1;");
         textKinds.push(...n.kindTypes().map((k) => k.name));
     }
+    // A new node becomes the parent of its children here, where their slots are known.
+    const adopts = members.filter((m) => m.isChild() && isStored(m)).map((m) => l.byName.get(m.name)).filter((f) => f.child).map((f) =>
+        f.storage === "nodes" ? `    a.adopt_nodes(n, ${values.get(f)});` : `    a.adopt${f.storage === "list" ? "_list" : ""}(n, ${writeSlots(f, values.get(f))[0]});`);
     const pushes = l.fields.flatMap((f) => (values.has(f) ? writeSlots(f, values.get(f)) : Array(STORAGE[f.storage].slots).fill("0")));
     for (const name of kind ? [n.name] : [n.syntaxKindName, ...n.kindAliases]) {
         const fnName = `new_${snake(name === n.syntaxKindName ? n.name : name)}`;
         const create = `a.push_node(${kind ?? `.${name}`})`;
         const body = [...before, `    let n = ${create};`];
-        body.push(...pushes.map((v) => `    a.extra.push(${v});`), ...after, "    n");
+        body.push(...pushes.map((v) => `    a.extra.push(${v});`), ...adopts, ...after, "    n");
         if (body.length === 2) fn(out, fnName, oneLine(`pub fn Ast.${fnName}(mut a: Ast${params.map((p) => `, ${p}`).join("")}) -> NodeId`, create));
         else fn(out, fnName, [`pub fn Ast.${fnName}(mut a: Ast${params.map((p) => `, ${p}`).join("")}) -> NodeId {`, ...body, "}"]);
     }
@@ -350,7 +353,7 @@ function genNodes() {
     const range = (n) => (n ? [starts[tagIndex.get(n.name)], starts[tagIndex.get(n.name) + 1]] : [0, 0]);
     out.push("/// Each kind's run in `CHILD_SLOTS`: the child fields in Go's `ForEachChild` order. A JSDoc parameter tag has two", "/// runs of four, the second for `IsNameFirst`.");
     out.push(...table("CHILD_START", "u16", perKind((n) => range(n)[0])), ...table("CHILD_END", "u16", perKind((n) => range(n)[1])));
-    out.push("/// `slot * 4 + what`, where `what` is 0 for a node, 1 for a list and 2 for a run in `Ast.list_nodes`.");
+    out.push("/// `slot * 4 + what`, where `what` is 0 for a node, 1 for a list and 2 for a run of nodes.");
     out.push(...table("CHILD_SLOTS", "u8", childs));
 
     const offsetTable = (value) => perKind((n) => (n ? value(n) ?? NO_SLOT : NO_SLOT));
@@ -447,24 +450,41 @@ function genScannerTables() {
     const keywords = entries("textToKeyword"), tokens = [...entries("textToToken"), ...keywords];
     const out = ["namespace scanner;", ""];
 
-    // Go's keywordHash. The multiplier gives no collisions over the keywords: search odd ones upwards from 0x9E3779B1
-    // for a new one if this throws.
-    const multiplier = 0x9e6867bf;
-    const hash = (s) => Math.imul(s.length | (s.charCodeAt(0) << 8) | (s.charCodeAt(1) << 16) | (s.charCodeAt(s.length - 1) << 24), multiplier) >>> 24;
-    const texts = Array(256).fill(""), kinds = Array(256).fill("Unknown");
+    // A keyword is two little-endian words, and its place is the top byte of their sum times the multiplier, which gives
+    // no collisions over the keywords. If this throws, search for a new odd multiplier (a random one fits about once in
+    // five million).
+    const multiplier = 0x5c1f0f2cc681c239n;
+    const word = (s) => [...s].reduce((x, c, i) => x | (BigInt(c.charCodeAt(0)) << BigInt(8 * i)), 0n);
+    const lows = Array(256).fill(0n), highs = Array(256).fill(0n), kinds = Array(256).fill("Identifier");
     for (const { text, kind } of keywords) {
-        if (texts[hash(text)] || !/^[a-z]{2,11}$/.test(text)) throw new Error(`no place for keyword ${text}`);
-        texts[hash(text)] = text;
-        kinds[hash(text)] = kind;
+        const low = word(text.slice(0, 8)), high = word(text.slice(8));
+        const h = Number(BigInt.asUintN(64, (low + high) * multiplier) >> 56n);
+        if (lows[h] || !/^[a-z]{2,16}$/.test(text)) throw new Error(`no place for keyword ${text}`);
+        lows[h] = low;
+        highs[h] = high;
+        kinds[h] = kind;
     }
-    out.push("priv const KEYWORD_HASH_MULTIPLIER: u32 = 0x9E68_67BF;", "");
-    out.push("/// A perfect hash of the keywords, indexed by `keyword_hash`: a lookup is one hash and one comparison.");
-    out.push(...table("KEYWORD_TEXTS", "str", texts.map(str)), ...table("KEYWORD_KINDS", "ast.Kind", kinds.map((k) => `.${k}`)));
+    const hex = (x) => `0x${x.toString(16).toUpperCase()}`;
+    const mask = (bytes) => hex((1n << BigInt(8 * bytes)) - 1n);
+    out.push(`priv const KEYWORD_HASH_MULTIPLIER: u64 = ${hex(multiplier)};`, "");
+    out.push("/// A perfect hash of the keywords, see `keyword_or_identifier`. An empty place is an `.Identifier`.");
+    out.push(...table("KEYWORD_LOW", "u64", lows.map(hex)), ...table("KEYWORD_HIGH", "u64", highs.map(hex)), ...table("KEYWORD_KINDS", "ast.Kind", kinds.map((k) => `.${k}`)));
+    out.push("/// The bytes of the two words that an identifier of up to 16 bytes covers.");
+    out.push(...table("LOW_MASKS", "u64", Array.from({ length: 17 }, (_, n) => mask(Math.min(n, 8)))), ...table("HIGH_MASKS", "u64", Array.from({ length: 17 }, (_, n) => mask(Math.max(n - 8, 0)))));
     out.push("/// The keywords in Go's order.", ...table("KEYWORDS", "str", keywords.map((k) => str(k.text))));
+
+    out.push("/// Go `getViableKeywordSuggestions`: the ones of three letters and more.", ...table("KEYWORD_SUGGESTIONS", "str", keywords.filter((k) => k.text.length > 2).map((k) => str(k.text))));
 
     const byKind = new Map(tokens.map((t) => [t.kind, t.text]));
     out.push("/// Go `tokenToText`: the spelling of each kind, empty for one without a fixed spelling.");
     out.push(...table("TOKEN_TEXTS", "str", kindNames.map((k) => str(byKind.get(k) ?? ""))));
+
+    const oneByte = { "(": "OpenParen", ")": "CloseParen", ",": "Comma", ":": "Colon", ";": "Semicolon", "[": "OpenBracket", "]": "CloseBracket", "{": "OpenBrace", "}": "CloseBrace", "~": "Tilde", "@": "At" };
+    out.push("/// The token a byte is on its own, `.Identifier` for the start of an ASCII identifier and `.Unknown` for the rest.");
+    out.push(...table("START_KINDS", "ast.Kind", Array.from({ length: 256 }, (_, b) => {
+        const c = String.fromCharCode(b);
+        return oneByte[c] ? `.${oneByte[c]}Token` : /[A-Za-z_$]/.test(c) ? ".Identifier" : ".Unknown";
+    })));
 
     const bytes = (name, doc, test) => out.push(`/// ${doc}`, ...table(name, "bool", Array.from({ length: 256 }, (_, b) => b < 128 && test(String.fromCharCode(b)))));
     bytes("IS_ASCII_IDENTIFIER_PART", "Is the byte `[A-Za-z0-9_$]`?", (c) => /[A-Za-z0-9_$]/.test(c));

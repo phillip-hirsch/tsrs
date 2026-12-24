@@ -242,13 +242,14 @@ fn module_options(flags: [u8]) -> ast.ExternalModuleIndicatorOptions {
     ast.ExternalModuleIndicatorOptions { jsx: flags.count_byte('j') > 0, force: flags.count_byte('f') > 0 }
 }
 
-fn parse(path: str, flags: [u8], text: [u8]) -> ast.SourceFile {
+fn parse(mut p: parser.Parser, path: str, flags: [u8], text: [u8]) -> ast.FileInfo {
     let options = ast.SourceFileParseOptions { file_name: path.clone(), external_module_indicator_options: module_options(flags) };
-    parser.parse_source_file(options, text, core.ensure_script_kind_from_file_name(path))
+    p.parse_source_file(options, text, core.ensure_script_kind_from_file_name(path))
 }
 
-fn dump(path: str, flags: [u8], move text: Vec<u8>) -> std.bytes.Bytes {
-    let file = parse(path, flags, text);
+fn dump(mut p: parser.Parser, path: str, flags: [u8], move text: Vec<u8>) -> std.bytes.Bytes {
+    let info = parse(mut p, path, flags, text);
+    let file = ast.SourceFile { ast: std.mem.replace(mut p.ast, ast.Ast.new()), info };
     let script_kind: u32 = match file.info.script_kind {
         .Unknown => 0
         .JS => 1
@@ -308,6 +309,7 @@ fn dump(path: str, flags: [u8], move text: Vec<u8>) -> std.bytes.Bytes {
     d.ref_line("EMI_J ", d.file.info.external_module_indicator);
     d.file.ast.set_external_module_indicator(mut d.file.info, module_options("f"));
     d.ref_line("EMI_F ", d.file.info.external_module_indicator);
+    p.ast = std.mem.replace(mut d.file.ast, ast.Ast.new());
     d.out
 }
 
@@ -356,9 +358,10 @@ fn split_line(line: str) -> (str, str) {
 
 pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.io.TooLong, std.Overflow } {
     let args = std.os.args();
+    let p = parser.Parser.new();
     if args.len() >= 2 && args[0] == "dump" {
         let text = decode_bytes(std.sys.Fs.read(args[1])?);
-        let out = dump(args[1], if args.len() > 2 { args[2] } else { "" }, text);
+        let out = dump(mut p, args[1], if args.len() > 2 { args[2] } else { "" }, text);
         let w = std.io.StdoutWriter.new();
         w.write_bytes(out.view_of())?;
         return w.finish()?;
@@ -369,7 +372,7 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fa
             let (path, flags) = split_line(line);
             let text = decode_bytes(std.sys.Fs.read(path)?);
             let out = std.bytes.Bytes.new();
-            out.push_hex(fnv64a(dump(path, flags, text).view_of()), 16, .Lower);
+            out.push_hex(fnv64a(dump(mut p, path, flags, text).view_of()), 16, .Lower);
             // Written at once, so a crash on a later file leaves these.
             std.sys.Stdio.write_out("${out.to_str()?} $path\n")?;
         }
@@ -381,20 +384,34 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fa
 
 fn bench(mut lines: std.io.StdinLineReader, rounds: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
     let paths: Vec<str> = [];
+    let flags: Vec<str> = [];
     let texts: Vec<Vec<u8>> = [];
     let total: u64 = 0;
     while lines.next_line()? is .Some(line) {
-        let (path, _) = split_line(line);
+        let (path, file_flags) = split_line(line);
         let text = decode_bytes(std.sys.Fs.read(path)?);
         total += text.len();
         paths.push(path);
+        flags.push(file_flags);
         texts.push(text);
     }
+    // Every tree of every round is kept, as in the Rust benchmark and as a compiler does.
+    let parsers: Vec<parser.Parser> = [];
+    let files: Vec<ast.FileInfo> = Vec.with_capacity(rounds * paths.len());
     for _ in 0..rounds {
+        let allocs = std.perf.heap_allocs();
         let timer = std.time.Timer.start();
         let nodes: u64 = 0;
-        for i in 0..paths.len() { nodes += parse(paths[i], "", texts[i]).info.node_count; }
-        let ms = timer.elapsed_ns() / 1_000_000;
-        std.sys.Stdio.write_out("blood: ${paths.len()} files, ${total / 1000} kB, $nodes nodes, $ms ms\n")?;
+        let p = parser.Parser.new();
+        p.ast.reserve(total);
+        for i in 0..paths.len() {
+            let file = parse(mut p, paths[i], flags[i], texts[i]);
+            nodes += file.node_count;
+            files.push(file);
+        }
+        let us = timer.elapsed_ns() / 1000;
+        parsers.push(p);
+        allocs = std.perf.heap_allocs() - allocs;
+        std.sys.Stdio.write_out("blood: ${paths.len()} files, ${total / 1000} kB, $nodes nodes, $allocs heap allocations, $us us\n")?;
     }
 }

@@ -20,9 +20,39 @@ priv fn Parser.parse_assignment_expression_or_higher_worker(
     //
     // Note: for ease of implementation we treat productions '2' and '3' as the same thing.
     // (i.e. they're both BinaryExpressions with an assignment operator in it).
+    let pos = p.node_pos();
+    let jsdoc = p.jsdoc_scanner_info();
+    let expr = if is_simple_operand(p.token) {
+        // Neither '4', '5' nor '6' starts with one of these.
+        let operand = p.parse_simple_operand();
+        if ends_expression(p.token) { return operand; }
+        let left_operand = p.parse_simple_operand_rest(pos, operand);
+        if ends_expression(p.token) { return left_operand; }
+        p.parse_binary_expression_rest(ast.OperatorPrecedence.LOWEST, left_operand, pos)
+    } else {
+        if p.try_parse_yield_or_arrow_function(allow_return_type_in_arrow_function) is .Some(expression) {
+            return expression;
+        }
+        // Now try to see if we're in production '1', '2' or '3'.  A conditional expression can
+        // start with a LogicalOrExpression, while the assignment productions can only start with
+        // LeftHandSideExpressions.
+        //
+        // So, first, we try to just parse out a BinaryExpression.  If we get something that is a
+        // LeftHandSide or higher, then we can try to parse out the assignment expression part.
+        // Otherwise, we try to parse out the conditional expression bit.  We want to allow any
+        // binary expression here, so we pass in the 'lowest' precedence here so that it matches
+        // and consumes anything.
+        p.parse_binary_expression_or_higher(ast.OperatorPrecedence.LOWEST)
+    };
+    if ends_expression(p.token) { return expr; }
+    p.parse_assignment_expression_rest(pos, jsdoc, expr, allow_return_type_in_arrow_function)
+}
+
+@inline(never)
+priv fn Parser.try_parse_yield_or_arrow_function(mut p: Parser, allow_return_type_in_arrow_function: bool) -> Option<ast.NodeId> {
     // First, do the simple check if we have a YieldExpression (production '6').
     if p.is_yield_expression() {
-        return p.parse_yield_expression();
+        return .Some(p.parse_yield_expression());
     }
     // Then, check if we have an arrow function (production '4' and '5') that starts with a parenthesized
     // parameter list or is an async arrow function.
@@ -37,24 +67,18 @@ priv fn Parser.parse_assignment_expression_or_higher_worker(
     // with AssignmentExpression if we see one.
     if p .try_parse_parenthesized_arrow_function_expression(allow_return_type_in_arrow_function) is .Some(arrow_expression)
     {
-        return arrow_expression;
+        return .Some(arrow_expression);
     }
-    if p .try_parse_async_simple_arrow_function_expression(allow_return_type_in_arrow_function) is .Some(arrow_expression)
-    {
-        return arrow_expression;
-    }
-    // Now try to see if we're in production '1', '2' or '3'.  A conditional expression can
-    // start with a LogicalOrExpression, while the assignment productions can only start with
-    // LeftHandSideExpressions.
-    //
-    // So, first, we try to just parse out a BinaryExpression.  If we get something that is a
-    // LeftHandSide or higher, then we can try to parse out the assignment expression part.
-    // Otherwise, we try to parse out the conditional expression bit.  We want to allow any
-    // binary expression here, so we pass in the 'lowest' precedence here so that it matches
-    // and consumes anything.
-    let pos = p.node_pos();
-    let jsdoc = p.jsdoc_scanner_info();
-    let expr = p.parse_binary_expression_or_higher(ast.OperatorPrecedence.LOWEST);
+    p.try_parse_async_simple_arrow_function_expression(allow_return_type_in_arrow_function)
+}
+
+priv fn Parser.parse_assignment_expression_rest(
+    mut p: Parser,
+    pos: u32,
+    jsdoc: u32,
+    expr: ast.NodeId,
+    allow_return_type_in_arrow_function: bool
+) -> ast.NodeId {
     // To avoid a look-ahead, we did not handle the case of an arrow function with a single un-parenthesized
     // parameter ('x => ...') above. We handle it here by checking if the parsed expression was a single
     // identifier and the current token is an arrow.
@@ -648,6 +672,7 @@ priv fn Parser.parse_binary_expression_or_higher(
 ) -> ast.NodeId {
     let pos = p.node_pos();
     let left_operand = p.parse_unary_expression_or_higher();
+    if ends_expression(p.token) { return left_operand; }
     p.parse_binary_expression_rest(precedence, left_operand, pos)
 }
 
@@ -797,7 +822,32 @@ pub fn Parser.make_binary_expression(
     p.check_common_js_module_indicator(node)
 }
 
+/// Whether `token` is a whole primary expression that nothing but itself starts with.
+@inline
+priv fn is_simple_operand(token: ast.Kind) -> bool {
+    token is .Identifier | .StringLiteral | .NumericLiteral | .ThisKeyword | .NullKeyword | .TrueKeyword | .FalseKeyword
+}
+
+@inline
+priv fn Parser.parse_simple_operand(mut p: Parser) -> ast.NodeId {
+    if p.token == .Identifier { p.create_identifier(true) } else { p.parse_primary_expression() }
+}
+
+/// What follows a simple operand in a unary expression.
+priv fn Parser.parse_simple_operand_rest(mut p: Parser, pos: u32, operand: ast.NodeId) -> ast.NodeId {
+    let expression = p.parse_member_expression_rest(pos, operand, true);
+    let expression = p.parse_call_expression_rest(pos, expression);
+    let expression = p.parse_postfix_update_expression_rest(pos, expression);
+    p.parse_exponentiation_rest(pos, expression)
+}
+
 pub fn Parser.parse_unary_expression_or_higher(mut p: Parser) -> ast.NodeId {
+    if is_simple_operand(p.token) {
+        let pos = p.node_pos();
+        let operand = p.parse_simple_operand();
+        if ends_expression(p.token) { return operand; }
+        return p.parse_simple_operand_rest(pos, operand);
+    }
     // ES7 UpdateExpression:
     //      1) LeftHandSideExpression[?Yield]
     //      2) LeftHandSideExpression[?Yield][no LineTerminator here]++
@@ -807,14 +857,7 @@ pub fn Parser.parse_unary_expression_or_higher(mut p: Parser) -> ast.NodeId {
     if p.is_update_expression() {
         let pos = p.node_pos();
         let update_expression = p.parse_update_expression();
-        if p.token == .AsteriskAsteriskToken {
-            return p.parse_binary_expression_rest(
-                ast.get_binary_operator_precedence(p.token),
-                update_expression,
-                pos,
-            );
-        }
-        return update_expression;
+        return p.parse_exponentiation_rest(pos, update_expression);
     }
     // ES7 UnaryExpression:
     //      1) UpdateExpression[?yield]
@@ -836,6 +879,7 @@ pub fn Parser.parse_unary_expression_or_higher(mut p: Parser) -> ast.NodeId {
     simple_unary_expression
 }
 
+@cold
 priv fn Parser.report_invalid_exponentiation_left_operand(
     mut p: Parser,
     expression: ast.NodeId,
@@ -887,12 +931,32 @@ priv fn Parser.parse_update_expression(mut p: Parser) -> ast.NodeId {
         );
     }
     let expression = p.parse_left_hand_side_expression_or_higher();
+    p.parse_postfix_update_expression_rest(pos, expression)
+}
+
+@inline
+priv fn Parser.parse_postfix_update_expression_rest(mut p: Parser, pos: u32, expression: ast.NodeId) -> ast.NodeId {
     if (p.token == .PlusPlusToken || p.token == .MinusMinusToken)
         && !p.has_preceding_line_break()
     {
         return p.parse_postfix_update_expression(pos, expression);
     }
     expression
+}
+
+@inline
+priv fn Parser.parse_exponentiation_rest(mut p: Parser, pos: u32, update_expression: ast.NodeId) -> ast.NodeId {
+    if p.token == .AsteriskAsteriskToken {
+        return p.parse_binary_expression_rest(ast.get_binary_operator_precedence(p.token), update_expression, pos);
+    }
+    update_expression
+}
+
+/// Whether no expression goes on with `token`: after an operand, every `..._rest` function would return at once. Most
+/// operands are the whole expression, so checking this early saves those calls.
+@inline
+priv fn ends_expression(token: ast.Kind) -> bool {
+    token is .CommaToken | .SemicolonToken | .ColonToken | .CloseParenToken | .CloseBracketToken | .CloseBraceToken | .EndOfFile
 }
 
 priv fn Parser.parse_prefix_update_expression(mut p: Parser, pos: u32) -> ast.NodeId {
@@ -966,7 +1030,7 @@ priv fn Parser.parse_jsx_element_or_self_closing_element_or_fragment(
                 let kept = p.ast.nodes_of(last_children);
                 for i in 0..kept.count { p.ast.set_parent(p.ast.at(kept, i), .Some(new_last)); }
                 p.ast.set_parent(new_closing_element, .Some(new_last));
-                let nodes = p.ast.view_nodes(p.ast.nodes_of(children)).to_vec();
+                let nodes = p.ast.copy_nodes(p.ast.nodes_of(children));
                 nodes[nodes.len() - 1] = new_last;
                 children = p.new_node_list(
                     core.new_text_range(
@@ -2583,6 +2647,7 @@ priv fn Parser.create_identifier_with_diagnostic(
     )
 }
 
+@cold
 priv fn Parser.create_missing_identifier_with_diagnostic(
     mut p: Parser,
     diagnostic_message: Option<diagnostics.Message>,
@@ -2834,7 +2899,10 @@ pub fn Parser.is_start_of_statement(mut p: Parser) -> bool {
 }
 
 pub fn Parser.is_start_of_declaration(mut p: Parser) -> bool {
-    p.look_ahead(Parser.scan_start_of_declaration)
+    // The first tests of `scan_start_of_declaration`, which need no look ahead.
+    if p.token == .Identifier { return false; }
+    p.token is .VarKeyword | .LetKeyword | .ConstKeyword | .FunctionKeyword | .ClassKeyword | .EnumKeyword
+        || p.look_ahead(Parser.scan_start_of_declaration)
 }
 
 priv fn Parser.scan_start_of_declaration(mut p: Parser) -> bool {
@@ -3532,7 +3600,7 @@ priv fn Parser.check_js_syntax_worker(mut p: Parser, node: ast.NodeId) -> ast.No
         | .PropertyDeclaration => {
             if !(p.ast.kind(node) is .VariableStatement | .PropertyDeclaration)
                 && p.ast.type_parameter_list(node) is .Some(list)
-                && p.ast.view_nodes(p.ast.nodes_of(list)).any({ n => (p.ast.flags(n) & ast.NodeFlags.Reparsed == 0) })
+                && p.ast.view_nodes(p.ast.nodes_of(list)).any({ ix => { let n = ast.NodeId { ix }; (p.ast.flags(n) & ast.NodeFlags.Reparsed == 0) } })
             {
                 p.js_error_at_range(p.ast.list_loc(list), diagnostics.TYPE_PARAMETER_DECLARATIONS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES, []);
             }
@@ -3554,7 +3622,7 @@ priv fn Parser.check_js_syntax_worker(mut p: Parser, node: ast.NodeId) -> ast.No
             }
         }
         .Parameter => {
-            if p.ast.view_nodes(p.ast.modifier_nodes(node)).any({ m => p.ast.is_modifier(m) }) {
+            if p.ast.view_nodes(p.ast.modifier_nodes(node)).any({ ix => { let m = ast.NodeId { ix }; p.ast.is_modifier(m) } }) {
                 p.js_error_at_range(
                     p.ast.list_loc(core.unwrap(p.ast.modifiers(node))),
                     diagnostics.PARAMETER_MODIFIERS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
@@ -3569,7 +3637,7 @@ priv fn Parser.check_js_syntax_worker(mut p: Parser, node: ast.NodeId) -> ast.No
         | .JsxOpeningElement
         | .TaggedTemplateExpression => {
             if p.ast.type_argument_list(node) is .Some(list)
-                && p.ast.view_nodes(p.ast.nodes_of(list)).any({ n => (p.ast.flags(n) & ast.NodeFlags.Reparsed == 0) })
+                && p.ast.view_nodes(p.ast.nodes_of(list)).any({ ix => { let n = ast.NodeId { ix }; (p.ast.flags(n) & ast.NodeFlags.Reparsed == 0) } })
             {
                 p.js_error_at_range(
                     p.ast.list_loc(list),

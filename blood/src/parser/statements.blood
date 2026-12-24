@@ -91,6 +91,7 @@ priv fn Parser.validate_json_object_literal(mut p: Parser, node: ast.NodeId) {
     }
 }
 
+@cold
 pub fn Parser.parse_error_at(
     mut p: Parser,
     pos: u32,
@@ -101,6 +102,7 @@ pub fn Parser.parse_error_at(
     p.parse_error_at_range(core.new_text_range(pos, end), message, args)
 }
 
+@cold
 pub fn Parser.parse_error_at_current_token(
     mut p: Parser,
     message: diagnostics.Message,
@@ -112,9 +114,7 @@ pub fn Parser.parse_error_at_current_token(
 
 pub fn Parser.next_token(mut p: Parser) -> ast.Kind {
     // if the keyword had an escape
-    if ast.is_keyword(p.token)
-        && (p.scanner.has_unicode_escape() || p.scanner.has_extended_unicode_escape())
-    {
+    if (p.scanner.has_unicode_escape() || p.scanner.has_extended_unicode_escape()) && ast.is_keyword(p.token) {
         p.report_keyword_with_escape();
     }
     p.token = p.scanner.scan();
@@ -123,6 +123,7 @@ pub fn Parser.next_token(mut p: Parser) -> ast.Kind {
 }
 
 // Out of line so that next_token stays small (it runs once per token).
+@cold
 priv fn Parser.report_keyword_with_escape(mut p: Parser) {
     // issue a parse error for the escape
     p.parse_error_at_current_token(
@@ -242,12 +243,11 @@ pub fn Parser.finish_node_list(mut p: Parser, start: u64, loc: core.TextRange) -
 
 /// Moves the elements above `start` off `node_stack` into the tree.
 fn Parser.take_nodes(mut p: Parser, start: u64) -> ast.Nodes {
-    // Blood 0.0.22 rejects a view of one field of `p` in a call that changes another, so the stack leaves `p`.
-    let stack = std.mem.take(mut p.node_stack);
-    let nodes = p.ast.new_nodes(stack[start..]);
-    stack.truncate(start);
-    p.node_stack = stack;
-    nodes
+    let first = p.ast.extra.len().to_u32();
+    let end = p.node_stack.len();
+    for i in start..end { p.ast.extra.push(p.node_stack[i].ix); }
+    p.node_stack.truncate(start);
+    ast.Nodes { start: first, count: (end - start).to_u32() }
 }
 
 // Return a non-nil (but possibly empty) slice if parsing was successful, or nil if parseElement returned nil
@@ -343,6 +343,7 @@ pub fn Parser.parse_empty_node_list(mut p: Parser) -> ast.ListId {
 }
 
 // Returns true if we should abort parsing.
+@cold
 fn Parser.abort_parsing_list_or_move_to_next_token(mut p: Parser, kind: ParsingContext) -> bool {
     p.parsing_context_errors(kind);
     if p.is_in_some_parsing_context() {
@@ -503,13 +504,20 @@ fn Parser.is_list_element(
         .SwitchClauses => {
             p.token == .CaseKeyword || p.token == .DefaultKeyword
         }
-        .TypeMembers => p.look_ahead(Parser.scan_type_member_start),
+        .TypeMembers => {
+            // The first tests of `scan_type_member_start`, which need no look ahead.
+            p.token is .OpenParenToken | .LessThanToken | .GetKeyword | .SetKeyword | .OpenBracketToken
+                || p.token is .Identifier | .StringLiteral && p.scanner.next_byte() is ':' | '(' | ';' | ','
+                || p.look_ahead(Parser.scan_type_member_start)
+        }
         .ClassMembers => {
             // We allow semicolons as class elements (as specified by ES6) as long as we're
             // not in error recovery.  If we're in error recovery, we don't want an errant
             // semicolon to be treated as a class member (since they're almost always used
             // for statements.
-            p.look_ahead(Parser.scan_class_member_start)
+            // `scan_class_member_start` accepts any of these whatever follows.
+            p.token is .Identifier | .StringLiteral | .NumericLiteral | .PublicKeyword | .PrivateKeyword | .ProtectedKeyword | .StaticKeyword
+                || p.look_ahead(Parser.scan_class_member_start)
                 || p.token == .SemicolonToken && !in_error_recovery
         }
         .EnumMembers => {
@@ -703,6 +711,7 @@ pub fn Parser.parse_expected_matching_brackets(
     p.report_unmatched_bracket(open_kind, close_kind, open_parsed, open_position);
 }
 
+@cold
 priv fn Parser.report_unmatched_bracket(
     mut p: Parser,
     open_kind: ast.Kind,
@@ -758,6 +767,7 @@ pub fn Parser.parse_expected_with_diagnostic(
     p.report_expected(kind, message)
 }
 
+@cold
 priv fn Parser.report_expected(mut p: Parser, kind: ast.Kind, message: Option<diagnostics.Message>) -> bool {
     // Report specific message if provided with one.  Otherwise, report generic fallback message.
     if message is .Some(message) {
@@ -916,7 +926,7 @@ priv fn Parser.parse_declaration(mut p: Parser) -> ast.NodeId {
         false,
         false,
     );
-    let is_ambient = (modifiers is .Some(modifiers) && p.ast.view_nodes(p.ast.nodes_of(modifiers)).any({ m => is_declare_modifier(p.ast, m) }));
+    let is_ambient = (modifiers is .Some(modifiers) && p.ast.view_nodes(p.ast.nodes_of(modifiers)).any({ ix => { let m = ast.NodeId { ix }; is_declare_modifier(p.ast, m) } }));
     if is_ambient {
         // !!! incremental parsing
         // node := p.tryReuseAmbientDeclaration(pos)
@@ -1725,7 +1735,7 @@ pub fn Parser.parse_class_declaration_or_expression(
     if modifiers.is_some()
         && p.parsing_contexts & ParsingContext.SourceElements.bit() != 0
         && p.parsing_contexts & (ParsingContext.BlockStatements.bit() | ParsingContext.SwitchClauseStatements.bit()) == 0
-        && p.ast.view_nodes(p.ast.nodes_of(core.unwrap(modifiers))).any({ m => is_export_modifier(p.ast, m) })
+        && p.ast.view_nodes(p.ast.nodes_of(core.unwrap(modifiers))).any({ ix => { let m = ast.NodeId { ix }; is_export_modifier(p.ast, m) } })
     {
         p.set_context_flags(ast.NodeFlags.AwaitContext, true);
     }
@@ -1943,7 +1953,7 @@ fn Parser.parse_class_element(mut p: Parser) -> ast.NodeId {
         || p.token == .AsteriskToken
         || p.token == .OpenBracketToken
     {
-        let is_ambient = (modifiers is .Some(modifiers) && p.ast.view_nodes(p.ast.nodes_of(modifiers)).any({ m => is_declare_modifier(p.ast, m) }));
+        let is_ambient = (modifiers is .Some(modifiers) && p.ast.view_nodes(p.ast.nodes_of(modifiers)).any({ ix => { let m = ast.NodeId { ix }; is_declare_modifier(p.ast, m) } }));
         if is_ambient {
             let m_nodes = p.ast.nodes_of(core.unwrap(modifiers));
             for m_ix in 0..m_nodes.count {
@@ -2103,7 +2113,7 @@ pub fn Parser.parse_method_declaration(
 }
 
 pub fn modifier_list_has_async(a: ast.Ast, modifiers: Option<ast.ListId>) -> bool {
-    (modifiers is .Some(modifiers) && a.view_nodes(a.nodes_of(modifiers)).any({ m => is_async_modifier(a, m) }))
+    (modifiers is .Some(modifiers) && a.view_nodes(a.nodes_of(modifiers)).any({ ix => { let m = ast.NodeId { ix }; is_async_modifier(a, m) } }))
 }
 
 priv fn Parser.parse_property_declaration(
@@ -2183,6 +2193,7 @@ priv fn Parser.parse_semicolon_after_property_name(
     p.parse_error_for_missing_semicolon_after(name);
 }
 
+@cold
 priv fn Parser.parse_error_for_missing_semicolon_after(mut p: Parser, node: ast.NodeId) {
     // Tagged template literals are sometimes used in places where only simple strings are allowed, i.e.:
     //   module `M1` {
@@ -2211,8 +2222,8 @@ priv fn Parser.parse_error_for_missing_semicolon_after(mut p: Parser, node: ast.
     );
     let end = p.ast.end(node);
     // Some known keywords are likely signs of syntax being used improperly.
-    match core.display(expression_text) {
-        "const" | "let" | "var" => {
+    match scanner.get_identifier_token(expression_text) {
+        .ConstKeyword | .LetKeyword | .VarKeyword => {
             p.parse_error_at(
                 pos,
                 end,
@@ -2221,11 +2232,11 @@ priv fn Parser.parse_error_for_missing_semicolon_after(mut p: Parser, node: ast.
             );
             return;
         }
-        "declare" => {
+        .DeclareKeyword => {
             // If a declared node failed to parse, it would have emitted a diagnostic already.
             return;
         }
-        "interface" => {
+        .InterfaceKeyword => {
             p.parse_error_for_invalid_name(
                 diagnostics.INTERFACE_NAME_CANNOT_BE_0,
                 diagnostics.INTERFACE_MUST_BE_GIVEN_A_NAME,
@@ -2233,12 +2244,12 @@ priv fn Parser.parse_error_for_missing_semicolon_after(mut p: Parser, node: ast.
             );
             return;
         }
-        "is" => {
+        .IsKeyword => {
             let end = p.scanner.token_start();
             p.parse_error_at(pos, end, diagnostics.A_TYPE_PREDICATE_IS_ONLY_ALLOWED_IN_RETURN_TYPE_POSITION_FOR_FUNCTIONS_AND_METHODS, []);
             return;
         }
-        "module" | "namespace" => {
+        .ModuleKeyword | .NamespaceKeyword => {
             p.parse_error_for_invalid_name(
                 diagnostics.NAMESPACE_NAME_CANNOT_BE_0,
                 diagnostics.NAMESPACE_MUST_BE_GIVEN_A_NAME,
@@ -2246,7 +2257,7 @@ priv fn Parser.parse_error_for_missing_semicolon_after(mut p: Parser, node: ast.
             );
             return;
         }
-        "type" => {
+        .TypeKeyword => {
             p.parse_error_for_invalid_name(
                 diagnostics.TYPE_ALIAS_NAME_CANNOT_BE_0,
                 diagnostics.TYPE_ALIAS_MUST_BE_GIVEN_A_NAME,
@@ -2257,7 +2268,7 @@ priv fn Parser.parse_error_for_missing_semicolon_after(mut p: Parser, node: ast.
         _ => {}
     }
     // The user alternatively might have misspelled or forgotten to add a space after a common keyword.
-    let suggestion = core.get_spelling_suggestion_for_strings(expression_text, scanner.get_viable_keyword_suggestions())
+    let suggestion = core.get_spelling_suggestion_for_strings(expression_text, scanner.KEYWORD_SUGGESTIONS)
         ?? get_space_suggestion(expression_text);
     if !suggestion.is_empty() {
         p.parse_error_at(
@@ -2276,6 +2287,7 @@ priv fn Parser.parse_error_for_missing_semicolon_after(mut p: Parser, node: ast.
     p.parse_error_at(pos, end, diagnostics.UNEXPECTED_KEYWORD_OR_IDENTIFIER, []);
 }
 
+@cold
 priv fn Parser.parse_error_for_invalid_name(
     mut p: Parser,
     name_diagnostic: diagnostics.Message,

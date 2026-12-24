@@ -1,11 +1,13 @@
 namespace parser;
 
-/// Go `ParseSourceFile`. The tree keeps a copy of `source_text`.
-pub fn parse_source_file(move opts: ast.SourceFileParseOptions, source_text: [u8], script_kind: core.ScriptKind) -> ast.SourceFile {
+/// Go `ParseSourceFile`. The tree goes into `p.ast`, which keeps the trees of the files parsed before, and holds a copy
+/// of `source_text`.
+pub fn Parser.parse_source_file(mut p: Parser, move opts: ast.SourceFileParseOptions, source_text: [u8], script_kind: core.ScriptKind) -> ast.FileInfo {
     assert(script_kind != .Unknown);
-    let p = Parser.new(ast.Ast.new(source_text), opts, source_text, script_kind);
-    let info = p.parse_file();
-    ast.SourceFile { ast: p.ast, info }
+    let file_text = p.ast.add_source(source_text);
+    p.ast.start_facts_at(p.ast.nodes.len());
+    p.initialize_state(opts, source_text, file_text, script_kind);
+    p.parse_file()
 }
 
 priv fn Parser.parse_file(mut p: Parser) -> ast.FileInfo {
@@ -47,7 +49,7 @@ priv fn Parser.parse_json_text(mut p: Parser) -> ast.FileInfo {
         let value = p.ast.expression_statement_expression(statements[0]);
         p.validate_json_value(.Some(value));
     }
-    let file = ast.FileInfo.new(node, p.opts.clone());
+    let file = ast.FileInfo.new(node, p.file_text, std.mem.replace(mut p.opts, NO_OPTIONS.clone()));
     p.finish_source_file(mut file, false);
     file
 }
@@ -88,7 +90,7 @@ priv fn Parser.parse_source_file_worker(mut p: Parser) -> ast.FileInfo {
     let statements = p.finish_node_list(start, core.new_text_range(pos, end));
     let node = p.ast.new_source_file(statements, eof);
     p.finish_node(node, pos);
-    let file = ast.FileInfo.new(node, p.opts.clone());
+    let file = ast.FileInfo.new(node, p.file_text, std.mem.replace(mut p.opts, NO_OPTIONS.clone()));
     p.finish_source_file(mut file, is_declaration_file);
     if !file.is_declaration_file && file.external_module_indicator.is_some() && !p.possible_await_spans.is_empty() {
         let reparse = p.reparse_top_level_await(file.root);
@@ -121,8 +123,8 @@ priv fn Parser.finish_source_file(mut p: Parser, mut file: ast.FileInfo, is_decl
     file.language_variant = p.language_variant;
     file.script_kind = p.script_kind;
     p.ast.add_flags(file.root, p.source_flags);
-    file.node_count = p.ast.node_count();
-    file.text_count = p.ast.text_count;
+    file.node_count = p.ast.nodes.len() - p.nodes_before;
+    file.text_count = p.ast.text_count - p.texts_before;
     file.identifier_count = p.identifier_count;
     // For non-JS files, JSDoc is parsed on demand.
     file.has_lazy_jsdoc = !p.is_java_script();
@@ -238,8 +240,9 @@ pub fn jsdoc_of(mut file: ast.SourceFile, source_text: [u8], node: ast.NodeId) -
     if file.ast.flags(node) & ast.NodeFlags.HasJSDoc == 0 { return ast.Nodes.EMPTY; }
     if file.info.jsdoc_cache.lookup(node.ix) is .Some(jsdoc) { return jsdoc; }
     if !file.info.has_lazy_jsdoc { return ast.Nodes.EMPTY; }
-    let tree = std.mem.replace(mut file.ast, ast.Ast.new(""));
-    let p = Parser.new(tree, NO_OPTIONS.clone(), source_text, file.info.script_kind);
+    let p = Parser.new();
+    p.initialize_state(NO_OPTIONS.clone(), source_text, file.info.text, file.info.script_kind);
+    p.ast = std.mem.replace(mut file.ast, ast.Ast.new());
     let jsdoc = p.take_jsdoc_comments(node);
     file.ast = p.ast;
     file.info.jsdoc_cache.insert(node.ix, jsdoc);

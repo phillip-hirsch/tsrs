@@ -1,0 +1,49 @@
+/// The two steps every ASCII identifier takes: find its end and look it up as a keyword. Both work on 16 bytes at
+/// once and without a branch per byte.
+namespace scanner;
+
+/// How many identifier bytes (`IS_ASCII_IDENTIFIER_PART`) the 16 bytes of `v` start with.
+@inline(always)
+pub fn identifier_run(v: simd<u8, 16>) -> u32 {
+    let letters = std.simd.u8x16.in_range(v | std.simd.u8x16.splat(0x20), 'a', 'z');
+    let digits = std.simd.u8x16.in_range(v, '0', '9');
+    let others = (v == std.simd.u8x16.splat('_')) | (v == std.simd.u8x16.splat('$'));
+    let ends = ~(letters | digits | others).bitmask() | 0x1_0000;
+    ends.trailing_zeros()
+}
+
+/// How many of the 16 bytes of `v` come before the first line break, `stop` or byte of a non-ASCII character.
+@inline(always)
+pub fn comment_run(v: simd<u8, 16>, stop: u8) -> u32 {
+    let breaks = (v == std.simd.u8x16.splat('\n')) | (v == std.simd.u8x16.splat('\r'));
+    let others = (v == std.simd.u8x16.splat(stop)) | (v >= std.simd.u8x16.splat(0x80));
+    ((breaks | others).bitmask() | 0x1_0000).trailing_zeros()
+}
+
+/// `KEYWORD_LOW` and `KEYWORD_HIGH` hold a keyword as two little-endian words that end in zeros, and so does the text
+/// to look up. The kind of the keyword `low` and `high` spell, or `.Identifier`.
+@inline(always)
+@overflow(wrap)
+priv fn keyword_or_identifier(low: u64, high: u64) -> ast.Kind {
+    let h = ((low + high) * KEYWORD_HASH_MULTIPLIER) >> 56;
+    if (low ^ KEYWORD_LOW[h]) | (high ^ KEYWORD_HIGH[h]) == 0 { KEYWORD_KINDS[h] } else { .Identifier }
+}
+
+/// The kind of the identifier of `count` bytes at `at`; 16 bytes from there must exist.
+@inline(always)
+priv fn identifier_kind(bytes: [u8], at: u64, count: u64) -> ast.Kind {
+    if count > 16 { return .Identifier; }
+    let low = std.bytes.load_u64_le(bytes, at) & LOW_MASKS[count];
+    let high = std.bytes.load_u64_le(bytes, at + 8) & HIGH_MASKS[count];
+    keyword_or_identifier(low, high)
+}
+
+/// Go `scanner.GetIdentifierToken`: the kind of the keyword `s` spells, or `.Identifier`.
+pub fn get_identifier_token(s: [u8]) -> ast.Kind {
+    if s.len() > 16 { return .Identifier; }
+    let (low, high): (u64, u64) = (0, 0);
+    for i in 0..s.len() {
+        if i < 8 { low |= s[i].to_u64() << (8 * i); } else { high |= s[i].to_u64() << (8 * i - 64); }
+    }
+    keyword_or_identifier(low, high)
+}
