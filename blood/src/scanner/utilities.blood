@@ -1,0 +1,67 @@
+namespace scanner;
+
+priv fn is_jsdoc_type_expression_or_child(a: ast.Ast, node: ast.NodeId) -> bool {
+    if a.is_jsdoc_type_expression(node) { return true; }
+    if a.flags(node) & (ast.NodeFlags.JSDoc | ast.NodeFlags.Reparsed) == 0 { return false; }
+    let current: Option<ast.NodeId> = .Some(node);
+    while current is .Some(n) {
+        if a.is_type_node(n) { return true; }
+        current = a.parent(n);
+    }
+    false
+}
+
+/// Drops the indentation and the leading asterisk of every line.
+priv fn normalize_jsdoc_type_source_text(text: [u8]) -> Vec<u8> {
+    let line_starts = core.compute_ecma_line_starts(text);
+    if line_starts.len() == 1 { return strip_leading_jsdoc_comment(text).to_vec(); }
+    let result: Vec<u8> = [];
+    for i in 0..line_starts.len() {
+        if i > 0 { result.push('\n'); }
+        let start = line_starts[i].to_u64();
+        let end = if i + 1 < line_starts.len() { line_starts[i + 1].to_u64() } else { text.len() };
+        while end > start {
+            let (ch, size) = stringutil.decode_last_rune(text[start..end]);
+            if !stringutil.is_line_break(ch) { break; }
+            end -= size;
+        }
+        result.push_bytes(strip_leading_jsdoc_comment(text[start..end]));
+    }
+    result
+}
+
+priv fn strip_leading_jsdoc_comment(line: [u8]) -> [u8] {
+    let line = trim_left_white_space_like(line);
+    if line.len() > 0 && line[0] == '*' { return trim_left_white_space_like(line[1..]); }
+    line
+}
+
+priv fn trim_left_white_space_like(s: [u8]) -> [u8] {
+    let i: u64 = 0;
+    while i < s.len() {
+        let (ch, size) = stringutil.decode_rune(s[i..]);
+        if !stringutil.is_white_space_like(ch) { break; }
+        i += size;
+    }
+    s[i..]
+}
+
+pub fn get_text_of_node_from_source_text(a: ast.Ast, source_text: [u8], node: ast.NodeId, include_trivia: bool) -> Vec<u8> {
+    if a.node_is_missing(node) { return []; }
+    let pos = if include_trivia { a.pos(node) } else { skip_trivia(source_text, a.pos(node)) };
+    let text = source_text[pos.to_u64()..a.end(node).to_u64()].to_vec();
+    if is_jsdoc_type_expression_or_child(a, node) { text = normalize_jsdoc_type_source_text(text); }
+    if a.flags(node) & ast.NodeFlags.ReparserTransformedLiteral == 0 { return text; }
+    // This is similar to `getLiteralTextOfNode` in the printer, but without the context of an `emitContext` to provide overrides
+    if a.is_string_literal(node) {
+        let quote: u8 = if a.string_literal_token_flags(node) & ast.TokenFlags.SingleQuote != 0 { '\'' } else { '"' };
+        let quoted: Vec<u8> = [quote];
+        quoted.push_bytes(text);
+        quoted.push(quote);
+        return quoted;
+    }
+    // Only strings and identifiers are currently transformed into one another by the reparser, requiring the textual
+    // remapping. (Any remappings done by emit transforms are handled by `getLiteralTextOfNode` in the printer)
+    assert(a.is_identifier(node));
+    a.bytes(a.text(node)).to_vec()
+}

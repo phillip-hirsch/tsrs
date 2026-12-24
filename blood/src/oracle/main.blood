@@ -1,0 +1,375 @@
+/// The AST oracle: prints a parsed file in the format of `ts-ref/tsc/cmd/tsrs-oracle-ast` and
+/// `crates/tsrs_parser/examples/ast_oracle`, so `tools/oracle/ast/run.mjs` can compare the three parsers.
+///
+///     tsrs-blood dump FILE [FLAGS]   print the tree and the other results of FILE
+///     tsrs-blood hash < list         print "hash path" for every "path[\tFLAGS]" line of stdin
+///     tsrs-blood bench ROUNDS < list parse every listed file ROUNDS times and print the time
+///
+/// FLAGS is "-", or "j" (JSX) and "f" (force) for the external module options.
+namespace oracle;
+
+pub struct Dumper {
+    out: std.bytes.Bytes
+    file: ast.SourceFile
+    text: Vec<u8>
+}
+
+pub fn Dumper.escaped(mut d: Dumper, bytes: [u8]) {
+    d.out.push_byte('"');
+    for b in bytes {
+        if b >= 0x20 && b < 0x7F && b != '\\' && b != '"' {
+            d.out.push_byte(b);
+        } else {
+            d.out.push_str("\\x");
+            d.out.push_hex(b.to_u64(), 2, .Lower);
+        }
+    }
+    d.out.push_byte('"');
+}
+
+fn Dumper.num(mut d: Dumper, n: u32) { d.out.push_u64(n.to_u64()); }
+
+/// A position; Go prints a missing one as -1.
+fn Dumper.pos(mut d: Dumper, pos: u32) {
+    if pos == core.NO_POS { d.out.push_str("-1"); } else { d.num(pos); }
+}
+
+fn Dumper.hex(mut d: Dumper, n: u32) { d.out.push_hex(n.to_u64(), 1, .Lower); }
+
+fn Dumper.at(mut d: Dumper, n: ast.NodeId) {
+    d.out.push_str(d.file.ast.kind(n).name());
+    d.out.push_byte('@');
+    d.pos(d.file.ast.pos(n));
+    d.out.push_byte(':');
+    d.pos(d.file.ast.end(n));
+}
+
+fn Dumper.node_ref(mut d: Dumper, n: Option<ast.NodeId>) {
+    let .Some(n) = n else { return d.out.push_byte('-') };
+    if n == d.file.info.root { return d.out.push_str("self"); }
+    d.at(n);
+}
+
+fn Dumper.name(mut d: Dumper, name: str) {
+    d.out.push_byte(' ');
+    d.out.push_str(name);
+}
+
+fn Dumper.list(mut d: Dumper, name: str, list: Option<ast.ListId>, flags: bool) {
+    d.name(name);
+    let .Some(list) = list else { return d.out.push_byte('-') };
+    d.out.push_byte('[');
+    d.pos(d.file.ast.list_pos(list));
+    d.out.push_byte(',');
+    d.pos(d.file.ast.list_end(list));
+    d.out.push_byte(',');
+    d.num(d.file.ast.nodes_of(list).count);
+    if flags {
+        d.out.push_byte(',');
+        d.hex(d.file.ast.list_modifier_flags(list));
+    }
+    d.out.push_byte(']');
+}
+
+pub fn Dumper.field_list(mut d: Dumper, name: str, list: Option<ast.ListId>) { d.list(name, list, false); }
+
+pub fn Dumper.field_modlist(mut d: Dumper, name: str, list: Option<ast.ListId>) { d.list(name, list, true); }
+
+pub fn Dumper.field_nodes(mut d: Dumper, name: str, nodes: ast.Nodes) {
+    d.name(name);
+    d.out.push_byte('{');
+    for i in 0..nodes.count {
+        if i > 0 { d.out.push_byte(','); }
+        d.at(d.file.ast.at(nodes, i));
+    }
+    d.out.push_byte('}');
+}
+
+pub fn Dumper.field_strings(mut d: Dumper, name: str, texts: ast.Texts) {
+    d.name(name);
+    d.out.push_byte('{');
+    for i in 0..texts.count {
+        if i > 0 { d.out.push_byte(','); }
+        d.escaped(d.file.ast.bytes(d.file.ast.texts[(texts.start + i).to_u64()]).to_vec());
+    }
+    d.out.push_byte('}');
+}
+
+pub fn Dumper.field_bool(mut d: Dumper, name: str, v: bool) {
+    d.name(name);
+    d.out.push_str(if v { "=1" } else { "=0" });
+}
+
+pub fn Dumper.field_string(mut d: Dumper, name: str, v: core.Text) {
+    d.name(name);
+    d.out.push_byte('=');
+    d.escaped(d.file.ast.bytes(v).to_vec());
+}
+
+pub fn Dumper.field_tokenflags(mut d: Dumper, name: str, v: u32) {
+    d.name(name);
+    d.out.push_byte('=');
+    d.hex(v);
+}
+
+pub fn Dumper.field_kind(mut d: Dumper, name: str, v: ast.Kind) {
+    d.name(name);
+    d.out.push_byte('=');
+    d.out.push_str(v.name());
+}
+
+fn Dumper.node(mut d: Dumper, n: ast.NodeId, depth: u32, parent: Option<ast.NodeId>, tag: u8) {
+    d.out.push_byte(tag);
+    d.num(depth);
+    d.out.push_byte(' ');
+    d.out.push_str(d.file.ast.kind(n).name());
+    d.out.push_byte(' ');
+    d.pos(d.file.ast.pos(n));
+    d.out.push_byte(' ');
+    d.pos(d.file.ast.end(n));
+    d.out.push_byte(' ');
+    d.hex(d.file.ast.flags(n));
+    d.out.push_str(" sf=");
+    d.hex(d.file.ast.subtree_facts(n));
+    d.fields(n);
+    if d.file.ast.parent(n) != parent {
+        d.out.push_str(" P!");
+        d.node_ref(d.file.ast.parent(n));
+    }
+    d.out.push_byte('\n');
+    let text = std.mem.take(mut d.text);
+    let jsdoc = parser.jsdoc_of(mut d.file, text, n);
+    d.text = text;
+    for i in 0..jsdoc.count { d.node(d.file.ast.at(jsdoc, i), depth + 1, .Some(n), 'J'); }
+    for child in d.file.ast.children_of(n) { d.node(child, depth + 1, .Some(n), 'N'); }
+}
+
+fn Dumper.diagnostics(mut d: Dumper, tag: str, list: [ast.Diagnostic]) {
+    for diagnostic in list {
+        d.out.push_str(tag);
+        d.out.push_byte(' ');
+        d.num(diagnostic.message.code());
+        d.out.push_byte(' ');
+        d.num(match diagnostic.message.category() {
+            .Warning => 0
+            .Error => 1
+            .Suggestion => 2
+            .Message => 3
+        });
+        d.out.push_byte(' ');
+        d.pos(diagnostic.loc.pos);
+        d.out.push_byte(' ');
+        d.num(diagnostic.loc.end - diagnostic.loc.pos);
+        d.out.push_byte(' ');
+        d.escaped(diagnostic.text());
+        d.out.push_str(" C0 R");
+        for r in diagnostic.related_information {
+            d.out.push_byte(' ');
+            d.num(r.message.code());
+            d.out.push_byte(':');
+            d.pos(r.loc.pos);
+            d.out.push_byte(':');
+            d.num(r.loc.end - r.loc.pos);
+        }
+        d.out.push_byte('\n');
+    }
+}
+
+fn Dumper.file_refs(mut d: Dumper, tag: str, refs: [ast.FileReference]) {
+    for r in refs {
+        d.out.push_str("$tag ${r.loc.pos} ${r.loc.end} ");
+        d.escaped(r.file_name);
+        let mode: u32 = match r.resolution_mode {
+            .None => 0
+            .CommonJS => 1
+            .ESNext => 99
+        };
+        d.out.push_str(" $mode ${r.preserve}\n");
+    }
+}
+
+/// A line of a tag, a node and the node's text.
+fn Dumper.named(mut d: Dumper, tag: str, nodes: [ast.NodeId]) {
+    for n in nodes {
+        d.out.push_str(tag);
+        d.at(n);
+        d.out.push_byte(' ');
+        d.escaped(d.file.ast.bytes(d.file.ast.text(n)).to_vec());
+        d.out.push_byte('\n');
+    }
+}
+
+fn Dumper.ref_line(mut d: Dumper, tag: str, n: Option<ast.NodeId>) {
+    d.out.push_str(tag);
+    d.node_ref(n);
+    d.out.push_byte('\n');
+}
+
+fn tristate(t: core.Tristate) -> u32 {
+    match t {
+        .Unknown => 0
+        .False => 1
+        .True => 2
+    }
+}
+
+fn module_options(flags: [u8]) -> ast.ExternalModuleIndicatorOptions {
+    ast.ExternalModuleIndicatorOptions { jsx: flags.count_byte('j') > 0, force: flags.count_byte('f') > 0 }
+}
+
+fn parse(path: str, flags: [u8], text: [u8]) -> ast.SourceFile {
+    let options = ast.SourceFileParseOptions { file_name: path.clone(), external_module_indicator_options: module_options(flags) };
+    parser.parse_source_file(options, text, core.ensure_script_kind_from_file_name(path))
+}
+
+fn dump(path: str, flags: [u8], move text: Vec<u8>) -> std.bytes.Bytes {
+    let file = parse(path, flags, text);
+    let script_kind: u32 = match file.info.script_kind {
+        .Unknown => 0
+        .JS => 1
+        .JSX => 2
+        .TS => 3
+        .TSX => 4
+        .JSON => 6
+    };
+    let variant: u32 = if file.info.language_variant == .JSX { 1 } else { 0 };
+    let head = "FILE sk=$script_kind lv=$variant decl=${file.info.is_declaration_file} uri=${tristate(file.info.uses_uri_style_node_core_modules)} ids=${file.info.identifier_count} nodes=${file.info.node_count} texts=${file.info.text_count}\n";
+    let d = Dumper { out: std.bytes.Bytes.new(), file, text };
+    d.out.push_str(head);
+    let root = d.file.info.root;
+    d.node(root, 0, .None, 'N');
+    d.diagnostics("D", d.file.info.diagnostics.clone());
+    d.diagnostics("DJS", d.file.info.js_diagnostics.clone());
+    d.diagnostics("DJD", d.file.info.jsdoc_diagnostics.clone());
+    d.named("IMP ", d.file.info.imports.clone());
+    d.named("AUG ", d.file.info.module_augmentations.clone());
+    for name in d.file.info.ambient_module_names.clone() {
+        d.out.push_str("AMB ");
+        d.escaped(d.file.ast.bytes(name).to_vec());
+        d.out.push_byte('\n');
+    }
+    for c in d.file.info.comment_directives.clone() {
+        let kind: u32 = match c.kind {
+            .Unknown => 0
+            .ExpectError => 1
+            .Ignore => 2
+        };
+        d.out.push_str("CD ${c.loc.pos} ${c.loc.end} $kind\n");
+    }
+    for n in d.file.info.reparsed_clones.clone() { d.ref_line("RC ", .Some(n)); }
+    for p in d.file.info.pragmas.clone() {
+        let r = p.comment_range;
+        d.out.push_str("PRAGMA ${core.display(p.name)} ${r.kind.to_u32()} ${r.pos} ${r.end} ${r.has_trailing_new_line}");
+        let args = p.args.clone();
+        args.sort_by({ a, b => a.name.cmp(b.name) });
+        for a in args {
+            d.out.push_str(" ${core.display(a.name)}=(${a.loc.pos},${a.loc.end},");
+            d.escaped(a.name);
+            d.out.push_byte(',');
+            d.escaped(a.value);
+            d.out.push_byte(')');
+        }
+        d.out.push_byte('\n');
+    }
+    d.file_refs("REF", d.file.info.referenced_files.clone());
+    d.file_refs("TREF", d.file.info.type_reference_directives.clone());
+    d.file_refs("LREF", d.file.info.lib_reference_directives.clone());
+    if d.file.info.check_js_directive is .Some(c) {
+        d.out.push_str("CHECKJS ${c.enabled} ${c.range.pos} ${c.range.end}\n");
+    }
+    d.ref_line("CJS ", d.file.info.common_js_module_indicator);
+    d.ref_line("EMI ", d.file.info.external_module_indicator);
+    d.file.ast.set_external_module_indicator(mut d.file.info, module_options("j"));
+    d.ref_line("EMI_J ", d.file.info.external_module_indicator);
+    d.file.ast.set_external_module_indicator(mut d.file.info, module_options("f"));
+    d.ref_line("EMI_F ", d.file.info.external_module_indicator);
+    d.out
+}
+
+/// Go `decodeBytes` of `internal/vfs`: the text of a file, without its byte order mark.
+fn decode_bytes(move bytes: Vec<u8>) -> Vec<u8> {
+    if bytes[..].starts_with([0xFF, 0xFE]) { return decode_utf16(bytes, 0); }
+    if bytes[..].starts_with([0xFE, 0xFF]) { return decode_utf16(bytes, 1); }
+    if bytes[..].starts_with([0xEF, 0xBB, 0xBF]) { return bytes[3..].to_vec(); }
+    bytes
+}
+
+/// `low` is the index of the low byte in each pair.
+fn decode_utf16(bytes: [u8], low: u64) -> Vec<u8> {
+    let out: Vec<u8> = [];
+    let i: u64 = 2;
+    while i + 1 < bytes.len() {
+        let unit = utf16_unit(bytes, i, low);
+        i += 2;
+        if stringutil.is_high_surrogate(unit) && i + 1 < bytes.len() {
+            let next = utf16_unit(bytes, i, low);
+            if stringutil.is_low_surrogate(next) {
+                unit = stringutil.surrogate_pair_to_code_point(unit, next);
+                i += 2;
+            }
+        }
+        stringutil.push_rune(mut out, unit);
+    }
+    out
+}
+
+fn utf16_unit(bytes: [u8], at: u64, low: u64) -> u32 { bytes[at + 1 - low].to_u32() << 8 | bytes[at + low].to_u32() }
+
+fn fnv64a(data: [u8]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325;
+    for b in data { h = (h ^ b.to_u64()).wrapping_mul(0x0000_0100_0000_01B3); }
+    h
+}
+
+/// The path and the flags of a list line.
+fn split_line(line: str) -> (str, str) {
+    let bytes: [u8] = line;
+    let tab = bytes.find_byte(0, bytes.len(), '\t');
+    let flags = if tab < bytes.len() { line[tab + 1..].clone() } else { "" };
+    (line[..tab].clone(), flags)
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.io.TooLong, std.Overflow } {
+    let args = std.os.args();
+    if args.len() >= 2 && args[0] == "dump" {
+        let text = decode_bytes(std.sys.Fs.read(args[1])?);
+        let out = dump(args[1], if args.len() > 2 { args[2] } else { "" }, text);
+        let w = std.io.StdoutWriter.new();
+        w.write_bytes(out.view_of())?;
+        return w.finish()?;
+    }
+    let lines = std.io.StdinLineReader.new(std.io.Options.default());
+    if args.len() == 1 && args[0] == "hash" {
+        while lines.next_line()? is .Some(line) {
+            let (path, flags) = split_line(line);
+            let text = decode_bytes(std.sys.Fs.read(path)?);
+            let out = std.bytes.Bytes.new();
+            out.push_hex(fnv64a(dump(path, flags, text).view_of()), 16, .Lower);
+            // Written at once, so a crash on a later file leaves these.
+            std.sys.Stdio.write_out("${out.to_str()?} $path\n")?;
+        }
+        return;
+    }
+    if args.len() == 2 && args[0] == "bench" { return bench(mut lines, std.text.parse_u64(args[1])?)?; }
+    std.sys.Stdio.eprintln("usage: tsrs-blood dump FILE [FLAGS] | hash | bench ROUNDS");
+}
+
+fn bench(mut lines: std.io.StdinLineReader, rounds: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    let paths: Vec<str> = [];
+    let texts: Vec<Vec<u8>> = [];
+    let total: u64 = 0;
+    while lines.next_line()? is .Some(line) {
+        let (path, _) = split_line(line);
+        let text = decode_bytes(std.sys.Fs.read(path)?);
+        total += text.len();
+        paths.push(path);
+        texts.push(text);
+    }
+    for _ in 0..rounds {
+        let timer = std.time.Timer.start();
+        let nodes: u64 = 0;
+        for i in 0..paths.len() { nodes += parse(paths[i], "", texts[i]).info.node_count; }
+        let ms = timer.elapsed_ns() / 1_000_000;
+        std.sys.Stdio.write_out("blood: ${paths.len()} files, ${total / 1000} kB, $nodes nodes, $ms ms\n")?;
+    }
+}

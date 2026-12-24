@@ -1,0 +1,256 @@
+namespace parser;
+
+/// Go `ParseSourceFile`. The tree keeps a copy of `source_text`.
+pub fn parse_source_file(move opts: ast.SourceFileParseOptions, source_text: [u8], script_kind: core.ScriptKind) -> ast.SourceFile {
+    assert(script_kind != .Unknown);
+    let p = Parser.new(ast.Ast.new(source_text), opts, source_text, script_kind);
+    let info = p.parse_file();
+    ast.SourceFile { ast: p.ast, info }
+}
+
+priv fn Parser.parse_file(mut p: Parser) -> ast.FileInfo {
+    p.next_token();
+    if p.script_kind == .JSON { p.parse_json_text() } else { p.parse_source_file_worker() }
+}
+
+priv fn Parser.parse_json_text(mut p: Parser) -> ast.FileInfo {
+    let pos = p.node_pos();
+    let statements: Vec<ast.NodeId> = [];
+    let end = pos;
+    let eof = if p.token == .EndOfFile {
+        p.parse_token_node()
+    } else {
+        // Go keeps a single expression until a second one shows up ([]*ast.Expression | *ast.Expression).
+        let expressions: Vec<ast.NodeId> = [];
+        while p.token != .EndOfFile {
+            expressions.push(p.parse_json_expression());
+            // Error recovery: collect multiple top-level expressions
+            if expressions.len() == 1 && p.token != .EndOfFile {
+                p.parse_error_at_current_token(diagnostics.UNEXPECTED_TOKEN, []);
+            }
+        }
+        let expression = expressions[0];
+        if expressions.len() > 1 {
+            let list = p.new_node_list(core.new_text_range(pos, p.node_pos()), expressions);
+            let array = p.ast.new_array_literal_expression(list, false);
+            expression = p.finish_node(array, pos);
+        }
+        let statement = p.ast.new_expression_statement(expression);
+        statements.push(p.finish_node(statement, pos));
+        end = p.node_pos();
+        p.parse_expected_token(.EndOfFile)
+    };
+    let list = p.new_node_list(core.new_text_range(pos, end), statements);
+    let node = p.ast.new_source_file(list, eof);
+    p.finish_node(node, pos);
+    if statements.len() != 0 {
+        let value = p.ast.expression_statement_expression(statements[0]);
+        p.validate_json_value(.Some(value));
+    }
+    let file = ast.FileInfo.new(node, p.opts.clone());
+    p.finish_source_file(mut file, false);
+    file
+}
+
+priv fn Parser.parse_json_expression(mut p: Parser) -> ast.NodeId {
+    match p.token {
+        .OpenBracketToken => p.parse_array_literal_expression()
+        .TrueKeyword | .FalseKeyword | .NullKeyword => p.parse_token_node()
+        .MinusToken => {
+            if p.look_ahead({ p => p.next_token() == .NumericLiteral && p.next_token() != .ColonToken }) {
+                p.parse_prefix_unary_expression()
+            } else {
+                p.parse_object_literal_expression()
+            }
+        }
+        .NumericLiteral | .StringLiteral => {
+            if p.look_ahead({ p => p.next_token() != .ColonToken }) {
+                p.parse_literal_expression()
+            } else {
+                p.parse_object_literal_expression()
+            }
+        }
+        _ => p.parse_object_literal_expression()
+    }
+}
+
+priv fn Parser.parse_source_file_worker(mut p: Parser) -> ast.FileInfo {
+    let is_declaration_file = tspath.is_declaration_file_name(p.opts.file_name);
+    if is_declaration_file { p.context_flags |= ast.NodeFlags.Ambient; }
+    let pos = p.node_pos();
+    let start = p.parse_list_index(.SourceElements, Parser.parse_toplevel_statement);
+    let end = p.node_pos();
+    let end_jsdoc = p.jsdoc_scanner_info();
+    let eof = p.parse_token_node();
+    p.with_jsdoc(eof, end_jsdoc);
+    assert(p.ast.kind(eof) == .EndOfFile);
+    for n in std.mem.take(mut p.reparse_list) { p.node_stack.push(n); }
+    let statements = p.finish_node_list(start, core.new_text_range(pos, end));
+    let node = p.ast.new_source_file(statements, eof);
+    p.finish_node(node, pos);
+    let file = ast.FileInfo.new(node, p.opts.clone());
+    p.finish_source_file(mut file, is_declaration_file);
+    if !file.is_declaration_file && file.external_module_indicator.is_some() && !p.possible_await_spans.is_empty() {
+        let reparse = p.reparse_top_level_await(file.root);
+        p.finish_node(reparse, pos);
+        // Reparsing can change which CommonJS constructs exist, so recompute from the final tree.
+        if p.context_flags & ast.NodeFlags.JavaScriptFile != 0 {
+            p.common_js_module_indicator = find_common_js_module_indicator(p.ast, reparse);
+        }
+        file.root = reparse;
+        p.finish_source_file(mut file, is_declaration_file);
+    }
+    collect_external_module_references(p.ast, mut file);
+    if p.ast.is_in_js_file(file.root) { file.js_diagnostics = std.mem.take(mut p.js_diagnostics); }
+    file
+}
+
+priv const NO_OPTIONS: ast.SourceFileParseOptions = ast.SourceFileParseOptions {
+    file_name: "",
+    external_module_indicator_options: ast.ExternalModuleIndicatorOptions.NONE,
+};
+
+/// Runs a second time after a reparse of top-level awaits, so it leaves the parser's own state in place.
+priv fn Parser.finish_source_file(mut p: Parser, mut file: ast.FileInfo, is_declaration_file: bool) {
+    file.comment_directives = p.scanner.comment_directives().to_vec();
+    file.pragmas = get_comment_pragmas(p.scanner.text());
+    p.process_pragmas_into_fields(mut file);
+    file.diagnostics = p.diagnostics.clone();
+    file.jsdoc_diagnostics = p.jsdoc_diagnostics.clone();
+    file.is_declaration_file = is_declaration_file;
+    file.language_variant = p.language_variant;
+    file.script_kind = p.script_kind;
+    p.ast.add_flags(file.root, p.source_flags);
+    file.node_count = p.ast.node_count();
+    file.text_count = p.ast.text_count;
+    file.identifier_count = p.identifier_count;
+    // For non-JS files, JSDoc is parsed on demand.
+    file.has_lazy_jsdoc = !p.is_java_script();
+    file.jsdoc_cache = [];
+    for info in p.jsdoc_infos { file.jsdoc_cache.insert(info.parent.ix, info.js_docs); }
+    let clones = p.reparsed_clones.clone();
+    clones.sort_by({ a, b => p.ast.compare_node_positions(a, b) });
+    file.reparsed_clones = clones;
+    let options = file.parse_options.external_module_indicator_options;
+    p.ast.set_external_module_indicator(mut file, options);
+    // CommonJS constructs only make a file a module when it has no ES module syntax.
+    if file.external_module_indicator is .Some(indicator) && indicator != file.root {
+        file.common_js_module_indicator = .None;
+        return;
+    }
+    if p.common_js_module_indicator.is_none() && p.jsdoc_has_common_js_construct {
+        // Only reparsed JSDoc clones that survive into the tree are bound.
+        p.common_js_module_indicator = find_common_js_module_indicator(p.ast, file.root);
+    }
+    file.common_js_module_indicator = p.common_js_module_indicator;
+}
+
+priv fn find_common_js_module_indicator(a: ast.Ast, node: ast.NodeId) -> Option<ast.NodeId> {
+    if is_common_js_module_indicator(a, node) { return .Some(node); }
+    for child in a.children_of(node) {
+        if find_common_js_module_indicator(a, child) is .Some(found) { return .Some(found); }
+    }
+    .None
+}
+
+/// Copies the saved diagnostics from the first one at or after `pos` up to the first one after it that is at or
+/// after `end`.
+priv fn Parser.keep_diagnostics(mut p: Parser, saved: [ast.Diagnostic], pos: u32, end: u32) {
+    let i: u64 = 0;
+    while i < saved.len() && saved[i].loc.pos < pos { i += 1; }
+    while i < saved.len() && saved[i].loc.pos < end {
+        p.diagnostics.push(saved[i].clone());
+        i += 1;
+    }
+}
+
+priv fn Parser.reparse_top_level_await(mut p: Parser, source_file: ast.NodeId) -> ast.NodeId {
+    assert(p.possible_await_spans.len() % 2 == 0);
+    let source_list = p.ast.source_file_statements(source_file);
+    let source_statements = p.ast.nodes_of(source_list);
+    let statements: Vec<ast.NodeId> = [];
+    let saved_parse_diagnostics = std.mem.take(mut p.diagnostics);
+
+    let after_await_statement: u32 = 0;
+    let i: u64 = 0;
+    while i < p.possible_await_spans.len() {
+        let next_await_statement = p.possible_await_spans[i];
+        // append all non-await statements between afterAwaitStatement and nextAwaitStatement
+        let prev_statement = p.ast.at(source_statements, after_await_statement);
+        let next_statement = p.ast.at(source_statements, next_await_statement);
+        for s in after_await_statement..next_await_statement { statements.push(p.ast.at(source_statements, s)); }
+
+        // append all diagnostics associated with the copied range
+        let (prev_pos, next_pos) = (p.ast.pos(prev_statement), p.ast.pos(next_statement));
+        p.keep_diagnostics(saved_parse_diagnostics, prev_pos, next_pos);
+
+        let state = p.mark();
+        // reparse all statements between start and pos. We skip existing diagnostics for the same range and allow the parser to generate new ones.
+        p.context_flags |= ast.NodeFlags.AwaitContext;
+        p.scanner.reset_pos(next_pos);
+        p.next_token();
+
+        after_await_statement = p.possible_await_spans[i + 1];
+        while p.token != .EndOfFile {
+            let start_pos = p.scanner.token_full_start();
+            let statement = p.parse_statement();
+            statements.push(statement);
+            if start_pos == p.scanner.token_full_start() { p.next_token(); }
+            if after_await_statement < source_statements.count {
+                let last_await_statement = p.ast.at(source_statements, after_await_statement - 1);
+                if p.ast.end(statement) == p.ast.end(last_await_statement) {
+                    // done reparsing this section
+                    break;
+                }
+                if p.ast.end(statement) > p.ast.end(last_await_statement) {
+                    // we ate into the next statement, so we must continue reparsing the next span
+                    i += 2;
+                    after_await_statement = if i < p.possible_await_spans.len() {
+                        p.possible_await_spans[i + 1]
+                    } else {
+                        source_statements.count
+                    };
+                }
+            }
+        }
+
+        // Keep diagnostics from the reparse
+        state.diagnostics_len = p.diagnostics.len();
+        p.rewind(state);
+        i += 2;
+    }
+
+    // append all statements between pos and the end of the list
+    if after_await_statement < source_statements.count {
+        let prev_statement = p.ast.at(source_statements, after_await_statement);
+        for s in after_await_statement..source_statements.count { statements.push(p.ast.at(source_statements, s)); }
+
+        // append all diagnostics associated with the copied range
+        let prev_pos = p.ast.pos(prev_statement);
+        p.keep_diagnostics(saved_parse_diagnostics, prev_pos, core.NO_POS);
+    }
+
+    let loc = p.ast.list_loc(source_list);
+    let list = p.new_node_list(loc, statements);
+    let eof = p.ast.source_file_end_of_file_token(source_file);
+    p.ast.new_source_file(list, eof)
+}
+
+/// Go `Node.JSDoc`: the JSDoc comments of `node`. Those of a TypeScript file are parsed at the first call.
+/// `source_text` is the text the file was parsed from.
+pub fn jsdoc_of(mut file: ast.SourceFile, source_text: [u8], node: ast.NodeId) -> ast.Nodes {
+    if file.ast.flags(node) & ast.NodeFlags.HasJSDoc == 0 { return ast.Nodes.EMPTY; }
+    if file.info.jsdoc_cache.lookup(node.ix) is .Some(jsdoc) { return jsdoc; }
+    if !file.info.has_lazy_jsdoc { return ast.Nodes.EMPTY; }
+    let tree = std.mem.replace(mut file.ast, ast.Ast.new(""));
+    let p = Parser.new(tree, NO_OPTIONS.clone(), source_text, file.info.script_kind);
+    let jsdoc = p.take_jsdoc_comments(node);
+    file.ast = p.ast;
+    file.info.jsdoc_cache.insert(node.ix, jsdoc);
+    jsdoc
+}
+
+priv fn Parser.take_jsdoc_comments(mut p: Parser, node: ast.NodeId) -> ast.Nodes {
+    let start = p.parse_jsdoc_comments(node);
+    p.take_nodes(start)
+}

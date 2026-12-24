@@ -1,0 +1,182 @@
+/// Rune utilities for scanning and printing JavaScript. A rune is a `u32`, text is `[u8]`: as in Go, text may hold
+/// bytes that are not valid UTF-8, and a lone UTF-16 surrogate is stored as its three-byte WTF-8 form.
+namespace stringutil;
+
+pub const RUNE_SELF: u32 = 0x80;
+pub const RUNE_ERROR: u32 = 0xFFFD;
+
+/// Go `utf8.DecodeRuneInString`: `(RUNE_ERROR, 0)` for empty input, `(RUNE_ERROR, 1)` for an invalid encoding.
+pub fn decode_rune(b: [u8]) -> (u32, u64) {
+    if b.len() == 0 { return (RUNE_ERROR, 0); }
+    if b[0] < 0x80 { return (b[0].to_u32(), 1); }
+    decode_rune_slow(b)
+}
+
+priv fn decode_rune_slow(b: [u8]) -> (u32, u64) {
+    let b0 = b[0];
+    let r0 = b0.to_u32();
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if !is_cont(b, 1, 0x80, 0xBF) { return (RUNE_ERROR, 1); }
+        return ((r0 & 0x1F) << 6 | cont(b, 1), 2);
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        let lo: u8 = if b0 == 0xE0 { 0xA0 } else { 0x80 };
+        let hi: u8 = if b0 == 0xED { 0x9F } else { 0xBF };
+        if !is_cont(b, 1, lo, hi) || !is_cont(b, 2, 0x80, 0xBF) { return (RUNE_ERROR, 1); }
+        return ((r0 & 0x0F) << 12 | cont(b, 1) << 6 | cont(b, 2), 3);
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        let lo: u8 = if b0 == 0xF0 { 0x90 } else { 0x80 };
+        let hi: u8 = if b0 == 0xF4 { 0x8F } else { 0xBF };
+        if !is_cont(b, 1, lo, hi) || !is_cont(b, 2, 0x80, 0xBF) || !is_cont(b, 3, 0x80, 0xBF) { return (RUNE_ERROR, 1); }
+        return ((r0 & 0x07) << 18 | cont(b, 1) << 12 | cont(b, 2) << 6 | cont(b, 3), 4);
+    }
+    (RUNE_ERROR, 1)
+}
+
+priv fn is_cont(b: [u8], i: u64, lo: u8, hi: u8) -> bool { i < b.len() && b[i] >= lo && b[i] <= hi }
+priv fn cont(b: [u8], i: u64) -> u32 { (b[i] & 0x3F).to_u32() }
+
+/// Go `utf8.DecodeLastRuneInString`.
+pub fn decode_last_rune(b: [u8]) -> (u32, u64) {
+    let end = b.len();
+    if end == 0 { return (RUNE_ERROR, 0); }
+    if b[end - 1] < 0x80 { return (b[end - 1].to_u32(), 1); }
+    let start = end - 1;
+    let lim = if end > 4 { end - 4 } else { 0 };
+    while start > lim && b[start] & 0xC0 == 0x80 { start -= 1; }
+    let (r, size) = decode_rune(b[start..end]);
+    if start + size != end { return (RUNE_ERROR, 1); }
+    (r, size)
+}
+
+/// Go `string(r)`: a surrogate or an out-of-range value becomes U+FFFD.
+pub fn push_rune(mut out: Vec<u8>, r: u32) {
+    if is_surrogate(r) || r > 0x10FFFF {
+        push_encoded(mut out, RUNE_ERROR);
+    } else {
+        push_encoded(mut out, r);
+    }
+}
+
+/// Go `EncodeJSStringRune`: like `push_rune`, but a surrogate keeps its value.
+pub fn push_js_string_rune(mut out: Vec<u8>, r: u32) {
+    if is_surrogate(r) { push_encoded(mut out, r); } else { push_rune(mut out, r); }
+}
+
+priv fn push_encoded(mut out: Vec<u8>, r: u32) {
+    if r < 0x80 {
+        out.push(r.to_u8());
+        return;
+    }
+    if r < 0x800 {
+        out.push((0xC0 | r >> 6).to_u8());
+    } else {
+        if r < 0x10000 {
+            out.push((0xE0 | r >> 12).to_u8());
+        } else {
+            out.push((0xF0 | r >> 18).to_u8());
+            out.push((0x80 | (r >> 12 & 0x3F)).to_u8());
+        }
+        out.push((0x80 | (r >> 6 & 0x3F)).to_u8());
+    }
+    out.push((0x80 | (r & 0x3F)).to_u8());
+}
+
+/// Go `DecodeJSStringRune`: decodes a surrogate that `push_js_string_rune` wrote too.
+pub fn decode_js_string_rune(s: [u8]) -> (u32, u64) {
+    if s.len() >= 3 && s[0] == 0xED && s[1] >= 0xA0 && s[1] <= 0xBF && s[2] >= 0x80 && s[2] <= 0xBF {
+        return (0xD000 | cont(s, 1) << 6 | cont(s, 2), 3);
+    }
+    decode_rune(s)
+}
+
+pub fn is_white_space_like(ch: u32) -> bool { is_white_space_single_line(ch) || is_line_break(ch) }
+
+pub fn is_white_space_single_line(ch: u32) -> bool {
+    // Note: nextLine is in the Zs space, and should be considered to be a whitespace.
+    // It is explicitly not a line-break as it isn't in the exact set specified by EcmaScript.
+    if ch < 0x80 { return ch == ' ' || ch == '\t' || ch == 0x0B || ch == 0x0C; }
+    ch == 0x0085 // nextLine
+        || ch == 0x00A0 // nonBreakingSpace
+        || ch == 0x1680 // ogham
+        || ch >= 0x2000 && ch <= 0x200B // enQuad to zeroWidthSpace
+        || ch == 0x202F // narrowNoBreakSpace
+        || ch == 0x205F // mathematicalSpace
+        || ch == 0x3000 // ideographicSpace
+        || ch == 0xFEFF // byteOrderMark
+}
+
+pub fn is_line_break(ch: u32) -> bool {
+    // ES5 7.3: line feed, carriage return, line separator and paragraph separator. Other new line or line breaking
+    // characters are treated as white space but not as line terminators.
+    ch == '\n' || ch == '\r' || ch == 0x2028 || ch == 0x2029
+}
+
+pub fn is_digit(ch: u32) -> bool { ch >= '0' && ch <= '9' }
+pub fn is_octal_digit(ch: u32) -> bool { ch >= '0' && ch <= '7' }
+pub fn is_hex_digit(ch: u32) -> bool { is_digit(ch) || ch >= 'A' && ch <= 'F' || ch >= 'a' && ch <= 'f' }
+pub fn is_ascii_letter(ch: u32) -> bool { ch >= 'A' && ch <= 'Z' || ch >= 'a' && ch <= 'z' }
+
+pub fn is_surrogate(ch: u32) -> bool { ch >= 0xD800 && ch < 0xE000 }
+pub fn is_high_surrogate(ch: u32) -> bool { ch >= 0xD800 && ch < 0xDC00 }
+pub fn is_low_surrogate(ch: u32) -> bool { ch >= 0xDC00 && ch < 0xE000 }
+
+pub fn surrogate_pair_to_code_point(high: u32, low: u32) -> u32 {
+    if !is_high_surrogate(high) || !is_low_surrogate(low) { return RUNE_ERROR; }
+    ((high - 0xD800) << 10 | (low - 0xDC00)) + 0x10000
+}
+
+pub fn code_point_to_surrogate_pair(ch: u32) -> (u32, u32) {
+    if ch < 0x10000 || ch > 0x10FFFF { return (RUNE_ERROR, RUNE_ERROR); }
+    let r = ch - 0x10000;
+    (0xD800 + (r >> 10 & 0x3FF), 0xDC00 + (r & 0x3FF))
+}
+
+/// Go `unicode.ToLower`.
+pub fn unicode_to_lower(r: u32) -> u32 {
+    if r < 0x80 { return if r >= 'A' && r <= 'Z' { r + 32 } else { r }; }
+    if r == 0x130 { return 'i'; } // the only rune whose full lowercase has two
+    if is_surrogate(r) || r > 0x10FFFF { return r; }
+    let (lower, _) = decode_rune(std.text.lower(std.text.from_scalar(r)));
+    lower
+}
+
+/// Whether `ch` has the Unicode ID_Start (or Other_ID_Start) property.
+pub fn is_unicode_identifier_start(ch: u32) -> bool { in_ranges(IDENTIFIER_START, ch) }
+
+/// Whether `ch` has the Unicode ID_Continue (or Other_ID_Continue) property, which includes ID_Start.
+pub fn is_unicode_identifier_part(ch: u32) -> bool { in_ranges(IDENTIFIER_PART, ch) }
+
+/// Go `unicode.Is`, over ranges of three numbers: first, last and stride.
+priv fn in_ranges(ranges: [u32], ch: u32) -> bool {
+    let lo: u64 = 0;
+    let hi = ranges.len() / 3;
+    while lo < hi {
+        let m = lo + (hi - lo) / 2;
+        let first = ranges[m * 3];
+        if ch < first {
+            hi = m;
+        } else if ch > ranges[m * 3 + 1] {
+            lo = m + 1;
+        } else {
+            return (ch - first) % ranges[m * 3 + 2] == 0;
+        }
+    }
+    false
+}
+
+/// Go `unicode.IsSpace`.
+pub fn is_space(ch: u32) -> bool {
+    ch >= 0x09 && ch <= 0x0D
+        || ch == ' '
+        || ch == 0x85
+        || ch == 0xA0
+        || ch == 0x1680
+        || ch >= 0x2000 && ch <= 0x200A
+        || ch == 0x2028
+        || ch == 0x2029
+        || ch == 0x202F
+        || ch == 0x205F
+        || ch == 0x3000
+}

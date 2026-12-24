@@ -1,7 +1,7 @@
 # Notes for coding agents
 
 `CONTRIBUTING.md` and `docs/PORTING.md` have the porting rules and the test workflow; `docs/RUST.md` has the Rust
-practices. This file adds the rules below.
+practices. The Blood version in `blood/` has its own guide, `blood/PORTING.md`. This file adds the rules below.
 
 Do not update `README.md` files unless the user explicitly asks.
 

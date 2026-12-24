@@ -12,6 +12,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { MemberInfo, NodeType } from "./schema.ts";
+import { CELL_EXPLICIT, FORCE_OPTION, OBSERVED_NIL, snake } from "./field-policy.mts";
 import { api, kindGuardName } from "./schema.ts";
 import { screamingSnakeCase, rustSurface } from "../lib/rust-names.mjs";
 
@@ -505,11 +506,6 @@ const SURFACE = [
 
 const RUST_KEYWORDS = new Set(["type", "in", "as", "ref", "mod", "match", "loop", "override", "static", "const", "struct", "enum", "impl", "fn", "let", "yield", "abstract", "final", "use", "where", "true", "false", "self", "super", "crate", "move", "return", "if", "else", "for", "while", "break", "continue", "pub", "trait", "unsafe", "extern", "dyn", "async", "await", "box", "do", "macro", "priv", "typeof", "unsized", "virtual", "try"]);
 
-function snake(s: string): string {
-    s = s.replace(/JSDoc/g, "Jsdoc");
-    return s.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2").toLowerCase();
-}
-
 function ident(s: string): string {
     const n = snake(s);
     return RUST_KEYWORDS.has(n) ? n + "_" : n;
@@ -518,47 +514,6 @@ function ident(s: string): string {
 function paramName(m: MemberInfo): string {
     return ident(m.goParamName());
 }
-
-// ── Cell policy: fields Go mutates after construction ─────────────────────────
-// goOnly fields (symbol, locals, flow nodes, ...) are always Cells. The list below is exactly the set of
-// fields the parser's reparser writes after construction (MutableNode.SetType/SetExpression/
-// SetInitializer/SetModifiers call sites and direct writes in reparser.go). Mirrored in docs/AST.md.
-// They are `OwnedCell`s: after binding, only nodes a checker created itself are written (docs/PORTING.md,
-// "Threading").
-
-const CELL_EXPLICIT = new Set([
-    "ModifiersBase.modifiers",
-    "FunctionLikeBase.TypeParameters",
-    "FunctionLikeBase.Parameters",
-    "FunctionLikeBase.Type",
-    "FunctionLikeBase.FullSignature",
-    "ClassLikeBase.TypeParameters",
-    "ClassLikeBase.HeritageClauses",
-    "VariableDeclaration.Type",
-    "VariableDeclaration.Initializer",
-    "ParameterDeclaration.Type",
-    "ParameterDeclaration.QuestionToken",
-    "PropertyDeclaration.Type",
-    "PropertyDeclaration.Initializer",
-    "PropertySignatureDeclaration.Type",
-    "PropertyAssignment.Type",
-    "PropertyAssignment.Initializer",
-    "ShorthandPropertyAssignment.Type",
-    "ShorthandPropertyAssignment.ObjectAssignmentInitializer",
-    "ExportAssignment.Type",
-    "ExportAssignment.Expression",
-    "ReturnStatement.Expression",
-    "ParenthesizedExpression.Expression",
-    "BinaryExpression.Type",
-    "BinaryExpression.Right",
-    "TypeAliasDeclaration.TypeParameters",
-    "TypeAliasDeclaration.Type",
-    "ImportClause.PhaseModifier",
-    "ExpressionWithTypeArguments.TypeArguments",
-    "HeritageClause.Types",
-    // Written by the checker's node builder (nodecopy.go: `c.AsStringLiteral().TokenFlags ^= ast.TokenFlagsSingleQuote` on a clone).
-    "LiteralLikeNodeBase.TokenFlags",
-]);
 
 // Fields that exist in Go but carry no data in a type-check-only port.
 const SKIPPED_FIELDS = new Set(["NodeBase.Flags", "CompositeBase.facts"]);
@@ -658,12 +613,7 @@ function isCell(owner: string, m: MemberInfo): boolean {
     return m.goOnly || CELL_EXPLICIT.has(`${owner}.${m.name}`);
 }
 
-// Fields the Go parser was observed to leave nil although ast.json does not mark them optional
-// (tools/oracle/nilfields run over the test corpus + lib files, parsed as .ts/.tsx/.js).
-const OBSERVED_NIL = new Set<string>(JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "nilable-fields.json"), "utf8")));
 const widenedToOption: string[] = [];
-// Constructed with nil by the reparser or checker (then assigned, or left nil on synthetic nodes).
-const FORCE_OPTION = new Set(["FunctionLikeBase.Parameters", "TypeAliasDeclaration.Type"]);
 
 function makeField(owner: string, m: MemberInfo): Field {
     let ty = rustType(m);

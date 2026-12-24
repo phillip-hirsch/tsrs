@@ -1,0 +1,335 @@
+/// The syntax tree of one file. Nodes, lists and field slots live in flat vectors and refer to each other by index,
+/// so a tree is built and dropped without touching nodes one by one. See PORTING.md, "Tree".
+namespace ast;
+
+@derive(Copy, Eq)
+pub struct NodeId { pub ix: u32 }
+
+/// A Go `NodeList` or `ModifierList`.
+@derive(Copy, Eq)
+pub struct ListId { pub ix: u32 }
+
+/// A Go `[]*Node`: a run in `Ast.list_nodes`.
+@derive(Copy, Eq)
+pub struct Nodes {
+    pub start: u32
+    pub count: u32
+}
+
+/// A Go `[]string`: a run in `Ast.texts`.
+@derive(Copy, Eq)
+pub struct Texts {
+    pub start: u32
+    pub count: u32
+}
+
+pub const Nodes.EMPTY: Nodes = Nodes { start: 0, count: 0 };
+pub const Texts.EMPTY: Texts = Texts { start: 0, count: 0 };
+
+// Slot 0 of `Ast.nodes` and `Ast.lists` is never handed out: a stored 0 is Go's nil.
+
+pub fn NodeId.from_slot(ix: u32) -> Option<NodeId> {
+    if ix == 0 { return .None; }
+    .Some(NodeId { ix })
+}
+
+pub fn ListId.from_slot(ix: u32) -> Option<ListId> {
+    if ix == 0 { return .None; }
+    .Some(ListId { ix })
+}
+
+pub fn NodeId.to_slot(n: Option<NodeId>) -> u32 {
+    if n is .Some(n) { n.ix } else { 0 }
+}
+
+pub fn ListId.to_slot(l: Option<ListId>) -> u32 {
+    if l is .Some(l) { l.ix } else { 0 }
+}
+
+/// The header every node has. `data` is where its slots start in `Ast.extra`.
+@derive(Copy)
+pub struct Node {
+    pub kind: Kind
+    pub flags: u32
+    pub pos: u32
+    pub end: u32
+    pub parent: u32
+    pub data: u32
+    pub facts: u32
+}
+
+@derive(Copy)
+pub struct List {
+    pub pos: u32
+    pub end: u32
+    pub nodes: Nodes
+    pub modifier_flags: u32
+    pub missing: bool // Go's `missingListNodes`: the parser made this list up after an error
+}
+
+pub struct Ast {
+    pub nodes: Vec<Node>
+    pub extra: Vec<u32>
+    pub lists: Vec<List>
+    pub list_nodes: Vec<NodeId>
+    pub texts: Vec<core.Text>
+    pub source: Vec<u8>
+    pub pool: Vec<u8>
+    pub text_count: u64
+}
+
+/// An empty tree over a copy of `source`.
+pub fn Ast.new(source: [u8]) -> Ast {
+    let a = Ast {
+        nodes: Vec.with_capacity(source.len() / 8 + 16),
+        extra: Vec.with_capacity(source.len() / 4 + 16),
+        lists: [],
+        list_nodes: [],
+        texts: [],
+        source: Vec.with_capacity_u8(source.len()),
+        pool: [],
+        text_count: 0,
+    };
+    a.source.push_bytes(source);
+    a.nodes.push(Node { kind: .Unknown, flags: 0, pos: core.NO_POS, end: core.NO_POS, parent: 0, data: 0, facts: 0 });
+    a.lists.push(List { pos: core.NO_POS, end: core.NO_POS, nodes: Nodes.EMPTY, modifier_flags: 0, missing: false });
+    a
+}
+
+/// How many nodes were created, those the parser dropped again included (Go `NodeFactory.NodeCount`).
+pub fn Ast.node_count(a: Ast) -> u64 { a.nodes.len() - 1 }
+
+// ── Text ──────────────────────────────────────────────────────────────────────
+
+pub fn Ast.bytes(a: Ast, t: core.Text) -> [u8] { t.bytes_in(a.source, a.pool) }
+pub fn Ast.intern(mut a: Ast, bytes: [u8]) -> core.Text { core.intern(mut a.pool, bytes) }
+pub fn Ast.new_texts(mut a: Ast, ts: [core.Text]) -> Texts {
+    let start = a.texts.len().to_u32();
+    for t in ts { a.texts.push(t); }
+    Texts { start, count: ts.len().to_u32() }
+}
+
+// ── Nodes ─────────────────────────────────────────────────────────────────────
+
+/// Adds a node header; the caller pushes the kind's `SLOT_COUNTS` slots right after.
+pub fn Ast.push_node(mut a: Ast, kind: Kind) -> NodeId {
+    let ix = a.nodes.len().to_u32();
+    a.nodes.push(Node { kind, flags: 0, pos: core.NO_POS, end: core.NO_POS, parent: 0, data: a.extra.len().to_u32(), facts: 0 });
+    NodeId { ix }
+}
+
+/// Go `NodeFactory.NewToken`. A kind that has its own struct (`null`, `this`) gets that struct's empty slots.
+pub fn Ast.new_token(mut a: Ast, kind: Kind) -> NodeId {
+    assert(is_token_kind(kind));
+    let n = a.push_node(kind);
+    for _ in 0..SLOT_COUNTS[kind.to_u32()] { a.extra.push(0); }
+    n
+}
+
+pub fn Ast.kind(a: Ast, n: NodeId) -> Kind { a.nodes[n.ix.to_u64()].kind }
+pub fn Ast.flags(a: Ast, n: NodeId) -> u32 { a.nodes[n.ix.to_u64()].flags }
+pub fn Ast.pos(a: Ast, n: NodeId) -> u32 { a.nodes[n.ix.to_u64()].pos }
+pub fn Ast.end(a: Ast, n: NodeId) -> u32 { a.nodes[n.ix.to_u64()].end }
+pub fn Ast.parent(a: Ast, n: NodeId) -> Option<NodeId> { NodeId.from_slot(a.nodes[n.ix.to_u64()].parent) }
+
+pub fn Ast.loc(a: Ast, n: NodeId) -> core.TextRange {
+    let h = a.nodes[n.ix.to_u64()];
+    core.TextRange { pos: h.pos, end: h.end }
+}
+
+pub fn Ast.set_flags(mut a: Ast, n: NodeId, flags: u32) { a.nodes[n.ix.to_u64()].flags = flags; }
+pub fn Ast.add_flags(mut a: Ast, n: NodeId, flags: u32) { a.nodes[n.ix.to_u64()].flags |= flags; }
+pub fn Ast.set_parent(mut a: Ast, n: NodeId, parent: Option<NodeId>) { a.nodes[n.ix.to_u64()].parent = NodeId.to_slot(parent); }
+
+pub fn Ast.set_loc(mut a: Ast, n: NodeId, loc: core.TextRange) {
+    a.nodes[n.ix.to_u64()].pos = loc.pos;
+    a.nodes[n.ix.to_u64()].end = loc.end;
+}
+
+/// Slot `i` of a node that must have struct `tag` (Go's `node.AsX()` casts panic on another one).
+pub fn Ast.slot(a: Ast, n: NodeId, tag: Tag, i: u32) -> u32 {
+    let h = a.nodes[n.ix.to_u64()];
+    assert(tag_of(h.kind) == tag);
+    a.extra[(h.data + i).to_u64()]
+}
+
+pub fn Ast.set_slot(mut a: Ast, n: NodeId, tag: Tag, i: u32, v: u32) {
+    let h = a.nodes[n.ix.to_u64()];
+    assert(tag_of(h.kind) == tag);
+    a.extra[(h.data + i).to_u64()] = v;
+}
+
+/// Slot `i` of the base struct whose first slot per kind is in `slots`.
+pub fn Ast.base_slot(a: Ast, n: NodeId, slots: [u8], i: u32) -> u32 {
+    let h = a.nodes[n.ix.to_u64()];
+    let base = slots[h.kind.to_u32()];
+    assert(base != 255);
+    a.extra[(h.data + base.to_u32() + i).to_u64()]
+}
+
+pub fn Ast.set_base_slot(mut a: Ast, n: NodeId, slots: [u8], i: u32, v: u32) {
+    let h = a.nodes[n.ix.to_u64()];
+    let base = slots[h.kind.to_u32()];
+    assert(base != 255);
+    a.extra[(h.data + base.to_u32() + i).to_u64()] = v;
+}
+
+pub fn Ast.name(a: Ast, n: NodeId) -> Option<NodeId> {
+    let h = a.nodes[n.ix.to_u64()];
+    let slot = NAME_SLOT[h.kind.to_u32()];
+    if slot == 255 { return .None; }
+    NodeId.from_slot(a.extra[(h.data + slot.to_u32()).to_u64()])
+}
+
+pub fn Ast.modifiers(a: Ast, n: NodeId) -> Option<ListId> {
+    let h = a.nodes[n.ix.to_u64()];
+    let slot = MODIFIERS_SLOT[h.kind.to_u32()];
+    if slot == 255 { return .None; }
+    ListId.from_slot(a.extra[(h.data + slot.to_u32()).to_u64()])
+}
+
+pub fn Ast.set_modifiers(mut a: Ast, n: NodeId, modifiers: Option<ListId>) {
+    let h = a.nodes[n.ix.to_u64()];
+    let slot = MODIFIERS_SLOT[h.kind.to_u32()];
+    if slot != 255 { a.extra[(h.data + slot.to_u32()).to_u64()] = ListId.to_slot(modifiers); }
+}
+
+// ── Lists ─────────────────────────────────────────────────────────────────────
+
+/// Copies `nodes` into the tree.
+pub fn Ast.new_nodes(mut a: Ast, nodes: [NodeId]) -> Nodes {
+    let start = a.list_nodes.len().to_u32();
+    for n in nodes { a.list_nodes.push(n); }
+    Nodes { start, count: nodes.len().to_u32() }
+}
+
+/// Go `NodeFactory.NewNodeList`, with its range.
+pub fn Ast.new_list(mut a: Ast, loc: core.TextRange, nodes: Nodes) -> ListId {
+    let ix = a.lists.len().to_u32();
+    a.lists.push(List { pos: loc.pos, end: loc.end, nodes, modifier_flags: 0, missing: false });
+    ListId { ix }
+}
+
+/// Go `NodeFactory.NewModifierList`.
+pub fn Ast.new_modifier_list(mut a: Ast, loc: core.TextRange, nodes: Nodes) -> ListId {
+    let flags = a.modifiers_to_flags(nodes);
+    let l = a.new_list(loc, nodes);
+    a.lists[l.ix.to_u64()].modifier_flags = flags;
+    l
+}
+
+pub fn Ast.nodes_of(a: Ast, l: ListId) -> Nodes { a.lists[l.ix.to_u64()].nodes }
+pub fn Ast.list_pos(a: Ast, l: ListId) -> u32 { a.lists[l.ix.to_u64()].pos }
+pub fn Ast.list_end(a: Ast, l: ListId) -> u32 { a.lists[l.ix.to_u64()].end }
+pub fn Ast.list_modifier_flags(a: Ast, l: ListId) -> u32 { a.lists[l.ix.to_u64()].modifier_flags }
+
+pub fn Ast.list_loc(a: Ast, l: ListId) -> core.TextRange {
+    core.TextRange { pos: a.list_pos(l), end: a.list_end(l) }
+}
+
+/// The nodes of an optional list, none for `.None`.
+pub fn Ast.nodes_of_opt(a: Ast, l: Option<ListId>) -> Nodes {
+    match l {
+        .Some(l) => a.nodes_of(l)
+        .None => Nodes.EMPTY
+    }
+}
+
+pub fn Ast.at(a: Ast, ns: Nodes, i: u32) -> NodeId {
+    assert(i < ns.count);
+    a.list_nodes[(ns.start + i).to_u64()]
+}
+
+/// The nodes themselves, to iterate over while the tree is not changed.
+pub fn Ast.view_nodes(a: Ast, ns: Nodes) -> [NodeId] {
+    let start = ns.start.to_u64();
+    a.list_nodes[start..start + ns.count.to_u64()]
+}
+
+pub fn Ast.last(a: Ast, ns: Nodes) -> Option<NodeId> {
+    if ns.count == 0 { return .None; }
+    .Some(a.at(ns, ns.count - 1))
+}
+
+/// The run without its first `n` nodes.
+pub fn Nodes.skip(ns: Nodes, n: u32) -> Nodes { Nodes { start: ns.start + n, count: ns.count - n } }
+pub fn Nodes.is_empty(ns: Nodes) -> bool { ns.count == 0 }
+
+// ── Children ──────────────────────────────────────────────────────────────────
+
+/// The run of `CHILD_SLOTS` that lists the child fields of `n`, in Go's `ForEachChild` order.
+@inline
+pub fn Ast.child_slots(a: Ast, n: NodeId) -> (u32, u32) {
+    let kind = a.kind(n).to_u32();
+    let start = CHILD_START[kind].to_u32();
+    let end = CHILD_END[kind].to_u32();
+    if tag_of(a.kind(n)) != .JSDocParameterOrPropertyTag { return (start, end); }
+    let half = (end - start) / 2;
+    if a.jsdoc_parameter_or_property_tag_is_name_first(n) { (start + half, end) } else { (start, start + half) }
+}
+
+/// Go `Node.ForEachChild`: calls `f` on each child until it returns true, and says whether it did.
+pub fn Ast.for_each_child(a: Ast, n: NodeId, f: NodeId -> bool) -> bool {
+    let data = a.nodes[n.ix.to_u64()].data;
+    let (start, end) = a.child_slots(n);
+    for i in start..end {
+        let c = CHILD_SLOTS[i].to_u32();
+        let v = a.extra[(data + c / 4).to_u64()];
+        if c % 4 == 0 {
+            if v != 0 && f(NodeId { ix: v }) { return true; }
+        } else {
+            for x in a.view_nodes(a.child_run(data, c)) {
+                if f(x) { return true; }
+            }
+        }
+    }
+    false
+}
+
+/// The nodes behind the list or raw-list child slot `c` of the node whose slots start at `data`.
+pub fn Ast.child_run(a: Ast, data: u32, c: u32) -> Nodes {
+    let v = a.extra[(data + c / 4).to_u64()];
+    if c % 4 == 1 { return a.nodes_of(ListId { ix: v }); }
+    Nodes { start: v, count: a.extra[(data + c / 4 + 1).to_u64()] }
+}
+
+/// Makes `n` the parent of its children.
+pub fn Ast.set_parent_in_children(mut a: Ast, n: NodeId) {
+    let data = a.nodes[n.ix.to_u64()].data;
+    let (start, end) = a.child_slots(n);
+    for i in start..end {
+        let c = CHILD_SLOTS[i].to_u32();
+        if c % 4 == 0 {
+            // Slot 0 of `nodes` takes the write for an absent child.
+            let v = a.extra[(data + c / 4).to_u64()];
+            a.nodes[v.to_u64()].parent = n.ix;
+        } else {
+            let run = a.child_run(data, c);
+            for j in run.start..run.start + run.count { a.nodes[a.list_nodes[j.to_u64()].ix.to_u64()].parent = n.ix; }
+        }
+    }
+}
+
+/// Go `Node.IterChildren`.
+pub fn Ast.children_of(a: Ast, n: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = [];
+    let _ = a.for_each_child(n, { c => { out.push(c); false } });
+    out
+}
+
+/// Whether `t` spells `s`.
+pub fn Ast.text_is(a: Ast, t: core.Text, s: str) -> bool { a.bytes(t).eq(s) }
+
+pub fn Ast.same_text(a: Ast, t: core.Text, u: core.Text) -> bool { t == u || a.bytes(t).eq(a.bytes(u)) }
+
+pub fn Ast.first(a: Ast, ns: Nodes) -> Option<NodeId> {
+    if ns.count == 0 { return .None; }
+    .Some(a.at(ns, 0))
+}
+
+/// Go `list.Nodes = append(list.Nodes, node)`.
+pub fn Ast.append_to_list(mut a: Ast, list: ListId, node: NodeId) {
+    let nodes = a.view_nodes(a.nodes_of(list)).to_vec();
+    nodes.push(node);
+    a.lists[list.ix.to_u64()].nodes = a.new_nodes(nodes);
+}

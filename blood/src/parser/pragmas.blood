@@ -1,0 +1,178 @@
+namespace parser;
+
+pub fn get_comment_pragmas(source_text: [u8]) -> Vec<ast.Pragma> {
+    let pragmas: Vec<ast.Pragma> = [];
+    for range in scanner.get_leading_comment_ranges(source_text, 0) {
+        extract_pragmas(mut pragmas, range, source_text[range.pos.to_u64()..range.end.to_u64()]);
+    }
+    pragmas
+}
+
+priv fn extract_pragmas(mut pragmas: Vec<ast.Pragma>, range: ast.CommentRange, text: [u8]) {
+    if range.kind == .SingleLineCommentTrivia { return extract_line_pragma(mut pragmas, range, text); }
+    if range.kind != .MultiLineCommentTrivia { return; }
+    let text = if text.ends_with("*/") { text[..text.len() - 2] } else { text };
+    let pos: u64 = 2;
+    loop {
+        pos = text.find_byte(core.min(pos, text.len()), text.len(), '@');
+        if pos >= text.len() { return; }
+        // Mirrors the /@(\S+)(\s+(?:\S.*)?)?$/gm pragma regex used by TypeScript: the '@'
+        // must be immediately followed by a non-whitespace pragma name, and the remainder
+        // of the line is consumed as that pragma's arguments. As a consequence, only the
+        // first '@'-token on a line is considered, so an unrelated '@token' earlier on the
+        // line (e.g. an email address) prevents a later '@jsx' on the same line from being
+        // treated as a pragma.
+        let name_pos = pos + 1;
+        let name_end = skip_non_blanks(text, name_pos);
+        if name_end == name_pos {
+            pos += 1;
+            continue;
+        }
+        let line_end = line_end_pos(text, pos);
+        let name = to_lower(text[name_pos..name_end]);
+        if name[..].eq("jsx") || name[..].eq("jsxfrag") || name[..].eq("jsximportsource") || name[..].eq("jsxruntime") {
+            let start = skip_blanks(text, name_end);
+            let arg_end = skip_non_blanks(text, start);
+            if arg_end != start {
+                let arg = ast.PragmaArgument {
+                    loc: core.new_text_range(range.pos + start.to_u32(), range.pos + arg_end.to_u32()),
+                    name: b"factory",
+                    value: text[start..arg_end].to_vec(),
+                };
+                pragmas.push(ast.Pragma { comment_range: range, name, args: [arg] });
+            }
+        }
+        pos = line_end;
+    }
+}
+
+priv fn extract_line_pragma(mut pragmas: Vec<ast.Pragma>, range: ast.CommentRange, text: [u8]) {
+    let pos: u64 = 2;
+    let triple_slash = match_at(text, pos, "/");
+    if triple_slash { pos += 1; }
+    pos = skip_blanks(text, pos);
+    if triple_slash && match_at(text, pos, "<") {
+        let tag_name = extract_name(text, pos + 1);
+        if !tag_name[..].eq("reference") { return; }
+        pos += 10;
+        let pragma = ast.Pragma { comment_range: range, name: b"reference", args: [] };
+        loop {
+            pos = skip_blanks(text, pos);
+            if match_at(text, pos, "/>") { break; }
+            let name = extract_name(text, pos);
+            if name.len() == 0 { break; }
+            pos = skip_blanks(text, pos + name.len());
+            if !match_at(text, pos, "=") { break; }
+            pos = skip_blanks(text, pos + 1);
+            let .Some((start, end)) = quoted_string(text, pos) else { break };
+            pragma.set_arg(ast.PragmaArgument {
+                loc: core.new_text_range(range.pos + start.to_u32(), range.pos + end.to_u32()),
+                name,
+                value: text[start..end].to_vec(),
+            });
+            pos = end + 1;
+        }
+        pragmas.push(pragma);
+        return;
+    }
+    if match_at(text, pos, "@") {
+        let name = extract_name(text, pos + 1);
+        if name[..].eq("ts-check") || name[..].eq("ts-nocheck") {
+            pragmas.push(ast.Pragma { comment_range: range, name, args: [] });
+        }
+    }
+}
+
+priv fn match_at(text: [u8], pos: u64, s: str) -> bool { text[core.min(pos, text.len())..].starts_with(s) }
+
+priv fn skip_blanks(text: [u8], start: u64) -> u64 {
+    let pos = start;
+    while pos < text.len() && (text[pos] == ' ' || text[pos] == '\t') { pos += 1; }
+    pos
+}
+
+priv fn skip_non_blanks(text: [u8], start: u64) -> u64 {
+    let pos = start;
+    while pos < text.len() && !(text[pos] is ' ' | '\t' | '\r' | '\n') { pos += 1; }
+    pos
+}
+
+priv fn line_end_pos(text: [u8], start: u64) -> u64 {
+    let pos = start;
+    while pos < text.len() {
+        let (ch, size) = stringutil.decode_rune(text[pos..]);
+        if stringutil.is_line_break(ch) { return pos; }
+        pos += size;
+    }
+    pos
+}
+
+/// ASCII letters in lower case: every pragma name is ASCII, so another letter never has to match.
+priv fn to_lower(text: [u8]) -> Vec<u8> { [if b >= 'A' && b <= 'Z' { b + 32 } else { b } for b in text] }
+
+priv fn extract_name(text: [u8], start: u64) -> Vec<u8> {
+    let pos = start;
+    while pos < text.len() && (stringutil.is_ascii_letter(text[pos].to_u32()) || text[pos] == '-') { pos += 1; }
+    to_lower(text[core.min(start, pos)..pos])
+}
+
+/// The range between the quotes of the string at `pos`.
+priv fn quoted_string(text: [u8], pos: u64) -> Option<(u64, u64)> {
+    if pos == text.len() { return .None; }
+    let quote = text[pos];
+    if quote != '\'' && quote != '"' { return .None; }
+    let end = text.find_byte(pos + 1, text.len(), quote);
+    if end == text.len() { return .None; }
+    .Some((pos + 1, end))
+}
+
+pub fn Parser.process_pragmas_into_fields(mut p: Parser, mut file: ast.FileInfo) {
+    file.check_js_directive = .None;
+    file.referenced_files = [];
+    file.type_reference_directives = [];
+    file.lib_reference_directives = [];
+    let pragmas = std.mem.take(mut file.pragmas);
+    for i in 0..pragmas.len() {
+        let pragma = pragmas[i].clone();
+        if pragma.name[..].eq("reference") {
+            p.process_reference(mut file, pragma);
+        } else if pragma.name[..].eq("ts-check") || pragma.name[..].eq("ts-nocheck") {
+            // _last_ of either nocheck or check in a file is the "winner"
+            if file.check_js_directive is .Some(last) && pragma.comment_range.pos <= last.range.pos { continue; }
+            file.check_js_directive = .Some(ast.CheckJsDirective { enabled: pragma.name[..].eq("ts-check"), range: pragma.comment_range });
+        }
+    }
+    file.pragmas = pragmas;
+}
+
+priv fn Parser.process_reference(mut p: Parser, mut file: ast.FileInfo, pragma: ast.Pragma) {
+    let find = pragma.args;
+    let preserve = arg_index(find, "preserve") is .Some(i) && find[i].value[..].eq("true");
+    if arg_index(find, "no-default-lib") is .Some(i) && find[i].value[..].eq("true") { return; } // Ignored.
+    if arg_index(find, "types") is .Some(i) {
+        let resolution_mode = ast.ResolutionMode.None;
+        if arg_index(find, "resolution-mode") is .Some(m) {
+            if find[m].value[..].eq("import") {
+                resolution_mode = .ESNext;
+            } else if find[m].value[..].eq("require") {
+                resolution_mode = .CommonJS;
+            } else {
+                p.parse_error_at_range(find[m].loc, diagnostics.X_RESOLUTION_MODE_SHOULD_BE_EITHER_REQUIRE_OR_IMPORT, []);
+            }
+        }
+        file.type_reference_directives.push(file_reference(find[i], resolution_mode, preserve));
+    } else if arg_index(find, "lib") is .Some(i) {
+        file.lib_reference_directives.push(file_reference(find[i], .None, preserve));
+    } else if arg_index(find, "path") is .Some(i) {
+        file.referenced_files.push(file_reference(find[i], .None, preserve));
+    } else {
+        let loc = core.new_text_range(pragma.comment_range.pos, pragma.comment_range.end);
+        p.parse_error_at_range(loc, diagnostics.INVALID_REFERENCE_DIRECTIVE_SYNTAX, []);
+    }
+}
+
+priv fn arg_index(args: [ast.PragmaArgument], name: str) -> Option<u64> { args.find_index({ a => a.name[..].eq(name) }) }
+
+priv fn file_reference(arg: ast.PragmaArgument, resolution_mode: ast.ResolutionMode, preserve: bool) -> ast.FileReference {
+    ast.FileReference { loc: arg.loc, file_name: arg.value.clone(), resolution_mode, preserve }
+}

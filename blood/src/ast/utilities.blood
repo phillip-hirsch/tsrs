@@ -1,0 +1,635 @@
+namespace ast;
+
+@derive(Copy)
+pub struct OuterExpressionKinds {}
+
+pub const OuterExpressionKinds.Parentheses: u32 = 1 << 0;
+pub const OuterExpressionKinds.TypeAssertions: u32 = 1 << 1;
+pub const OuterExpressionKinds.NonNullAssertions: u32 = 1 << 2;
+pub const OuterExpressionKinds.PartiallyEmittedExpressions: u32 = 1 << 3;
+pub const OuterExpressionKinds.ExpressionsWithTypeArguments: u32 = 1 << 4;
+pub const OuterExpressionKinds.Satisfies: u32 = 1 << 5;
+pub const OuterExpressionKinds.ExcludeJSDocTypeAssertion: u32 = 1 << 6;
+pub const OuterExpressionKinds.Assignments: u32 = 1 << 7;
+pub const OuterExpressionKinds.Comma: u32 = 1 << 8;
+
+@derive(Copy, Eq)
+pub enum JSDeclarationKind {
+    None
+    ModuleExports // module.exports = expr, except for module.exports = exports
+    ExportsProperty // exports.name = expr, module.exports.name = expr
+    ThisProperty // this.name = expr
+    Property // F.name = expr, F[name] = expr, in JS or TS file
+    ObjectDefinePropertyValue // Object.defineProperty(x, 'name', { ... })
+    ObjectDefinePropertyExports // Object.defineProperty(exports || module.exports, 'name', ...)
+}
+
+/// Go `NodeIsMissing`.
+pub fn Ast.node_is_missing(a: Ast, node: NodeId) -> bool {
+    a.pos(node) == a.end(node) && a.pos(node) != core.NO_POS && a.kind(node) != .EndOfFile
+}
+
+pub fn Ast.node_is_present(a: Ast, node: Option<NodeId>) -> bool {
+    node is .Some(node) && !a.node_is_missing(node)
+}
+
+pub fn Ast.is_in_js_file(a: Ast, node: NodeId) -> bool { a.flags(node) & NodeFlags.JavaScriptFile != 0 }
+
+pub fn Ast.modifiers_to_flags(a: Ast, modifiers: Nodes) -> u32 {
+    let flags = ModifierFlags.None;
+    for m in a.view_nodes(modifiers) { flags |= modifier_to_flag(a.kind(m)); }
+    flags
+}
+
+/// Descends into an expression, skipping past "outer expressions" of the given kinds.
+pub fn Ast.skip_outer_expressions(a: Ast, start: NodeId, kinds: u32) -> NodeId {
+    let node = start;
+    while a.is_outer_expression(node, kinds) {
+        node = if a.is_binary_expression(node) { a.binary_expression_right(node) } else { core.unwrap(a.expression(node)) };
+    }
+    node
+}
+
+pub fn Ast.is_jsdoc_type_assertion(a: Ast, node: NodeId) -> bool {
+    if !a.is_parenthesized_expression(node) || !a.is_in_js_file(node) { return false; }
+    let expr = core.unwrap(a.expression(node));
+    a.is_as_expression(expr) && a.flags(a.as_expression_type(expr)) & NodeFlags.Reparsed != 0
+}
+
+pub fn Ast.is_this_identifier(a: Ast, node: NodeId) -> bool {
+    a.kind(node) == .Identifier && a.text_is(a.identifier_text(node), "this")
+}
+
+/// Determines if a node is function- or signature-like.
+pub fn Ast.is_function_like(a: Ast, node: NodeId) -> bool { is_function_like_kind(a.kind(node)) }
+
+/// Go `CompareNodePositions`. Go's position -1 sorts first, so `NO_POS` wraps to 0 here.
+pub fn Ast.compare_node_positions(a: Ast, n1: NodeId, n2: NodeId) -> std.Ordering {
+    let by_pos = a.pos(n1).wrapping_add(1).cmp(a.pos(n2).wrapping_add(1));
+    if by_pos != .Equal { return by_pos; }
+    a.end(n1).wrapping_add(1).cmp(a.end(n2).wrapping_add(1))
+}
+
+/// Whether the node is any import declaration, one reparsed from JSDoc included, or an export declaration.
+pub fn Ast.is_any_import_or_re_export(a: Ast, node: NodeId) -> bool {
+    a.kind(node) is .ImportDeclaration | .ImportEqualsDeclaration | .JSImportDeclaration | .ExportDeclaration
+}
+
+pub fn Ast.get_external_module_name(a: Ast, node: NodeId) -> Option<NodeId> {
+    match a.kind(node) {
+        .ImportDeclaration | .JSImportDeclaration | .ExportDeclaration => a.module_specifier(node)
+        .ImportEqualsDeclaration => {
+            let module_reference = a.import_equals_declaration_module_reference(node);
+            if a.kind(module_reference) != .ExternalModuleReference { return .None; }
+            a.expression(module_reference)
+        }
+        .ImportType => a.get_import_type_node_literal(node)
+        .CallExpression => a.first(a.arguments(node))
+        .ModuleDeclaration => {
+            let name = core.unwrap(a.name(node));
+            if a.is_string_literal(name) { .Some(name) } else { .None }
+        }
+        _ => core.unreachable()
+    }
+}
+
+pub fn Ast.node_contains_position(a: Ast, node: NodeId, position: u32) -> bool {
+    let (pos, end) = (a.pos(node), a.end(node));
+    if pos == core.NO_POS || end == core.NO_POS { return false; }
+    a.kind(node) >= Kind.FIRST_NODE && pos <= position && (position < end || position == end && a.kind(node) == .EndOfFile)
+}
+
+@inline
+pub fn is_keyword(token: Kind) -> bool {
+    Kind.FIRST_KEYWORD.to_u32() <= token.to_u32() && token.to_u32() <= Kind.LAST_KEYWORD.to_u32()
+}
+
+pub fn modifier_to_flag(token: Kind) -> u32 {
+    match token {
+        .StaticKeyword => ModifierFlags.Static,
+        .PublicKeyword => ModifierFlags.Public,
+        .ProtectedKeyword => ModifierFlags.Protected,
+        .PrivateKeyword => ModifierFlags.Private,
+        .AbstractKeyword => ModifierFlags.Abstract,
+        .AccessorKeyword => ModifierFlags.Accessor,
+        .ExportKeyword => ModifierFlags.Export,
+        .DeclareKeyword => ModifierFlags.Ambient,
+        .ConstKeyword => ModifierFlags.Const,
+        .DefaultKeyword => ModifierFlags.Default,
+        .AsyncKeyword => ModifierFlags.Async,
+        .ReadonlyKeyword => ModifierFlags.Readonly,
+        .OverrideKeyword => ModifierFlags.Override,
+        .InKeyword => ModifierFlags.In,
+        .OutKeyword => ModifierFlags.Out,
+        .Decorator => ModifierFlags.Decorator,
+        _ => ModifierFlags.None,
+    }
+}
+
+pub fn Ast.get_assignment_declaration_kind(a: Ast, node: NodeId) -> JSDeclarationKind {
+    match a.kind(node) {
+        .BinaryExpression => {
+            let bin = node;
+            if a.kind(a.binary_expression_operator_token(bin)) == .EqualsToken && a.is_access_expression(a.binary_expression_left(bin)) {
+                if a.is_in_js_file(a.binary_expression_left(bin)) {
+                    if a.is_module_exports_access_expression(a.binary_expression_left(bin))
+                        && !a.is_exports_identifier(a.binary_expression_right(bin))
+                    {
+                        return .ModuleExports;
+                    }
+                    let left_expression = core.unwrap(a.expression(a.binary_expression_left(bin)));
+                    if (a.is_module_exports_access_expression(left_expression)
+                        || a.is_exports_identifier(left_expression))
+                        && a.get_element_or_property_access_name(a.binary_expression_left(bin)).is_some()
+                    {
+                        return .ExportsProperty;
+                    }
+                    if a.kind(left_expression) == .ThisKeyword {
+                        return .ThisProperty;
+                    }
+                }
+                if a.kind(a.binary_expression_left(bin)) == .PropertyAccessExpression
+                    && a.is_entity_name_expression_ex(
+                        core.unwrap(a.expression(a.binary_expression_left(bin))),
+                        a.is_in_js_file(a.binary_expression_left(bin)),
+                    )
+                    && a.is_identifier(core.unwrap(a.name(a.binary_expression_left(bin))))
+                    || a.kind(a.binary_expression_left(bin)) == .ElementAccessExpression
+                        && a.is_entity_name_expression_ex(
+                            core.unwrap(a.expression(a.binary_expression_left(bin))),
+                            a.is_in_js_file(a.binary_expression_left(bin)),
+                        )
+                {
+                    return .Property;
+                }
+            }
+        }
+        .CallExpression if a.is_in_js_file(node) && a.is_bindable_object_define_property_call(node) =>
+        {
+            let entity_name = a.at(a.arguments(node), 0);
+            if a.is_exports_identifier(entity_name)
+                || a.is_module_exports_access_expression(entity_name)
+            {
+                return .ObjectDefinePropertyExports;
+            }
+            return .ObjectDefinePropertyValue;
+        }
+        _ => {}
+    }
+    .None
+}
+
+// Determines if a node is a property or element access expression
+pub fn Ast.is_access_expression(a: Ast, node: NodeId) -> bool {
+    a.kind(node) == .PropertyAccessExpression || a.kind(node) == .ElementAccessExpression
+}
+
+pub fn Ast.is_module_exports_access_expression(a: Ast, node: NodeId) -> bool {
+    if a.is_access_expression(node)
+        && a.is_module_identifier(core.unwrap(a.expression(node)))
+        && a.get_element_or_property_access_name(node) is .Some(name)
+    {
+        return a.text_is(a.text(name), "exports");
+    }
+    false
+}
+
+pub fn Ast.is_module_identifier(a: Ast, node: NodeId) -> bool {
+    a.is_identifier(node) && a.text_is(a.text(node), "module")
+}
+
+// Does not handle signed numeric names like `a[+0]` - handling those would require handling prefix unary expressions
+// throughout late binding handling as well, which is awkward (but ultimately probably doable if there is demand)
+pub fn Ast.get_element_or_property_access_name(a: Ast, node: NodeId) -> Option<NodeId> {
+    match a.kind(node) {
+        .PropertyAccessExpression => {
+            let name = core.unwrap(a.name(node));
+            if a.is_identifier(name) {
+                return .Some(name);
+            }
+            .None
+        }
+        .ElementAccessExpression => {
+            let arg = a.skip_parentheses(a.element_access_expression_argument_expression(node));
+            if a.is_string_or_numeric_literal_like(arg) {
+                return .Some(arg);
+            }
+            .None
+        }
+        _ => core.unreachable(),
+    }
+}
+
+// Skips past the parentheses of an expression
+pub fn Ast.skip_parentheses(a: Ast, node: NodeId) -> NodeId {
+    a.skip_outer_expressions(node, OuterExpressionKinds.Parentheses)
+}
+
+// Determines whether node is an "outer expression" of the provided kinds
+pub fn Ast.is_outer_expression(a: Ast, node: NodeId, kinds: u32) -> bool {
+    match a.kind(node) {
+        .ParenthesizedExpression => {
+            (kinds & OuterExpressionKinds.Parentheses != 0)
+                && !((kinds & OuterExpressionKinds.ExcludeJSDocTypeAssertion != 0)
+                    && a.is_jsdoc_type_assertion(node))
+        }
+        .TypeAssertionExpression | .AsExpression => (kinds & OuterExpressionKinds.TypeAssertions != 0),
+        .SatisfiesExpression => {
+            (kinds & (OuterExpressionKinds.ExpressionsWithTypeArguments | OuterExpressionKinds.Satisfies) != 0)
+        }
+        .ExpressionWithTypeArguments => (kinds & OuterExpressionKinds.ExpressionsWithTypeArguments != 0),
+        .NonNullExpression => (kinds & OuterExpressionKinds.NonNullAssertions != 0),
+        .PartiallyEmittedExpression => (kinds & OuterExpressionKinds.PartiallyEmittedExpressions != 0),
+        .BinaryExpression => match a.kind(a.binary_expression_operator_token(node)) {
+            .EqualsToken => (kinds & OuterExpressionKinds.Assignments != 0),
+            .CommaToken => (kinds & OuterExpressionKinds.Comma != 0),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn Ast.is_string_or_numeric_literal_like(a: Ast, node: NodeId) -> bool {
+    a.is_string_literal_like(node) || a.is_numeric_literal(node)
+}
+
+pub fn Ast.is_string_literal_like(a: Ast, node: NodeId) -> bool {
+    (a.kind(node) is .StringLiteral | .NoSubstitutionTemplateLiteral)
+}
+
+pub fn Ast.is_exports_identifier(a: Ast, node: NodeId) -> bool {
+    a.is_identifier(node) && a.text_is(a.text(node), "exports")
+}
+
+priv fn Ast.is_entity_name_expression_ex(a: Ast, node: NodeId, allow_js: bool) -> bool {
+    a.is_identifier(node)
+        || a.is_property_access_entity_name_expression(node, allow_js)
+        || allow_js
+            && (a.kind(node) == .ThisKeyword
+                || a.is_element_access_entity_name_expression(node, allow_js))
+}
+
+pub fn Ast.is_property_access_entity_name_expression(a: Ast, node: NodeId, allow_js: bool) -> bool {
+    a.is_property_access_expression(node)
+        && a.is_identifier(core.unwrap(a.name(node)))
+        && a.is_entity_name_expression_ex(core.unwrap(a.expression(node)), allow_js)
+}
+
+priv fn Ast.is_element_access_entity_name_expression(a: Ast, node: NodeId, allow_js: bool) -> bool {
+    a.is_element_access_expression(node)
+        && a.is_string_or_numeric_literal_like(
+            a.element_access_expression_argument_expression(node),
+        )
+        && a.is_entity_name_expression_ex(core.unwrap(a.expression(node)), allow_js)
+}
+
+pub fn Ast.is_bindable_object_define_property_call(a: Ast, node: NodeId) -> bool {
+    let args = a.arguments(node);
+    if args.count == 3 {
+        let expr = core.unwrap(a.expression(node));
+        if a.is_property_access_expression(expr)
+            && a.is_identifier(core.unwrap(a.expression(expr)))
+            && a.text_is(a.text(core.unwrap(a.expression(expr))), "Object")
+            && a.text_is(a.text(core.unwrap(a.name(expr))), "defineProperty")
+            && a.is_string_or_numeric_literal_like(a.at(args, 1))
+            && a.is_bindable_static_name_expression(a.at(args, 0), true)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn Ast.is_bindable_static_name_expression(a: Ast, node: NodeId, exclude_this_keyword: bool) -> bool {
+    a.is_entity_name_expression(node)
+        || a.is_bindable_static_access_expression(node, exclude_this_keyword)
+}
+
+pub fn Ast.is_entity_name_expression(a: Ast, node: NodeId) -> bool {
+    a.is_entity_name_expression_ex(node, false)
+}
+
+pub fn Ast.is_bindable_static_access_expression(a: Ast, node: NodeId, exclude_this_keyword: bool) -> bool {
+    a.is_property_access_expression(node)
+        && (!exclude_this_keyword && a.kind(core.unwrap(a.expression(node))) == .ThisKeyword
+            || a.is_identifier(core.unwrap(a.name(node)))
+                && a.is_bindable_static_name_expression(
+                    core.unwrap(a.expression(node)),
+                    true,
+                ))
+        || a.is_bindable_static_element_access_expression(node, exclude_this_keyword)
+}
+
+priv fn Ast.is_bindable_static_element_access_expression(
+    a: Ast,
+    node: NodeId,
+    exclude_this_keyword: bool
+) -> bool {
+    a.is_literal_like_element_access(node)
+        && ((!exclude_this_keyword && a.kind(core.unwrap(a.expression(node))) == .ThisKeyword)
+            || a.is_entity_name_expression(core.unwrap(a.expression(node)))
+            || a.is_bindable_static_access_expression(
+                core.unwrap(a.expression(node)),
+                true,
+            ))
+}
+
+priv fn Ast.is_literal_like_element_access(a: Ast, node: NodeId) -> bool {
+    a.is_element_access_expression(node)
+        && a.is_string_or_numeric_literal_like(
+            a.element_access_expression_argument_expression(node),
+        )
+}
+
+// Returns true if the node is a CallExpression to the identifier 'require' with
+// exactly one argument (of the form 'require("name")').
+// This function does not test if the node is in a JavaScript file or not.
+pub fn Ast.is_require_call(a: Ast, node: NodeId, require_string_literal_like_argument: bool) -> bool {
+    if !a.is_call_expression(node) {
+        return false;
+    }
+    let call = node;
+    if !a.is_identifier(a.call_expression_expression(call)) || !a.text_is(a.text(a.call_expression_expression(call)), "require") {
+        return false;
+    }
+    if a.nodes_of(a.call_expression_arguments(call)).count != 1 {
+        return false;
+    }
+    !require_string_literal_like_argument || a.is_string_literal_like(a.at(a.nodes_of(a.call_expression_arguments(call)), 0))
+}
+
+// Determines if a node is part of an OptionalChain
+pub fn Ast.is_optional_chain(a: Ast, node: NodeId) -> bool {
+    if (a.flags(node) & NodeFlags.OptionalChain != 0) {
+        return (a.kind(node) is .PropertyAccessExpression
+                | .ElementAccessExpression
+                | .CallExpression
+                | .NonNullExpression);
+    }
+    false
+}
+
+// Determines whether a node is a LeftHandSideExpression based only on its kind.
+pub fn Ast.is_left_hand_side_expression(a: Ast, node: NodeId) -> bool {
+    is_left_hand_side_expression_kind(a.kind(a.skip_partially_emitted_expressions(node)))
+}
+
+priv fn is_left_hand_side_expression_kind(kind: Kind) -> bool {
+    (kind is .PropertyAccessExpression
+            | .ElementAccessExpression
+            | .NewExpression
+            | .CallExpression
+            | .JsxElement
+            | .JsxSelfClosingElement
+            | .JsxFragment
+            | .TaggedTemplateExpression
+            | .ArrayLiteralExpression
+            | .ParenthesizedExpression
+            | .ObjectLiteralExpression
+            | .ClassExpression
+            | .FunctionExpression
+            | .Identifier
+            | .PrivateIdentifier
+            | .RegularExpressionLiteral
+            | .NumericLiteral
+            | .BigIntLiteral
+            | .StringLiteral
+            | .NoSubstitutionTemplateLiteral
+            | .TemplateExpression
+            | .FalseKeyword
+            | .NullKeyword
+            | .ThisKeyword
+            | .TrueKeyword
+            | .SuperKeyword
+            | .NonNullExpression
+            | .ExpressionWithTypeArguments
+            | .MetaProperty
+            | .ImportKeyword)
+}
+
+pub fn Ast.skip_partially_emitted_expressions(a: Ast, node: NodeId) -> NodeId {
+    a.skip_outer_expressions(node, OuterExpressionKinds.PartiallyEmittedExpressions)
+}
+
+pub fn Ast.tag_names_are_equivalent(a: Ast, lhs: NodeId, rhs: NodeId) -> bool {
+    if a.kind(lhs) != a.kind(rhs) {
+        return false;
+    }
+    match a.kind(lhs) {
+        .Identifier => a.same_text(a.text(lhs), a.text(rhs)),
+        .ThisKeyword => true,
+        .JsxNamespacedName => {
+            a.same_text(a.text(a.jsx_namespaced_name_namespace(lhs)), a.text(a.jsx_namespaced_name_namespace(rhs)))
+                && a.same_text(a.text(core.unwrap(a.name(lhs))), a.text(core.unwrap(a.name(rhs))))
+        }
+        .PropertyAccessExpression => {
+            a.same_text(a.text(core.unwrap(a.name(lhs))), a.text(core.unwrap(a.name(rhs))))
+                && a.tag_names_are_equivalent(core.unwrap(a.expression(lhs)), core.unwrap(a.expression(rhs)))
+        }
+        _ => core.unreachable(),
+    }
+}
+
+pub fn Ast.is_import_phase_meta_property(a: Ast, node: NodeId) -> bool {
+    a.is_import_defer_meta_property(node) || a.is_import_source_meta_property(node)
+}
+
+pub fn Ast.is_import_defer_meta_property(a: Ast, node: NodeId) -> bool {
+    a.is_import_meta_property(node, "defer")
+}
+
+priv fn Ast.is_import_meta_property(a: Ast, node: NodeId, name: str) -> bool {
+    a.is_meta_property(node)
+        && a.meta_property_keyword_token(node) == .ImportKeyword
+        && a.text_is(a.text(a.meta_property_name(node)), name)
+}
+
+pub fn Ast.is_import_source_meta_property(a: Ast, node: NodeId) -> bool {
+    a.is_import_meta_property(node, "source")
+}
+
+pub fn is_class_member_modifier(token: Kind) -> bool {
+    is_parameter_property_modifier(token)
+        || token == .StaticKeyword
+        || token == .OverrideKeyword
+        || token == .AccessorKeyword
+}
+
+pub fn is_parameter_property_modifier(kind: Kind) -> bool {
+    (modifier_to_flag(kind) & ModifierFlags.ParameterPropertyModifier != 0)
+}
+
+pub fn Ast.can_have_illegal_decorators(a: Ast, node: NodeId) -> bool {
+    (a.kind(node) is .PropertyAssignment
+            | .ShorthandPropertyAssignment
+            | .FunctionDeclaration
+            | .Constructor
+            | .IndexSignature
+            | .ClassStaticBlockDeclaration
+            | .MissingDeclaration
+            | .VariableStatement
+            | .InterfaceDeclaration
+            | .TypeAliasDeclaration
+            | .EnumDeclaration
+            | .ModuleDeclaration
+            | .ImportEqualsDeclaration
+            | .ImportDeclaration
+            | .JSImportDeclaration
+            | .NamespaceExportDeclaration
+            | .ExportDeclaration
+            | .ExportAssignment)
+}
+
+pub fn Ast.can_have_decorators(a: Ast, node: NodeId) -> bool {
+    (a.kind(node) is .Parameter
+            | .PropertyDeclaration
+            | .MethodDeclaration
+            | .GetAccessor
+            | .SetAccessor
+            | .ClassExpression
+            | .ClassDeclaration)
+}
+
+pub fn is_function_like_kind(kind: Kind) -> bool {
+    match kind {
+        .MethodSignature
+        | .CallSignature
+        | .ConstructSignature
+        | .IndexSignature
+        | .FunctionType
+        | .ConstructorType => true,
+        _ => is_function_like_declaration_kind(kind),
+    }
+}
+
+priv fn is_function_like_declaration_kind(kind: Kind) -> bool {
+    (kind is .FunctionDeclaration
+            | .MethodDeclaration
+            | .Constructor
+            | .GetAccessor
+            | .SetAccessor
+            | .FunctionExpression
+            | .ArrowFunction)
+}
+
+pub fn Ast.is_modifier(a: Ast, node: NodeId) -> bool {
+    is_modifier_kind(a.kind(node))
+}
+
+pub fn Ast.get_right_most_assigned_expression(a: Ast, start: NodeId) -> NodeId {
+    let node = start;
+    while a.is_assignment_expression(node, false) {
+        node = a.binary_expression_right(node);
+    }
+    node
+}
+
+pub fn Ast.is_assignment_expression(a: Ast, node: NodeId, exclude_compound_assignment: bool) -> bool {
+    if a.kind(node) == .BinaryExpression {
+        let expr = node;
+        return (a.kind(a.binary_expression_operator_token(expr)) == .EqualsToken
+            || !exclude_compound_assignment && is_assignment_operator(a.kind(a.binary_expression_operator_token(expr))))
+            && a.is_left_hand_side_expression(a.binary_expression_left(expr));
+    }
+    false
+}
+
+pub fn Ast.is_import_call(a: Ast, node: NodeId) -> bool {
+    if !a.is_call_expression(node) {
+        return false;
+    }
+    let e = core.unwrap(a.expression(node));
+    a.kind(e) == .ImportKeyword || a.is_import_phase_meta_property(e)
+}
+
+pub fn Ast.is_literal_import_type_node(a: Ast, node: NodeId) -> bool {
+    a.is_import_type_node(node)
+        && a.is_literal_type_node(a.import_type_node_argument(node))
+        && a.is_string_literal(a.literal_type_node_literal(a.import_type_node_argument(node)))
+}
+
+priv fn Ast.get_import_type_node_literal(a: Ast, node: NodeId) -> Option<NodeId> {
+    if a.is_import_type_node(node) {
+        let import_type_node = node;
+        if a.is_literal_type_node(a.import_type_node_argument(import_type_node)) {
+            let literal_type_node = a.import_type_node_argument(import_type_node);
+            if a.is_string_literal(a.literal_type_node_literal(literal_type_node)) {
+                return .Some(a.literal_type_node_literal(literal_type_node));
+            }
+        }
+    }
+    .None
+}
+
+pub fn Ast.is_ambient_module(a: Ast, node: NodeId) -> bool {
+    a.is_module_declaration(node)
+        && (a.kind(core.unwrap(a.name(node))) == .StringLiteral
+            || a.is_global_scope_augmentation(node))
+}
+
+pub fn Ast.is_global_scope_augmentation(a: Ast, node: NodeId) -> bool {
+    a.is_module_declaration(node) && a.module_declaration_keyword(node) == .GlobalKeyword
+}
+
+pub fn Ast.has_syntactic_modifier(a: Ast, node: NodeId, flags: u32) -> bool {
+    (a.modifier_flags(node) & flags != 0)
+}
+
+/// Whether the node is `import.meta`.
+pub fn Ast.is_import_meta(a: Ast, node: NodeId) -> bool { a.is_import_meta_property(node, "meta") }
+
+/// Go `Parser.tryReparseOptionalChain`: whether `node` is in an optional chain, marking the non-null expressions
+/// between it and the chain.
+pub fn Ast.try_reparse_optional_chain(mut a: Ast, node: NodeId) -> bool {
+    if a.flags(node) & NodeFlags.OptionalChain != 0 { return true; }
+    // check for an optional chain in a non-null expression
+    let expr = node;
+    while a.is_non_null_expression(expr) && a.flags(expr) & NodeFlags.OptionalChain == 0 {
+        expr = core.unwrap(a.expression(expr));
+    }
+    if a.flags(expr) & NodeFlags.OptionalChain == 0 { return false; }
+    // this is part of an optional chain. Walk down from `node` to `expression` and set the flag.
+    let n = node;
+    while a.is_non_null_expression(n) {
+        a.add_flags(n, NodeFlags.OptionalChain);
+        n = core.unwrap(a.expression(n));
+    }
+    true
+}
+
+/// Go `Parser.unparseExpressionWithTypeArguments`.
+pub fn Ast.unparse_expression_with_type_arguments(
+    mut a: Ast,
+    expression: NodeId,
+    type_arguments: Option<ListId>,
+    result: NodeId
+) {
+    // force overwrite the `.Parent` of the expression and type arguments to erase the fact that they may have
+    // originally been parsed as an ExpressionWithTypeArguments and be parented to such
+    a.set_parent(expression, .Some(result));
+    let nodes = a.nodes_of_opt(type_arguments);
+    for i in 0..nodes.count { a.set_parent(a.at(nodes, i), .Some(result)); }
+}
+
+pub fn is_type_node_kind(kind: Kind) -> bool {
+    kind is .AnyKeyword
+        | .UnknownKeyword
+        | .NumberKeyword
+        | .BigIntKeyword
+        | .ObjectKeyword
+        | .BooleanKeyword
+        | .StringKeyword
+        | .SymbolKeyword
+        | .VoidKeyword
+        | .UndefinedKeyword
+        | .NeverKeyword
+        | .IntrinsicKeyword
+        | .JSDocAllType
+        | .JSDocNullableType
+        | .JSDocNonNullableType
+        | .JSDocOptionalType
+        | .JSDocVariadicType
+        || kind >= .TypePredicate && kind <= .ImportType
+}
+
+pub fn Ast.is_type_node(a: Ast, node: NodeId) -> bool { is_type_node_kind(a.kind(node)) }

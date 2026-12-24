@@ -1,0 +1,63 @@
+# Porting guide: TypeScript 7 (Go) to Blood
+
+This folder holds the Blood version of tsrs. It is being written in stages next to the Rust code, which stays the
+shipped version until the Blood version passes the same tests. `docs/PORTING.md` applies here too: the Go code at
+the pinned commit is the specification, and a port keeps its names (in snake_case), structure, order and
+diagnostics. This file covers what is different in Blood.
+
+## Stages
+
+1. Scanner and parser, with the core and AST code they need. **Done.**
+2. Binder, module resolution, checker. Waits for a Blood release with configurable thread stacks: 0.0.22 gives every
+   thread 8 MB, and the Rust checker threads need 512 MB.
+3. JavaScript and declaration output, command line, incremental builds.
+4. Language server, API, lint.
+5. Remove the Rust code, once the Blood version passes the same tests.
+
+## Commands
+
+`package.blood` pins Blood 0.0.22. Run these in `blood/`:
+
+```sh
+blood check --all-errors
+blood lint
+blood test
+blood build --release -o ../target/tsrs-blood
+```
+
+`node tools/oracle/ast/blood.mjs` (from the repository root) is the acceptance test. It parses every conformance and
+library file with the pinned Go parser and with this one, and fails if a tree, a diagnostic or a file field differs.
+To fuzz, point `ORACLE_GO` and `ORACLE_RS` at the two binaries it builds in `target/blood-oracle/bin` and run
+`node tools/fuzz/parser.mjs`. Rerun a finding a few times: Go picks spelling suggestions in random order, so it
+can differ from itself.
+
+`node tools/gen-ast/gen-blood.mjs` writes the generated files, which start with `Code generated`. Never edit those.
+`tools/gen-check.sh` runs it too.
+
+## Layout
+
+One namespace per Go package, one file per Go file where the size allows it: `core`, `stringutil`, `jsnum`,
+`tspath`, `diagnostics`, `ast`, `scanner`, `parser`. `oracle` is the program that prints trees for the comparison.
+
+## Tree
+
+- `ast.Ast` is one file's tree. Nodes, lists and field slots are flat vectors, and `NodeId`, `ListId`, `Nodes` and
+  `Texts` are indexes into them. Index 0 is Go's nil. Go's `*Node` that can be nil is `Option<NodeId>`.
+- A node is a fixed header (kind, flags, position, parent) plus a run of `u32` slots in `Ast.extra`. The generator
+  decides the slot order and writes one accessor per field: `a.binary_expression_left(n)`.
+- `ast.SourceFile` is the tree plus `FileInfo`, the fields of Go's `SourceFile`.
+- JSDoc of a TypeScript file is parsed when `parser.jsdoc_of` first asks for it.
+- A text is raw bytes, as in Go. `core.Text` points into the source, or into a pool when the scanner computed it.
+  A lone surrogate is kept as its three-byte form.
+
+## Where the shape differs from Go
+
+- Go's scanner calls the parser back on an error. Here it queues errors, and the parser calls `report_scan_errors`
+  after each scan, which keeps Go's order.
+- The parser passes itself to function values, as Go does, and Blood 0.0.22 rejects that for a struct that holds
+  views. So the scanner owns its copy of the source.
+- A view of one field can't be passed to a call that changes another field of the same parameter. `take_nodes` moves
+  the node stack out of the parser for that reason.
+- Parameters can't be reassigned, so a function that changes one starts with `let pos = pos;`. `blood-lint.json`
+  allows `shadowed_param` for this. It allows `bool_param_flag` because Go's signatures have such parameters, and
+  `large_copy_struct` because the parser saves its state by copying it.

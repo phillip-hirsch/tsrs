@@ -17,6 +17,7 @@ generators=(
   "node tools/gen-release-version.mjs"
   "node tools/gen-ast/gen-ast.ts"
   "node tools/gen-ast/gen-flags.ts"
+  "node tools/gen-ast/gen-blood.mjs"
   "node crates/tsrs_api_codec/gen/gen-codec.ts"
   "cargo run --quiet --locked -p tsrs_generate_stringutil -- --write"
   "node tools/gen-diagnostics/gen.mjs"
@@ -39,12 +40,12 @@ cargo fmt --all
 
 [ "${1:-}" = "--write" ] && exit 0
 
-if ! git diff --quiet -- crates; then
+if ! git diff --quiet -- crates blood; then
   echo "::error::generated files differ from their generators (edit the generator, then run tools/gen-check.sh --write):"
-  git diff --stat -- crates
+  git diff --stat -- crates blood
   exit 1
 fi
-untracked=$(git ls-files --others --exclude-standard -- crates)
+untracked=$(git ls-files --others --exclude-standard -- crates blood)
 if [ -n "$untracked" ]; then
   echo "::error::generators wrote files that are not checked in:"
   echo "$untracked"

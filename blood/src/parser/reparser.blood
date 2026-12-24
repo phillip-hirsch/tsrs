@@ -1,0 +1,891 @@
+namespace parser;
+
+/// Deep-clones the node and adds the clone to the reparsed clone list. The list is used by ast.GetReparsedNodeForNode
+/// to locate reparsed clones of JSDoc nodes. Since the binder attaches symbols to reparsed nodes and not to JSDoc nodes,
+/// we need the mapping when obtaining symbols and types from JSDoc nodes.
+fn Parser.add_deep_clone_reparse(mut p: Parser, node: Option<ast.NodeId>) -> Option<ast.NodeId> {
+    let clone = p.clone_node(node);
+    if clone is .Some(clone) { p.reparsed_clones.push(clone); }
+    clone
+}
+
+fn Parser.clone_node(mut p: Parser, node: Option<ast.NodeId>) -> Option<ast.NodeId> {
+    if node is .Some(node) { .Some(p.ast.deep_clone_reparse(node)) } else { .None }
+}
+
+priv fn Parser.finish_reparsed_node(mut p: Parser, node: ast.NodeId, location_node: ast.NodeId) {
+    p.ast.set_flags(node, p.context_flags | ast.NodeFlags.Reparsed);
+    p.ast.set_loc(node, p.ast.loc(location_node));
+    p.ast.set_parent_in_children(node);
+}
+
+priv fn Parser.finish_mutated_node(mut p: Parser, node: ast.NodeId) {
+    p.ast.set_parent_in_children(node);
+    // Wrapping an assignment's right side can make it a CommonJS export assignment.
+    let _ = p.check_common_js_module_indicator(node);
+}
+
+priv fn Parser.add_transformed_reparse(mut p: Parser, new_node: ast.NodeId, old: ast.NodeId) -> ast.NodeId {
+    p.finish_reparsed_node(new_node, old);
+    p.ast.add_flags(new_node, ast.NodeFlags.ReparserTransformedLiteral);
+    p.reparsed_clones.push(new_node);
+    new_node
+}
+
+priv fn Parser.check_non_identifier_name(mut p: Parser, node: Option<ast.NodeId>) -> Option<ast.NodeId> {
+    // Handles the case of anonymous functions
+    let name = node?;
+    if p.ast.is_identifier(name) && !scanner.is_valid_identifier(p.ast.bytes(p.ast.identifier_text(name))) {
+        let err_loc = p.ast.loc(name);
+        if err_loc.pos == err_loc.end {
+            // missing name, emit error on the character before the missing name node
+            let pos = p.ast.loc(name).pos;
+            err_loc = core.new_text_range(pos - 1, pos);
+        }
+        p.parse_error_at_range(err_loc, diagnostics.IDENTIFIER_EXPECTED, []);
+    }
+    .Some(name)
+}
+
+// Hosted tags find a host and add their children to the correct location under the host.
+// Unhosted tags add synthetic nodes to the reparse list.
+pub fn Parser.reparse_tags(mut p: Parser, parent: ast.NodeId, js_doc: ast.Nodes) {
+    for i in 0..js_doc.count {
+        let j = p.ast.at(js_doc, i);
+        let is_last = i == js_doc.count - 1;
+        let .Some(tags) = p.ast.jsdoc_tags(j) else {
+            continue;
+        };
+        let tag_nodes = p.ast.nodes_of(tags);
+        for tag_ix in 0..tag_nodes.count {
+            let tag = p.ast.at(tag_nodes, tag_ix);
+            p.reparse_unhosted(tag, parent, j);
+            if is_last {
+                p.reparse_hosted(tag, parent, j);
+            }
+        }
+    }
+}
+
+priv fn Parser.reparse_unhosted(mut p: Parser, tag: ast.NodeId, parent: ast.NodeId, js_doc: ast.NodeId) {
+    match p.ast.kind(tag) {
+        .JSDocTypedefTag => {
+            let .Some(type_expression) = p.ast.type_expression(tag) else {
+                return;
+            };
+            let full_name = p.ast.name(tag);
+            let is_namespace = full_name is .Some(name) && p.ast.is_module_declaration(name);
+            let modifiers: Option<ast.ListId> = .None;
+            if is_namespace {
+                modifiers = .Some(p.create_export_modifier(tag));
+            }
+            let innermost = get_innermost_name_of_jsdoc_namespace(p.ast, full_name);
+            let checked = p.check_non_identifier_name(innermost);
+            let name = core.unwrap(p.add_deep_clone_reparse(checked));
+            let type_alias = p.ast.new_js_type_alias_declaration(modifiers, name, .None, .None);
+            let type_parameters = p.gather_type_parameters(js_doc, true);
+            p.ast.set_type_alias_declaration_type_parameters(type_alias, type_parameters);
+            let t = match p.ast.kind(type_expression) {
+                .JSDocTypeExpression => p.add_deep_clone_reparse(p.ast.type_node(type_expression)),
+                .JSDocTypeLiteral => p.reparse_jsdoc_type_literal(.Some(type_expression)),
+                _ => core.unreachable(),
+            };
+            p.ast.set_type_alias_declaration_type(type_alias, t);
+            p.finish_reparsed_node(type_alias, tag);
+            p.jsdoc_infos.push(JSDocInfo { parent: type_alias, js_docs: p.ast.new_nodes([js_doc]) });
+            p.ast.add_flags(type_alias, ast.NodeFlags.HasJSDoc);
+            let result = p.wrap_in_jsdoc_namespace(full_name, type_alias, false);
+            p.reparse_list.push(result);
+        }
+        .JSDocCallbackTag => {
+            let .Some(type_expression) = p.ast.type_expression(tag) else {
+                return;
+            };
+            let full_name = p.ast.name(tag);
+            let is_namespace = full_name is .Some(name) && p.ast.is_module_declaration(name);
+            let modifiers: Option<ast.ListId> = .None;
+            if is_namespace {
+                modifiers = .Some(p.create_export_modifier(tag));
+            }
+            let function_type = p.reparse_jsdoc_signature(type_expression, tag, js_doc, tag, .None);
+            let innermost = get_innermost_name_of_jsdoc_namespace(p.ast, full_name);
+            let name = core.unwrap(p.add_deep_clone_reparse(innermost));
+            let type_alias = p.ast.new_js_type_alias_declaration(modifiers, name, .None, .Some(function_type));
+            let type_parameters = p.gather_type_parameters(js_doc, true);
+            p.ast.set_type_alias_declaration_type_parameters(type_alias, type_parameters);
+            p.finish_reparsed_node(type_alias, tag);
+            p.jsdoc_infos.push(JSDocInfo { parent: type_alias, js_docs: p.ast.new_nodes([js_doc]) });
+            p.ast.add_flags(type_alias, ast.NodeFlags.HasJSDoc);
+            let result = p.wrap_in_jsdoc_namespace(full_name, type_alias, false);
+            p.reparse_list.push(result);
+        }
+        .JSDocImportTag => {
+            let import_tag = tag;
+            if p.ast.jsdoc_import_tag_import_clause(import_tag).is_none() {
+                return;
+            }
+            let import_clause = core.unwrap(p.add_deep_clone_reparse(p.ast.jsdoc_import_tag_import_clause(import_tag)));
+            p.ast.set_import_clause_phase_modifier(import_clause, .TypeKeyword);
+            let modifiers = p.ast.deep_clone_reparse_modifiers(p.ast.modifiers(tag));
+            let module_specifier = core.unwrap(p.add_deep_clone_reparse(.Some(p.ast.jsdoc_import_tag_module_specifier(import_tag))));
+            let attributes = p.add_deep_clone_reparse(p.ast.jsdoc_import_tag_attributes(import_tag));
+            let import_declaration = p.ast.new_js_import_declaration(modifiers, .Some(import_clause), module_specifier, attributes);
+            p.finish_reparsed_node(import_declaration, tag);
+            p.reparse_list.push(import_declaration);
+        }
+        .JSDocOverloadTag if (p.ast.is_function_declaration(parent)
+                || p.ast.is_method_declaration(parent)
+                || p.ast.is_constructor_declaration(parent))
+                && p.parsing_contexts & ParsingContext.ObjectLiteralMembers.bit() == 0
+            => {
+                let signature = p.reparse_jsdoc_signature(
+                    p.ast.jsdoc_overload_tag_type_expression(tag),
+                    parent,
+                    js_doc,
+                    tag,
+                    p.ast.modifiers(parent),
+                );
+                p.reparse_list.push(signature);
+            }
+        _ => {}
+    }
+}
+
+priv fn Parser.reparse_jsdoc_signature(
+    mut p: Parser,
+    js_signature: ast.NodeId,
+    fun: ast.NodeId,
+    js_doc: ast.NodeId,
+    tag: ast.NodeId,
+    modifiers: Option<ast.ListId>
+) -> ast.NodeId {
+    let cloned_modifiers = p.ast.deep_clone_reparse_modifiers(modifiers);
+    let signature = match p.ast.kind(fun) {
+        .FunctionDeclaration => {
+            let checked = p.check_non_identifier_name(p.ast.name(fun));
+            let name = p.clone_node(checked);
+            p.ast.new_function_declaration(
+                cloned_modifiers,
+                .None,
+                name,
+                .None,
+                .None,
+                .None,
+                .None,
+                .None,
+            )
+        }
+        .MethodDeclaration => {
+            let checked = p.check_non_identifier_name(p.ast.name(fun));
+            let name = core.unwrap(p.clone_node(checked));
+            p.ast.new_method_declaration(
+                cloned_modifiers,
+                .None,
+                name,
+                .None,
+                .None,
+                .None,
+                .None,
+                .None,
+                .None,
+            )
+        }
+        .Constructor => p.ast.new_constructor_declaration(
+            cloned_modifiers,
+            .None,
+            .None,
+            .None,
+            .None,
+            .None,
+        ),
+        .JSDocCallbackTag => {
+            let any = p.ast.new_keyword_type_node(.AnyKeyword);
+            p.ast.new_function_type_node(.None, .None, .Some(any))
+        }
+        _ => core.unreachable(),
+    };
+
+    if p.ast.kind(tag) != .JSDocCallbackTag {
+        let type_parameters =
+            p.gather_type_parameters(js_doc, false);
+        p.ast.set_any_function_like_type_parameters(signature, type_parameters);
+    }
+    let parameters: Vec<ast.NodeId> = [];
+    let js_parameters = p.ast.nodes_of(p.ast.jsdoc_signature_parameters(js_signature));
+    for pi in 0..js_parameters.count {
+        let param = p.ast.at(js_parameters, pi);
+        let parameter = param;
+        if p.ast.kind(param) == .JSDocThisTag {
+            let this_ident = p.ast.new_identifier(p.ast.intern("this"));
+            p.ast.set_loc(this_ident, p.ast.loc(param));
+            p.ast.set_flags(this_ident, p.context_flags | ast.NodeFlags.Reparsed);
+            parameter = p.ast.new_parameter_declaration(.None, .None, this_ident, .None, .None, .None);
+            let t = p.add_deep_clone_reparse(p.ast.type_node(p.ast.jsdoc_this_tag_type_expression(param)));
+            p.ast.set_parameter_declaration_type(parameter, t);
+        } else if p.ast.kind(param) == .JSDocParameterTag
+            || p.ast.kind(param) == .JSDocPropertyTag
+        {
+            // Skip sub-property parameters (e.g., @param x.y) - these have QualifiedNames
+            // and describe properties of a parent parameter, not standalone parameters.
+            if p.ast.is_qualified_name(core.unwrap(p.ast.name(param))) {
+                continue;
+            }
+            let dot_dot_dot_token: Option<ast.NodeId> = .None;
+            let param_type: Option<ast.NodeId> = .None;
+
+            if p.ast.jsdoc_parameter_or_property_tag_type_expression(param) is .Some(type_expression) {
+                if p.ast.kind(core.unwrap(p.ast.type_node(type_expression))) == .JSDocVariadicType {
+                    let token = p.ast.new_token(.DotDotDotToken);
+                    p.ast.set_loc(token, p.ast.loc(param));
+                    p.ast.set_flags(token, p.context_flags | ast.NodeFlags.Reparsed);
+                    dot_dot_dot_token = .Some(token);
+
+                    let variadic_type =
+                        core.unwrap(p.ast.type_node(type_expression));
+                    param_type = p.reparse_jsdoc_type_literal(.Some(p.ast.jsdoc_variadic_type_type(variadic_type)));
+                } else {
+                    param_type = p.reparse_jsdoc_type_literal(p.ast.type_node(type_expression));
+                }
+            }
+            let name = core.unwrap(p.ast.name(param));
+            if p.ast.is_identifier(name)
+                && !scanner.is_valid_identifier(p.ast.bytes(p.ast.identifier_text(name)))
+            {
+                // drop invalid chars for _, if empty, write _0, etc., so we have a valid param name to emit later
+                let result: Vec<u8> = [];
+                let text = p.ast.bytes(p.ast.identifier_text(name));
+                let at: u64 = 0;
+                while at < text.len() {
+                    let (ch, size) = stringutil.decode_rune(text[at..]);
+                    let valid = if at == 0 { scanner.is_identifier_start(ch) } else { scanner.is_identifier_part(ch) };
+                    if valid { result.push_bytes(text[at..at + size]); } else { result.push('_'); }
+                    at += size;
+                }
+                if result.is_empty() { result.push_bytes("_$pi"); }
+                let identifier = p.ast.new_identifier(p.ast.intern(result));
+                name = p.add_transformed_reparse(identifier, name);
+            } else {
+                name = core.unwrap(p.add_deep_clone_reparse(.Some(name)));
+            }
+            let question_token = p.make_question_if_optional(param);
+            parameter = p.ast.new_parameter_declaration(
+                .None,
+                dot_dot_dot_token,
+                name,
+                question_token,
+                param_type,
+                .None,
+            );
+        } else {
+            let _: bool = core.unreachable();
+        }
+        p.finish_reparsed_node(parameter, param);
+        parameters.push(parameter);
+        p.reparse_jsdoc_comment(parameter, param);
+    }
+    let parameter_list_loc = p.ast.list_loc(p.ast.jsdoc_signature_parameters(js_signature));
+    let parameter_list = p.new_node_list(parameter_list_loc, parameters);
+    p.ast.set_any_function_like_parameters(signature, .Some(parameter_list));
+
+    if p.ast.jsdoc_signature_type(js_signature) is .Some(return_tag)
+        && p.ast.type_expression(return_tag) is .Some(type_expression)
+    {
+        let t = p.add_deep_clone_reparse(p.ast.type_node(type_expression));
+        p.ast.set_any_function_like_type(signature, t);
+    }
+    let loc = js_signature;
+    if p.ast.kind(tag) == .JSDocOverloadTag {
+        loc = p.ast.tag_name(tag);
+    }
+    p.finish_reparsed_node(signature, loc);
+    signature
+}
+
+priv fn Parser.reparse_jsdoc_type_literal(mut p: Parser, node: Option<ast.NodeId>) -> Option<ast.NodeId> {
+    let t = node?;
+    if p.ast.kind(t) == .JSDocTypeLiteral {
+        let jstypeliteral = t;
+        let is_array_type = p.ast.jsdoc_type_literal_is_array_type(jstypeliteral);
+        let properties: Vec<ast.NodeId> = [];
+        let prop_nodes = p.ast.jsdoc_type_literal_jsdoc_property_tags(jstypeliteral);
+        for prop_ix in 0..prop_nodes.count {
+            let prop = p.ast.at(prop_nodes, prop_ix);
+            if p.ast.kind(prop) != .JSDocPropertyTag && p.ast.kind(prop) != .JSDocParameterTag {
+                continue;
+            }
+            let jsprop = prop;
+            let name = core.unwrap(p.ast.name(prop));
+            if p.ast.kind(name) == .QualifiedName {
+                name = p.ast.qualified_name_right(name);
+            }
+            if p.ast.is_identifier(name)
+                && !scanner.is_valid_identifier(p.ast.bytes(p.ast.identifier_text(name)))
+            {
+                let literal = p.ast.new_string_literal(p.ast.identifier_text(name), ast.TokenFlags.None);
+                name = p.add_transformed_reparse(literal, name);
+            } else {
+                name = core.unwrap(p.add_deep_clone_reparse(.Some(name)));
+            }
+            let question_token = p.make_question_if_optional(prop);
+            let property = p.ast.new_property_signature_declaration(
+                .None,
+                name,
+                question_token,
+                .None,
+                .None,
+            );
+            if p.ast.jsdoc_parameter_or_property_tag_type_expression(jsprop) is .Some(type_expression) {
+                let property_type =
+                    p.reparse_jsdoc_type_literal(p.ast.type_node(type_expression));
+                p.ast.set_property_signature_declaration_type(property, property_type);
+            }
+            p.finish_reparsed_node(property, prop);
+            properties.push(property);
+            p.reparse_jsdoc_comment(property, prop);
+        }
+        let members = p.new_node_list(p.ast.loc(t), properties);
+        let result = p.ast.new_type_literal_node(members);
+        if is_array_type {
+            p.finish_reparsed_node(result, t);
+            result = p.ast.new_array_type_node(result);
+        }
+        p.finish_reparsed_node(result, t);
+        return .Some(result);
+    }
+    p.add_deep_clone_reparse(.Some(t))
+}
+
+priv fn Parser.reparse_jsdoc_comment(mut p: Parser, node: ast.NodeId, tag: ast.NodeId) {
+    if p.ast.comment_list(tag) is .Some(comment) {
+        let nodes = p.ast.nodes_of(comment);
+        let cloned: Vec<ast.NodeId> = [];
+        for i in 0..nodes.count { cloned.push(p.ast.deep_clone_reparse(p.ast.at(nodes, i))); }
+        let new_comment = p.new_node_list(p.ast.list_loc(comment), cloned);
+        let prop_jsdoc = p.ast.new_jsdoc(new_comment, .None);
+        p.finish_reparsed_node(prop_jsdoc, tag);
+        p.ast.set_parent(prop_jsdoc, .Some(node));
+        p.jsdoc_infos.push(JSDocInfo { parent: node, js_docs: p.ast.new_nodes([prop_jsdoc]) });
+        p.ast.add_flags(node, ast.NodeFlags.HasJSDoc);
+    }
+}
+
+priv fn Parser.gather_type_parameters(
+    mut p: Parser,
+    j: ast.NodeId,
+    typedef_or_callback: bool
+) -> Option<ast.ListId> {
+    let type_parameters: Vec<ast.NodeId> = [];
+    let pos: Option<u32> = .None;
+    let end_pos: Option<u32> = .None;
+    let tag_nodes = p.ast.nodes_of(core.unwrap(p.ast.jsdoc_tags(j)));
+    for tag_ix in 0..tag_nodes.count {
+        let tag = p.ast.at(tag_nodes, tag_ix);
+        // When a JSDoc comment contains an `@typedef` or `@callback` tag, `@template` type parameter
+        // declarations apply to the type being defined.
+        if !typedef_or_callback
+            && (p.ast.is_jsdoc_typedef_tag(tag) || p.ast.is_jsdoc_callback_tag(tag))
+        {
+            return .None;
+        }
+        if !p.ast.is_jsdoc_template_tag(tag) {
+            continue;
+        }
+        if pos.is_none() {
+            pos = .Some(p.ast.pos(tag));
+        }
+        end_pos = .Some(p.ast.end(tag));
+        let constraint = p.ast.jsdoc_template_tag_constraint(tag);
+        let first_type_parameter = true;
+        let tp_nodes = p.ast.type_parameters(tag);
+        for tp_ix in 0..tp_nodes.count {
+            let tp = p.ast.at(tp_nodes, tp_ix);
+            let reparse = tp;
+            if first_type_parameter && constraint is .Some(constraint) {
+                let modifiers = p.ast.deep_clone_reparse_modifiers(p.ast.modifiers(tp));
+                let checked = p.check_non_identifier_name(p.ast.name(tp));
+                let name = core.unwrap(p.add_deep_clone_reparse(checked));
+                let constraint_type = p.add_deep_clone_reparse(p.ast.type_node(constraint));
+                let default_type = p
+                    .add_deep_clone_reparse(p.ast.type_parameter_declaration_default_type(tp));
+                reparse = p.ast.new_type_parameter_declaration(
+                    modifiers,
+                    name,
+                    constraint_type,
+                    .None, // expression
+                    default_type,
+                );
+                p.finish_reparsed_node(reparse, tp);
+            } else {
+                reparse = core.unwrap(p.add_deep_clone_reparse(.Some(tp)));
+            }
+            type_parameters.push(reparse);
+            first_type_parameter = false;
+        }
+    }
+    if type_parameters.is_empty() {
+        .None
+    } else {
+        .Some(p.new_node_list(
+                core.new_text_range(core.unwrap(pos), core.unwrap(end_pos)),
+                type_parameters,
+            ))
+    }
+}
+
+priv fn Parser.reparse_hosted(mut p: Parser, tag: ast.NodeId, host: ast.NodeId, js_doc: ast.NodeId) {
+    let parent = host;
+    // Go reads `tag.TypeExpression().Type()` in each arm that needs it.
+    let type_expression: Option<ast.NodeId> = match p.ast.kind(tag) {
+        .JSDocTypeTag | .JSDocSatisfiesTag | .JSDocParameterTag | .JSDocReturnTag => p.ast.type_expression(tag)
+        .JSDocThisTag => .Some(p.ast.jsdoc_this_tag_type_expression(tag))
+        _ => .None
+    };
+    let tag_type: Option<ast.NodeId> = if type_expression is .Some(e) { p.ast.type_node(e) } else { .None };
+    match p.ast.kind(tag) {
+        .JSDocTypeTag => {
+            match p.ast.kind(parent) {
+                .VariableStatement => {
+                    let list = p.ast.variable_statement_declaration_list(parent);
+                    let declarations = p.ast.nodes_of(p.ast.variable_declaration_list_declarations(list));
+                    for i in 0..declarations.count {
+                        let declaration = p.ast.at(declarations, i);
+                        if p.ast.type_node(declaration).is_none() && tag_type.is_some() {
+                            let t = p.add_deep_clone_reparse(tag_type);
+                            p.ast.set_type(declaration, t);
+                            p.finish_mutated_node(declaration);
+                            return;
+                        }
+                    }
+                }
+                .VariableDeclaration
+                | .ExportAssignment
+                | .PropertyDeclaration
+                | .PropertyAssignment
+                | .ShorthandPropertyAssignment
+                | .GetAccessor => {
+                    if p.ast.type_node(parent).is_none() && tag_type.is_some() {
+                        let t = p.add_deep_clone_reparse(tag_type);
+                        p.ast.set_type(parent, t);
+                        p.finish_mutated_node(parent);
+                        return;
+                    }
+                }
+                .Parameter => {
+                    if p.ast.type_node(parent).is_none() && tag_type.is_some() {
+                        let t = p.reparse_jsdoc_type_literal(tag_type);
+                        p.ast.set_type(parent, t);
+                        p.finish_mutated_node(parent);
+                        return;
+                    }
+                }
+                .ExpressionStatement => {
+                    let bin = core.unwrap(p.ast.expression(parent));
+                    if p.ast.kind(bin) == .BinaryExpression
+                        && p.ast.get_assignment_declaration_kind(bin) != .None
+                        && tag_type.is_some()
+                    {
+                        let t = p.add_deep_clone_reparse(tag_type);
+                        p.ast.set_type(bin, t);
+                        p.finish_mutated_node(bin);
+                        return;
+                    }
+                }
+                .ReturnStatement | .ParenthesizedExpression => {
+                    if p.ast.expression(parent) is .Some(expression) && tag_type.is_some() {
+                        let cast = p.make_new_cast(tag_type, expression, true);
+                        p.ast.set_expression(parent, cast);
+                        p.finish_mutated_node(parent);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            if get_function_like_host(p.ast, parent) is .Some(fun) {
+                let no_typed_params =
+                    p.ast.view_nodes(p.ast.parameters(fun)).all({ param => p.ast.type_node(param).is_none() });
+                if p.ast.type_parameter_list(fun).is_none()
+                    && p.ast.type_node(fun).is_none()
+                    && no_typed_params
+                    && tag_type.is_some()
+                {
+                    let t = p.add_deep_clone_reparse(tag_type);
+                    p.ast.set_any_function_like_full_signature(fun, t);
+                    p.finish_mutated_node(fun);
+                }
+            }
+        }
+        .JSDocSatisfiesTag => {
+            if tag_type.is_none() { return; }
+            match p.ast.kind(parent) {
+                .VariableStatement => {
+                    let list = p.ast.variable_statement_declaration_list(parent);
+                    let declarations = p.ast.nodes_of(p.ast.variable_declaration_list_declarations(list));
+                    for i in 0..declarations.count {
+                        let declaration = p.ast.at(declarations, i);
+                        if p.ast.initializer(declaration) is .Some(initializer) {
+                            let cast = p.make_new_cast(tag_type, initializer, false);
+                            p.ast.set_initializer(declaration, cast);
+                            p.finish_mutated_node(declaration);
+                            break;
+                        }
+                    }
+                }
+                .VariableDeclaration | .PropertyDeclaration | .PropertyAssignment => {
+                    if p.ast.initializer(parent) is .Some(initializer) {
+                        let cast = p.make_new_cast(tag_type, initializer, false);
+                        p.ast.set_initializer(parent, cast);
+                        p.finish_mutated_node(parent);
+                    }
+                }
+                .ShorthandPropertyAssignment => {
+                    if p.ast.shorthand_property_assignment_object_assignment_initializer(parent) is .Some(initializer) {
+                        let cast = p.make_new_cast(tag_type, initializer, false);
+                        p.ast.set_shorthand_property_assignment_object_assignment_initializer(parent, .Some(cast));
+                        p.finish_mutated_node(parent);
+                    }
+                }
+                .ReturnStatement | .ParenthesizedExpression | .ExportAssignment => {
+                    if p.ast.expression(parent) is .Some(expression) {
+                        let cast = p.make_new_cast(tag_type, expression, false);
+                        p.ast.set_expression(parent, cast);
+                        p.finish_mutated_node(parent);
+                    }
+                }
+                .ExpressionStatement => {
+                    let bin = core.unwrap(p.ast.expression(parent));
+                    if p.ast.kind(bin) == .BinaryExpression && p.ast.get_assignment_declaration_kind(bin) != .None {
+                        let cast = p.make_new_cast(tag_type, p.ast.binary_expression_right(bin), false);
+                        p.ast.set_binary_expression_right(bin, cast);
+                        p.finish_mutated_node(bin);
+                    }
+                }
+                _ => {}
+            }
+        }
+        .JSDocTemplateTag => {
+            if get_function_like_host(p.ast, parent) is .Some(fun) {
+                if p.ast.type_parameters(fun).is_empty() && p.ast.any_function_like_full_signature(fun).is_none() {
+                    let type_parameters = p.gather_type_parameters(js_doc, false);
+                    p.ast.set_any_function_like_type_parameters(fun, type_parameters);
+                    p.finish_mutated_node(fun);
+                }
+            } else if p.ast.has_class_like(parent) {
+                if p.ast.any_class_like_type_parameters(parent).is_none() {
+                    let type_parameters = p.gather_type_parameters(js_doc, false);
+                    p.ast.set_any_class_like_type_parameters(parent, type_parameters);
+                    p.finish_mutated_node(parent);
+                }
+            }
+        }
+        .JSDocParameterTag => {
+            if get_function_like_host(p.ast, parent) is .Some(fun)
+                && p.ast.any_function_like_full_signature(fun).is_none()
+                && find_matching_parameter(p.ast, fun, tag, js_doc) is .Some(param)
+            {
+                if p.ast.parameter_declaration_type(param).is_none() && tag_type.is_some() {
+                    let t = p.reparse_jsdoc_type_literal(tag_type);
+                    p.ast.set_parameter_declaration_type(param, t);
+                }
+                if p.ast.parameter_declaration_question_token(param).is_none()
+                    && p.make_question_if_optional(tag) is .Some(question)
+                {
+                    p.ast.set_parameter_declaration_question_token(param, .Some(question));
+                }
+                p.finish_mutated_node(param);
+            }
+        }
+        .JSDocThisTag => {
+            if get_function_like_host(p.ast, parent) is .Some(fun) {
+                let params = p.ast.parameters(fun);
+                if p.ast.first(params) is .Some(first) {
+                    let name = core.unwrap(p.ast.name(first));
+                    if p.ast.kind(name) == .ThisKeyword || p.ast.is_this_identifier(name) { return; }
+                }
+                let this_identifier = p.ast.new_identifier(p.ast.intern("this"));
+                let this_param = p.ast.new_parameter_declaration(.None, .None, this_identifier, .None, .None, .None);
+                let t = p.add_deep_clone_reparse(tag_type);
+                p.ast.set_parameter_declaration_type(this_param, t);
+                p.finish_reparsed_node(this_param, p.ast.tag_name(tag));
+
+                let new_params: Vec<ast.NodeId> = [this_param];
+                for i in 0..params.count { new_params.push(p.ast.at(params, i)); }
+                let loc = p.ast.list_loc(core.unwrap(p.ast.parameter_list(fun)));
+                let parameter_list = p.new_node_list(loc, new_params);
+                p.ast.set_any_function_like_parameters(fun, .Some(parameter_list));
+                p.finish_mutated_node(fun);
+            }
+        }
+        .JSDocReturnTag => {
+            if get_function_like_host(p.ast, parent) is .Some(fun)
+                && p.ast.any_function_like_full_signature(fun).is_none()
+                && p.ast.type_node(fun).is_none()
+                && tag_type.is_some()
+            {
+                let t = p.add_deep_clone_reparse(tag_type);
+                p.ast.set_any_function_like_type(fun, t);
+                p.finish_mutated_node(fun);
+            }
+        }
+        .JSDocReadonlyTag | .JSDocPrivateTag | .JSDocPublicTag | .JSDocProtectedTag | .JSDocOverrideTag => {
+            if p.ast.kind(parent) == .ExpressionStatement { parent = core.unwrap(p.ast.expression(parent)); }
+            match p.ast.kind(parent) {
+                // In object literals these aren't class-like members, so JSDoc modifiers like @override
+                // or @readonly aren't real modifiers there; reparsing them produces spurious grammar errors (#4437).
+                .MethodDeclaration | .GetAccessor | .SetAccessor => {
+                    if p.parsing_contexts & ParsingContext.ObjectLiteralMembers.bit() != 0 { return; }
+                }
+                .PropertyDeclaration | .Constructor | .BinaryExpression => {}
+                _ => return
+            }
+            let keyword: ast.Kind = match p.ast.kind(tag) {
+                .JSDocReadonlyTag => .ReadonlyKeyword
+                .JSDocPrivateTag => .PrivateKeyword
+                .JSDocPublicTag => .PublicKeyword
+                .JSDocProtectedTag => .ProtectedKeyword
+                _ => .OverrideKeyword
+            };
+            let modifier = p.ast.new_token(keyword);
+            p.ast.set_loc(modifier, p.ast.loc(tag));
+            p.ast.set_flags(modifier, p.context_flags | ast.NodeFlags.Reparsed);
+            let nodes: Vec<ast.NodeId> = [];
+            let loc = p.ast.loc(tag);
+            if p.ast.modifiers(parent) is .Some(modifiers) {
+                nodes = p.ast.view_nodes(p.ast.nodes_of(modifiers)).to_vec();
+                loc = p.ast.list_loc(modifiers);
+            }
+            nodes.push(modifier);
+            let modifier_list = p.new_modifier_list(loc, nodes);
+            p.ast.set_modifiers(parent, .Some(modifier_list));
+            p.finish_mutated_node(parent);
+        }
+        .JSDocImplementsTag => {
+            if !p.ast.has_class_like(parent) { return; }
+            let class_name = p.ast.jsdoc_implements_tag_class_name(tag);
+            let clauses = p.ast.any_class_like_heritage_clauses(parent);
+            if find_heritage_clause(p.ast, clauses, .ImplementsKeyword) is .Some(implements_clause) {
+                let clone = core.unwrap(p.add_deep_clone_reparse(.Some(class_name)));
+                p.ast.append_to_list(p.ast.heritage_clause_types(implements_clause), clone);
+                p.finish_mutated_node(implements_clause);
+                return;
+            }
+            let clone = core.unwrap(p.add_deep_clone_reparse(.Some(class_name)));
+            let types_list = p.new_node_list(p.ast.loc(class_name), [clone]);
+            let heritage_clause = p.ast.new_heritage_clause(.ImplementsKeyword, types_list);
+            p.finish_reparsed_node(heritage_clause, class_name);
+            if clauses is .Some(clauses) {
+                p.ast.append_to_list(clauses, heritage_clause);
+            } else {
+                let heritage_clauses = p.new_node_list(p.ast.loc(class_name), [heritage_clause]);
+                p.ast.set_any_class_like_heritage_clauses(parent, .Some(heritage_clauses));
+            }
+            p.finish_mutated_node(parent);
+        }
+        .JSDocAugmentsTag => {
+            if !p.ast.has_class_like(parent) { return; }
+            let clauses = p.ast.any_class_like_heritage_clauses(parent);
+            let .Some(extends_clause) = find_heritage_clause(p.ast, clauses, .ExtendsKeyword) else { return };
+            let types = p.ast.nodes_of(p.ast.heritage_clause_types(extends_clause));
+            if types.count != 1 { return; }
+            let target = p.ast.at(types, 0);
+            let expression = p.ast.expression_with_type_arguments_expression(target);
+            let source = p.ast.class_name(tag);
+            if p.ast.expression_with_type_arguments_type_arguments(target).is_none()
+                && p.ast.type_reference_node_type_arguments(source) is .Some(source_type_arguments)
+                && p.ast.kind(expression) != .NullKeyword
+                && (!p.ast.is_entity_name_expression(expression)
+                    || is_same_entity_name(p.ast, expression, p.ast.type_reference_node_type_name(source)))
+            {
+                p.set_reparsed_type_arguments(target, source_type_arguments);
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn find_heritage_clause(a: ast.Ast, clauses: Option<ast.ListId>, token: ast.Kind) -> Option<ast.NodeId> {
+    for clause in a.view_nodes(a.nodes_of_opt(clauses)) {
+        if a.heritage_clause_token(clause) == token { return .Some(clause); }
+    }
+    .None
+}
+
+priv fn Parser.set_reparsed_type_arguments(mut p: Parser, target: ast.NodeId, source: ast.ListId) {
+    let nodes = p.ast.nodes_of(source);
+    let type_arguments: Vec<ast.NodeId> = [];
+    for i in 0..nodes.count { type_arguments.push(core.unwrap(p.add_deep_clone_reparse(.Some(p.ast.at(nodes, i))))); }
+    let list = p.new_node_list(p.ast.list_loc(source), type_arguments);
+    p.ast.set_expression_with_type_arguments_type_arguments(target, .Some(list));
+    p.finish_mutated_node(target);
+}
+
+priv fn Parser.make_question_if_optional(mut p: Parser, parameter: ast.NodeId) -> Option<ast.NodeId> {
+    let data = parameter;
+    let question_token: Option<ast.NodeId> = .None;
+    if p.ast.jsdoc_parameter_or_property_tag_is_bracketed(data)
+        || (p.ast.jsdoc_parameter_or_property_tag_type_expression(data) is .Some(t) && p.ast.kind(core.unwrap(p.ast.type_node(t))) == .JSDocOptionalType)
+    {
+        let token = p.ast.new_token(.QuestionToken);
+        p.ast.set_loc(token, p.ast.loc(parameter));
+        p.ast.set_flags(token, p.context_flags | ast.NodeFlags.Reparsed);
+        question_token = .Some(token);
+    }
+    question_token
+}
+
+/// The cast of `e` to a clone of the tag's type `t`.
+priv fn Parser.make_new_cast(mut p: Parser, t: Option<ast.NodeId>, e: ast.NodeId, is_assertion: bool) -> ast.NodeId {
+    let clone = core.unwrap(p.add_deep_clone_reparse(t));
+    let cast = if is_assertion { p.ast.new_as_expression(e, clone) } else { p.ast.new_satisfies_expression(e, clone) };
+    p.finish_node_with_end(cast, p.ast.pos(e), p.ast.end(e))
+}
+
+priv fn Parser.create_export_modifier(mut p: Parser, location_node: ast.NodeId) -> ast.ListId {
+    let export_modifier = p.ast.new_token(.ExportKeyword);
+    p.ast.set_loc(export_modifier, p.ast.loc(location_node));
+    p.ast.set_flags(export_modifier, p.context_flags | ast.NodeFlags.Reparsed);
+    p.new_modifier_list(p.ast.loc(location_node), [export_modifier])
+}
+
+// getInnermostNameOfJSDocNamespace returns the innermost identifier from a
+// JSDoc namespace chain (ModuleDeclaration). For a simple identifier, it returns
+// the identifier itself. For "A.B.C", it returns the identifier "C".
+priv fn get_innermost_name_of_jsdoc_namespace(
+    a: ast.Ast,
+    name: Option<ast.NodeId>
+) -> Option<ast.NodeId> {
+    let full_name = name?;
+    while a.kind(full_name) == .ModuleDeclaration {
+        let .Some(body) = a.body(full_name) else {
+            return a.name(full_name);
+        };
+        full_name = body;
+    }
+    .Some(full_name)
+}
+
+// wrapInJSDocNamespace wraps a statement (typically a type alias) in namespace
+// declarations corresponding to a JSDoc dotted name. For example, given name
+// "A.B.C" and a type alias for C, this produces:
+//
+//	namespace A { namespace B { type C = ... } }
+//
+// If the name is a simple identifier (not a ModuleDeclaration), it returns the
+// statement as-is.
+priv fn Parser.wrap_in_jsdoc_namespace(
+    mut p: Parser,
+    full_name: Option<ast.NodeId>,
+    statement: ast.NodeId,
+    nested: bool
+) -> ast.NodeId {
+    let .Some(full_name) = full_name else { return statement };
+    if !p.ast.is_module_declaration(full_name) { return statement; }
+    // Recursively wrap from outermost to innermost. Inner namespaces always get an export modifier
+    // so members are accessible via dotted access from outside. The outermost namespace is treated as
+    // exported only in module files via IsImplicitlyExportedJSDocDeclaration (in the binder), so it
+    // does not get an explicit export modifier here.
+    let wrapped =
+        p.wrap_in_jsdoc_namespace(p.ast.body(full_name), statement, true);
+    let statements = p.new_node_list(p.ast.loc(full_name), [wrapped]);
+    let block = p.ast.new_module_block(statements);
+    p.finish_reparsed_node(block, full_name);
+    let modifiers: Option<ast.ListId> = .None;
+    if nested {
+        modifiers = .Some(p.create_export_modifier(full_name));
+    }
+    let name = core.unwrap(p.add_deep_clone_reparse(p.ast.name(full_name)));
+    let result = p.ast.new_module_declaration(
+        modifiers,
+        .NamespaceKeyword,
+        name,
+        .None,
+        .Some(block),
+    );
+    p.finish_reparsed_node(result, full_name);
+    p.reparsed_clones.push(result);
+    result
+}
+
+// isSameEntityName reports whether an entity name expression, such as a.b,
+// spells the same name as an entity name.
+priv fn is_same_entity_name(a: ast.Ast, expression: ast.NodeId, name: ast.NodeId) -> bool {
+    if a.is_identifier(expression) && a.is_identifier(name) {
+        return a.same_text(a.text(expression), a.text(name));
+    }
+    if a.is_property_access_expression(expression) && a.is_qualified_name(name) {
+        return a.same_text(a.text(core.unwrap(a.name(expression))), a.text(a.qualified_name_right(name)))
+            && is_same_entity_name(a, 
+                core.unwrap(a.expression(expression)),
+                a.qualified_name_left(name),
+            );
+    }
+    false
+}
+
+priv fn find_matching_parameter(
+    a: ast.Ast,
+    fun: ast.NodeId,
+    parameter_tag: ast.NodeId,
+    js_doc: ast.NodeId
+) -> Option<ast.NodeId> {
+    let tag_index: Option<u32> = .None;
+    let param_count: u32 = 0;
+    for tag in a.view_nodes(a.nodes_of(core.unwrap(a.jsdoc_tags(js_doc)))) {
+        if a.kind(tag) != .JSDocParameterTag { continue; }
+        if tag == parameter_tag {
+            tag_index = .Some(param_count);
+            break;
+        }
+        param_count += 1;
+    }
+    let tag_name = core.unwrap(a.name(parameter_tag));
+    let parameters = a.parameters(fun);
+    for i in 0..parameters.count {
+        let parameter = a.at(parameters, i);
+        let name = core.unwrap(a.name(parameter));
+        if a.kind(name) == .Identifier {
+            if a.kind(tag_name) == .Identifier
+                && (a.same_text(a.text(name), a.text(tag_name)) || tag_index is .Some(t) && t == i && a.text(tag_name).is_empty())
+            {
+                return .Some(parameter);
+            }
+        } else if tag_index is .Some(t) && t == i {
+            return .Some(parameter);
+        }
+    }
+    .None
+}
+
+priv fn skip_satisfies_expressions(a: ast.Ast, start: Option<ast.NodeId>) -> Option<ast.NodeId> {
+    let node = start;
+    while node is .Some(n) {
+        if a.kind(n) != .SatisfiesExpression {
+            break;
+        }
+        node = a.expression(n);
+    }
+    node
+}
+
+priv fn get_function_like_host(a: ast.Ast, host: ast.NodeId) -> Option<ast.NodeId> {
+    let fun: Option<ast.NodeId> = .Some(host);
+    match a.kind(host) {
+        .VariableStatement => {
+            let nodes = a.nodes_of(a.variable_declaration_list_declarations(a.variable_statement_declaration_list(host)));
+            if !nodes.is_empty() {
+                fun = a.initializer(a.at(nodes, 0));
+            }
+        }
+        .PropertyAssignment | .PropertyDeclaration => {
+            fun = a.initializer(host);
+        }
+        .ExportAssignment | .ReturnStatement => {
+            fun = a.expression(host);
+        }
+        .ExpressionStatement => {
+            fun = .Some(a.get_right_most_assigned_expression(core.unwrap(a.expression(host))));
+        }
+        _ => {}
+    }
+    fun = skip_satisfies_expressions(a, fun);
+    if fun is .Some(f) && a.is_function_like(f) { fun } else { .None }
+}
