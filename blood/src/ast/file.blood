@@ -30,8 +30,9 @@ pub struct ExternalModuleIndicatorOptions {
 
 pub const ExternalModuleIndicatorOptions.NONE: ExternalModuleIndicatorOptions = ExternalModuleIndicatorOptions { jsx: false, force: false };
 
+@derive(Copy, Eq)
 pub struct SourceFileParseOptions {
-    pub file_name: str
+    pub file_name: core.Text
     pub external_module_indicator_options: ExternalModuleIndicatorOptions
 }
 
@@ -52,18 +53,18 @@ pub struct FileReference {
 
 pub struct PragmaArgument {
     pub loc: core.TextRange
-    pub name: Vec<u8>
+    pub name: str
     pub value: Vec<u8>
 }
 
 pub struct Pragma {
     pub comment_range: CommentRange
-    pub name: Vec<u8>
+    pub name: str
     pub args: Vec<PragmaArgument> // one per name
 }
 
 pub fn Pragma.set_arg(mut p: Pragma, move arg: PragmaArgument) {
-    p.args.retain({ a => !a.name.eq(arg.name) });
+    p.args.retain({ a => a.name != arg.name });
     p.args.push(arg);
 }
 
@@ -73,7 +74,59 @@ pub struct CheckJsDirective {
     pub range: CommentRange
 }
 
-/// The fields of Go's `ast.SourceFile` that are not in the tree.
+/// The part of a vector of `FileLists` that one file added.
+@derive(Copy, Eq)
+pub struct Run {
+    pub start: u32
+    pub count: u32
+}
+
+priv fn Run.at_end_of<T>(v: Vec<T>) -> Run { Run { start: v.len().to_u32(), count: 0 } }
+
+/// Takes in the items after `start`, which this file added.
+pub fn Run.close<T>(mut r: Run, v: Vec<T>) { r.count = v.len().to_u32() - r.start; }
+
+pub fn Run.of<T>(r: Run, v: [T]) -> [T] { v[r.start.to_u64()..r.start.to_u64() + r.count.to_u64()] }
+
+/// The slices of Go's `ast.SourceFile`, those of all files of an `Ast` in one vector each. Most files have none of them,
+/// so `FileInfo` holds plain numbers, and is cheap to make and to move.
+pub struct FileLists {
+    pub diagnostics: Vec<Diagnostic>
+    pub js_diagnostics: Vec<Diagnostic>
+    pub jsdoc_diagnostics: Vec<Diagnostic>
+    pub imports: Vec<NodeId>
+    pub module_augmentations: Vec<NodeId>
+    pub ambient_module_names: Vec<core.Text>
+    pub comment_directives: Vec<CommentDirective>
+    pub reparsed_clones: Vec<NodeId>
+    pub pragmas: Vec<Pragma>
+    pub referenced_files: Vec<FileReference>
+    pub type_reference_directives: Vec<FileReference>
+    pub lib_reference_directives: Vec<FileReference>
+    pub jsdoc_cache: Map<u32, Nodes> // by node
+}
+
+pub fn FileLists.new() -> FileLists {
+    FileLists {
+        diagnostics: [],
+        js_diagnostics: [],
+        jsdoc_diagnostics: [],
+        imports: [],
+        module_augmentations: [],
+        ambient_module_names: [],
+        comment_directives: [],
+        reparsed_clones: [],
+        pragmas: [],
+        referenced_files: [],
+        type_reference_directives: [],
+        lib_reference_directives: [],
+        jsdoc_cache: [],
+    }
+}
+
+/// The fields of Go's `ast.SourceFile` that are not in the tree. Each `Run` is in the vector of the same name in
+/// `Ast.lists`.
+@derive(Copy)
 pub struct FileInfo {
     pub root: NodeId // the `SourceFile` node
     pub text: core.Text
@@ -81,21 +134,20 @@ pub struct FileInfo {
     pub script_kind: core.ScriptKind
     pub language_variant: core.LanguageVariant
     pub is_declaration_file: bool
-    pub diagnostics: Vec<Diagnostic>
-    pub js_diagnostics: Vec<Diagnostic>
-    pub jsdoc_diagnostics: Vec<Diagnostic>
+    pub diagnostics: Run
+    pub js_diagnostics: Run
+    pub jsdoc_diagnostics: Run
     pub uses_uri_style_node_core_modules: core.Tristate
-    pub imports: Vec<NodeId>
-    pub module_augmentations: Vec<NodeId>
-    pub ambient_module_names: Vec<core.Text>
-    pub comment_directives: Vec<CommentDirective>
-    pub jsdoc_cache: Map<u32, Nodes>
+    pub imports: Run
+    pub module_augmentations: Run
+    pub ambient_module_names: Run
+    pub comment_directives: Run
     pub has_lazy_jsdoc: bool // `jsdoc_cache` holds only what the parser needed; `parser.jsdoc_of` parses the rest
-    pub reparsed_clones: Vec<NodeId>
-    pub pragmas: Vec<Pragma>
-    pub referenced_files: Vec<FileReference>
-    pub type_reference_directives: Vec<FileReference>
-    pub lib_reference_directives: Vec<FileReference>
+    pub reparsed_clones: Run
+    pub pragmas: Run
+    pub referenced_files: Run
+    pub type_reference_directives: Run
+    pub lib_reference_directives: Run
     pub check_js_directive: Option<CheckJsDirective>
     pub identifier_count: u64
     pub node_count: u64
@@ -110,7 +162,8 @@ pub struct SourceFile {
     pub info: FileInfo
 }
 
-pub fn FileInfo.new(root: NodeId, text: core.Text, move parse_options: SourceFileParseOptions) -> FileInfo {
+/// The file whose tree is finished in `a`. Its lists start where those of the last file end.
+pub fn FileInfo.new(a: Ast, root: NodeId, text: core.Text, parse_options: SourceFileParseOptions) -> FileInfo {
     FileInfo {
         root,
         text,
@@ -118,21 +171,20 @@ pub fn FileInfo.new(root: NodeId, text: core.Text, move parse_options: SourceFil
         script_kind: .Unknown,
         language_variant: .Standard,
         is_declaration_file: false,
-        diagnostics: [],
-        js_diagnostics: [],
-        jsdoc_diagnostics: [],
+        diagnostics: Run.at_end_of(a.lists.diagnostics),
+        js_diagnostics: Run.at_end_of(a.lists.js_diagnostics),
+        jsdoc_diagnostics: Run.at_end_of(a.lists.jsdoc_diagnostics),
         uses_uri_style_node_core_modules: .Unknown,
-        imports: [],
-        module_augmentations: [],
-        ambient_module_names: [],
-        comment_directives: [],
-        jsdoc_cache: [],
+        imports: Run.at_end_of(a.lists.imports),
+        module_augmentations: Run.at_end_of(a.lists.module_augmentations),
+        ambient_module_names: Run.at_end_of(a.lists.ambient_module_names),
+        comment_directives: Run.at_end_of(a.lists.comment_directives),
         has_lazy_jsdoc: false,
-        reparsed_clones: [],
-        pragmas: [],
-        referenced_files: [],
-        type_reference_directives: [],
-        lib_reference_directives: [],
+        reparsed_clones: Run.at_end_of(a.lists.reparsed_clones),
+        pragmas: Run.at_end_of(a.lists.pragmas),
+        referenced_files: Run.at_end_of(a.lists.referenced_files),
+        type_reference_directives: Run.at_end_of(a.lists.type_reference_directives),
+        lib_reference_directives: Run.at_end_of(a.lists.lib_reference_directives),
         check_js_directive: .None,
         identifier_count: 0,
         node_count: 0,
@@ -143,7 +195,7 @@ pub fn FileInfo.new(root: NodeId, text: core.Text, move parse_options: SourceFil
 }
 
 /// The JSDoc comments the parser attached to `n`.
-pub fn FileInfo.jsdoc(file: FileInfo, n: NodeId) -> Nodes { file.jsdoc_cache.get(n.ix) ?? Nodes.EMPTY }
+pub fn Ast.jsdoc(a: Ast, n: NodeId) -> Nodes { a.lists.jsdoc_cache.get(n.ix) ?? Nodes.EMPTY }
 
 /// Go `NodeFactory.NewSourceFile`: the node only; the rest of the file is `FileInfo`.
 pub fn Ast.new_source_file(mut a: Ast, statements: ListId, end_of_file_token: NodeId) -> NodeId {

@@ -48,7 +48,8 @@ One namespace per Go package, one file per Go file where the size allows it: `co
   decides the slot order and writes one accessor per field: `a.binary_expression_left(n)`.
 - A list has the same header with its nodes right after it. The stored parent of a node in a list is the list, and the
   stored parent of the list is the node that has it. Read it with `Ast.parent`, which skips the list.
-- `ast.SourceFile` is the tree plus `FileInfo`, the fields of Go's `SourceFile`.
+- `ast.SourceFile` is the tree plus `FileInfo`, the fields of Go's `SourceFile`. Its slices (imports, diagnostics, pragmas)
+  are runs in `Ast.lists`, because most files have none.
 - JSDoc of a TypeScript file is parsed when `parser.jsdoc_of` first asks for it, except that a comment with `@see`
   or a `@link` tag is parsed with the file, as in Go.
 - A text is raw bytes, as in Go. `core.Text` points into the source, or into a pool when the scanner computed it.
