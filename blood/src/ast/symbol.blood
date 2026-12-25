@@ -47,6 +47,21 @@ pub fn Ast.new_symbol(mut a: Ast, flags: u32, name: NameId) -> SymbolId {
     s
 }
 
+/// A new symbol whose only declaration is `node`, which gets it as its symbol. It writes all words at once, because most symbols are
+/// made this way.
+pub fn Ast.new_declared_symbol(mut a: Ast, flags: u32, name: NameId, node: NodeId, parent: SymbolId) -> SymbolId {
+    let s = SymbolId { ix: a.next_id() };
+    let w = a.take(SYMBOL_WORDS);
+    w[SYMBOL_FLAGS] = flags;
+    w[SYMBOL_NAME] = name.ix;
+    w[DECLARATION] = node.ix;
+    w[VALUE_DECLARATION] = if flags & SymbolFlags.Value != 0 { node.ix } else { 0 };
+    w[SYMBOL_PARENT] = parent.ix;
+    w[DECLARATION_COUNT] = 1;
+    a.set_symbol(node, s);
+    s
+}
+
 pub fn Ast.symbol_flags(a: Ast, s: SymbolId) -> u32 { a.words[a.word_at(s.ix) + SYMBOL_FLAGS] }
 pub fn Ast.set_symbol_flags(mut a: Ast, s: SymbolId, flags: u32) { a.words[a.word_at(s.ix) + SYMBOL_FLAGS] = flags; }
 pub fn Ast.add_symbol_flags(mut a: Ast, s: SymbolId, flags: u32) { a.words[a.word_at(s.ix) + SYMBOL_FLAGS] |= flags; }
@@ -168,7 +183,13 @@ pub fn Ast.text_name(a: Ast, n: NodeId) -> NameId {
 }
 
 /// The name whose text is at `id`.
-pub fn Ast.name_at(a: Ast, id: NameId) -> Name { Name { id, hash: hash_name(a.name_bytes(id)) } }
+pub fn Ast.name_at(a: Ast, id: NameId) -> Name {
+    let text = a.name_text(id);
+    Name { id, hash: if text.is_pooled() { hash_name_in(a.pool, text) } else { hash_name_in(a.source, text) } }
+}
+
+/// `text_name` of an identifier with its hash.
+pub fn Ast.identifier_name(a: Ast, n: NodeId) -> Name { a.name_at(NameId { ix: n.ix + HEADER.to_u32() }) }
 
 /// A name that is not the text of a node.
 pub fn Ast.new_name(mut a: Ast, bytes: [u8]) -> Name {
@@ -186,27 +207,45 @@ pub fn Ast.same_name(a: Ast, x: NameId, y: NameId) -> bool {
 }
 
 /// The hash of a name. It is the same in every `Ast` and on every thread.
+pub fn hash_name(bytes: [u8]) -> u32 { hash_name_in(bytes, core.Text { at: 0, count: bytes.len().to_u32() }) }
+
+/// The hash of the part of `store` that `text` names. Most names have at most eight bytes, and mostly the store goes on after them.
 @overflow(wrap)
-pub fn hash_name(bytes: [u8]) -> u32 {
-    let n = bytes.len();
+priv fn hash_name_in(store: [u8], text: core.Text) -> u32 {
+    let n = text.count.to_u64();
+    let at = (text.at & ~core.Text.POOLED).to_u64();
+    if n <= 8 {
+        let bytes = if at + 8 <= store.len() {
+            let bytes = std.bytes.load_u64_le(store, at);
+            if n == 8 { bytes } else { bytes & (1 << n * 8) - 1 }
+        } else {
+            short_bytes(store[at..at + n])
+        };
+        return hash_of(n, bytes);
+    }
+    let last = at + n - 8;
     let h = n;
-    let i: u64 = 0;
-    while i + 8 <= n {
-        h = std.hash.wymix(h ^ std.bytes.load_u64_le(bytes, i), HASH_FACTOR);
+    let i = at;
+    while i < last {
+        h = std.hash.wymix(h ^ std.bytes.load_u64_le(store, i), HASH_FACTOR);
         i += 8;
     }
-    if i < n { h = std.hash.wymix(h ^ last_bytes(bytes, i), HASH_FACTOR); }
-    ((h ^ h >> 32) & 0xFFFF_FFFF).to_u32()
+    hash_of(h, std.bytes.load_u64_le(store, last))
 }
 
 priv const HASH_FACTOR: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// The bytes from `at` on, fewer than eight.
-priv fn last_bytes(bytes: [u8], at: u64) -> u64 {
-    let n = bytes.len();
-    if n >= 8 { return std.bytes.load_u64_le(bytes, n - 8) >> (8 - (n - at)) * 8; }
+@inline(always)
+priv fn hash_of(h: u64, last: u64) -> u32 {
+    let h = std.hash.wymix(h ^ last, HASH_FACTOR);
+    ((h ^ h >> 32) & 0xFFFF_FFFF).to_u32()
+}
+
+/// Up to eight bytes as a number, the first one lowest.
+@cold
+priv fn short_bytes(bytes: [u8]) -> u64 {
     let v: u64 = 0;
-    for i in at..n { v = v << 8 | bytes[n - 1 - (i - at)].to_u64(); }
+    for i in 0..bytes.len() { v |= bytes[i].to_u64() << 8 * i; }
     v
 }
 
@@ -258,12 +297,15 @@ priv fn Ast.entries_at(a: Ast, t: TableId) -> u64 { a.word_at(a.words[a.word_at(
 /// Go `SymbolMap.Find`: the position of the entry for `name`, or `NOT_FOUND`.
 priv fn Ast.find_entry(a: Ast, t: TableId, name: Name) -> u32 {
     let at = a.word_at(t.ix);
-    let count = a.words[at + TABLE_COUNT];
-    let entries = a.word_at(a.words[at + TABLE_ENTRIES]);
-    if a.words[at + TABLE_CAPACITY] > LINEAR_MAX { return a.find_in_index(t, entries, name); }
-    for i in 0..count {
-        let entry = entries + i.to_u64() * ENTRY_WORDS;
-        if a.words[entry] == name.hash && a.same_name(a.symbol_name(SymbolId { ix: a.words[entry + 1] }), name.id) { return i; }
+    let table = a.words[at..at + TABLE_WORDS];
+    let count = table[TABLE_COUNT].to_u64();
+    let start = a.word_at(table[TABLE_ENTRIES]);
+    if table[TABLE_CAPACITY] > LINEAR_MAX { return a.find_in_index(t, start, name); }
+    let entries = a.words[start..start + count * ENTRY_WORDS];
+    let i: u64 = 0;
+    while i + 1 < entries.len() {
+        if entries[i] == name.hash && a.same_name(a.symbol_name(SymbolId { ix: entries[i + 1] }), name.id) { return (i / ENTRY_WORDS).to_u32(); }
+        i += ENTRY_WORDS;
     }
     NOT_FOUND
 }
@@ -302,16 +344,25 @@ pub fn Ast.table_set(mut a: Ast, t: TableId, name: Name, symbol: SymbolId) {
 
 /// `table_set` for a name that the table does not have.
 pub fn Ast.table_add(mut a: Ast, t: TableId, name: Name, symbol: SymbolId) {
-    assert(t != TableId.NONE);
     let entry = a.make_entry(name.id, symbol);
+    a.table_add_own(t, name.hash, entry);
+}
+
+/// `table_add` for a symbol under its own name.
+pub fn Ast.table_add_own(mut a: Ast, t: TableId, hash: u32, symbol: SymbolId) {
+    assert(t != TableId.NONE);
     let at = a.word_at(t.ix);
-    let count = a.words[at + TABLE_COUNT];
-    if count == a.words[at + TABLE_CAPACITY] { a.grow_table(t); }
-    a.words[at + TABLE_COUNT] = count + 1;
-    let slot = a.entries_at(t) + count.to_u64() * ENTRY_WORDS;
-    a.words[slot] = name.hash;
-    a.words[slot + 1] = entry.ix;
-    if a.words[at + TABLE_CAPACITY] > LINEAR_MAX { a.insert_index(t, name.hash, count); }
+    if a.words[at + TABLE_COUNT] == a.words[at + TABLE_CAPACITY] { a.grow_table(t); }
+    let table = a.words.slice_mut(at, at + TABLE_WORDS);
+    let count = table[TABLE_COUNT];
+    let has_index = table[TABLE_CAPACITY] > LINEAR_MAX;
+    let entries = table[TABLE_ENTRIES];
+    table[TABLE_COUNT] = count + 1;
+    let slot = a.word_at(entries) + count.to_u64() * ENTRY_WORDS;
+    let entry = a.words.slice_mut(slot, slot + ENTRY_WORDS);
+    entry[0] = hash;
+    entry[1] = symbol.ix;
+    if has_index { a.insert_index(t, hash, count); }
 }
 
 priv fn Ast.make_entry(mut a: Ast, name: NameId, symbol: SymbolId) -> SymbolId {

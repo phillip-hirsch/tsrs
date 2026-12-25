@@ -17,7 +17,7 @@ struct Inputs {
     next: std.sync.Atomic<u64>
     parsed: std.sync.Barrier
     bind: bool
-    together: bool // bind each file right after it is parsed
+    with_parser: bool // measure the parser too
 }
 
 linear struct Job {
@@ -53,13 +53,15 @@ fn parse_and_bind(i: Inputs, range: ast.IdRange) -> Work {
         let n = i.next.fetch_add(1, .Relaxed);
         if n >= i.paths.len() { break; }
         let root = oracle.parse(mut p, i.paths[n], i.flags[n], i.texts[n]);
-        if i.bind && i.together { b.bind_source_file(mut p.ast, root); }
         files.push((n, root));
     }
-    if i.bind && !i.together {
-        let _ = i.parsed.wait();
-        start = std.perf.now_ns();
-        for (_, root) in files { b.bind_source_file(mut p.ast, root); }
+    if i.bind {
+        let roots = [root for (_, root) in files];
+        if !i.with_parser {
+            let _ = i.parsed.wait();
+            start = std.perf.now_ns();
+        }
+        b.bind_source_files(mut p.ast, roots);
     }
     let us = (std.perf.now_ns() - start) / 1000;
     let symbols: u64 = 0;
@@ -346,15 +348,16 @@ fn dump(a: ast.Ast, root: ast.NodeId) -> std.bytes.Bytes {
     d.out
 }
 
-fn new_inputs(move paths: Vec<str>, move flags: Vec<str>, bind: bool, together: bool, threads: u64) -> Inputs needs { std.sys.Fs } fails { std.sys.IoError } {
+fn new_inputs(move paths: Vec<str>, move flags: Vec<str>, bind: bool, with_parser: bool, threads: u64) -> Inputs needs { std.sys.Fs } fails { std.sys.IoError } {
     let texts: Vec<Vec<u8>> = [];
     let bytes: u64 = 0;
     for path in paths {
-        let text = oracle.decode_bytes(std.sys.Fs.read(path)?);
+        // `read` leaves room after the text, some kilobytes per file, so copy it for the memory numbers.
+        let text = oracle.decode_bytes(std.sys.Fs.read(path)?)[..].to_vec();
         bytes += text.len();
         texts.push(text);
     }
-    Inputs { paths, flags, texts, bytes, next: std.sync.Atomic.new(0u64), parsed: std.sync.Barrier.new(threads), bind, together }
+    Inputs { paths, flags, texts, bytes, next: std.sync.Atomic.new(0u64), parsed: std.sync.Barrier.new(threads), bind, with_parser }
 }
 
 fn run(inputs: std.sync.Shared<Inputs>, threads: u64) -> Vec<Work> needs { std.sys.Threads } {
@@ -405,16 +408,17 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads } 
     if mode == "parse" || mode == "both" || mode == "bind" {
         let rounds = if args.len() > 1 { std.text.parse_u64(args[1])? } else { 1 };
         let threads = if args.len() > 2 { std.text.parse_u64(args[2])? } else { 1 };
+        let inputs = std.sync.Shared.new(new_inputs(move paths, move flags, mode != "parse", mode == "both", threads)?);
+        let out = "";
         for _ in 0..rounds {
-            let inputs = std.sync.Shared.new(new_inputs(paths.clone(), flags.clone(), mode != "parse", mode == "both", threads)?);
             let works = run(inputs, threads);
-            let bytes = std.sync.Shared.with(inputs, { i => i.bytes });
-            std.sync.Shared.release(move inputs);
+            let (files, bytes) = std.sync.Shared.with(inputs, { i => i.next.store(0, .Relaxed); (i.paths.len(), i.bytes) });
             let (symbols, us) = (0u64, 0u64);
             for w in works { symbols += w.symbols; us = core.max(us, w.us); }
-            std.sys.Stdio.write_out("blood $mode: ${paths.len()} files, ${bytes / 1000} kB, $symbols symbols, $threads threads, $us us\n")?;
+            out.push("blood $mode: $files files, ${bytes / 1000} kB, $symbols symbols, $threads threads, $us us\n");
         }
-        return;
+        std.sync.Shared.release(move inputs);
+        return std.sys.Stdio.write_out(out)?;
     }
     std.sys.Stdio.eprintln("usage: tsrs-blood-binder dump FILE [FLAGS] | hash [THREADS] | parse|both|bind [ROUNDS] [THREADS]");
 }

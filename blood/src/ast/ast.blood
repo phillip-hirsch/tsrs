@@ -144,10 +144,11 @@ pub fn Ast.new_in(range: IdRange) -> Ast {
     a
 }
 
-/// Makes room for the trees of files with `count` bytes in total. The conformance tests need two words per byte. Pages
-/// that no node reaches cost nothing: the system hands out zero pages on first use. The pool holds the file names.
+/// Makes room for files with `count` bytes in total. The trees of the conformance tests need two words per byte and what the binder
+/// adds almost one; dense code needs up to six together. Pages that no node reaches cost no memory: the system hands out zero pages on
+/// first use. The pool holds the file names.
 pub fn Ast.reserve(mut a: Ast, count: u64) {
-    let words = core.min(count * 5 / 2 + 64, a.max_words() - a.used.to_u64());
+    let words = core.min(count * 6 + 64, a.max_words() - a.used.to_u64());
     if a.used.to_u64() + words > a.words.len() { a.grow(words); }
     a.source.reserve_u8(count);
     a.pool.reserve_u8(count / 2);
@@ -184,6 +185,15 @@ fn Ast.take(mut a: Ast, count: u64) -> [u32] {
     // The branch above does not come here, so that the compiler needs no second check for room.
     a.used = end.to_u32();
     a.words.slice_mut(start, end)
+}
+
+/// Takes back everything that was made since `used` had this value. Nothing may refer to it any more.
+@inline
+pub fn Ast.drop_since(mut a: Ast, used: u32) {
+    if a.used == used { return; }
+    let dropped = a.words.slice_mut(used.to_u64(), a.used.to_u64());
+    for word in mut dropped { word = 0; }
+    a.used = used;
 }
 
 /// Adds the text of a file.
@@ -271,11 +281,30 @@ pub fn Ast.new_finished_token(mut a: Ast, kind: Kind, loc: core.TextRange, flags
     n
 }
 
-/// `new_identifier` for an identifier that is complete.
-pub fn Ast.new_finished_identifier(mut a: Ast, text: core.Text, loc: core.TextRange, flags: u32) -> NodeId {
+/// `new_identifier` for an identifier that is complete. `may_be_reserved` is false if its text is no reserved word in any context.
+pub fn Ast.new_finished_identifier(mut a: Ast, text: core.Text, loc: core.TextRange, flags: u32, may_be_reserved: bool) -> NodeId {
     a.text_count += 1;
-    a.push_finished(.Identifier, [text.at, text.count], [], loc, flags)
+    let n = a.push_finished(.Identifier, [text.at, text.count], [], loc, flags);
+    if may_be_reserved { a.mark_identifier(n); }
+    n
 }
+
+/// Until the binder writes the flow node of an identifier outside JSDoc, its slot says whether the binder has to check the text for a reserved
+/// word. The scanner knows it for almost all identifiers, and a look at the text costs the binder a cache miss.
+@cold
+pub fn Ast.mark_identifier(mut a: Ast, n: NodeId) { a.set_binder_slot(n, FLOW_NODE_SLOT, 1); }
+
+/// `set_node_flow` for an identifier. Returns whether it is marked or has an error.
+@inline(always)
+pub fn Ast.set_identifier_flow(mut a: Ast, n: NodeId, f: FlowId) -> bool {
+    let at = a.word_at(n.ix);
+    let w = a.words.slice_mut(at, at + IDENTIFIER_FLOW + 1);
+    let special = w[IDENTIFIER_FLOW] == 1 || w[FLAGS] & NodeFlags.ThisNodeHasError != 0;
+    w[IDENTIFIER_FLOW] = f.ix;
+    special
+}
+
+priv const IDENTIFIER_FLOW: u64 = FLOW_NODE_SLOT[Kind.Identifier.to_u32()].to_u64();
 
 /// For a node whose length does not fit in its first word, or that ends before it starts. It is called when the node is
 /// written, so that the common way keeps nothing alive across the call.
@@ -517,6 +546,47 @@ pub fn Ast.child_slots(a: Ast, n: NodeId) -> (u32, u32) {
     if a.jsdoc_parameter_or_property_tag_is_name_first(n) { (start + half, end) } else { (start, start + half) }
 }
 
+/// The child fields of a node in Go's `ForEachChild` order, as values of `CHILD_SLOTS`. A kind with up to eight of them needs one load.
+@derive(Copy)
+pub struct ChildSlots {
+    packed: u64 // the next ones plus 1, the first in the lowest byte
+    start: u32 // the later ones are `CHILD_SLOTS[start..end]`
+    end: u32
+}
+
+priv const PACKED_CHILD_SLOTS: [u64; 352] = kind_table(0, pack_child_slots);
+
+/// 0 also for a kind that has more, or where the node decides.
+priv fn pack_child_slots(kind: Kind) -> u64 {
+    let start = CHILD_START[kind.to_u32()].to_u64();
+    let end = CHILD_END[kind.to_u32()].to_u64();
+    if end - start > 8 || tag_of(kind) == .JSDocParameterOrPropertyTag { return 0; }
+    let packed: u64 = 0;
+    for i in start..end { packed |= (CHILD_SLOTS[i].to_u64() + 1) << (8 * (i - start)); }
+    packed
+}
+
+@inline(always)
+pub fn ChildSlots.of(a: Ast, n: NodeId, kind: Kind) -> ChildSlots {
+    let packed = PACKED_CHILD_SLOTS[kind.to_u32()];
+    if packed != 0 { return ChildSlots { packed, start: 0, end: 0 }; }
+    let (start, end) = a.child_slots(n);
+    ChildSlots { packed: 0, start, end }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn ChildSlots.next(mut s: ChildSlots) -> Option<u32> {
+    if s.packed != 0 {
+        let c = (s.packed & 0xFF).to_u32() - 1;
+        s.packed >>= 8;
+        return .Some(c);
+    }
+    if s.start == s.end { return .None; }
+    s.start += 1;
+    .Some(CHILD_SLOTS[s.start - 1].to_u32())
+}
+
 /// Go `Node.ForEachChild`: calls `f` on each child until it returns true, and says whether it did.
 pub fn Ast.for_each_child(a: Ast, n: NodeId, f: NodeId -> bool) -> bool {
     let (start, end) = a.child_slots(n);
@@ -535,9 +605,11 @@ pub fn Ast.for_each_child(a: Ast, n: NodeId, f: NodeId -> bool) -> bool {
     false
 }
 
+@inline(always)
 /// The node in the child slot `c` of `n`.
 pub fn Ast.child_at(a: Ast, n: NodeId, c: u32) -> Option<NodeId> { NodeId.from_slot(a.words[slot_at(a, n, c / 4)]) }
 
+@inline(always)
 /// The nodes behind the list or raw-list child slot `c` of `n`.
 pub fn Ast.child_run(a: Ast, n: NodeId, c: u32) -> Nodes {
     let v = a.words[slot_at(a, n, c / 4)];

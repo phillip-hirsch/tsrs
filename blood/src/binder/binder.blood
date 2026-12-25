@@ -71,7 +71,12 @@ struct ActiveLabel {
 /// a pool.
 pub struct Binder {
     ast: ast.Ast
-    file: ast.FileInfo
+    root: ast.NodeId // of the file
+    is_declaration_file: bool
+    external_module_indicator: Option<ast.NodeId>
+    common_js_module_indicator: Option<ast.NodeId>
+    has_diagnostics: bool // of the parser
+    global_exports: ast.TableId
     unreachable_flow: ast.FlowId
 
     container: ast.NodeId
@@ -95,7 +100,6 @@ pub struct Binder {
     in_assignment_pattern: bool
     seen_parse_error: bool
     seen_common_js_module_indicator: bool
-    has_diagnostics: bool // of the parser
     symbol_count: u32
     not_const_enum_only_modules: Map<u32, bool> // by symbol
     expando_assignments: Vec<ExpandoAssignmentInfo>
@@ -104,15 +108,14 @@ pub struct Binder {
 }
 
 pub fn Binder.new() -> Binder {
-    let a = ast.Ast.new();
-    let options = ast.SourceFileParseOptions {
-        file_name: core.Text.EMPTY,
-        external_module_indicator_options: ast.ExternalModuleIndicatorOptions.NONE,
-    };
-    let file = ast.FileInfo.new(a, ast.NodeId.NONE, core.Text.EMPTY, options);
     Binder {
-        ast: a,
-        file,
+        ast: ast.Ast.new(),
+        root: ast.NodeId.NONE,
+        is_declaration_file: false,
+        external_module_indicator: .None,
+        common_js_module_indicator: .None,
+        has_diagnostics: false,
+        global_exports: ast.TableId.NONE,
         unreachable_flow: ast.FlowId.NONE,
         container: ast.NodeId.NONE,
         this_container: ast.NodeId.NONE,
@@ -135,7 +138,6 @@ pub fn Binder.new() -> Binder {
         in_assignment_pattern: false,
         seen_parse_error: false,
         seen_common_js_module_indicator: false,
-        has_diagnostics: false,
         symbol_count: 0,
         not_const_enum_only_modules: [],
         expando_assignments: [],
@@ -145,26 +147,26 @@ pub fn Binder.new() -> Binder {
 }
 
 /// Go `BindSourceFile`: adds the symbols and flow nodes of the file `root` to `a`, unless it has them.
-pub fn Binder.bind_source_file(mut b: Binder, mut a: ast.Ast, root: ast.NodeId) {
-    if a.file(root).is_bound { return; }
+pub fn Binder.bind_source_file(mut b: Binder, mut a: ast.Ast, root: ast.NodeId) { b.bind_source_files(mut a, [root]); }
+
+/// Binds several files of `a`.
+pub fn Binder.bind_source_files(mut b: Binder, mut a: ast.Ast, roots: [ast.NodeId]) {
     std.mem.swap(mut b.ast, mut a);
-    b.start(root);
-    b.unreachable_flow = b.ast.new_flow_node(ast.FlowFlags.Unreachable, 0, ast.FlowId.NONE);
-    b.bind(root);
-    b.bind_deferred_expando_assignments();
-    b.file.symbol_count = b.symbol_count;
-    b.file.is_bound = true;
-    b.file.bind_diagnostics.close(b.ast.lists.bind_diagnostics);
-    b.file.pattern_ambient_modules.close(b.ast.lists.pattern_ambient_modules);
-    b.ast.set_file(b.file);
+    for root in roots { if !b.ast.file(root).is_bound { b.bind_file(root); } }
     std.mem.swap(mut b.ast, mut a);
+    b.file_scanner.close();
 }
 
-/// Go `getBinder`: the state for a new file. What `bind_container` puts back is as it was before the last one.
-priv fn Binder.start(mut b: Binder, root: ast.NodeId) {
-    b.file = b.ast.file(root).to_owned();
-    b.file.bind_diagnostics = ast.Run.at_end_of(b.ast.lists.bind_diagnostics);
-    b.file.pattern_ambient_modules = ast.Run.at_end_of(b.ast.lists.pattern_ambient_modules);
+priv fn Binder.bind_file(mut b: Binder, root: ast.NodeId) {
+    // Go `getBinder`: the state for a new file. What `bind_container` puts back is as it was before the last one.
+    let file = b.ast.file(root);
+    let (is_declaration_file, external_module_indicator, common_js_module_indicator, has_diagnostics) =
+        (file.is_declaration_file, file.external_module_indicator, file.common_js_module_indicator, file.diagnostics.count != 0);
+    b.root = root;
+    b.is_declaration_file = is_declaration_file;
+    b.external_module_indicator = external_module_indicator;
+    b.common_js_module_indicator = common_js_module_indicator;
+    b.has_diagnostics = has_diagnostics;
     b.container = ast.NodeId.NONE;
     b.this_container = ast.NodeId.NONE;
     b.block_scope_container = ast.NodeId.NONE;
@@ -175,10 +177,24 @@ priv fn Binder.start(mut b: Binder, root: ast.NodeId) {
     b.has_flow_effects = false;
     b.seen_parse_error = false;
     b.seen_common_js_module_indicator = false;
-    b.has_diagnostics = b.file.diagnostics.count != 0;
     b.symbol_count = 0;
-    b.not_const_enum_only_modules.clear();
-    b.expando_assignments.clear();
+    b.global_exports = ast.TableId.NONE;
+    if b.not_const_enum_only_modules.len() != 0 { b.not_const_enum_only_modules.clear(); }
+    b.expando_assignments.truncate(0);
+    let bind_diagnostics = ast.Run.at_end_of(b.ast.lists.bind_diagnostics);
+    let pattern_ambient_modules = ast.Run.at_end_of(b.ast.lists.pattern_ambient_modules);
+    b.unreachable_flow = b.ast.new_flow_node(ast.FlowFlags.Unreachable, 0, ast.FlowId.NONE);
+    b.bind(root);
+    b.bind_deferred_expando_assignments();
+    bind_diagnostics.close(b.ast.lists.bind_diagnostics);
+    pattern_ambient_modules.close(b.ast.lists.pattern_ambient_modules);
+    b.ast.set_bound(root, b.symbol_count, bind_diagnostics, pattern_ambient_modules, b.global_exports);
+}
+
+/// Go `newSymbol` followed by `addDeclarationToSymbol`.
+priv fn Binder.new_declared_symbol(mut b: Binder, flags: u32, name: ast.NameId, node: ast.NodeId, parent: ast.SymbolId) -> ast.SymbolId {
+    b.symbol_count += 1;
+    b.ast.new_declared_symbol(flags, name, node, parent)
 }
 
 priv fn Binder.new_symbol(mut b: Binder, flags: u32, name: ast.NameId) -> ast.SymbolId {
@@ -215,9 +231,10 @@ priv fn Binder.declare_symbol_ex(
     } else {
         b.get_declaration_name(node)
     };
+    let initial_flags = if is_replaceable_by_method { ast.SymbolFlags.ReplaceableByMethod } else { ast.SymbolFlags.None };
     let symbol = ast.SymbolId.NONE;
     if name.id == ast.NameId.MISSING {
-        symbol = b.new_symbol(ast.SymbolFlags.None, ast.NameId.MISSING);
+        return b.new_declared_symbol(includes, name.id, node, parent);
     } else {
         // Check and see if the symbol table already has a symbol with this name.  If not,
         // create a new symbol with this name and add it to the table.  Note that we don't
@@ -245,8 +262,9 @@ priv fn Binder.declare_symbol_ex(
         symbol = b.ast.table_get(symbol_table, name);
         let flags = b.ast.symbol_flags(symbol);
         if symbol == ast.SymbolId.NONE {
-            symbol = b.new_symbol(if is_replaceable_by_method { ast.SymbolFlags.ReplaceableByMethod } else { ast.SymbolFlags.None }, name.id);
-            b.ast.table_add(symbol_table, name, symbol);
+            symbol = b.new_declared_symbol(initial_flags | includes, name.id, node, parent);
+            b.ast.table_add_own(symbol_table, name.hash, symbol);
+            return symbol;
         } else if is_replaceable_by_method && flags & ast.SymbolFlags.ReplaceableByMethod == 0 {
             // A symbol already exists, so don't add this as a declaration.
             return symbol;
@@ -344,6 +362,8 @@ priv fn Binder.report_conflict(mut b: Binder, symbol: ast.SymbolId, node: ast.No
 // Should not be called on a declaration with a computed property name,
 // unless it is a well known Symbol.
 priv fn Binder.get_declaration_name(mut b: Binder, node: ast.NodeId) -> ast.Name {
+    // The name of most declarations.
+    if b.ast.name(node) is .Some(name) && b.ast.is_identifier(name) && !b.ast.is_module_declaration(node) { return b.ast.identifier_name(name); }
     if b.ast.is_export_assignment(node) {
         return b.ast.name_at(if b.ast.export_assignment_is_export_equals(node) { ast.NameId.EXPORT_EQUALS } else { ast.NameId.DEFAULT });
     }
@@ -488,10 +508,11 @@ priv fn Binder.declare_class_member(mut b: Binder, node: ast.NodeId, symbol_flag
 }
 
 priv fn Binder.declare_source_file_member(mut b: Binder, node: ast.NodeId, symbol_flags: u32, symbol_excludes: u32) -> ast.SymbolId {
-    if b.file.external_module_indicator.is_some() { return b.declare_module_member(node, symbol_flags, symbol_excludes); }
-    b.declare_local(b.file.root, node, symbol_flags, symbol_excludes)
+    if b.external_module_indicator.is_some() { return b.declare_module_member(node, symbol_flags, symbol_excludes); }
+    b.declare_local(b.root, node, symbol_flags, symbol_excludes)
 }
 
+@inline(never)
 priv fn Binder.declare_symbol_and_add_to_symbol_table(mut b: Binder, node: ast.NodeId, symbol_flags: u32, symbol_excludes: u32) -> ast.SymbolId {
     match b.ast.kind(b.container) {
         .ModuleDeclaration => b.declare_module_member(node, symbol_flags, symbol_excludes),
@@ -570,12 +591,12 @@ priv fn Binder.create_flow_condition(mut b: Binder, flags: u32, antecedent: ast.
         return b.unreachable_flow;
     }
     if !is_narrowing_expression(b.ast, expression) { return antecedent; }
-    b.set_flow_node_referenced(antecedent);
+    b.ast.set_flow_node_referenced(antecedent);
     b.ast.new_flow_node(flags, expression.ix, antecedent)
 }
 
 priv fn Binder.create_flow_mutation(mut b: Binder, flags: u32, antecedent: ast.FlowId, node: ast.NodeId) -> ast.FlowId {
-    b.set_flow_node_referenced(antecedent);
+    b.ast.set_flow_node_referenced(antecedent);
     b.has_flow_effects = true;
     let result = b.ast.new_flow_node(flags, node.ix, antecedent);
     if b.current_exception_target != NO_LABEL { b.add_antecedent(b.current_exception_target, result); }
@@ -583,12 +604,12 @@ priv fn Binder.create_flow_mutation(mut b: Binder, flags: u32, antecedent: ast.F
 }
 
 priv fn Binder.create_flow_switch_clause(mut b: Binder, antecedent: ast.FlowId, data: ast.FlowSwitchClauseData) -> ast.FlowId {
-    b.set_flow_node_referenced(antecedent);
+    b.ast.set_flow_node_referenced(antecedent);
     b.ast.new_flow_switch_clause(data, antecedent)
 }
 
 priv fn Binder.create_flow_call(mut b: Binder, antecedent: ast.FlowId, node: ast.NodeId) -> ast.FlowId {
-    b.set_flow_node_referenced(antecedent);
+    b.ast.set_flow_node_referenced(antecedent);
     b.has_flow_effects = true;
     b.ast.new_flow_node(ast.FlowFlags.Call, node.ix, antecedent)
 }
@@ -608,12 +629,6 @@ priv fn Binder.combine_flow_lists(mut b: Binder, head: ast.FlowListId, tail: ast
     first
 }
 
-priv fn Binder.set_flow_node_referenced(mut b: Binder, flow: ast.FlowId) {
-    // On first reference we set the Referenced flag, thereafter we set the Shared flag
-    let referenced = b.ast.flow_flags(flow) & ast.FlowFlags.Referenced != 0;
-    b.ast.add_flow_flags(flow, if referenced { ast.FlowFlags.Shared } else { ast.FlowFlags.Referenced });
-}
-
 priv fn Binder.add_antecedent(mut b: Binder, label: LabelId, antecedent: ast.FlowId) {
     if b.ast.flow_flags(antecedent) & ast.FlowFlags.Unreachable != 0 { return; }
     // If antecedent isn't already on the Antecedents list, add it to the end of the list
@@ -629,7 +644,7 @@ priv fn Binder.add_antecedent(mut b: Binder, label: LabelId, antecedent: ast.Flo
     } else {
         l.newest = antecedent.ix;
     }
-    b.set_flow_node_referenced(antecedent);
+    b.ast.set_flow_node_referenced(antecedent);
     let is_loop = l.flow != ast.FlowId.NONE;
     if !is_loop && l.single == ast.FlowId.NONE {
         l.single = antecedent;
@@ -667,6 +682,115 @@ priv fn Binder.new_branch_flow(mut b: Binder, antecedents: ast.FlowListId) -> as
 
 priv fn Binder.bind_opt(mut b: Binder, node: Option<ast.NodeId>) { if node is .Some(node) { b.bind(node); } }
 
+/// What the binder does with a node of each kind. Most kinds need nothing but their children.
+priv const PLANS: [u32; 352] = ast.kind_table(0, plan_of);
+// The other bits are the container flags.
+priv const BINDS: u32 = 1 << 24; // `bind_worker` has a case for the kind
+priv const HAS_FLOW: u32 = 1 << 25; // `bind_flow` has a case for the kind
+priv const IS_STATEMENT: u32 = 1 << 26;
+priv const IS_CHAIN: u32 = 1 << 27; // `bind_flow` has a case for the kind, but only for optional chains
+priv const KEEPS_PATTERN: u32 = 1 << 28; // the children can be part of an assignment pattern
+priv const DEPENDS_ON_NODE: u32 = 1 << 29; // the kind does not decide the container flags alone
+priv const PLAN_BITS: u32 = 0xFF00_0000;
+
+priv fn plan_of(kind: ast.Kind) -> u32 {
+    let plan = container_flags_of(kind);
+    plan |= if kind >= ast.Kind.FIRST_STATEMENT && kind <= ast.Kind.LAST_STATEMENT { IS_STATEMENT } else { 0 };
+    if kind is .MetaProperty
+        | .QualifiedName
+        | .PropertyAccessExpression
+        | .ElementAccessExpression
+        | .BinaryExpression
+        | .CatchClause
+        | .DeleteExpression
+        | .PostfixUnaryExpression
+        | .PrefixUnaryExpression
+        | .WithStatement
+        | .LabeledStatement
+        | .ThisType
+        | .TypeParameter
+        | .Parameter
+        | .VariableDeclaration
+        | .BindingElement
+        | .PropertyDeclaration
+        | .PropertySignature
+        | .PropertyAssignment
+        | .ShorthandPropertyAssignment
+        | .EnumMember
+        | .CallSignature
+        | .ConstructSignature
+        | .IndexSignature
+        | .MethodDeclaration
+        | .MethodSignature
+        | .FunctionDeclaration
+        | .Constructor
+        | .GetAccessor
+        | .SetAccessor
+        | .FunctionType
+        | .ConstructorType
+        | .TypeLiteral
+        | .MappedType
+        | .ObjectLiteralExpression
+        | .FunctionExpression
+        | .ArrowFunction
+        | .ClassExpression
+        | .ClassDeclaration
+        | .InterfaceDeclaration
+        | .CallExpression
+        | .TypeAliasDeclaration
+        | .JSTypeAliasDeclaration
+        | .EnumDeclaration
+        | .ModuleDeclaration
+        | .ImportEqualsDeclaration
+        | .NamespaceImport
+        | .ImportSpecifier
+        | .ExportSpecifier
+        | .NamespaceExportDeclaration
+        | .ImportClause
+        | .ExportDeclaration
+        | .ExportAssignment
+        | .SourceFile
+        | .JsxAttributes
+        | .JsxAttribute
+    {
+        plan |= BINDS;
+    }
+    if kind is .WhileStatement
+        | .DoStatement
+        | .ForStatement
+        | .ForInStatement
+        | .ForOfStatement
+        | .IfStatement
+        | .ReturnStatement
+        | .ThrowStatement
+        | .BreakStatement
+        | .ContinueStatement
+        | .TryStatement
+        | .SwitchStatement
+        | .CaseBlock
+        | .CaseClause
+        | .DefaultClause
+        | .ExpressionStatement
+        | .LabeledStatement
+        | .PrefixUnaryExpression
+        | .PostfixUnaryExpression
+        | .BinaryExpression
+        | .DeleteExpression
+        | .ConditionalExpression
+        | .VariableDeclaration
+        | .CallExpression
+        | .SourceFile
+        | .ModuleBlock
+        | .BindingElement
+        | .Parameter
+    {
+        plan |= HAS_FLOW;
+    }
+    if kind is .PropertyAccessExpression | .ElementAccessExpression | .NonNullExpression { plan |= IS_CHAIN; }
+    if kind is .ObjectLiteralExpression | .ArrayLiteralExpression | .PropertyAssignment | .SpreadElement { plan |= KEEPS_PATTERN; }
+    plan
+}
+
 priv fn Binder.bind(mut b: Binder, node: ast.NodeId) {
     // Even though in the AST the jsdoc @typedef node belongs to the current node,
     // its symbol might be in the same scope with the current node's symbol. Consider:
@@ -688,46 +812,77 @@ priv fn Binder.bind(mut b: Binder, node: ast.NodeId) {
     //
     // However, not all symbols will end up in any of these tables. 'Anonymous' symbols
     // (like TypeLiterals for example) will not be put in any table.
-    b.bind_worker(node);
+
     // Then we recurse into the children of the node to bind them as well. For certain
     // symbols we do specialized work when we recurse. For example, we'll keep track of
     // the current 'container' node when it changes. This helps us know which symbol table
     // a local should go into for example. Since terminal nodes are known not to have
     // children, as an optimization we don't process those.
-    let this_node_or_any_subnodes_has_error = b.ast.flags(node) & ast.NodeFlags.ThisNodeHasError != 0;
-    if b.ast.kind(node) > ast.Kind.LAST_TOKEN {
-        let save_seen_parse_error = b.seen_parse_error;
-        b.seen_parse_error = false;
-        let container_flags = get_container_flags(b.ast, node);
-        if container_flags == ContainerFlags.None { b.bind_children(node); } else { b.bind_container(node, container_flags); }
-        if b.seen_parse_error { this_node_or_any_subnodes_has_error = true; }
-        b.seen_parse_error = save_seen_parse_error;
+    b.bind_inline(node);
+}
+
+/// The part of Go's `bind` for terminal nodes other than identifiers.
+@inline(never)
+priv fn Binder.bind_token(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
+    if kind is .ThisKeyword | .SuperKeyword {
+        if kind == .ThisKeyword { b.seen_this_keyword = true; }
+        b.ast.set_node_flow(node, b.current_flow);
+    } else if kind == .PrivateIdentifier {
+        b.check_private_identifier(node);
     }
-    if this_node_or_any_subnodes_has_error {
-        b.ast.add_flags(node, ast.NodeFlags.ThisNodeOrAnySubNodesHasError);
-        b.seen_parse_error = true;
+    if b.ast.flags(node) & ast.NodeFlags.ThisNodeHasError != 0 { b.mark_parse_error(node); }
+}
+
+/// What is left for the few identifiers that may be reserved words or have an error.
+@cold
+priv fn Binder.bind_special_identifier(mut b: Binder, node: ast.NodeId) {
+    b.check_contextual_identifier(node);
+    if b.ast.flags(node) & ast.NodeFlags.ThisNodeHasError != 0 { b.mark_parse_error(node); }
+}
+
+@cold
+priv fn Binder.mark_parse_error(mut b: Binder, node: ast.NodeId) {
+    b.ast.add_flags(node, ast.NodeFlags.ThisNodeOrAnySubNodesHasError);
+    b.seen_parse_error = true;
+}
+
+/// The part of Go's `bind` for nodes that can have children.
+@inline(never)
+priv fn Binder.bind_node(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
+    let plan = PLANS[kind.to_u32()];
+    if plan & BINDS != 0 { b.bind_worker(node, kind); }
+    let save_seen_parse_error = b.seen_parse_error;
+    b.seen_parse_error = false;
+    let container_flags = container_flags_in(b.ast, node, plan);
+    if container_flags == ContainerFlags.None {
+        b.bind_children(node, kind);
+    } else if container_flags == ContainerFlags.IsBlockScopedContainer | ContainerFlags.HasLocals {
+        // What `bind_container` does with a block, without its frame, because blocks can be nested deeply.
+        let saved_block_scope_container = b.block_scope_container;
+        b.block_scope_container = node;
+        b.add_to_container_chain(node);
+        b.bind_children(node, kind);
+        b.block_scope_container = saved_block_scope_container;
+    } else {
+        b.bind_container(node, kind, container_flags);
+    }
+    if b.seen_parse_error || b.ast.flags(node) & ast.NodeFlags.ThisNodeHasError != 0 {
+        b.mark_parse_error(node);
+    } else {
+        b.seen_parse_error = save_seen_parse_error;
     }
 }
 
 /// The part of Go's `bind` that binds the node itself.
-priv fn Binder.bind_worker(mut b: Binder, node: ast.NodeId) {
-    let kind = b.ast.kind(node);
+@inline(never)
+priv fn Binder.bind_worker(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
     match kind {
-        .Identifier => {
-            b.ast.set_node_flow(node, b.current_flow);
-            b.check_contextual_identifier(node);
-        }
-        .ThisKeyword | .SuperKeyword => {
-            if kind == .ThisKeyword { b.seen_this_keyword = true; }
-            b.ast.set_node_flow(node, b.current_flow);
-        }
         .QualifiedName => {
             if b.current_flow != ast.FlowId.NONE && b.ast.is_part_of_type_query(node) { b.ast.set_node_flow(node, b.current_flow); }
         }
         .MetaProperty => b.ast.set_node_flow(node, b.current_flow),
-        .PrivateIdentifier => b.check_private_identifier(node),
         .PropertyAccessExpression | .ElementAccessExpression => {
-            if b.current_flow != ast.FlowId.NONE && is_narrowable_reference(b.ast, node) { b.ast.set_node_flow(node, b.current_flow); }
+            if b.current_flow != ast.FlowId.NONE && is_narrowable_reference(b.ast, node) { b.ast.set_node_flow_of(node, kind, b.current_flow); }
         }
         .BinaryExpression => {
             match b.ast.get_assignment_declaration_kind(node) {
@@ -750,7 +905,7 @@ priv fn Binder.bind_worker(mut b: Binder, node: ast.NodeId) {
         .Parameter => b.bind_parameter(node),
         .VariableDeclaration => b.bind_variable_declaration_or_binding_element(node),
         .BindingElement => {
-            b.ast.set_node_flow(node, b.current_flow);
+            b.ast.set_node_flow_of(node, .BindingElement, b.current_flow);
             b.bind_variable_declaration_or_binding_element(node);
         }
         .PropertyDeclaration | .PropertySignature => b.bind_property_worker(node),
@@ -778,12 +933,14 @@ priv fn Binder.bind_worker(mut b: Binder, node: ast.NodeId) {
             b.bind_block_scoped_declaration(node, ast.SymbolFlags.Interface, ast.SymbolFlags.InterfaceExcludes)
         }
         .CallExpression => {
+            // Go asks for the kind of the assignment first, which is `.None` outside of JavaScript.
+            if !b.ast.is_in_js_file(node) { return; }
             match b.ast.get_assignment_declaration_kind(node) {
                 .ObjectDefinePropertyValue => b.bind_expando_property_assignment(node),
                 .ObjectDefinePropertyExports => b.bind_exports_or_object_define_property(node),
                 _ => {}
             }
-            if b.ast.is_in_js_file(node) { b.bind_call_expression(node); }
+            b.bind_call_expression(node);
         }
         .TypeAliasDeclaration => {
             b.bind_block_scoped_declaration(node, ast.SymbolFlags.TypeAlias, ast.SymbolFlags.TypeAliasExcludes)
@@ -812,6 +969,7 @@ priv fn Binder.bind_worker(mut b: Binder, node: ast.NodeId) {
     }
 }
 
+@inline(never)
 priv fn Binder.bind_property_worker(mut b: Binder, node: ast.NodeId) {
     let is_auto_accessor = b.ast.is_auto_accessor_property_declaration(node);
     let includes = if is_auto_accessor { ast.SymbolFlags.Accessor } else { ast.SymbolFlags.Property };
@@ -819,12 +977,13 @@ priv fn Binder.bind_property_worker(mut b: Binder, node: ast.NodeId) {
     b.bind_property_or_method_or_accessor(node, includes | get_optional_symbol_flag_for_node(b.ast, node), excludes);
 }
 
+@inline(never)
 priv fn Binder.bind_source_file_if_external_module(mut b: Binder) {
-    let root = b.file.root;
+    let root = b.root;
     b.set_export_context_flag(root);
     if b.is_external_or_common_js_module() {
         b.bind_source_file_as_external_module();
-    } else if b.file.script_kind == .JSON {
+    } else if b.ast.file(b.root).script_kind == .JSON {
         b.bind_source_file_as_external_module();
         // Create symbol equivalent for the module.exports = {}
         let original_symbol = b.ast.symbol(root);
@@ -835,12 +994,13 @@ priv fn Binder.bind_source_file_if_external_module(mut b: Binder) {
 
 priv fn Binder.bind_source_file_as_external_module(mut b: Binder) {
     let text: Vec<u8> = ['"'];
-    text.push_bytes(tspath.remove_file_extension(b.ast.bytes(b.file.parse_options.file_name)));
+    text.push_bytes(tspath.remove_file_extension(b.ast.bytes(b.ast.file(b.root).parse_options.file_name)));
     text.push('"');
     let name = b.ast.new_name(text);
-    b.bind_anonymous_declaration(b.file.root, ast.SymbolFlags.ValueModule, name.id);
+    b.bind_anonymous_declaration(b.root, ast.SymbolFlags.ValueModule, name.id);
 }
 
+@inline(never)
 priv fn Binder.bind_module_declaration(mut b: Binder, node: ast.NodeId) {
     b.set_export_context_flag(node);
     if b.ast.is_ambient_module(node) {
@@ -895,28 +1055,31 @@ priv fn Binder.declare_module_symbol(mut b: Binder, node: ast.NodeId) -> ast.Mod
     state
 }
 
+@inline(never)
 priv fn Binder.bind_namespace_export_declaration(mut b: Binder, node: ast.NodeId) {
     if b.ast.modifiers(node).is_some() { b.error_on_node(node, diagnostics.MODIFIERS_CANNOT_APPEAR_HERE, []); }
     let parent = b.ast.up(node);
     if !b.ast.is_source_file(parent) {
         b.error_on_node(node, diagnostics.GLOBAL_MODULE_EXPORTS_MAY_ONLY_APPEAR_AT_TOP_LEVEL, []);
-    } else if b.file.external_module_indicator.is_none() {
+    } else if b.external_module_indicator.is_none() {
         b.error_on_node(node, diagnostics.GLOBAL_MODULE_EXPORTS_MAY_ONLY_APPEAR_IN_MODULE_FILES, []);
-    } else if !b.file.is_declaration_file {
+    } else if !b.is_declaration_file {
         b.error_on_node(node, diagnostics.GLOBAL_MODULE_EXPORTS_MAY_ONLY_APPEAR_IN_DECLARATION_FILES, []);
     } else {
-        if b.file.global_exports == ast.TableId.NONE { b.file.global_exports = b.ast.new_symbol_table(); }
-        let parent_symbol = b.ast.symbol(b.file.root);
-        let _ = b.declare_symbol(b.file.global_exports, parent_symbol, node, ast.SymbolFlags.Alias, ast.SymbolFlags.AliasExcludes);
+        if b.global_exports == ast.TableId.NONE { b.global_exports = b.ast.new_symbol_table(); }
+        let parent_symbol = b.ast.symbol(b.root);
+        let _ = b.declare_symbol(b.global_exports, parent_symbol, node, ast.SymbolFlags.Alias, ast.SymbolFlags.AliasExcludes);
     }
 }
 
+@inline(never)
 priv fn Binder.bind_import_clause(mut b: Binder, node: ast.NodeId) {
     if b.ast.import_clause_name(node).is_some() {
         let _ = b.declare_symbol_and_add_to_symbol_table(node, ast.SymbolFlags.Alias, ast.SymbolFlags.AliasExcludes);
     }
 }
 
+@inline(never)
 priv fn Binder.bind_export_declaration(mut b: Binder, node: ast.NodeId) {
     if b.ast.symbol(b.container) == ast.SymbolId.NONE {
         // Export * in some sort of block construct
@@ -934,6 +1097,7 @@ priv fn Binder.bind_export_declaration(mut b: Binder, node: ast.NodeId) {
     }
 }
 
+@inline(never)
 priv fn Binder.bind_export_assignment(mut b: Binder, node: ast.NodeId) {
     if b.ast.symbol(b.container) == ast.SymbolId.NONE {
         // Incorrect export assignment in some sort of block construct
@@ -981,11 +1145,12 @@ priv fn Binder.has_export_declarations(b: Binder, node: ast.NodeId) -> bool {
 
 /// Go does this in three places: notes that the file has async functions.
 priv fn Binder.note_async_function(mut b: Binder, node: ast.NodeId) {
-    if !b.file.is_declaration_file && b.ast.flags(node) & ast.NodeFlags.Ambient == 0 && b.ast.is_async_function(node) {
+    if !b.is_declaration_file && b.ast.flags(node) & ast.NodeFlags.Ambient == 0 && b.ast.is_async_function(node) {
         b.emit_flags |= ast.NodeFlags.HasAsyncFunctions;
     }
 }
 
+@inline(never)
 priv fn Binder.bind_function_expression(mut b: Binder, node: ast.NodeId) {
     b.note_async_function(node);
     b.ast.set_node_flow(node, b.current_flow);
@@ -997,6 +1162,7 @@ priv fn Binder.bind_function_expression(mut b: Binder, node: ast.NodeId) {
     b.bind_anonymous_declaration(node, ast.SymbolFlags.Function, binding_name);
 }
 
+@inline(never)
 priv fn Binder.bind_call_expression(mut b: Binder, node: ast.NodeId) {
     // We're only inspecting call expressions to detect CommonJS modules, so we can skip
     // this check if we've already seen the module indicator
@@ -1007,14 +1173,14 @@ priv fn Binder.bind_call_expression(mut b: Binder, node: ast.NodeId) {
 // parser has already determined. The file symbol is created at the first CommonJS construct
 // in the walk, rather than up front, to preserve symbol creation order.
 priv fn Binder.set_common_js_module_indicator(mut b: Binder) -> bool {
-    if b.file.common_js_module_indicator.is_none() {
+    if b.common_js_module_indicator.is_none() {
         // Otherwise the parser missed a CommonJS module indicator.
-        assert(b.file.external_module_indicator.is_some() && b.file.external_module_indicator != .Some(b.file.root));
+        assert(b.external_module_indicator.is_some() && b.external_module_indicator != .Some(b.root));
         return false;
     }
     if !b.seen_common_js_module_indicator {
         b.seen_common_js_module_indicator = true;
-        if b.file.external_module_indicator.is_none() { b.bind_source_file_as_external_module(); }
+        if b.external_module_indicator.is_none() { b.bind_source_file_as_external_module(); }
     }
     true
 }
@@ -1022,9 +1188,10 @@ priv fn Binder.set_common_js_module_indicator(mut b: Binder) -> bool {
 // isExternalOrCommonJSModule is like ast.IsExternalOrCommonJSModule, but a CommonJS file only
 // counts as a module once the walk has reached its first CommonJS construct.
 priv fn Binder.is_external_or_common_js_module(b: Binder) -> bool {
-    b.file.external_module_indicator.is_some() || b.seen_common_js_module_indicator
+    b.external_module_indicator.is_some() || b.seen_common_js_module_indicator
 }
 
+@inline(never)
 priv fn Binder.bind_class_like_declaration(mut b: Binder, node: ast.NodeId) {
     let name = b.ast.name(node);
     if b.ast.flags(node) & ast.NodeFlags.Ambient == 0 { b.check_strict_mode_eval_or_arguments(node, name); }
@@ -1055,6 +1222,7 @@ priv fn Binder.bind_class_like_declaration(mut b: Binder, node: ast.NodeId) {
     b.ast.set_symbol_parent(prototype_symbol, symbol);
 }
 
+@inline(never)
 priv fn Binder.bind_property_or_method_or_accessor(mut b: Binder, node: ast.NodeId, symbol_flags: u32, symbol_excludes: u32) {
     b.note_async_function(node);
     if b.current_flow != ast.FlowId.NONE && b.ast.is_object_literal_or_class_expression_method_or_accessor(node) {
@@ -1067,6 +1235,7 @@ priv fn Binder.bind_property_or_method_or_accessor(mut b: Binder, node: ast.Node
     }
 }
 
+@inline(never)
 priv fn Binder.bind_function_or_constructor_type(mut b: Binder, node: ast.NodeId) {
     // For a given function symbol "<...>(...) => T" we want to generate a symbol identical
     // to the one we would get for: { <...>(...): T }
@@ -1095,14 +1264,16 @@ priv fn Binder.add_late_bound_assignment_declaration_to_symbol(mut b: Binder, no
     b.ast.add_declaration(assignment_symbol, node);
 }
 
+@inline(never)
 priv fn Binder.bind_module_exports_assignment(mut b: Binder, node: ast.NodeId) {
     if !b.set_common_js_module_indicator() { return; }
     let is_alias = b.ast.expression_is_alias(b.ast.binary_expression_right(node));
     let flags = if is_alias { ast.SymbolFlags.Alias } else { ast.SymbolFlags.Property };
-    let symbol = b.declare_export(b.file.root, node, flags, ast.SymbolFlags.None);
+    let symbol = b.declare_export(b.root, node, flags, ast.SymbolFlags.None);
     set_value_declaration(mut b.ast, symbol, node);
 }
 
+@inline(never)
 priv fn Binder.bind_expando_property_assignment(mut b: Binder, node: ast.NodeId) {
     b.expando_assignments.push(ExpandoAssignmentInfo { node, container: b.container, block_scope_container: b.block_scope_container });
 }
@@ -1160,11 +1331,12 @@ priv fn get_parent_of_property_assignment(a: ast.Ast, node: ast.NodeId) -> ast.N
     }
 }
 
+@inline(never)
 priv fn Binder.bind_exports_or_object_define_property(mut b: Binder, node: ast.NodeId) {
     if !b.set_common_js_module_indicator() { return; }
     let is_alias = b.ast.is_binary_expression(node) && b.ast.expression_is_alias(b.ast.binary_expression_right(node));
     let flags = if is_alias { ast.SymbolFlags.Alias } else { ast.SymbolFlags.FunctionScopedVariable };
-    let _ = b.declare_export(b.file.root, node, flags, ast.SymbolFlags.FunctionScopedVariableExcludes);
+    let _ = b.declare_export(b.root, node, flags, ast.SymbolFlags.FunctionScopedVariableExcludes);
 }
 
 priv fn get_initializer_symbol(a: ast.Ast, symbol: ast.SymbolId) -> ast.SymbolId {
@@ -1185,6 +1357,7 @@ priv fn get_initializer_symbol(a: ast.Ast, symbol: ast.SymbolId) -> ast.SymbolId
     if initializer is .Some(node) && a.is_expando_initializer(declaration, initializer) { a.symbol(node) } else { ast.SymbolId.NONE }
 }
 
+@inline(never)
 priv fn Binder.bind_this_property_assignment(mut b: Binder, node: ast.NodeId) {
     if !b.ast.is_in_js_file(node) || b.this_container == ast.NodeId.NONE { return; }
     let left = b.ast.binary_expression_left(node);
@@ -1216,6 +1389,7 @@ priv fn Binder.get_this_class_and_symbol_table(mut b: Binder) -> (ast.SymbolId, 
     }
 }
 
+@inline(never)
 priv fn Binder.bind_enum_declaration(mut b: Binder, node: ast.NodeId) {
     if b.ast.is_enum_const(node) {
         b.bind_block_scoped_declaration(node, ast.SymbolFlags.ConstEnum, ast.SymbolFlags.ConstEnumExcludes);
@@ -1224,6 +1398,7 @@ priv fn Binder.bind_enum_declaration(mut b: Binder, node: ast.NodeId) {
     }
 }
 
+@inline(never)
 priv fn Binder.bind_variable_declaration_or_binding_element(mut b: Binder, node: ast.NodeId) {
     let .Some(name) = b.ast.name(node) else { return };
     b.check_strict_mode_eval_or_arguments(node, .Some(name));
@@ -1251,6 +1426,7 @@ priv fn Binder.bind_variable_declaration_or_binding_element(mut b: Binder, node:
     }
 }
 
+@inline(never)
 priv fn Binder.bind_parameter(mut b: Binder, node: ast.NodeId) {
     let name = b.ast.parameter_declaration_name(node);
     // It is a SyntaxError if the identifier eval or arguments appears within a FormalParameterList of a
@@ -1274,6 +1450,7 @@ priv fn Binder.bind_parameter(mut b: Binder, node: ast.NodeId) {
     }
 }
 
+@inline(never)
 priv fn Binder.bind_function_declaration(mut b: Binder, node: ast.NodeId) {
     b.note_async_function(node);
     b.check_strict_mode_function_name(node);
@@ -1288,14 +1465,14 @@ priv fn get_infer_type_container(a: ast.Ast, node: ast.NodeId) -> Option<ast.Nod
     if extends_type is .Some(extends_type) { a.parent(extends_type) } else { .None }
 }
 
+@inline(never)
 priv fn Binder.bind_anonymous_declaration(mut b: Binder, node: ast.NodeId, symbol_flags: u32, name: ast.NameId) {
-    let symbol = b.new_symbol(symbol_flags, name);
-    if symbol_flags & (ast.SymbolFlags.EnumMember | ast.SymbolFlags.ClassMember) != 0 {
-        b.ast.set_symbol_parent(symbol, b.ast.symbol(b.container));
-    }
-    b.add_declaration_to_symbol(symbol, node, symbol_flags);
+    let has_parent = symbol_flags & (ast.SymbolFlags.EnumMember | ast.SymbolFlags.ClassMember) != 0;
+    let parent = if has_parent { b.ast.symbol(b.container) } else { ast.SymbolId.NONE };
+    let _ = b.new_declared_symbol(symbol_flags, name, node, parent);
 }
 
+@inline(never)
 priv fn Binder.bind_block_scoped_declaration(mut b: Binder, node: ast.NodeId, symbol_flags: u32, symbol_excludes: u32) {
     let container = b.block_scope_container;
     let _ = if b.ast.kind(container) == .ModuleDeclaration || b.ast.kind(container) == .SourceFile && b.is_external_or_common_js_module() {
@@ -1305,6 +1482,7 @@ priv fn Binder.bind_block_scoped_declaration(mut b: Binder, node: ast.NodeId, sy
     };
 }
 
+@inline(never)
 priv fn Binder.bind_type_parameter(mut b: Binder, node: ast.NodeId) {
     let parent = b.ast.up(node);
     if b.ast.kind(parent) != .InferType {
@@ -1343,21 +1521,19 @@ priv fn Binder.lookup_name(b: Binder, name: ast.Name, container: ast.NodeId) -> 
 // The binder visits every node in the syntax tree so it is a convenient place to perform a single localized
 // check for reserved words used as identifiers in strict mode code, as well as `yield` or `await` in
 // [Yield] or [Await] contexts, respectively.
+//
+// The parser has marked the identifiers that need the check (`Ast.set_identifier_flow`).
+@inline(never)
 priv fn Binder.check_contextual_identifier(mut b: Binder, node: ast.NodeId) {
     // Report error only if there are no parse errors in file
     if b.has_diagnostics { return; }
     // strict mode identifiers
     let original_keyword_kind = scanner.get_identifier_token(b.ast.bytes(b.ast.identifier_text(node)));
-    if original_keyword_kind != .Identifier { b.check_contextual_keyword(node, original_keyword_kind); }
-}
-
-@inline(never)
-priv fn Binder.check_contextual_keyword(mut b: Binder, node: ast.NodeId, original_keyword_kind: ast.Kind) {
     let flags = b.ast.flags(node);
     if flags & (ast.NodeFlags.Ambient | ast.NodeFlags.JSDoc) != 0 || b.ast.is_identifier_name(node) { return; }
     let message = if original_keyword_kind >= ast.Kind.FIRST_FUTURE_RESERVED_WORD && original_keyword_kind <= ast.Kind.LAST_FUTURE_RESERVED_WORD {
         b.get_strict_mode_identifier_message(node)
-    } else if original_keyword_kind == .AwaitKeyword && b.file.external_module_indicator.is_some() && b.ast.is_in_top_level_context(node) {
+    } else if original_keyword_kind == .AwaitKeyword && b.external_module_indicator.is_some() && b.ast.is_in_top_level_context(node) {
         diagnostics.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_AT_THE_TOP_LEVEL_OF_A_MODULE
     } else if original_keyword_kind == .AwaitKeyword && flags & ast.NodeFlags.AwaitContext != 0 {
         diagnostics.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_THAT_CANNOT_BE_USED_HERE
@@ -1368,6 +1544,7 @@ priv fn Binder.check_contextual_keyword(mut b: Binder, node: ast.NodeId, origina
     b.error_on_node(node, message, [name]);
 }
 
+@inline(never)
 priv fn Binder.check_private_identifier(mut b: Binder, node: ast.NodeId) {
     // Report error only if there are no parse errors in file
     if !b.has_diagnostics && b.ast.text_is(b.ast.text(node), "#constructor") {
@@ -1382,7 +1559,7 @@ priv fn Binder.get_strict_mode_identifier_message(b: Binder, node: ast.NodeId) -
     if b.ast.get_containing_class(node).is_some() {
         return diagnostics.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_IN_STRICT_MODE_CLASS_DEFINITIONS_ARE_AUTOMATICALLY_IN_STRICT_MODE;
     }
-    if b.file.external_module_indicator.is_some() {
+    if b.external_module_indicator.is_some() {
         return diagnostics.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_IN_STRICT_MODE_MODULES_ARE_AUTOMATICALLY_IN_STRICT_MODE;
     }
     diagnostics.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_IN_STRICT_MODE
@@ -1410,6 +1587,7 @@ priv fn Binder.check_strict_mode_function_name(mut b: Binder, node: ast.NodeId) 
     if b.ast.flags(node) & ast.NodeFlags.Ambient == 0 { b.check_strict_mode_eval_or_arguments(node, b.ast.name(node)); }
 }
 
+@inline(never)
 priv fn Binder.check_strict_mode_binary_expression(mut b: Binder, node: ast.NodeId) {
     // ECMA 262 (Annex C) The identifier eval or arguments may not appear as the LeftHandSideExpression of an
     // Assignment operator(11.13) or of a PostfixExpression(11.3)
@@ -1417,6 +1595,7 @@ priv fn Binder.check_strict_mode_binary_expression(mut b: Binder, node: ast.Node
     b.check_strict_mode_eval_or_arguments(node, .Some(b.ast.binary_expression_left(node)));
 }
 
+@inline(never)
 priv fn Binder.check_strict_mode_catch_clause(mut b: Binder, node: ast.NodeId) {
     // It is a SyntaxError if a TryStatement with a Catch occurs within strict code and the Identifier of the
     // Catch production is eval or arguments
@@ -1424,6 +1603,7 @@ priv fn Binder.check_strict_mode_catch_clause(mut b: Binder, node: ast.NodeId) {
     b.check_strict_mode_eval_or_arguments(node, b.ast.name(variable_declaration));
 }
 
+@inline(never)
 priv fn Binder.check_strict_mode_delete_expression(mut b: Binder, node: ast.NodeId) {
     // Grammar checking
     let expression = b.ast.delete_expression_expression(node);
@@ -1434,6 +1614,7 @@ priv fn Binder.check_strict_mode_delete_expression(mut b: Binder, node: ast.Node
     }
 }
 
+@inline(never)
 priv fn Binder.check_strict_mode_postfix_unary_expression(mut b: Binder, node: ast.NodeId) {
     // Grammar checking
     // The identifier eval or arguments may not appear as the LeftHandSideExpression of an
@@ -1442,6 +1623,7 @@ priv fn Binder.check_strict_mode_postfix_unary_expression(mut b: Binder, node: a
     b.check_strict_mode_eval_or_arguments(node, .Some(b.ast.postfix_unary_expression_operand(node)));
 }
 
+@inline(never)
 priv fn Binder.check_strict_mode_prefix_unary_expression(mut b: Binder, node: ast.NodeId) {
     // Grammar checking
     if b.ast.prefix_unary_expression_operator(node) is .PlusPlusToken | .MinusMinusToken {
@@ -1449,11 +1631,13 @@ priv fn Binder.check_strict_mode_prefix_unary_expression(mut b: Binder, node: as
     }
 }
 
+@inline(never)
 priv fn Binder.check_strict_mode_with_statement(mut b: Binder, node: ast.NodeId) {
     // Grammar checking for withStatement
     b.error_on_first_token(node, diagnostics.X_WITH_STATEMENTS_ARE_NOT_ALLOWED_IN_STRICT_MODE, []);
 }
 
+@inline(never)
 priv fn Binder.check_strict_mode_labeled_statement(mut b: Binder, node: ast.NodeId) {
     // Grammar checking for labeledStatement
     let statement = b.ast.labeled_statement_statement(node);
@@ -1465,7 +1649,7 @@ priv fn Binder.check_strict_mode_labeled_statement(mut b: Binder, node: ast.Node
 priv fn is_eval_or_arguments_identifier(a: ast.Ast, node: ast.NodeId) -> bool {
     if !a.is_identifier(node) { return false; }
     let text = a.identifier_text(node);
-    a.text_is(text, "eval") || a.text_is(text, "arguments")
+    text.count == 4 && a.text_is(text, "eval") || text.count == 9 && a.text_is(text, "arguments")
 }
 
 priv fn Binder.check_strict_mode_eval_or_arguments(mut b: Binder, context_node: ast.NodeId, name: Option<ast.NodeId>) {
@@ -1482,14 +1666,16 @@ priv fn Binder.get_strict_mode_eval_or_arguments_message(b: Binder, node: ast.No
     if b.ast.is_class_like(node) || b.ast.get_containing_class(node).is_some() {
         return diagnostics.CODE_CONTAINED_IN_A_CLASS_IS_EVALUATED_IN_JAVA_SCRIPT_S_STRICT_MODE_WHICH_DOES_NOT_ALLOW_THIS_USE_OF_0_FOR_MOR_1210;
     }
-    if b.file.external_module_indicator.is_some() { return diagnostics.INVALID_USE_OF_0_MODULES_ARE_AUTOMATICALLY_IN_STRICT_MODE; }
+    if b.external_module_indicator.is_some() { return diagnostics.INVALID_USE_OF_0_MODULES_ARE_AUTOMATICALLY_IN_STRICT_MODE; }
     diagnostics.INVALID_USE_OF_0_IN_STRICT_MODE
 }
 
 // All container nodes are kept on a linked list in declaration order. This list is used by
 // the getLocalNameOfContainer function in the type checker to validate that the local name
 // used for a container is unique.
-priv fn Binder.bind_container(mut b: Binder, node: ast.NodeId, container_flags: u32) {
+// `bind_node` does this for the containers that are only block-containers.
+@inline(never)
+priv fn Binder.bind_container(mut b: Binder, node: ast.NodeId, kind: ast.Kind, container_flags: u32) {
     // Before we recurse into a node's children, we first save the existing parent, container
     // and block-container.  Then after we pop out of processing the children, we restore
     // these saved values.
@@ -1517,28 +1703,25 @@ priv fn Binder.bind_container(mut b: Binder, node: ast.NodeId, container_flags: 
         b.container = node;
         b.block_scope_container = node;
         if container_flags & ContainerFlags.HasLocals != 0 { b.add_to_container_chain(node); }
-    } else if container_flags & ContainerFlags.IsBlockScopedContainer != 0 {
-        b.block_scope_container = node;
-        b.add_to_container_chain(node);
     }
     if container_flags & ContainerFlags.IsThisContainer != 0 { b.this_container = node; }
     if container_flags & ContainerFlags.IsControlFlowContainer != 0 {
-        b.bind_control_flow_container(node, container_flags);
+        b.bind_control_flow_container(node, kind, container_flags);
     } else if container_flags & ContainerFlags.IsInterface != 0 {
         let save_seen_this_keyword = b.seen_this_keyword;
         b.seen_this_keyword = false;
-        b.bind_children(node);
+        b.bind_container_children(node, kind);
         // ContainsThis cannot overlap with HasExtendedUnicodeEscape on Identifier
         let flags = b.ast.flags(node) & ~ast.NodeFlags.ContainsThis;
         b.ast.set_flags(node, if b.seen_this_keyword { flags | ast.NodeFlags.ContainsThis } else { flags });
         b.seen_this_keyword = save_seen_this_keyword;
     } else {
-        b.bind_children(node);
+        b.bind_container_children(node, kind);
     }
-    if b.ast.is_source_file(node) {
+    if kind == .SourceFile {
         if b.ast.is_in_js_file(node) { b.finish_js_source_file(node); }
         if b.is_external_or_common_js_module() { b.bind_common_js_type_exports(b.ast.symbol(node)); }
-    } else if b.ast.is_ambient_module(node) {
+    } else if kind == .ModuleDeclaration && b.ast.is_ambient_module(node) {
         b.bind_common_js_type_exports(b.ast.symbol(node));
     }
     b.container = save_container;
@@ -1547,8 +1730,8 @@ priv fn Binder.bind_container(mut b: Binder, node: ast.NodeId, container_flags: 
 }
 
 /// The part of Go's `bindContainer` for a container with a control flow of its own.
-priv fn Binder.bind_control_flow_container(mut b: Binder, node: ast.NodeId, container_flags: u32) {
-    let kind = b.ast.kind(node);
+@inline(always)
+priv fn Binder.bind_control_flow_container(mut b: Binder, node: ast.NodeId, kind: ast.Kind, container_flags: u32) {
     let save_current_flow = b.current_flow;
     let save_break_target = b.current_break_target;
     let save_continue_target = b.current_continue_target;
@@ -1558,9 +1741,9 @@ priv fn Binder.bind_control_flow_container(mut b: Binder, node: ast.NodeId, cont
     let save_has_explicit_return = b.has_explicit_return;
     let save_seen_this_keyword = b.seen_this_keyword;
     let is_immediately_invoked = container_flags & ContainerFlags.IsFunctionExpression != 0
+            && b.ast.get_immediately_invoked_function_expression(node).is_some()
             && !b.ast.has_syntactic_modifier(node, ast.ModifierFlags.Async)
             && !is_generator_function_expression(b.ast, node)
-            && b.ast.get_immediately_invoked_function_expression(node).is_some()
         || kind == .ClassStaticBlockDeclaration;
     // A non-async, non-generator IIFE is considered part of the containing control flow. Return statements behave
     // similarly to break statements that exit to a label just past the statement body.
@@ -1578,7 +1761,7 @@ priv fn Binder.bind_control_flow_container(mut b: Binder, node: ast.NodeId, cont
     b.first_active_label = b.active_labels.len();
     b.has_explicit_return = false;
     b.seen_this_keyword = false;
-    b.bind_children(node);
+    b.bind_container_children(node, kind);
     // Reset flags (for incremental scenarios)
     let flags = b.ast.flags(node) & ~(ast.NodeFlags.ReachabilityAndEmitFlags | ast.NodeFlags.ContainsThis);
     if container_flags & ContainerFlags.IsFunctionLike != 0
@@ -1620,7 +1803,7 @@ priv fn Binder.finish_js_source_file(mut b: Binder, node: ast.NodeId) {
             b.bind_block_scoped_declaration(statement, ast.SymbolFlags.TypeAlias, ast.SymbolFlags.TypeAliasExcludes);
         }
     }
-    assert(b.seen_common_js_module_indicator == b.file.common_js_module_indicator.is_some()); // binder missed a CommonJS module indicator
+    assert(b.seen_common_js_module_indicator == b.common_js_module_indicator.is_some()); // binder missed a CommonJS module indicator
     if b.seen_common_js_module_indicator {
         b.declare_common_js_variable(ast.NameId.MODULE);
         b.declare_common_js_variable(ast.NameId.EXPORTS);
@@ -1628,7 +1811,7 @@ priv fn Binder.finish_js_source_file(mut b: Binder, node: ast.NodeId) {
 }
 
 priv fn Binder.declare_common_js_variable(mut b: Binder, name: ast.NameId) {
-    let root = b.file.root;
+    let root = b.root;
     let locals = b.ast.get_locals(root);
     if b.ast.table_get(locals, b.ast.name_at(name)) != ast.SymbolId.NONE { return; }
     let symbol = b.new_symbol(ast.SymbolFlags.FunctionScopedVariable | ast.SymbolFlags.ModuleExports, name);
@@ -1646,7 +1829,13 @@ priv fn Binder.declare_common_js_variable(mut b: Binder, name: ast.NameId) {
     b.ast.table_set(locals, b.ast.name_at(name), symbol);
 }
 
-priv fn Binder.bind_children(mut b: Binder, node: ast.NodeId) {
+/// `bind_children` as one function, to keep the frame of `bind_container` small.
+@inline(never)
+priv fn Binder.bind_container_children(mut b: Binder, node: ast.NodeId, kind: ast.Kind) { b.bind_children(node, kind); }
+
+@inline(always)
+priv fn Binder.bind_children(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
+    let plan = PLANS[kind.to_u32()];
     let save_in_assignment_pattern = b.in_assignment_pattern;
     // Most nodes aren't valid in an assignment pattern, so we clear the value here
     // and set it before we descend into nodes that could actually be part of an assignment pattern.
@@ -1655,11 +1844,26 @@ priv fn Binder.bind_children(mut b: Binder, node: ast.NodeId) {
         b.ast.set_node_flow(node, ast.FlowId.NONE);
         if b.ast.is_potentially_executable_node(node) { b.ast.add_flags(node, ast.NodeFlags.Unreachable); }
         b.bind_each_child(node);
-        b.in_assignment_pattern = save_in_assignment_pattern;
-        return;
+    } else {
+        if plan & IS_STATEMENT != 0 { b.ast.set_node_flow_of(node, kind, b.current_flow); }
+        if kind == .Block {
+            // Without the frame of `bind_flow`, because blocks can be nested deeply.
+            b.bind_each_statement_functions_first(b.ast.block_statements(node));
+        } else if plan & HAS_FLOW != 0 {
+            b.bind_flow(node, kind, save_in_assignment_pattern);
+        } else if plan & IS_CHAIN != 0 && b.ast.is_optional_chain(node) {
+            b.bind_optional_chain_flow(node);
+        } else {
+            if plan & KEEPS_PATTERN != 0 { b.in_assignment_pattern = save_in_assignment_pattern; }
+            b.bind_each_child_inline(node, kind);
+        }
     }
-    let kind = b.ast.kind(node);
-    if ast.Kind.FIRST_STATEMENT <= kind && kind <= ast.Kind.LAST_STATEMENT { b.ast.set_node_flow(node, b.current_flow); }
+    b.in_assignment_pattern = save_in_assignment_pattern;
+}
+
+/// The part of Go's `bindChildren` for the kinds that change the control flow or visit their children in another order.
+@inline(never)
+priv fn Binder.bind_flow(mut b: Binder, node: ast.NodeId, kind: ast.Kind, save_in_assignment_pattern: bool) {
     match kind {
         .WhileStatement => b.bind_while_statement(node),
         .DoStatement => b.bind_do_statement(node),
@@ -1683,59 +1887,85 @@ priv fn Binder.bind_children(mut b: Binder, node: ast.NodeId) {
                 // Carry over whether we are in an assignment pattern to
                 // binary expressions that could actually be an initializer
                 b.in_assignment_pattern = save_in_assignment_pattern;
-                b.bind_destructuring_assignment_flow(node);
-                return;
+                return b.bind_destructuring_assignment_flow(node);
             }
             b.bind_binary_expression_flow(node);
         }
         .DeleteExpression => b.bind_delete_expression_flow(node),
         .ConditionalExpression => b.bind_conditional_expression_flow(node),
         .VariableDeclaration => b.bind_variable_declaration_flow(node),
-        .PropertyAccessExpression | .ElementAccessExpression | .NonNullExpression => b.bind_access_expression_flow(node),
         .CallExpression => b.bind_call_expression_flow(node),
-        .SourceFile => {
-            b.bind_each_statement_functions_first(b.ast.source_file_statements(node));
-            b.bind(b.ast.source_file_end_of_file_token(node));
-        }
-        .Block => b.bind_each_statement_functions_first(b.ast.block_statements(node)),
+        .SourceFile => b.bind_source_file_children(node),
         .ModuleBlock => b.bind_each_statement_functions_first(b.ast.module_block_statements(node)),
         .BindingElement => b.bind_binding_element_flow(node),
         .Parameter => b.bind_parameter_flow(node),
-        .ObjectLiteralExpression | .ArrayLiteralExpression | .PropertyAssignment | .SpreadElement => {
-            b.in_assignment_pattern = save_in_assignment_pattern;
-            b.bind_each_child(node);
+        _ => core.unreachable(),
+    }
+}
+
+@inline(never)
+priv fn Binder.bind_source_file_children(mut b: Binder, node: ast.NodeId) {
+    b.bind_each_statement_functions_first(b.ast.source_file_statements(node));
+    b.bind(b.ast.source_file_end_of_file_token(node));
+}
+
+@inline(never)
+priv fn Binder.bind_each_child(mut b: Binder, node: ast.NodeId) { b.bind_each_child_inline(node, b.ast.kind(node)); }
+
+/// Most nodes are the child of another one, and most of those are identifiers and other tokens. This keeps the calls for them few.
+@inline(always)
+priv fn Binder.bind_each_child_inline(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
+    let children = ast.ChildSlots.of(b.ast, node, kind);
+    while children.next() is .Some(c) {
+        if c % 4 == 0 {
+            if b.ast.child_at(node, c) is .Some(child) { b.bind_inline(child); }
+        } else {
+            b.bind_each_inline(b.ast.child_run(node, c));
         }
-        _ => b.bind_each_child(node),
-    }
-    b.in_assignment_pattern = save_in_assignment_pattern;
-}
-
-priv fn Binder.bind_each_child(mut b: Binder, node: ast.NodeId) {
-    let (start, end) = b.ast.child_slots(node);
-    for i in start..end {
-        let c = ast.CHILD_SLOTS[i].to_u32();
-        if c % 4 == 0 { b.bind_opt(b.ast.child_at(node, c)); } else { b.bind_each(b.ast.child_run(node, c)); }
     }
 }
 
-priv fn Binder.bind_each(mut b: Binder, nodes: ast.Nodes) { for i in 0..nodes.count { b.bind(b.ast.at(nodes, i)); } }
+priv fn Binder.bind_each(mut b: Binder, nodes: ast.Nodes) { b.bind_each_inline(nodes); }
+
+@inline(always)
+@overflow(wrap)
+priv fn Binder.bind_each_inline(mut b: Binder, nodes: ast.Nodes) { for i in 0..nodes.count { b.bind_inline(b.ast.at(nodes, i)); } }
+
+@inline(always)
+priv fn Binder.bind_inline(mut b: Binder, node: ast.NodeId) {
+    let kind = b.ast.kind(node);
+    if kind == .Identifier {
+        if b.ast.set_identifier_flow(node, b.current_flow) { b.bind_special_identifier(node); }
+    } else if kind <= ast.Kind.LAST_TOKEN {
+        b.bind_token(node, kind);
+    } else {
+        b.bind_node(node, kind);
+    }
+}
 
 priv fn Binder.bind_node_list(mut b: Binder, node_list: Option<ast.ListId>) { b.bind_each(b.ast.nodes_of_opt(node_list)); }
 
+@inline(never)
 priv fn Binder.bind_each_statement_functions_first(mut b: Binder, statements: ast.ListId) {
     let nodes = b.ast.nodes_of(statements);
-    let functions: u32 = 0;
+    let functions = b.bind_statements(nodes, true);
+    if functions != nodes.count { let _ = b.bind_statements(nodes, false); }
+}
+
+/// Binds the function declarations in `nodes` or the other statements, and returns how many there were. Statements can be
+/// nested deeply, so this keeps its frame small.
+@inline(always)
+@overflow(wrap)
+priv fn Binder.bind_statements(mut b: Binder, nodes: ast.Nodes, declarations: bool) -> u32 {
+    let count: u32 = 0;
     for i in 0..nodes.count {
         let node = b.ast.at(nodes, i);
-        if b.ast.kind(node) != .FunctionDeclaration { continue; }
-        functions += 1;
-        b.bind(node);
+        let kind = b.ast.kind(node);
+        if (kind == .FunctionDeclaration) != declarations { continue; }
+        count += 1;
+        if kind <= ast.Kind.LAST_TOKEN { b.bind(node); } else { b.bind_node(node, kind); }
     }
-    if functions == nodes.count { return; }
-    for i in 0..nodes.count {
-        let node = b.ast.at(nodes, i);
-        if b.ast.kind(node) != .FunctionDeclaration { b.bind(node); }
-    }
+    count
 }
 
 priv fn Binder.set_continue_target(mut b: Binder, start: ast.NodeId, target: LabelId) -> LabelId {
@@ -1835,6 +2065,7 @@ priv fn Binder.bind_destructuring_target_flow(mut b: Binder, node: ast.NodeId) {
     }
 }
 
+@inline(never)
 priv fn Binder.bind_while_statement(mut b: Binder, node: ast.NodeId) {
     let pre_while_label = b.create_loop_label();
     let _ = b.set_continue_target(node, pre_while_label);
@@ -1850,6 +2081,7 @@ priv fn Binder.bind_while_statement(mut b: Binder, node: ast.NodeId) {
     b.drop_labels(pre_while_label);
 }
 
+@inline(never)
 priv fn Binder.bind_do_statement(mut b: Binder, node: ast.NodeId) {
     let pre_do_label = b.create_loop_label();
     let pre_condition_label = b.create_branch_label();
@@ -1865,6 +2097,7 @@ priv fn Binder.bind_do_statement(mut b: Binder, node: ast.NodeId) {
     b.drop_labels(pre_do_label);
 }
 
+@inline(never)
 priv fn Binder.bind_for_statement(mut b: Binder, node: ast.NodeId) {
     b.bind_opt(b.ast.for_statement_initializer(node));
     if b.current_flow == b.unreachable_flow {
@@ -1896,6 +2129,7 @@ priv fn Binder.bind_for_statement(mut b: Binder, node: ast.NodeId) {
     b.drop_labels(pre_loop_label);
 }
 
+@inline(never)
 priv fn Binder.bind_for_in_or_for_of_statement(mut b: Binder, node: ast.NodeId) {
     b.bind(b.ast.for_in_or_of_statement_expression(node));
     let initializer = b.ast.for_in_or_of_statement_initializer(node);
@@ -1924,6 +2158,7 @@ priv fn Binder.bind_for_in_or_for_of_statement(mut b: Binder, node: ast.NodeId) 
     b.drop_labels(pre_loop_label);
 }
 
+@inline(never)
 priv fn Binder.bind_if_statement(mut b: Binder, node: ast.NodeId) {
     let then_label = b.create_branch_label();
     let else_label = b.create_branch_label();
@@ -1939,6 +2174,7 @@ priv fn Binder.bind_if_statement(mut b: Binder, node: ast.NodeId) {
     b.drop_labels(then_label);
 }
 
+@inline(never)
 priv fn Binder.bind_return_statement(mut b: Binder, node: ast.NodeId) {
     b.bind_opt(b.ast.return_statement_expression(node));
     if b.current_return_target != NO_LABEL { b.add_antecedent(b.current_return_target, b.current_flow); }
@@ -1947,18 +2183,21 @@ priv fn Binder.bind_return_statement(mut b: Binder, node: ast.NodeId) {
     b.has_flow_effects = true;
 }
 
+@inline(never)
 priv fn Binder.bind_throw_statement(mut b: Binder, node: ast.NodeId) {
     b.bind(b.ast.throw_statement_expression(node));
     b.current_flow = b.unreachable_flow;
     b.has_flow_effects = true;
 }
 
+@inline(never)
 priv fn Binder.bind_break_statement(mut b: Binder, node: ast.NodeId) {
     let .Some(label) = b.ast.break_statement_label(node) else { return b.bind_break_or_continue_flow(b.current_break_target) };
     b.bind(label);
     if b.find_active_label(label) is .Some(i) { b.bind_break_or_continue_flow(b.active_labels[i].break_target); }
 }
 
+@inline(never)
 priv fn Binder.bind_continue_statement(mut b: Binder, node: ast.NodeId) {
     let .Some(label) = b.ast.continue_statement_label(node) else { return b.bind_break_or_continue_flow(b.current_continue_target) };
     b.bind(label);
@@ -1986,6 +2225,7 @@ priv fn Binder.bind_break_or_continue_flow(mut b: Binder, flow_label: LabelId) {
     b.has_flow_effects = true;
 }
 
+@inline(never)
 priv fn Binder.bind_try_statement(mut b: Binder, node: ast.NodeId) {
     // We conservatively assume that *any* code in the try block can cause an exception, but we only need
     // to track code that causes mutations (because only mutations widen the possible control flow type of
@@ -2069,6 +2309,7 @@ priv fn Binder.bind_try_statement(mut b: Binder, node: ast.NodeId) {
     b.drop_labels(normal_exit_label);
 }
 
+@inline(never)
 priv fn Binder.bind_switch_statement(mut b: Binder, node: ast.NodeId) {
     let post_switch_label = b.create_branch_label();
     b.bind(b.ast.switch_statement_expression(node));
@@ -2094,6 +2335,7 @@ priv fn Binder.bind_switch_statement(mut b: Binder, node: ast.NodeId) {
     b.drop_labels(post_switch_label);
 }
 
+@inline(never)
 priv fn Binder.bind_case_block(mut b: Binder, node: ast.NodeId) {
     let switch_statement = b.ast.up(node);
     let clauses = b.ast.nodes_of(b.ast.case_block_clauses(node));
@@ -2128,6 +2370,7 @@ priv fn Binder.bind_case_block(mut b: Binder, node: ast.NodeId) {
     }
 }
 
+@inline(never)
 priv fn Binder.bind_case_or_default_clause(mut b: Binder, node: ast.NodeId) {
     if b.ast.is_case_clause(node) {
         let save_current_flow = b.current_flow;
@@ -2138,6 +2381,7 @@ priv fn Binder.bind_case_or_default_clause(mut b: Binder, node: ast.NodeId) {
     b.bind_each(b.ast.nodes_of(b.ast.any_case_or_default_clause_statements(node)));
 }
 
+@inline(never)
 priv fn Binder.bind_expression_statement(mut b: Binder, node: ast.NodeId) {
     let expression = b.ast.expression_statement_expression(node);
     b.bind(expression);
@@ -2154,6 +2398,7 @@ priv fn Binder.maybe_bind_expression_flow_if_call(mut b: Binder, node: ast.NodeI
     }
 }
 
+@inline(never)
 priv fn Binder.bind_labeled_statement(mut b: Binder, node: ast.NodeId) {
     let post_statement_label = b.create_branch_label();
     let label = b.ast.labeled_statement_label(node);
@@ -2174,6 +2419,7 @@ priv fn Binder.bind_labeled_statement(mut b: Binder, node: ast.NodeId) {
     b.drop_labels(post_statement_label);
 }
 
+@inline(never)
 priv fn Binder.bind_prefix_unary_expression_flow(mut b: Binder, node: ast.NodeId) {
     let operator = b.ast.prefix_unary_expression_operator(node);
     if operator == .ExclamationToken {
@@ -2189,6 +2435,7 @@ priv fn Binder.bind_prefix_unary_expression_flow(mut b: Binder, node: ast.NodeId
     }
 }
 
+@inline(never)
 priv fn Binder.bind_postfix_unary_expression_flow(mut b: Binder, node: ast.NodeId) {
     b.bind_each_child(node);
     if b.ast.postfix_unary_expression_operator(node) is .PlusPlusToken | .MinusMinusToken {
@@ -2196,6 +2443,7 @@ priv fn Binder.bind_postfix_unary_expression_flow(mut b: Binder, node: ast.NodeI
     }
 }
 
+@inline(never)
 priv fn Binder.bind_destructuring_assignment_flow(mut b: Binder, node: ast.NodeId) {
     let left = b.ast.binary_expression_left(node);
     if b.in_assignment_pattern {
@@ -2216,6 +2464,7 @@ priv fn Binder.bind_destructuring_assignment_flow(mut b: Binder, node: ast.NodeI
     b.bind_assignment_target_flow(left);
 }
 
+@inline(never)
 priv fn Binder.bind_binary_expression_flow(mut b: Binder, node: ast.NodeId) {
     let operator_token = b.ast.binary_expression_operator_token(node);
     let operator = b.ast.kind(operator_token);
@@ -2275,12 +2524,14 @@ priv fn Binder.bind_logical_like_expression(mut b: Binder, node: ast.NodeId, tru
     }
 }
 
+@inline(never)
 priv fn Binder.bind_delete_expression_flow(mut b: Binder, node: ast.NodeId) {
     b.bind_each_child(node);
     let expression = b.ast.delete_expression_expression(node);
     if b.ast.is_property_access_expression(expression) { b.bind_assignment_target_flow(expression); }
 }
 
+@inline(never)
 priv fn Binder.bind_conditional_expression_flow(mut b: Binder, node: ast.NodeId) {
     let true_label = b.create_branch_label();
     let false_label = b.create_branch_label();
@@ -2302,6 +2553,7 @@ priv fn Binder.bind_conditional_expression_flow(mut b: Binder, node: ast.NodeId)
     b.drop_labels(true_label);
 }
 
+@inline(never)
 priv fn Binder.bind_variable_declaration_flow(mut b: Binder, node: ast.NodeId) {
     b.bind_each_child(node);
     if b.ast.variable_declaration_initializer(node).is_some() || b.ast.is_for_in_or_of_statement(b.ast.up(b.ast.up(node))) {
@@ -2318,11 +2570,7 @@ priv fn Binder.bind_initialized_variable_flow(mut b: Binder, node: ast.NodeId) {
     }
 }
 
-/// Go `bindAccessExpressionFlow` and `bindNonNullExpressionFlow`.
-priv fn Binder.bind_access_expression_flow(mut b: Binder, node: ast.NodeId) {
-    if b.ast.is_optional_chain(node) { b.bind_optional_chain_flow(node); } else { b.bind_each_child(node); }
-}
-
+/// The part of Go's `bindAccessExpressionFlow`, `bindNonNullExpressionFlow` and `bindCallExpressionFlow` for an optional chain.
 priv fn Binder.bind_optional_chain_flow(mut b: Binder, node: ast.NodeId) {
     if !is_top_level_logical_expression(b.ast, node) {
         let (true_target, false_target) = (b.current_true_target, b.current_false_target);
@@ -2394,6 +2642,7 @@ priv fn Binder.bind_optional_chain_rest(mut b: Binder, node: ast.NodeId) {
     }
 }
 
+@inline(never)
 priv fn Binder.bind_call_expression_flow(mut b: Binder, node: ast.NodeId) {
     let expression = b.ast.call_expression_expression(node);
     if b.ast.is_optional_chain(node) {
@@ -2419,6 +2668,7 @@ priv fn Binder.bind_call_expression_flow(mut b: Binder, node: ast.NodeId) {
     }
 }
 
+@inline(never)
 priv fn Binder.bind_binding_element_flow(mut b: Binder, node: ast.NodeId) {
     // When evaluating a binding pattern, the initializer is evaluated before the binding pattern, per:
     // - https://tc39.es/ecma262/#sec-destructuring-binding-patterns-runtime-semantics-iteratorbindinginitialization
@@ -2431,6 +2681,7 @@ priv fn Binder.bind_binding_element_flow(mut b: Binder, node: ast.NodeId) {
     b.bind_opt(b.ast.binding_element_name(node));
 }
 
+@inline(never)
 priv fn Binder.bind_parameter_flow(mut b: Binder, node: ast.NodeId) {
     b.bind_node_list(b.ast.parameter_declaration_modifiers(node));
     b.bind_opt(b.ast.parameter_declaration_dot_dot_dot_token(node));
@@ -2488,12 +2739,13 @@ pub fn set_value_declaration(mut a: ast.Ast, symbol: ast.SymbolId, node: ast.Nod
     }
 }
 
-pub fn get_container_flags(a: ast.Ast, node: ast.NodeId) -> u32 {
+/// The flags for a node of a kind, with `DEPENDS_ON_NODE` where the kind does not decide alone.
+priv fn container_flags_of(kind: ast.Kind) -> u32 {
     let function = ContainerFlags.IsContainer
         | ContainerFlags.IsControlFlowContainer
         | ContainerFlags.HasLocals
         | ContainerFlags.IsFunctionLike;
-    match a.kind(node) {
+    match kind {
         .ClassExpression | .ClassDeclaration | .EnumDeclaration | .ObjectLiteralExpression | .TypeLiteral | .JsxAttributes => {
             ContainerFlags.IsContainer
         }
@@ -2502,13 +2754,7 @@ pub fn get_container_flags(a: ast.Ast, node: ast.NodeId) -> u32 {
             ContainerFlags.IsContainer | ContainerFlags.HasLocals
         }
         .SourceFile => ContainerFlags.IsContainer | ContainerFlags.IsControlFlowContainer | ContainerFlags.HasLocals,
-        .GetAccessor | .SetAccessor | .MethodDeclaration => {
-            if a.is_object_literal_or_class_expression_method_or_accessor(node) {
-                function | ContainerFlags.IsObjectLiteralOrClassExpressionMethodOrAccessor | ContainerFlags.IsThisContainer
-            } else {
-                function | ContainerFlags.IsThisContainer
-            }
-        }
+        .GetAccessor | .SetAccessor | .MethodDeclaration => function | ContainerFlags.IsThisContainer | DEPENDS_ON_NODE,
         .Constructor | .FunctionDeclaration | .ClassStaticBlockDeclaration => function | ContainerFlags.IsThisContainer,
         .MethodSignature | .CallSignature | .FunctionType | .ConstructSignature | .ConstructorType => {
             function | ContainerFlags.PropagatesThisKeyword
@@ -2516,25 +2762,38 @@ pub fn get_container_flags(a: ast.Ast, node: ast.NodeId) -> u32 {
         .FunctionExpression => function | ContainerFlags.IsFunctionExpression | ContainerFlags.IsThisContainer,
         .ArrowFunction => function | ContainerFlags.IsFunctionExpression | ContainerFlags.PropagatesThisKeyword,
         .ModuleBlock => ContainerFlags.IsControlFlowContainer,
-        .PropertyDeclaration => {
-            if a.initializer(node).is_some() {
-                ContainerFlags.IsControlFlowContainer | ContainerFlags.IsThisContainer
-            } else {
-                ContainerFlags.None
-            }
-        }
+        .PropertyDeclaration => ContainerFlags.IsControlFlowContainer | ContainerFlags.IsThisContainer | DEPENDS_ON_NODE,
         .CatchClause | .ForStatement | .ForInStatement | .ForOfStatement | .CaseBlock => {
             ContainerFlags.IsBlockScopedContainer | ContainerFlags.HasLocals
         }
+        .Block => ContainerFlags.IsBlockScopedContainer | ContainerFlags.HasLocals | DEPENDS_ON_NODE,
+        _ => ContainerFlags.None,
+    }
+}
+
+pub fn get_container_flags(a: ast.Ast, node: ast.NodeId) -> u32 { container_flags_in(a, node, PLANS[a.kind(node).to_u32()]) }
+
+@inline(always)
+priv fn container_flags_in(a: ast.Ast, node: ast.NodeId, plan: u32) -> u32 {
+    let flags = plan & ~PLAN_BITS;
+    if plan & DEPENDS_ON_NODE == 0 { flags } else { get_container_flags_of_node(a, node, flags) }
+}
+
+@inline(never)
+priv fn get_container_flags_of_node(a: ast.Ast, node: ast.NodeId, flags: u32) -> u32 {
+    match a.kind(node) {
         .Block => {
             let parent = a.up(node);
-            if a.is_function_like(parent) || a.is_class_static_block_declaration(parent) {
-                ContainerFlags.None
+            if a.is_function_like(parent) || a.is_class_static_block_declaration(parent) { ContainerFlags.None } else { flags }
+        }
+        .PropertyDeclaration => if a.initializer(node).is_some() { flags } else { ContainerFlags.None },
+        _ => {
+            if a.is_object_literal_or_class_expression_method_or_accessor(node) {
+                flags | ContainerFlags.IsObjectLiteralOrClassExpressionMethodOrAccessor
             } else {
-                ContainerFlags.IsBlockScopedContainer | ContainerFlags.HasLocals
+                flags
             }
         }
-        _ => ContainerFlags.None,
     }
 }
 
@@ -2561,7 +2820,8 @@ priv fn is_narrowable_reference(a: ast.Ast, start: ast.NodeId) -> bool {
     loop {
         match a.kind(node) {
             .Identifier | .ThisKeyword | .SuperKeyword | .MetaProperty => { return true; }
-            .PropertyAccessExpression | .ParenthesizedExpression | .NonNullExpression => { node = core.unwrap(a.expression(node)); }
+            .PropertyAccessExpression => { node = a.property_access_expression_expression(node); }
+            .ParenthesizedExpression | .NonNullExpression => { node = core.unwrap(a.expression(node)); }
             .ElementAccessExpression => {
                 let argument = a.element_access_expression_argument_expression(node);
                 if a.is_string_or_numeric_literal_like(argument) { return true; }
@@ -2633,13 +2893,13 @@ priv fn Binder.error_on_node(mut b: Binder, node: ast.NodeId, message: diagnosti
 
 @cold
 priv fn Binder.error_on_first_token(mut b: Binder, node: ast.NodeId, message: diagnostics.Message, args: [str]) {
-    let span = b.file_scanner.get_range_of_token_at_position(b.ast, b.file, b.ast.pos(node));
+    let span = b.file_scanner.get_range_of_token_at_position(b.ast, b.ast.file(b.root), b.ast.pos(node));
     b.add_diagnostic(ast.new_diagnostic(span, message, args));
 }
 
 /// The node is in the current file, since the binder got to it from there.
 priv fn Binder.create_diagnostic_for_node(mut b: Binder, node: ast.NodeId, message: diagnostics.Message, args: [str]) -> ast.Diagnostic {
-    ast.new_diagnostic(b.file_scanner.get_error_range_for_node(b.ast, b.file, node), message, args)
+    ast.new_diagnostic(b.file_scanner.get_error_range_for_node(b.ast, b.ast.file(b.root), node), message, args)
 }
 
 priv fn Binder.add_diagnostic(mut b: Binder, move diagnostic: ast.Diagnostic) { b.ast.lists.bind_diagnostics.push(diagnostic); }
