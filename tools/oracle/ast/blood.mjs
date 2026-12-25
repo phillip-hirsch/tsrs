@@ -23,7 +23,7 @@ main(() => {
     for (const file of ["main.go", "fields_gen.go", "kinds_gen.go"])
         fs.copyFileSync(path.join(ROOT, "tools/oracle/ast", file), path.join(oracle, file));
     run(["go", "build", "-o", GO, "./cmd/tsrs-oracle-ast"], { cwd: path.join(ROOT, "ts-ref/tsc") });
-    run(["blood", "build", "--release", "-o", BLOOD], { cwd: path.join(ROOT, "blood") });
+    run(["blood", "build", "--release", "--lto", "full", "-o", BLOOD], { cwd: path.join(ROOT, "blood") });
 
     fs.rmSync(path.join(OUT, "units"), { recursive: true, force: true });
     const lists = { tests: ["--make-tests", path.join(OUT, "units")], libs: ["--make-libs"] };
