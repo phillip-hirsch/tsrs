@@ -52,8 +52,9 @@ One namespace per Go package, one file per Go file where the size allows it: `co
   stored parent of the list is the node that has it. Read it with `Ast.parent`, which skips the list.
 - `ast.SourceFile` is the tree plus `FileInfo`, the fields of Go's `SourceFile`. Its slices (imports, diagnostics, pragmas)
   are runs in `Ast.lists`, because most files have none.
-- JSDoc of a TypeScript file is parsed when `parser.jsdoc_of` first asks for it, except that a comment with `@see`
-  or a `@link` tag is parsed with the file, as in Go.
+- JSDoc of a TypeScript file is parsed when `Parser.jsdoc_of` first asks for it, except that a comment with `@see`
+  or a `@link` tag is parsed with the file, as in Go. The parser copies a file when `jsdoc_of` turns to it from another one,
+  so ask file by file.
 - A text is raw bytes, as in Go. `core.Text` points into the source, or into a pool when the scanner computed it.
   A lone surrogate is kept as its three-byte form.
 - An `Ast` holds at most 2 GB of source, 2 GB of computed text and 2^32 words of nodes and lists (16 GB). At a limit an

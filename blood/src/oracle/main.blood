@@ -10,8 +10,8 @@ namespace oracle;
 
 pub struct Dumper {
     out: std.bytes.Bytes
-    file: ast.SourceFile
-    text: Vec<u8>
+    p: parser.Parser // with the tree
+    info: ast.FileInfo
 }
 
 pub fn Dumper.escaped(mut d: Dumper, bytes: [u8]) {
@@ -42,16 +42,16 @@ fn Dumper.length(mut d: Dumper, loc: core.TextRange) {
 fn Dumper.hex(mut d: Dumper, n: u32) { d.out.push_hex(n.to_u64(), 1, .Lower); }
 
 fn Dumper.at(mut d: Dumper, n: ast.NodeId) {
-    d.out.push_str(d.file.ast.kind(n).name());
+    d.out.push_str(d.p.ast.kind(n).name());
     d.out.push_byte('@');
-    d.pos(d.file.ast.pos(n));
+    d.pos(d.p.ast.pos(n));
     d.out.push_byte(':');
-    d.pos(d.file.ast.end(n));
+    d.pos(d.p.ast.end(n));
 }
 
 fn Dumper.node_ref(mut d: Dumper, n: Option<ast.NodeId>) {
     let .Some(n) = n else { return d.out.push_byte('-') };
-    if n == d.file.info.root { return d.out.push_str("self"); }
+    if n == d.info.root { return d.out.push_str("self"); }
     d.at(n);
 }
 
@@ -64,14 +64,14 @@ fn Dumper.list(mut d: Dumper, name: str, list: Option<ast.ListId>, flags: bool) 
     d.name(name);
     let .Some(list) = list else { return d.out.push_byte('-') };
     d.out.push_byte('[');
-    d.pos(d.file.ast.list_pos(list));
+    d.pos(d.p.ast.list_pos(list));
     d.out.push_byte(',');
-    d.pos(d.file.ast.list_end(list));
+    d.pos(d.p.ast.list_end(list));
     d.out.push_byte(',');
-    d.num(d.file.ast.nodes_of(list).count);
+    d.num(d.p.ast.nodes_of(list).count);
     if flags {
         d.out.push_byte(',');
-        d.hex(d.file.ast.list_modifier_flags(list));
+        d.hex(d.p.ast.list_modifier_flags(list));
     }
     d.out.push_byte(']');
 }
@@ -85,7 +85,7 @@ pub fn Dumper.field_nodes(mut d: Dumper, name: str, nodes: ast.Nodes) {
     d.out.push_byte('{');
     for i in 0..nodes.count {
         if i > 0 { d.out.push_byte(','); }
-        d.at(d.file.ast.at(nodes, i));
+        d.at(d.p.ast.at(nodes, i));
     }
     d.out.push_byte('}');
 }
@@ -95,7 +95,7 @@ pub fn Dumper.field_strings(mut d: Dumper, name: str, texts: ast.Texts) {
     d.out.push_byte('{');
     for i in 0..texts.count {
         if i > 0 { d.out.push_byte(','); }
-        d.escaped(d.file.ast.bytes(d.file.ast.texts[(texts.start + i).to_u64()]).to_vec());
+        d.escaped(d.p.ast.bytes(d.p.ast.texts[(texts.start + i).to_u64()]).to_vec());
     }
     d.out.push_byte('}');
 }
@@ -108,7 +108,7 @@ pub fn Dumper.field_bool(mut d: Dumper, name: str, v: bool) {
 pub fn Dumper.field_string(mut d: Dumper, name: str, v: core.Text) {
     d.name(name);
     d.out.push_byte('=');
-    d.escaped(d.file.ast.bytes(v).to_vec());
+    d.escaped(d.p.ast.bytes(v).to_vec());
 }
 
 pub fn Dumper.field_tokenflags(mut d: Dumper, name: str, v: u32) {
@@ -146,29 +146,27 @@ fn Dumper.node(mut d: Dumper, n: ast.NodeId, depth: u32, parent: Option<ast.Node
     d.out.push_byte(tag);
     d.num(depth);
     d.out.push_byte(' ');
-    d.out.push_str(d.file.ast.kind(n).name());
+    d.out.push_str(d.p.ast.kind(n).name());
     d.out.push_byte(' ');
-    d.pos(d.file.ast.pos(n));
+    d.pos(d.p.ast.pos(n));
     d.out.push_byte(' ');
-    d.pos(d.file.ast.end(n));
+    d.pos(d.p.ast.end(n));
     d.out.push_byte(' ');
-    d.hex(d.file.ast.flags(n));
+    d.hex(d.p.ast.flags(n));
     d.out.push_str(" sf=");
-    d.hex(d.file.ast.subtree_facts(n));
+    d.hex(d.p.ast.subtree_facts(n));
     d.fields(n);
-    if d.file.ast.parent(n) != parent {
+    if d.p.ast.parent(n) != parent {
         d.out.push_str(" P!");
-        d.node_ref(d.file.ast.parent(n));
+        d.node_ref(d.p.ast.parent(n));
     }
     d.out.push_byte('\n');
-    let text = std.mem.take(mut d.text);
-    let jsdoc = parser.jsdoc_of(mut d.file, text, n);
-    d.text = text;
+    let jsdoc = d.p.jsdoc_of(d.info, n);
     let below: Vec<Entry> = [];
     for i in 0..jsdoc.count {
-        below.push(Entry { node: d.file.ast.at(jsdoc, i), depth: depth + 1, parent: .Some(n), tag: 'J' });
+        below.push(Entry { node: d.p.ast.at(jsdoc, i), depth: depth + 1, parent: .Some(n), tag: 'J' });
     }
-    for child in d.file.ast.children_of(n) {
+    for child in d.p.ast.children_of(n) {
         below.push(Entry { node: child, depth: depth + 1, parent: .Some(n), tag: 'N' });
     }
     below
@@ -224,7 +222,7 @@ fn Dumper.named(mut d: Dumper, tag: str, nodes: [ast.NodeId]) {
         d.out.push_str(tag);
         d.at(n);
         d.out.push_byte(' ');
-        d.escaped(d.file.ast.bytes(d.file.ast.text(n)).to_vec());
+        d.escaped(d.p.ast.bytes(d.p.ast.text(n)).to_vec());
         d.out.push_byte('\n');
     }
 }
@@ -251,10 +249,9 @@ fn parse(mut p: parser.Parser, path: str, flags: [u8], text: [u8]) -> ast.FileIn
     p.parse_source_file(path, module_options(flags), text, core.ensure_script_kind_from_file_name(path))
 }
 
-fn dump(mut p: parser.Parser, path: str, flags: [u8], move text: Vec<u8>) -> std.bytes.Bytes {
+fn dump(mut p: parser.Parser, path: str, flags: [u8], text: [u8]) -> std.bytes.Bytes {
     let info = parse(mut p, path, flags, text);
-    let file = ast.SourceFile { ast: std.mem.replace(mut p.ast, ast.Ast.new()), info };
-    let script_kind: u32 = match file.info.script_kind {
+    let script_kind: u32 = match info.script_kind {
         .Unknown => 0
         .JS => 1
         .JSX => 2
@@ -262,23 +259,23 @@ fn dump(mut p: parser.Parser, path: str, flags: [u8], move text: Vec<u8>) -> std
         .TSX => 4
         .JSON => 6
     };
-    let variant: u32 = if file.info.language_variant == .JSX { 1 } else { 0 };
-    let head = "FILE sk=$script_kind lv=$variant decl=${file.info.is_declaration_file} uri=${tristate(file.info.uses_uri_style_node_core_modules)} ids=${file.info.identifier_count} nodes=${file.info.node_count} texts=${file.info.text_count}\n";
-    let d = Dumper { out: std.bytes.Bytes.new(), file, text };
+    let variant: u32 = if info.language_variant == .JSX { 1 } else { 0 };
+    let head = "FILE sk=$script_kind lv=$variant decl=${info.is_declaration_file} uri=${tristate(info.uses_uri_style_node_core_modules)} ids=${info.identifier_count} nodes=${info.node_count} texts=${info.text_count}\n";
+    let d = Dumper { out: std.bytes.Bytes.new(), p: std.mem.replace(mut p, parser.Parser.new()), info };
     d.out.push_str(head);
-    let root = d.file.info.root;
+    let root = d.info.root;
     d.tree(root);
-    d.diagnostics("D", d.file.info.diagnostics.of(d.file.ast.lists.diagnostics).to_vec());
-    d.diagnostics("DJS", d.file.info.js_diagnostics.of(d.file.ast.lists.js_diagnostics).to_vec());
-    d.diagnostics("DJD", d.file.info.jsdoc_diagnostics.of(d.file.ast.lists.jsdoc_diagnostics).to_vec());
-    d.named("IMP ", d.file.info.imports.of(d.file.ast.lists.imports).to_vec());
-    d.named("AUG ", d.file.info.module_augmentations.of(d.file.ast.lists.module_augmentations).to_vec());
-    for name in d.file.info.ambient_module_names.of(d.file.ast.lists.ambient_module_names).to_vec() {
+    d.diagnostics("D", d.info.diagnostics.of(d.p.ast.lists.diagnostics).to_vec());
+    d.diagnostics("DJS", d.info.js_diagnostics.of(d.p.ast.lists.js_diagnostics).to_vec());
+    d.diagnostics("DJD", d.info.jsdoc_diagnostics.of(d.p.ast.lists.jsdoc_diagnostics).to_vec());
+    d.named("IMP ", d.info.imports.of(d.p.ast.lists.imports).to_vec());
+    d.named("AUG ", d.info.module_augmentations.of(d.p.ast.lists.module_augmentations).to_vec());
+    for name in d.info.ambient_module_names.of(d.p.ast.lists.ambient_module_names).to_vec() {
         d.out.push_str("AMB ");
-        d.escaped(d.file.ast.bytes(name).to_vec());
+        d.escaped(d.p.ast.bytes(name).to_vec());
         d.out.push_byte('\n');
     }
-    for c in d.file.info.comment_directives.of(d.file.ast.lists.comment_directives).to_vec() {
+    for c in d.info.comment_directives.of(d.p.ast.lists.comment_directives).to_vec() {
         let kind: u32 = match c.kind {
             .Unknown => 0
             .ExpectError => 1
@@ -286,8 +283,8 @@ fn dump(mut p: parser.Parser, path: str, flags: [u8], move text: Vec<u8>) -> std
         };
         d.out.push_str("CD ${c.loc.pos} ${c.loc.end} $kind\n");
     }
-    for n in d.file.info.reparsed_clones.of(d.file.ast.lists.reparsed_clones).to_vec() { d.ref_line("RC ", .Some(n)); }
-    for p in d.file.info.pragmas.of(d.file.ast.lists.pragmas).to_vec() {
+    for n in d.info.reparsed_clones.of(d.p.ast.lists.reparsed_clones).to_vec() { d.ref_line("RC ", .Some(n)); }
+    for p in d.info.pragmas.of(d.p.ast.lists.pragmas).to_vec() {
         let r = p.comment_range;
         d.out.push_str("PRAGMA ${p.name} ${r.kind.to_u32()} ${r.pos} ${r.end} ${r.has_trailing_new_line}");
         let args = p.args.clone();
@@ -301,19 +298,19 @@ fn dump(mut p: parser.Parser, path: str, flags: [u8], move text: Vec<u8>) -> std
         }
         d.out.push_byte('\n');
     }
-    d.file_refs("REF", d.file.info.referenced_files.of(d.file.ast.lists.referenced_files).to_vec());
-    d.file_refs("TREF", d.file.info.type_reference_directives.of(d.file.ast.lists.type_reference_directives).to_vec());
-    d.file_refs("LREF", d.file.info.lib_reference_directives.of(d.file.ast.lists.lib_reference_directives).to_vec());
-    if d.file.info.check_js_directive is .Some(c) {
+    d.file_refs("REF", d.info.referenced_files.of(d.p.ast.lists.referenced_files).to_vec());
+    d.file_refs("TREF", d.info.type_reference_directives.of(d.p.ast.lists.type_reference_directives).to_vec());
+    d.file_refs("LREF", d.info.lib_reference_directives.of(d.p.ast.lists.lib_reference_directives).to_vec());
+    if d.info.check_js_directive is .Some(c) {
         d.out.push_str("CHECKJS ${c.enabled} ${c.range.pos} ${c.range.end}\n");
     }
-    d.ref_line("CJS ", d.file.info.common_js_module_indicator);
-    d.ref_line("EMI ", d.file.info.external_module_indicator);
-    d.file.ast.set_external_module_indicator(mut d.file.info, module_options("j"));
-    d.ref_line("EMI_J ", d.file.info.external_module_indicator);
-    d.file.ast.set_external_module_indicator(mut d.file.info, module_options("f"));
-    d.ref_line("EMI_F ", d.file.info.external_module_indicator);
-    p.ast = std.mem.replace(mut d.file.ast, ast.Ast.new());
+    d.ref_line("CJS ", d.info.common_js_module_indicator);
+    d.ref_line("EMI ", d.info.external_module_indicator);
+    d.p.ast.set_external_module_indicator(mut d.info, module_options("j"));
+    d.ref_line("EMI_J ", d.info.external_module_indicator);
+    d.p.ast.set_external_module_indicator(mut d.info, module_options("f"));
+    d.ref_line("EMI_F ", d.info.external_module_indicator);
+    p = d.p;
     d.out
 }
 

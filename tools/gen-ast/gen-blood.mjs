@@ -428,13 +428,13 @@ function genNodes() {
 
 // The same fields in the same order as tools/oracle/ast/gen-fields.ts gives the Go and Rust dumpers.
 function genOracleFields() {
-    const out = ["namespace oracle;", "", "/// Prints the fields of `n` that are not single child nodes.", "pub fn Dumper.fields(mut d: Dumper, n: ast.NodeId) {", "    match ast.tag_of(d.file.ast.kind(n)) {"];
+    const out = ["namespace oracle;", "", "/// Prints the fields of `n` that are not single child nodes.", "pub fn Dumper.fields(mut d: Dumper, n: ast.NodeId) {", "    match ast.tag_of(d.p.ast.kind(n)) {"];
     for (const n of nodes) {
         const calls = [];
         for (const m of n.members) {
             if (!isStored(m) || storageOf(m) === "node") continue;
             const f = layouts.get(n.name).byName.get(m.name);
-            let value = `d.file.ast.${snake(n.name)}_${f.blood}(n)`;
+            let value = `d.p.ast.${snake(n.name)}_${f.blood}(n)`;
             let what = f.modifiers ? "modlist" : f.storage;
             if (f.storage === "u32") what = m.type.name === "TokenFlags" ? "tokenflags" : "int";
             if (f.storage === "list" && !f.optional) value = `.Some(${value})`;
