@@ -22,7 +22,7 @@ diagnostics. This file covers what is different in Blood.
 blood check --all-errors
 blood lint
 blood test
-blood build --release -o ../target/tsrs-blood
+blood build --release --lto full -o ../target/tsrs-blood
 ```
 
 `node tools/oracle/ast/blood.mjs` (from the repository root) is the acceptance test. It parses every conformance and
@@ -68,14 +68,16 @@ One namespace per Go package, one file per Go file where the size allows it: `co
 - The parser passes itself to function values, as Go does, and Blood 0.0.23 rejects that for a struct that holds
   views. So the scanner owns its copy of the source.
 - Go makes a node and then calls `finishNode`. For the most frequent kinds the parser calls `new_finished_x` instead, which
-  takes the range and the flags too. `FINISHED` in the generator lists these kinds.
+  takes the range and the flags too. `FINISHED` in the generator lists these kinds. Those for tokens, identifiers and
+  literals are written by hand in `ast.blood`.
 - Where Go tests the token with a `switch` or a chain of calls on a hot path, the parser may first look it up in a table by kind
   (`ast.kind_table`). Such a table holds only tokens for which Go's answer needs no context and no look-ahead. The port of Go's
-  function answers for the others.
+  function answers for the others. Blood takes no constant as the length of an array, so after an update adds a kind, replace
+  the number in the types of these tables by hand. The compiler shows each place.
 - The stack of a thread does not grow as Go's does. So on the way through nested code, the parser keeps rare branches and saved
   states out of the frames that nest: in functions marked `@inline(never)`, or in a vector such as `arrow_tries`.
-- A view of one field can't be passed to a call that changes another field of the same parameter. `take_nodes` moves
-  the node stack out of the parser for that reason.
+- A view of one field can't be passed to a method of the whole parser. It can be passed to a method of another field:
+  `take_nodes` passes a view of `p.node_stack` to `p.ast`.
 - Parameters can't be reassigned, so a function that changes one starts with `let pos = pos;`. `blood-lint.json`
   allows `shadowed_param` for this. It allows `bool_param_flag` because Go's signatures have such parameters, and
   `large_copy_struct` because the parser saves its state by copying it.
