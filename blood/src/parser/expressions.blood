@@ -676,7 +676,23 @@ priv fn Parser.parse_binary_expression_or_higher(
     p.parse_binary_expression_rest(precedence, left_operand, pos)
 }
 
+@inline
 priv fn Parser.parse_binary_expression_rest(
+    mut p: Parser,
+    precedence: ast.OperatorPrecedence,
+    left_operand: ast.NodeId,
+    pos: u32
+) -> ast.NodeId {
+    // Most operands end here. Return before the worker's large frame.
+    let operator = p.re_scan_greater_than_token();
+    if !should_consume_binary_operator(operator, ast.get_binary_operator_precedence(operator), precedence) {
+        return left_operand;
+    }
+    p.parse_binary_expression_rest_worker(precedence, left_operand, pos)
+}
+
+@inline(never)
+priv fn Parser.parse_binary_expression_rest_worker(
     mut p: Parser,
     precedence: ast.OperatorPrecedence,
     left_operand: ast.NodeId,
@@ -822,18 +838,23 @@ pub fn Parser.make_binary_expression(
     p.check_common_js_module_indicator(node)
 }
 
-/// Whether `token` is a whole primary expression that nothing but itself starts with.
-@inline
+/// Whether `token` starts a primary expression and nothing else: no arrow function, `yield`, unary operator, JSX or
+/// type assertion, `import` or `super`. `parse_primary_expression_worker` handles each of them, so the levels
+/// between an assignment expression and a primary expression can be skipped.
+@inline(always)
 priv fn is_simple_operand(token: ast.Kind) -> bool {
     token is .Identifier | .StringLiteral | .NumericLiteral | .ThisKeyword | .NullKeyword | .TrueKeyword | .FalseKeyword
+        | .OpenBraceToken | .OpenBracketToken | .FunctionKeyword | .NewKeyword | .ClassKeyword | .TemplateHead
+        | .NoSubstitutionTemplateLiteral | .BigIntLiteral | .SlashToken | .SlashEqualsToken
 }
 
 @inline
 priv fn Parser.parse_simple_operand(mut p: Parser) -> ast.NodeId {
-    if p.token == .Identifier { p.create_identifier(true) } else { p.parse_primary_expression() }
+    if p.token == .Identifier { p.parse_identifier_token() } else { p.parse_primary_expression_worker() }
 }
 
 /// What follows a simple operand in a unary expression.
+@inline
 priv fn Parser.parse_simple_operand_rest(mut p: Parser, pos: u32, operand: ast.NodeId) -> ast.NodeId {
     let expression = p.parse_member_expression_rest(pos, operand, true);
     let expression = p.parse_call_expression_rest(pos, expression);
@@ -842,7 +863,8 @@ priv fn Parser.parse_simple_operand_rest(mut p: Parser, pos: u32, operand: ast.N
 }
 
 pub fn Parser.parse_unary_expression_or_higher(mut p: Parser) -> ast.NodeId {
-    if is_simple_operand(p.token) {
+    // The caller has ruled out an arrow function, so `(` starts a parenthesized expression.
+    if is_simple_operand(p.token) || p.token == .OpenParenToken {
         let pos = p.node_pos();
         let operand = p.parse_simple_operand();
         if ends_expression(p.token) { return operand; }
@@ -954,7 +976,7 @@ priv fn Parser.parse_exponentiation_rest(mut p: Parser, pos: u32, update_express
 
 /// Whether no expression goes on with `token`: after an operand, every `..._rest` function would return at once. Most
 /// operands are the whole expression, so checking this early saves those calls.
-@inline
+@inline(always)
 priv fn ends_expression(token: ast.Kind) -> bool {
     token is .CommaToken | .SemicolonToken | .ColonToken | .CloseParenToken | .CloseBracketToken | .CloseBraceToken | .EndOfFile
 }
@@ -967,6 +989,7 @@ priv fn Parser.parse_prefix_update_expression(mut p: Parser, pos: u32) -> ast.No
     p.finish_node(node, pos)
 }
 
+@inline(never)
 priv fn Parser.parse_postfix_update_expression(
     mut p: Parser,
     pos: u32,
@@ -1721,6 +1744,7 @@ priv fn Parser.is_template_start_of_tagged_template(p: Parser) -> bool {
     p.token == .NoSubstitutionTemplateLiteral || p.token == .TemplateHead
 }
 
+@inline
 priv fn Parser.try_parse_type_arguments_in_expression(mut p: Parser) -> Option<ast.ListId> {
     // TypeArguments must not be parsed in JavaScript files to avoid ambiguity with binary operators.
     // Check the cheap preconditions before saving the parser state: unless the current token is `<`
@@ -1734,6 +1758,7 @@ priv fn Parser.try_parse_type_arguments_in_expression(mut p: Parser) -> Option<a
     p.try_parse_type_arguments_in_expression_worker()
 }
 
+@inline(never)
 priv fn Parser.try_parse_type_arguments_in_expression_worker(mut p: Parser) -> Option<ast.ListId> {
     let state = p.mark();
     if p.re_scan_less_than_token() == .LessThanToken {
@@ -1833,6 +1858,7 @@ priv fn Parser.parse_member_expression_or_higher(mut p: Parser) -> ast.NodeId {
     p.parse_member_expression_rest(pos, expression, true)
 }
 
+@inline
 pub fn Parser.parse_member_expression_rest(
     mut p: Parser,
     pos: u32,
@@ -1847,6 +1873,7 @@ pub fn Parser.parse_member_expression_rest(
     p.parse_member_expression_rest_worker(pos, expression, allow_optional_chain)
 }
 
+@inline
 priv fn Parser.is_start_of_member_expression_rest(p: Parser) -> bool {
     (p.token is .DotToken
             | .QuestionDotToken
@@ -1858,6 +1885,7 @@ priv fn Parser.is_start_of_member_expression_rest(p: Parser) -> bool {
             | .LessThanLessThanToken)
 }
 
+@inline(never)
 priv fn Parser.parse_member_expression_rest_worker(
     mut p: Parser,
     pos: u32,
@@ -1866,6 +1894,7 @@ priv fn Parser.parse_member_expression_rest_worker(
 ) -> ast.NodeId {
     let expression = expression;
     loop {
+        if !p.is_start_of_member_expression_rest() { return expression; }
         let question_dot_token: Option<ast.NodeId> = .None;
         let is_property_access = if allow_optional_chain && p.is_start_of_optional_property_or_element_access_chain()
         {
@@ -1952,11 +1981,12 @@ priv fn Parser.parse_property_access_expression_rest(
     expression: ast.NodeId,
     question_dot_token: Option<ast.NodeId>
 ) -> ast.NodeId {
-    let name = p.parse_right_side_of_dot(
-        true,
-        true,
-        true,
-    );
+    // Without a line break before it, an identifier is the name whatever follows.
+    let name = if p.token == .Identifier && !p.has_preceding_line_break() {
+        p.parse_identifier_token()
+    } else {
+        p.parse_right_side_of_dot(true, true, true)
+    };
     let is_optional_chain =
         question_dot_token.is_some() || p.ast.try_reparse_optional_chain(expression);
     let property_access = p.ast.new_property_access_expression(
@@ -2022,6 +2052,7 @@ priv fn Parser.parse_element_access_expression_rest(
     p.finish_node(node, pos)
 }
 
+@inline
 pub fn Parser.parse_call_expression_rest(mut p: Parser, pos: u32, expression: ast.NodeId) -> ast.NodeId {
     if p.token != .OpenParenToken && !p.is_start_of_member_expression_rest() {
         return expression;
@@ -2029,6 +2060,7 @@ pub fn Parser.parse_call_expression_rest(mut p: Parser, pos: u32, expression: as
     p.parse_call_expression_rest_worker(pos, expression)
 }
 
+@inline(never)
 priv fn Parser.parse_call_expression_rest_worker(
     mut p: Parser,
     pos: u32,
@@ -2074,10 +2106,8 @@ priv fn Parser.parse_call_expression_rest_worker(
             let node = p.finish_node(node, pos);
             let node = p.check_js_syntax(node);
             expression = p.check_common_js_module_indicator(node);
-            p.ast.unparse_expression_with_type_arguments(inner,
-                type_arguments,
-                expression,
-            );
+            // Without type arguments the new call is the parent already.
+            if type_arguments.is_some() { p.ast.unparse_expression_with_type_arguments(inner, type_arguments, expression); }
             continue;
         }
         if question_dot_token.is_some() {
@@ -2202,30 +2232,36 @@ priv fn Parser.parse_primary_expression(mut p: Parser) -> ast.NodeId {
     p.parse_primary_expression_worker()
 }
 
+// The common ones, all tail calls, so that this needs no frame.
+@inline(never)
 priv fn Parser.parse_primary_expression_worker(mut p: Parser) -> ast.NodeId {
-    let token = p.token;
-    match token {
-        .NoSubstitutionTemplateLiteral
-        | .NumericLiteral
+    match p.token {
+        .NumericLiteral
         | .BigIntLiteral
-        | .StringLiteral => {
-            if token == .NoSubstitutionTemplateLiteral
-                && (p.scanner.token_flags() & ast.TokenFlags.IsInvalid != 0)
-            {
-                p.re_scan_template_token(false);
-            }
-            return p.parse_literal_expression();
-        }
+        | .StringLiteral => p.parse_literal_expression(),
         .ThisKeyword
         | .SuperKeyword
         | .NullKeyword
         | .TrueKeyword
-        | .FalseKeyword => {
-            return p.parse_keyword_expression();
+        | .FalseKeyword => p.parse_keyword_expression(),
+        .OpenParenToken => p.parse_parenthesized_expression(),
+        .OpenBracketToken => p.parse_array_literal_expression(),
+        .OpenBraceToken => p.parse_object_literal_expression(),
+        .FunctionKeyword => p.parse_function_expression(),
+        .NewKeyword => p.parse_new_expression_or_new_dot_target(),
+        _ => p.parse_other_primary_expression(),
+    }
+}
+
+@inline(never)
+priv fn Parser.parse_other_primary_expression(mut p: Parser) -> ast.NodeId {
+    match p.token {
+        .NoSubstitutionTemplateLiteral => {
+            if p.scanner.token_flags() & ast.TokenFlags.IsInvalid != 0 {
+                p.re_scan_template_token(false);
+            }
+            return p.parse_literal_expression();
         }
-        .OpenParenToken => return p.parse_parenthesized_expression(),
-        .OpenBracketToken => return p.parse_array_literal_expression(),
-        .OpenBraceToken => return p.parse_object_literal_expression(),
         .AsyncKeyword => {
             // Async arrow functions are parsed earlier in parseAssignmentExpressionOrHigher.
             // If we encounter `async [no LineTerminator here] function` then this is an async
@@ -2236,8 +2272,6 @@ priv fn Parser.parse_primary_expression_worker(mut p: Parser) -> ast.NodeId {
         }
         .AtToken => return p.parse_decorated_expression(),
         .ClassKeyword => return p.parse_class_expression(),
-        .FunctionKeyword => return p.parse_function_expression(),
-        .NewKeyword => return p.parse_new_expression_or_new_dot_target(),
         .SlashToken | .SlashEqualsToken => {
             if p.re_scan_slash_token() == .RegularExpressionLiteral {
                 return p.parse_literal_expression();
@@ -2252,6 +2286,7 @@ priv fn Parser.parse_primary_expression_worker(mut p: Parser) -> ast.NodeId {
     p.parse_identifier_with_diagnostic(.Some(diagnostics.EXPRESSION_EXPECTED), .None)
 }
 
+@inline(never)
 priv fn Parser.parse_parenthesized_expression(mut p: Parser) -> ast.NodeId {
     let pos = p.node_pos();
     let jsdoc = p.jsdoc_scanner_info();
@@ -2264,6 +2299,7 @@ priv fn Parser.parse_parenthesized_expression(mut p: Parser) -> ast.NodeId {
     result
 }
 
+@inline(never)
 pub fn Parser.parse_array_literal_expression(mut p: Parser) -> ast.NodeId {
     let pos = p.node_pos();
     let open_bracket_position = p.scanner.token_start();
@@ -2284,6 +2320,7 @@ pub fn Parser.parse_array_literal_expression(mut p: Parser) -> ast.NodeId {
     p.finish_node(node, pos)
 }
 
+@inline(never)
 pub fn Parser.parse_object_literal_expression(mut p: Parser) -> ast.NodeId {
     let pos = p.node_pos();
     let open_brace_position = p.scanner.token_start();
@@ -2307,6 +2344,8 @@ pub fn Parser.parse_object_literal_expression(mut p: Parser) -> ast.NodeId {
 fn Parser.parse_object_literal_element(mut p: Parser) -> ast.NodeId {
     let pos = p.node_pos();
     let jsdoc = p.jsdoc_scanner_info();
+    // Most members start with their name: no spread, modifier, `get`, `set` or `*`.
+    if p.token is .Identifier | .StringLiteral | .NumericLiteral { return p.parse_object_literal_element_rest(pos, jsdoc, .None, .None); }
     if p.parse_optional(.DotDotDotToken) {
         let expression = p.parse_assignment_expression_or_higher();
         let node = p.ast.new_spread_assignment(expression);
@@ -2338,6 +2377,17 @@ fn Parser.parse_object_literal_element(mut p: Parser) -> ast.NodeId {
         );
     }
     let asterisk_token = p.parse_optional_token(.AsteriskToken);
+    p.parse_object_literal_element_rest(pos, jsdoc, modifiers, asterisk_token)
+}
+
+/// A member from its name on.
+priv fn Parser.parse_object_literal_element_rest(
+    mut p: Parser,
+    pos: u32,
+    jsdoc: u32,
+    modifiers: Option<ast.ListId>,
+    asterisk_token: Option<ast.NodeId>
+) -> ast.NodeId {
     let token_is_identifier = p.is_identifier();
     let name = p.parse_property_name();
     // Disallowing of optional property assignments and definite assignment assertion happens in the grammar checker.
@@ -2406,6 +2456,7 @@ fn Parser.parse_object_literal_element(mut p: Parser) -> ast.NodeId {
     node
 }
 
+@inline(never)
 priv fn Parser.parse_function_expression(mut p: Parser) -> ast.NodeId {
     // GeneratorExpression:
     //      function* BindingIdentifier [Yield][opt](FormalParameters[Yield]){ GeneratorBody }
@@ -2493,6 +2544,7 @@ priv fn Parser.parse_decorated_expression(mut p: Parser) -> ast.NodeId {
     p.create_missing_identifier()
 }
 
+@inline(never)
 priv fn Parser.parse_new_expression_or_new_dot_target(mut p: Parser) -> ast.NodeId {
     let pos = p.node_pos();
     p.parse_expected(.NewKeyword);
@@ -2528,33 +2580,41 @@ priv fn Parser.parse_new_expression_or_new_dot_target(mut p: Parser) -> ast.Node
     let node = p.ast.new_new_expression(expression, type_arguments, argument_list);
     let node = p.finish_node(node, pos);
     let result = p.check_js_syntax(node);
-    p.ast.unparse_expression_with_type_arguments(expression, type_arguments, result);
+    if type_arguments.is_some() { p.ast.unparse_expression_with_type_arguments(expression, type_arguments, result); }
     result
 }
 
+@inline(never)
 pub fn Parser.parse_keyword_expression(mut p: Parser) -> ast.NodeId {
     let pos = p.node_pos();
-    let result = p.ast.new_keyword_expression(p.token);
+    let kind = p.token;
     p.next_token();
-    p.finish_node(result, pos)
+    let loc = core.new_text_range(pos, p.node_pos());
+    p.ast.new_finished_token(kind, loc, p.take_node_flags())
 }
 
+@inline(never)
 pub fn Parser.parse_literal_expression(mut p: Parser) -> ast.NodeId {
     let pos = p.node_pos();
+    let kind = p.token;
+    if kind == .NoSubstitutionTemplateLiteral { return p.parse_no_substitution_template_literal(); }
     let text = p.token_value();
-    let token_flags = p.scanner.token_flags();
-    let result = match p.token {
-        .StringLiteral => p.ast.new_string_literal(text, token_flags),
-        .NumericLiteral => p.ast.new_numeric_literal(text, token_flags),
-        .BigIntLiteral => p.ast.new_big_int_literal(text, token_flags),
-        .RegularExpressionLiteral => {
-            p.ast.new_regular_expression_literal(text, token_flags)
-        }
-        .NoSubstitutionTemplateLiteral => {
-            p.ast.new_no_substitution_template_literal(text, token_flags)
-        }
+    let token_flags = p.scanner.token_flags() & match kind {
+        .StringLiteral => ast.TokenFlags.StringLiteralFlags,
+        .NumericLiteral | .BigIntLiteral => ast.TokenFlags.NumericLiteralFlags,
+        .RegularExpressionLiteral => ast.TokenFlags.RegularExpressionLiteralFlags,
         _ => core.unreachable()
     };
+    p.next_token();
+    let loc = core.new_text_range(pos, p.node_pos());
+    p.ast.new_finished_literal(kind, text, token_flags, loc, p.take_node_flags())
+}
+
+@inline(never)
+priv fn Parser.parse_no_substitution_template_literal(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos();
+    let text = p.token_value();
+    let result = p.ast.new_no_substitution_template_literal(text, p.scanner.token_flags());
     p.next_token();
     p.finish_node(result, pos)
 }
@@ -2624,28 +2684,33 @@ pub fn Parser.create_identifier(mut p: Parser, is_identifier: bool) -> ast.NodeI
     p.create_identifier_with_diagnostic(is_identifier, .None, .None)
 }
 
+@inline(always)
 priv fn Parser.create_identifier_with_diagnostic(
     mut p: Parser,
     is_identifier: bool,
     diagnostic_message: Option<diagnostics.Message>,
     private_identifier_diagnostic_message: Option<diagnostics.Message>
 ) -> ast.NodeId {
-    if is_identifier {
-        let pos = if p.scanner.has_preceding_jsdoc_leading_asterisks() {
-            p.scanner.token_start()
-        } else {
-            p.node_pos()
-        };
-        let text = p.token_value();
-        p.next_token_without_check();
-        p.count_identifier(text);
-        let loc = core.new_text_range(pos, p.node_pos());
-        return p.ast.new_finished_identifier(text, loc, p.take_node_flags());
-    }
+    if is_identifier { return p.parse_identifier_token(); }
     p.create_missing_identifier_with_diagnostic(
         diagnostic_message,
         private_identifier_diagnostic_message,
     )
+}
+
+/// Makes an identifier of the current token.
+@inline(never)
+priv fn Parser.parse_identifier_token(mut p: Parser) -> ast.NodeId {
+    let pos = if p.scanner.has_preceding_jsdoc_leading_asterisks() {
+        p.scanner.token_start()
+    } else {
+        p.node_pos()
+    };
+    let text = p.token_value();
+    p.next_token_without_check();
+    p.count_identifier(text);
+    let loc = core.new_text_range(pos, p.node_pos());
+    p.ast.new_finished_identifier(text, loc, p.take_node_flags())
 }
 
 @cold
@@ -2842,7 +2907,17 @@ pub fn Parser.is_literal_property_name(p: Parser) -> bool {
         || p.token == .BigIntLiteral
 }
 
+@inline(always)
 pub fn Parser.is_start_of_statement(mut p: Parser) -> bool {
+    // The common tokens that start a statement whatever follows, close enough for one bit test.
+    p.token is .Identifier | .VarKeyword | .LetKeyword | .ConstKeyword | .FunctionKeyword | .ClassKeyword | .EnumKeyword | .IfKeyword
+        | .ForKeyword | .WhileKeyword | .ReturnKeyword | .ThrowKeyword | .TryKeyword | .BreakKeyword | .SwitchKeyword | .InterfaceKeyword
+        | .ThisKeyword | .SuperKeyword | .NewKeyword
+        || p.is_start_of_statement_worker()
+}
+
+@inline(never)
+priv fn Parser.is_start_of_statement_worker(mut p: Parser) -> bool {
     match p.token {
         .ImportKeyword => {
             p.is_start_of_declaration()
@@ -2902,19 +2977,23 @@ pub fn Parser.is_start_of_statement(mut p: Parser) -> bool {
 pub fn Parser.is_start_of_declaration(mut p: Parser) -> bool {
     // The first tests of `scan_start_of_declaration`, which need no look ahead.
     if p.token == .Identifier { return false; }
+    if p.token is .VarKeyword | .LetKeyword | .ConstKeyword | .FunctionKeyword | .ClassKeyword | .EnumKeyword { return true; }
+    // A capital letter after a space starts an identifier on the same line.
     let next = p.scanner.byte_after_space();
-    p.token is .VarKeyword | .LetKeyword | .ConstKeyword | .FunctionKeyword | .ClassKeyword | .EnumKeyword
-        // A capital letter after a space starts an identifier on the same line.
-        || p.token is .InterfaceKeyword | .TypeKeyword | .ModuleKeyword | .NamespaceKeyword && next >= 'A' && next <= 'Z'
-        || p.look_ahead_start_of_declaration()
+    if p.token is .InterfaceKeyword | .TypeKeyword | .ModuleKeyword | .NamespaceKeyword && next >= 'A' && next <= 'Z' { return true; }
+    p.look_ahead_start_of_declaration()
 }
 
-// The list loop asks this and `parse_statement` asks again, so the last place where a declaration starts is kept.
+/// The list loop asks this and `parse_statement` asks again, so the last place where a declaration starts is kept. The
+/// answer depends only on the text from the token on, the token (JSX text can start at the same place) and the context.
+@inline(never)
 priv fn Parser.look_ahead_start_of_declaration(mut p: Parser) -> bool {
-    let here = (p.node_pos().to_u64() + 1) << 32 | p.context_flags.to_u64();
-    if p.declaration_start == here { return true; }
+    let start = p.scanner.token_start();
+    if p.declaration_start == start && p.declaration_token == p.token && p.declaration_context == p.context_flags { return true; }
     if !p.look_ahead(Parser.scan_start_of_declaration) { return false; }
-    p.declaration_start = here;
+    p.declaration_start = start;
+    p.declaration_token = p.token;
+    p.declaration_context = p.context_flags;
     true
 }
 
@@ -3026,7 +3105,13 @@ priv fn Parser.scan_start_of_declaration(mut p: Parser) -> bool {
     }
 }
 
+@inline(always)
 pub fn Parser.is_start_of_expression(mut p: Parser) -> bool {
+    is_simple_operand(p.token) || p.is_start_of_expression_worker()
+}
+
+@inline(never)
+priv fn Parser.is_start_of_expression_worker(mut p: Parser) -> bool {
     if p.is_start_of_left_hand_side_expression() {
         return true;
     }
@@ -3438,8 +3523,9 @@ priv fn Parser.check_js_decorator_syntax(mut p: Parser, node: ast.NodeId) {
     }
 }
 
+/// Every node of a JavaScript file has `JavaScriptFile`, because the parser's context has it for the whole file.
+@inline
 pub fn Parser.check_js_syntax(mut p: Parser, node: ast.NodeId) -> ast.NodeId {
-    // Every node of a JavaScript file has this flag from the context, and no other node has it.
     if p.context_flags & ast.NodeFlags.JavaScriptFile == 0
         || (p.ast.flags(node) & (ast.NodeFlags.JSDoc | ast.NodeFlags.Reparsed) != 0)
     {
