@@ -252,16 +252,18 @@ for (const n of nodes) {
     layouts.set(n.name, l);
 }
 const canonicalKinds = (node) => [...byKind].filter(([, n]) => n === node).map(([k]) => k);
+// A text is read as the id of its two words, which also tell a program with several trees where it is.
+const readType = (f) => (f.storage === "string" ? "NameId" : fieldType(f));
 const fieldType = (f) => (f.optional ? `Option<${STORAGE[f.storage].type}>` : STORAGE[f.storage].type);
 
-function readSlot(f, slot) {
+function readSlot(f, slot, place) {
     if (f.optional) return `${f.storage === "node" ? "NodeId" : "ListId"}.from_slot(${slot(0)})`;
     switch (f.storage) {
         case "node": return `NodeId { ix: ${slot(0)} }`;
         case "list": return `ListId { ix: ${slot(0)} }`;
         case "nodes": return `Nodes { start: ${slot(0)}, count: ${slot(1)} }`;
         case "strings": return `Texts { start: ${slot(0)}, count: ${slot(1)} }`;
-        case "string": return `core.Text { at: ${slot(0)}, count: ${slot(1)} }`;
+        case "string": return place;
         case "bool": return `${slot(0)} != 0`;
         case "kind": return `Kind.from_u32(${slot(0)})`;
         default: return slot(0);
@@ -297,7 +299,7 @@ function genAccessors(out, n) {
     for (const f of l.byName.values()) {
         const name = `${prefix}_${f.blood}`;
         const at = (i) => `a.slot(n, .${n.name}, ${f.slot + i})`;
-        fn(out, name, oneLine(`pub fn Ast.${name}(a: Ast, n: NodeId) -> ${fieldType(f)}`, readSlot(f, at)));
+        fn(out, name, oneLine(`pub fn Ast.${name}<S: TreeStore>(a: Ast<S>, n: NodeId) -> ${readType(f)}`, readSlot(f, at, `a.slot_text(n, .${n.name}, ${f.slot})`)));
         if (!f.mutable) continue;
         const [value] = writeSlots(f, "v");
         fn(out, `set_${name}`, oneLine(`pub fn Ast.set_${name}(mut a: Ast, n: NodeId, v: ${fieldType(f)})`, `a.set_slot(n, .${n.name}, ${f.slot}, ${value});`));
@@ -337,7 +339,7 @@ function genFactory(out, n) {
         before.push("    let equals_greater_than_token = Option.Some(equals_greater_than_token ?? a.new_token(.EqualsGreaterThanToken));");
     }
     if (members.some((m) => isStored(m) && ["string", "strings"].includes(storageOf(m)))) {
-        before.push("    a.text_count += 1;");
+        before.push("    a.store.text_count += 1;");
         textKinds.push(...n.kindTypes().map((k) => k.name));
     }
     // A new node becomes the parent of its children here, where their slots are known.
@@ -363,7 +365,7 @@ function genFactory(out, n) {
 
 function genPredicates(out, n) {
     const kinds = n.kindTypes().map((k) => k.name);
-    const one = (name, body) => fn(out, `is_${name}`, oneLine(`pub fn Ast.is_${name}(a: Ast, n: NodeId) -> bool`, body));
+    const one = (name, body) => fn(out, `is_${name}`, oneLine(`pub fn Ast.is_${name}<S: TreeStore>(a: Ast<S>, n: NodeId) -> bool`, body));
     if (n.kindType.kind === "typeParameter") one(snake(n.name), `a.kind(n) is ${kinds.map((k) => `.${k}`).join(" | ")}`);
     else if (n.isMultiKind()) for (const k of kinds) one(snake(k), `a.kind(n) == .${k}`);
     else for (const k of [n.syntaxKindName, ...n.kindAliases]) one(snake(k === n.syntaxKindName ? n.name : k), `a.kind(n) == .${k}`);
@@ -422,7 +424,7 @@ function genNodes() {
         const prefix = snake(key).replace(/_base$/, ""), upper = screamingSnakeCase(key);
         out.push(`/// The first slot of Go's \`${key}\`, ${NO_SLOT} in a kind that does not embed it.`);
         out.push(...table(`${upper}_SLOT`, "u8", offsetTable((n) => layouts.get(n.name).offsets.get(key))));
-        fn(out, `has_${prefix}`, oneLine(`pub fn Ast.has_${prefix}(a: Ast, n: NodeId) -> bool`, `${upper}_SLOT[a.kind(n).to_u32()] != ${NO_SLOT}`));
+        fn(out, `has_${prefix}`, oneLine(`pub fn Ast.has_${prefix}<S: TreeStore>(a: Ast<S>, n: NodeId) -> bool`, `${upper}_SLOT[a.kind(n).to_u32()] != ${NO_SLOT}`));
         let at = 0;
         const seen = new Set();
         for (const f of base.fields) {
@@ -430,7 +432,7 @@ function genNodes() {
             at += STORAGE[f.storage].slots;
             if (seen.has(f.name)) continue;
             seen.add(f.name);
-            fn(out, `any_${prefix}_${f.blood}`, oneLine(`pub fn Ast.any_${prefix}_${f.blood}(a: Ast, n: NodeId) -> ${fieldType(f)}`, readSlot(f, (i) => `a.base_slot(n, ${upper}_SLOT, ${slot + i})`)));
+            fn(out, `any_${prefix}_${f.blood}`, oneLine(`pub fn Ast.any_${prefix}_${f.blood}<S: TreeStore>(a: Ast<S>, n: NodeId) -> ${readType(f)}`, readSlot(f, (i) => `a.base_slot(n, ${upper}_SLOT, ${slot + i})`, `a.base_slot_text(n, ${upper}_SLOT, ${slot})`)));
             if (!f.mutable) continue;
             fn(out, `set_any_${prefix}_${f.blood}`, oneLine(`pub fn Ast.set_any_${prefix}_${f.blood}(mut a: Ast, n: NodeId, v: ${fieldType(f)})`, `a.set_base_slot(n, ${upper}_SLOT, ${slot}, ${writeSlots(f, "v")[0]});`));
         }
