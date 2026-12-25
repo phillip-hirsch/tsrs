@@ -1,0 +1,82 @@
+// How several `Ast`s are used together: the ids they may hand out, and what a checker reads. See PORTING.md, "Threads and checkers".
+namespace ast;
+
+priv const BLOCK_BITS: u32 = 20;
+priv const BLOCK_WORDS: u64 = 1 << BLOCK_BITS.to_u64();
+priv const BLOCKS: u64 = 1 << (32 - BLOCK_BITS).to_u64();
+
+/// Hands out ranges of ids to all threads, so that no two `Ast`s of a program use the same id.
+pub struct IdSpace { next: std.sync.Atomic<u64> } // the first block of `BLOCK_WORDS` ids that is free
+
+pub fn IdSpace.new() -> IdSpace { IdSpace { next: std.sync.Atomic.new(0) } }
+
+/// A range with at least `words` ids, or `.None` when there is no such range left of the 2^32. A range costs no memory. A program with
+/// few files should not take more than it needs, because each checker needs one too.
+pub fn IdSpace.take(s: IdSpace, words: u64) -> Option<IdRange> {
+    let blocks: u64 = 1;
+    while blocks * BLOCK_WORDS < words { blocks *= 2; }
+    let next = s.next.load(.Relaxed);
+    loop {
+        let start = (next + blocks - 1) / blocks * blocks;
+        if start + blocks > BLOCKS { return .None; }
+        let (seen, done) = s.next.compare_exchange(next, start + blocks, .Relaxed, .Relaxed);
+        if done { return .Some(IdRange { base: (start * BLOCK_WORDS).to_u32(), mask: (blocks * BLOCK_WORDS - 1).to_u32() }); }
+        next = seen;
+    }
+}
+
+/// The `Ast`s of all files of a program. No one changes them any more, so all checkers read them without a lock or a copy.
+pub struct Forest {
+    pub trees: Vec<Ast>
+    blocks: [u16; 4096] // which of `trees` has the ids of each block
+}
+
+priv const NO_TREE: u16 = 0xFFFF;
+
+pub fn Forest.new(move trees: Vec<Ast>) -> Forest {
+    let blocks: [u16; 4096] = [NO_TREE; 4096];
+    blocks[0] = 0; // The words of id 0 and of the internal names are the same in every tree.
+    for i in 0..trees.len() {
+        let base = trees[i].store.base;
+        for block in base >> BLOCK_BITS..(base | trees[i].store.mask) >> BLOCK_BITS {
+            blocks[block.to_u64()] = i.to_u32().to_u16();
+        }
+        blocks[((base | trees[i].store.mask) >> BLOCK_BITS).to_u64()] = i.to_u32().to_u16();
+    }
+    Forest { trees, blocks }
+}
+
+/// What a checker reads: its own `Ast`, which has the nodes, symbols and names that it makes, and the forest. An id of either may be
+/// in the other's words, as when a new node has a child from a file. It is two views, made where they are needed, so that the checker
+/// can change its own `Ast` in between.
+@derive(Copy)
+pub struct Both {
+    own: view Ast
+    forest: view Forest
+}
+
+@inline(always)
+pub fn Ast.with_forest(own: Ast, forest: Forest) -> Ast<Both> { Ast { store: Both { own, forest } } }
+
+impl TreeStore for Both {
+    @inline(always)
+    fn holder(s: Self, ix: u32) -> view Trees {
+        if ix & ~s.own.store.mask == s.own.store.base { return s.own.store; }
+        s.forest.holder(ix)
+    }
+}
+
+/// What a program without a checker reads.
+@derive(Copy)
+pub struct InForest { forest: view Forest }
+
+@inline(always)
+pub fn Forest.reader(f: Forest) -> Ast<InForest> { Ast { store: InForest { forest: f } } }
+
+impl TreeStore for InForest {
+    @inline(always)
+    fn holder(s: Self, ix: u32) -> view Trees { s.forest.holder(ix) }
+}
+
+@inline(always)
+priv fn Forest.holder(f: Forest, ix: u32) -> view Trees { f.trees[f.blocks[(ix >> BLOCK_BITS).to_u64()].to_u64()].store }

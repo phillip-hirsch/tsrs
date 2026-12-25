@@ -142,8 +142,9 @@ pub struct Trees {
     words: Vec<u32>
     pub used: u32
     start: u32 // `used` when it was new
-    pub base: u32
-    pub mask: u32
+    base: u32
+    mask: u32
+    adopt_mask: u32 // `mask`, or 0 if new nodes do not become the parent of their children
     pub node_count: u64 // with those that Go makes and drops and this parser can do without
     source: Vec<u8>
     pool: Vec<u8>
@@ -166,6 +167,7 @@ pub fn Ast.new_in(range: IdRange) -> Ast {
         used: NONE_WORDS.to_u32(),
         base: range.base,
         mask: range.mask,
+        adopt_mask: range.mask,
         start: 0,
         node_count: 0,
         source: [],
@@ -180,6 +182,10 @@ pub fn Ast.new_in(range: IdRange) -> Ast {
     a.store.start = a.store.used;
     a
 }
+
+/// Whether a new node or list becomes the parent of the nodes it is made with, as the parser needs it. The children of a node that a
+/// checker makes keep their parent, as in Go, and may belong to another `Ast`. Then the write goes to node 0, which costs no branch.
+pub fn Ast.set_adopts(mut a: Ast, adopts: bool) { a.store.adopt_mask = if adopts { a.store.mask } else { 0 }; }
 
 /// Makes room for files with `count` bytes in total. The trees of the conformance tests need two words per byte and what the binder
 /// adds almost one; dense code needs up to six together. Pages that no node reaches cost no memory: the system hands out zero pages on
@@ -299,7 +305,7 @@ pub fn Ast.push_finished(mut a: Ast, kind: Kind, slots: [u32], children: [u32], 
     a.store.node_count += 1;
     a.store.used = end.to_u32();
     let length = loc.end - loc.pos;
-    let mask = a.store.mask;
+    let mask = a.store.adopt_mask;
     let w = a.store.words.slice_mut(0, end);
     w[start + KIND] = kind.to_u32() | length << LENGTH_SHIFT;
     w[start + FLAGS] = flags;
@@ -525,7 +531,7 @@ pub fn Ast.new_list(mut a: Ast, loc: core.TextRange, nodes: [NodeId]) -> ListId 
     if end > a.store.words.len() { return a.new_list_after_growing(loc, nodes); }
     a.store.used = end.to_u32();
     // One view for the list and its nodes, which are all before it.
-    let mask = a.store.mask;
+    let mask = a.store.adopt_mask;
     let w = a.store.words.slice_mut(0, end);
     w[start + KIND] = LIST | nodes.len().to_u32();
     w[start + LIST_POS] = loc.pos;
@@ -701,17 +707,18 @@ pub fn Ast.child_run<S: TreeStore>(a: Ast<S>, n: NodeId, c: u32) -> Nodes {
 /// absent one.
 @inline(always)
 pub fn Ast.adopt(mut a: Ast, n: NodeId, children: [u32]) {
-    let mask = a.store.mask;
+    let mask = a.store.adopt_mask;
     let w = a.store.words.view_of_mut();
     for child in children { w[(child & mask).to_u64() + PARENT] = n.ix; }
 }
 
 pub fn Ast.adopt_nodes(mut a: Ast, n: NodeId, children: Nodes) {
-    for j in children.start..children.start + children.count { a.adopt(n, [a.store.words[a.word_at(j)]]); }
+    for j in children.start..children.start + children.count { a.adopt(n, [a.word(j, 0)]); }
 }
 
 /// Makes `n` the parent of its children. The factory has done it for the ones a node was made with.
 pub fn Ast.set_parent_in_children(mut a: Ast, n: NodeId) {
+    assert(a.store.adopt_mask != 0);
     let (start, end) = a.child_slots(n);
     for i in start..end {
         let c = CHILD_SLOTS[i].to_u32();

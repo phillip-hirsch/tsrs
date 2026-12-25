@@ -9,6 +9,9 @@
 // and flow nodes are numbered in the order the dump first refers to them, and each has a line of its own after the nodes. Tables are
 // in insertion order. Then come the bind diagnostics, the global exports, the symbol count and the pattern ambient modules.
 //
+// The line of an identifier also has what the name resolver finds from there for each of three meanings, with every call of one
+// of its hooks, and what the reference resolver answers.
+//
 // The names of private identifiers and of pattern modules hold an id that differs between the binders. The dump has the number of the id
 // among those in the dump. The prefix byte of internal names is printed as "@@" (Go and Blood use 0xFE, Rust 0x7F).
 //
@@ -25,6 +28,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/ast"
 	"github.com/microsoft/TypeScript/tsc/internal/binder"
 	"github.com/microsoft/TypeScript/tsc/internal/core"
+	"github.com/microsoft/TypeScript/tsc/internal/diagnostics"
 	"github.com/microsoft/TypeScript/tsc/internal/parser"
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
 	"github.com/microsoft/TypeScript/tsc/internal/vfs/osvfs"
@@ -37,6 +41,77 @@ type dumper struct {
 	symbols []*ast.Symbol
 	symIds  map[*ast.Symbol]int
 	nameIds map[string]int
+
+	names      *binder.NameResolver
+	references binder.ReferenceResolver
+}
+
+// The options that make the resolver ask the most questions.
+var options = &core.CompilerOptions{Target: core.ScriptTargetES2015, IsolatedModules: core.TSTrue}
+
+func newDumper(file *ast.SourceFile) *dumper {
+	d := &dumper{flowIds: map[*ast.FlowNode]int{}, symIds: map[*ast.Symbol]int{}, nameIds: map[string]int{}}
+	require := ast.NewSymbol()
+	require.SetName("require")
+	require.SetFlags(ast.SymbolFlagsProperty)
+	d.names = &binder.NameResolver{
+		CompilerOptions: options,
+		RequireSymbol:   require,
+		Error: func(location *ast.Node, message *diagnostics.Message, args ...any) *ast.Diagnostic {
+			fmt.Fprintf(&d.sb, " E%d", message.Code())
+			for _, arg := range args {
+				d.sb.WriteByte(',')
+				d.escape(arg.(string))
+			}
+			return nil
+		},
+		SymbolReferenced: func(symbol *ast.Symbol, meaning ast.SymbolFlags) {
+			d.sb.WriteString(" U")
+			d.symbolRef(symbol)
+		},
+		OnPropertyWithInvalidInitializer: func(location *ast.Node, name string, declaration *ast.Node, result *ast.Symbol) bool {
+			d.sb.WriteString(" I")
+			d.nodeRef(declaration)
+			return result == nil
+		},
+		OnFailedToResolveSymbol: func(location *ast.Node, name string, meaning ast.SymbolFlags, nameNotFoundMessage *diagnostics.Message) {
+			d.sb.WriteString(" F")
+		},
+		OnSuccessfullyResolvedSymbol: func(location *ast.Node, result *ast.Symbol, meaning ast.SymbolFlags, lastLocation *ast.Node, associatedDeclaration *ast.Node, withinDeferredContext bool) {
+			d.sb.WriteString(" O")
+			d.nodeRef(lastLocation)
+			d.sb.WriteByte(',')
+			d.nodeRef(associatedDeclaration)
+			if withinDeferredContext {
+				d.sb.WriteString(",D")
+			}
+		},
+	}
+	if ast.IsGlobalSourceFile(file.AsNode()) {
+		d.names.Globals = file.AsNode().Locals()
+	}
+	d.references = binder.NewReferenceResolver(options, binder.ReferenceResolverHooks{})
+	return d
+}
+
+func (d *dumper) resolve(n *ast.Node) {
+	for _, meaning := range []ast.SymbolFlags{ast.SymbolFlagsValue | ast.SymbolFlagsExportValue | ast.SymbolFlagsAlias, ast.SymbolFlagsType, ast.SymbolFlagsNamespace} {
+		result := d.names.Resolve(n, n.Text(), meaning, diagnostics.Cannot_find_name_0, true /*isUse*/, false /*excludeGlobals*/)
+		d.sb.WriteString(" ?")
+		d.symbolRef(result)
+	}
+	d.sb.WriteString(" c=")
+	d.nodeRef(d.references.GetReferencedExportContainer(n, false /*prefixLocals*/))
+	d.sb.WriteByte(',')
+	d.nodeRef(d.references.GetReferencedExportContainer(n, true /*prefixLocals*/))
+	d.sb.WriteString(" i=")
+	d.nodeRef(d.references.GetReferencedImportDeclaration(n))
+	d.sb.WriteString(" v=")
+	d.nodeRef(d.references.GetReferencedValueDeclaration(n))
+	for _, declaration := range d.references.GetReferencedValueDeclarations(n) {
+		d.sb.WriteByte(',')
+		d.nodeRef(declaration)
+	}
 }
 
 func (d *dumper) escape(s string) {
@@ -191,6 +266,9 @@ func (d *dumper) visit(n *ast.Node) bool {
 	case ast.KindCaseClause, ast.KindDefaultClause:
 		d.flowField(" t=", n.CaseOrDefaultClauseData().FallthroughFlowNode)
 	}
+	if n.Kind == ast.KindIdentifier {
+		d.resolve(n)
+	}
 	d.sb.WriteByte('\n')
 	return n.ForEachChild(d.visit)
 }
@@ -260,7 +338,7 @@ func dump(path string, flags string) (string, error) {
 	opts := ast.SourceFileParseOptions{FileName: name, PathKey: tspath.PathKey(path), ExternalModuleIndicatorOptions: parseFlags(flags)}
 	file := parser.ParseSourceFile(opts, text, core.EnsureScriptKindFromFileName(name))
 	binder.BindSourceFile(file)
-	d := &dumper{flowIds: map[*ast.FlowNode]int{}, symIds: map[*ast.Symbol]int{}, nameIds: map[string]int{}}
+	d := newDumper(file)
 	d.visit(file.AsNode())
 	d.table("G", file.GlobalExports)
 	d.sb.WriteByte('\n')

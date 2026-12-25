@@ -1,0 +1,150 @@
+// The hooks of the name resolver print each call, and those of the reference resolver are left out.
+namespace binder_oracle;
+
+/// Go's `options` in `main.go`: the ones that make the resolver ask the most questions.
+priv const OPTIONS: binder.NameResolverOptions = binder.NameResolverOptions {
+    isolated_modules: true,
+    verbatim_module_syntax: false,
+    emit_standard_class_fields: false,
+    emit_script_target: core.ScriptTarget.ES2015,
+};
+
+/// What a resolver without a checker keeps: an `Ast` of its own for the symbols that no file has.
+struct Names {
+    own: ast.Ast
+    globals: ast.TableId
+    require_symbol: ast.SymbolId
+    arguments_symbol: ast.SymbolId
+}
+
+fn Names.new(range: ast.IdRange) -> Names {
+    let own = ast.Ast.new_in(range);
+    own.set_adopts(false);
+    let require = own.new_name("require");
+    let arguments = own.new_name("arguments");
+    Names {
+        globals: ast.TableId.NONE,
+        require_symbol: own.new_symbol(ast.SymbolFlags.Property, require.id),
+        arguments_symbol: own.new_symbol(ast.SymbolFlags.Property | ast.SymbolFlags.Transient, arguments.id),
+        own,
+    }
+}
+
+fn Names.start<S: ast.TreeStore>(mut n: Names, a: ast.Ast<S>, root: ast.NodeId) {
+    n.globals = if a.is_global_source_file(root) { a.locals(root) } else { ast.TableId.NONE };
+}
+
+/// Without hooks, to measure the resolver.
+impl binder.NameResolver<ast.Forest> for Names {
+    fn at(r: Self, p: ast.Forest) -> ast.Ast<ast.Both> { r.own.with_forest(p) }
+    fn compiler_options(r: Self, p: ast.Forest) -> binder.NameResolverOptions { OPTIONS }
+    fn globals(r: Self, p: ast.Forest) -> ast.TableId { r.globals }
+    fn arguments_symbol(mut r: Self, p: ast.Forest) -> ast.SymbolId { r.arguments_symbol }
+}
+
+impl binder.NameResolver<ast.Forest> for Dumper {
+    fn at(r: Self, p: ast.Forest) -> ast.Ast<ast.Both> { r.names.own.with_forest(p) }
+    fn compiler_options(r: Self, p: ast.Forest) -> binder.NameResolverOptions { OPTIONS }
+    fn globals(r: Self, p: ast.Forest) -> ast.TableId { r.names.globals }
+    fn arguments_symbol(mut r: Self, p: ast.Forest) -> ast.SymbolId { r.names.arguments_symbol }
+    fn require_symbol(r: Self, p: ast.Forest) -> ast.SymbolId { r.names.require_symbol }
+
+    fn error(mut r: Self, p: ast.Forest, location: ast.NodeId, message: diagnostics.Message, args: [str]) {
+        r.out.push_str(" E${message.code()}");
+        for arg in args {
+            r.out.push_byte(',');
+            r.escape(arg);
+        }
+    }
+
+    fn symbol_referenced(mut r: Self, p: ast.Forest, symbol: ast.SymbolId, meaning: u32) {
+        r.out.push_str(" U");
+        r.symbol_ref(symbol);
+    }
+
+    fn on_property_with_invalid_initializer(
+        mut r: Self,
+        p: ast.Forest,
+        location: ast.NodeId,
+        name: ast.Name,
+        declaration: ast.NodeId,
+        result: ast.SymbolId,
+    ) -> bool {
+        r.out.push_str(" I");
+        r.node_ref(p.reader(), .Some(declaration));
+        result == ast.SymbolId.NONE
+    }
+
+    fn on_failed_to_resolve_symbol(mut r: Self, p: ast.Forest, location: ast.NodeId, name: ast.Name, meaning: u32, name_not_found_message: diagnostics.Message) {
+        r.out.push_str(" F");
+    }
+
+    fn on_successfully_resolved_symbol(
+        mut r: Self,
+        p: ast.Forest,
+        location: ast.NodeId,
+        result: ast.SymbolId,
+        meaning: u32,
+        last_location: ast.NodeId,
+        associated_declaration: ast.NodeId,
+        within_deferred_context: bool,
+    ) {
+        r.out.push_str(" O");
+        r.node_ref(p.reader(), ast.NodeId.from_slot(last_location.ix));
+        r.out.push_byte(',');
+        r.node_ref(p.reader(), ast.NodeId.from_slot(associated_declaration.ix));
+        if within_deferred_context { r.out.push_str(",D"); }
+    }
+}
+
+/// Go's `NewReferenceResolver(options, ReferenceResolverHooks{})`, whose name resolver knows no globals.
+struct References { names: Names }
+
+impl binder.NameResolver<ast.Forest> for References {
+    fn at(r: Self, p: ast.Forest) -> ast.Ast<ast.Both> { r.names.own.with_forest(p) }
+    fn compiler_options(r: Self, p: ast.Forest) -> binder.NameResolverOptions { OPTIONS }
+    fn globals(r: Self, p: ast.Forest) -> ast.TableId { ast.TableId.NONE }
+    fn arguments_symbol(mut r: Self, p: ast.Forest) -> ast.SymbolId { r.names.arguments_symbol }
+}
+
+impl binder.ReferenceResolver<ast.Forest> for References {
+    fn trees(r: Self, p: ast.Forest) -> ast.Ast<ast.Both> { r.names.own.with_forest(p) }
+
+    fn resolve_name(mut r: Self, p: ast.Forest, location: ast.NodeId, name: ast.Name, meaning: u32) -> ast.SymbolId {
+        binder.resolve(mut r, p, location, name, meaning, .None, false, false)
+    }
+}
+
+fn Dumper.resolve(mut d: Dumper, p: ast.Forest, n: ast.NodeId) {
+    let a = p.reader();
+    let name = a.identifier_name(n);
+    for meaning in [ast.SymbolFlags.Value | ast.SymbolFlags.ExportValue | ast.SymbolFlags.Alias, ast.SymbolFlags.Type, ast.SymbolFlags.Namespace] {
+        let result = binder.resolve(mut d, p, n, name, meaning, .Some(diagnostics.CANNOT_FIND_NAME_0), true, false);
+        d.out.push_str(" ?");
+        d.symbol_ref(result);
+    }
+    d.out.push_str(" c=");
+    d.node_ref(p.reader(), binder.get_referenced_export_container(mut d.references, p, n, false));
+    d.out.push_byte(',');
+    d.node_ref(p.reader(), binder.get_referenced_export_container(mut d.references, p, n, true));
+    d.out.push_str(" i=");
+    d.node_ref(p.reader(), binder.get_referenced_import_declaration(mut d.references, p, n));
+    d.out.push_str(" v=");
+    d.node_ref(p.reader(), binder.get_referenced_value_declaration(mut d.references, p, n));
+    for declaration in binder.get_referenced_value_declarations(mut d.references, p, n) {
+        d.out.push_byte(',');
+        d.node_ref(p.reader(), .Some(declaration));
+    }
+}
+
+/// Resolves the identifiers in `n` as values, and counts those that name a symbol.
+fn count_resolved(mut names: Names, p: ast.Forest, n: ast.NodeId) -> u64 {
+    let a = p.reader();
+    let count: u64 = 0;
+    if a.kind(n) == .Identifier {
+        let result = binder.resolve(mut names, p, n, a.identifier_name(n), ast.SymbolFlags.Value | ast.SymbolFlags.ExportValue | ast.SymbolFlags.Alias, .None, false, false);
+        if result != ast.SymbolId.NONE { count = 1; }
+    }
+    let _ = a.for_each_child(n, { child => count += count_resolved(mut names, p, child); false });
+    count
+}
