@@ -56,6 +56,9 @@ One namespace per Go package, one file per Go file where the size allows it: `co
   or a `@link` tag is parsed with the file, as in Go.
 - A text is raw bytes, as in Go. `core.Text` points into the source, or into a pool when the scanner computed it.
   A lone surrogate is kept as its three-byte form.
+- An `Ast` holds at most 2 GB of source, 2 GB of computed text and 2^32 words of nodes and lists (16 GB). At a limit an
+  `assert` stops the program: a `Text` or a `NodeId` past it would name something else. Memory comes back only when the
+  `Ast` is dropped, so a program that parses new versions of its files must start a new parser from time to time.
 
 ## Where the shape differs from Go
 
