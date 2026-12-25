@@ -71,6 +71,9 @@ One namespace per Go package, one file per Go file where the size allows it: `co
 - Go makes a node and then calls `finishNode`. For the most frequent kinds the parser calls `new_finished_x` instead, which
   takes the range and the flags too. `FINISHED` in the generator lists these kinds. Those for tokens, identifiers and
   literals are written by hand in `ast.blood`.
+- A new node or list becomes the parent of its children at once. In Go `finishNode` sets the parents, and a node or list that
+  the factory makes around nodes of a finished tree leaves their parents alone. The parsed trees end up with the same parents.
+  The transformers of stage 3 reuse nodes of the source tree, so they need constructors without this.
 - Where Go tests the token with a `switch` or a chain of calls on a hot path, the parser may first look it up in a table by kind
   (`ast.kind_table`). Such a table holds only tokens for which Go's answer needs no context and no look-ahead. The port of Go's
   function answers for the others. Blood takes no constant as the length of an array, so after an update adds a kind, replace
