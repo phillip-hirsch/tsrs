@@ -57,3 +57,176 @@ test "long operator chains do not use the stack" {
     assert file.ast.lists.diagnostics.is_empty();
     let _ = file.ast.subtree_facts(file.info.root);
 }
+
+test "a node longer than 2 MB has its end" {
+    let text = "function f() {${std.text.repeat(" ", 3_000_000)}} x";
+    let file = parse("/a.ts", text);
+    let end = text.len().to_u32() - 2;
+    assert file.ast.end(statement(file, 0)) == end;
+    let .Some(body) = file.ast.body(statement(file, 0)) else { assert false; return };
+    assert file.ast.loc(body) == core.new_text_range(12, end);
+}
+
+/// Checks that each node below `n` knows its parent, and returns how many there are.
+fn check_parents(a: ast.Ast, n: ast.NodeId) -> u64 {
+    let count: u64 = 1;
+    for child in a.children_of(n) {
+        assert a.parent(child) == .Some(n);
+        count += check_parents(a, child);
+    }
+    count
+}
+
+test "statements that are read again for a top-level await share no nodes" {
+    // The regular expression at the first `await` ends behind the last one, so both of them read the call of `f`.
+    let file = parse("/a.ts", "await / x; y; await; z; await; w; await / /+f(async (a = b))/g; export {};");
+    let _ = check_parents(file.ast, file.info.root);
+}
+
+test "one parser keeps its files apart" {
+    let p = Parser.new();
+    let sources: [(str, core.ScriptKind); 4] = [
+        ("import 'a'; export default class A<T> extends B { @dec static x = \"\\x41\"; m(a, b) {} } let = ;", .TS),
+        ("/** @typedef {{a: number}} T */ /** @param {T} a */ function \\u0066(a) {} import 'b'; import 'c'; await x;", .JS),
+        ("f<a, b>(`x$${[1, 2]}y`)(;", .TS),
+        ("{", .JSON),
+    ];
+    let none = ast.ExternalModuleIndicatorOptions.NONE;
+    let infos: Vec<ast.FileInfo> = [];
+    for (text, kind) in sources { infos.push(p.parse_source_file("/${infos.len()}", none, text, kind)); }
+    let lists = p.ast.lists;
+    for i in 0..infos.len() {
+        let info = infos[i];
+        let (text, kind) = sources[i].clone();
+        let alone = Parser.new();
+        let same = alone.parse_source_file("/$i", none, text, kind);
+        assert p.ast.bytes(info.text).eq(text) && p.ast.bytes(info.parse_options.file_name).eq("/$i");
+        assert p.ast.loc(info.root) == alone.ast.loc(same.root) && p.ast.parent(info.root) == .None;
+        assert check_parents(p.ast, info.root) == check_parents(alone.ast, same.root);
+        assert info.imports.of(lists.imports).len() == alone.ast.lists.imports.len();
+        assert info.diagnostics.of(lists.diagnostics).len() == alone.ast.lists.diagnostics.len();
+    }
+    assert p.ast.text_is(p.ast.string_literal_text(infos[1].imports.of(lists.imports)[0]), "b");
+    // Node and list 0: an absent child takes the write of a parent in word 3, everything else must stay zero.
+    for i in 0..5 { assert i == 3 || p.ast.words[i] == 0; }
+    assert p.ast.list_modifier_flags(ast.ListId { ix: 0 }) == 0;
+}
+
+test "a new node around one of an earlier file has subtree facts" {
+    let p = Parser.new();
+    let none = ast.ExternalModuleIndicatorOptions.NONE;
+    let first = p.parse_source_file("/a.ts", none, "a ??= b;", .TS);
+    let second = p.parse_source_file("/b.ts", none, "c;", .TS);
+    let _ = p.ast.subtree_facts(second.root);
+    let old = p.ast.at(p.ast.nodes_of(p.ast.source_file_statements(first.root)), 0);
+    let new = p.ast.new_parenthesized_expression(p.ast.expression_statement_expression(old));
+    assert p.ast.subtree_facts(new) & ast.SubtreeFacts.ContainsLogicalAssignments != 0;
+}
+
+test "every `@implements` tag adds its type to the class" {
+    let file = parse("/a.js", "/**\n * @implements {A}\n * @implements {B}\n * @implements {C}\n */\nclass D {}");
+    let .Some(clauses) = file.ast.class_declaration_heritage_clauses(statement(file, 0)) else { assert false; return };
+    assert file.ast.nodes_of(clauses).count == 1;
+    assert file.ast.nodes_of(file.ast.heritage_clause_types(file.ast.at(file.ast.nodes_of(clauses), 0))).count == 3;
+}
+
+test "a pragma name with a letter outside ASCII is in lower case" {
+    let pragmas = get_comment_pragmas("/** @jsx\u{130}mportSource foo */");
+    assert pragmas.len() == 1 && pragmas[0].name == "jsximportsource";
+}
+
+// ── Short paths against the general ones ──────────────────────────────────────
+
+/// A parser at the first token of `text`.
+fn at_first_token(text: [u8]) -> Parser {
+    let p = Parser.new();
+    let opts = ast.SourceFileParseOptions { file_name: core.Text.EMPTY, external_module_indicator_options: ast.ExternalModuleIndicatorOptions.NONE };
+    let file_text = p.ast.add_source(text);
+    p.initialize_state(opts, text, file_text, .TS);
+    p.next_token();
+    p
+}
+
+/// The keywords and punctuation, and a token of each other kind.
+fn token_samples() -> Vec<str> {
+    let samples: Vec<str> = ["a", "A", "1", "1n", "\"s\"", "`t`", "`t$${", "#p", "\\u0065num", "é", "@", ""];
+    for text in scanner.TOKEN_TEXTS { if !text.is_empty() { samples.push(text.clone()); } }
+    samples
+}
+
+test "the tables of tokens that start an expression or statement agree with the general path" {
+    for text in token_samples() {
+        for context in [ast.NodeFlags.None, ast.NodeFlags.YieldContext, ast.NodeFlags.AwaitContext, ast.NodeFlags.DisallowInContext] {
+            let p = at_first_token(text);
+            p.context_flags |= context;
+            assert !STARTS_EXPRESSION[p.token.to_u32()] || p.is_start_of_expression_worker();
+            assert !STARTS_STATEMENT[p.token.to_u32()] || p.is_start_of_statement_worker();
+        }
+    }
+}
+
+test "the first tests for declarations and members agree with a look ahead" {
+    let samples = token_samples();
+    for space in ["", " ", "\t", "\n", "\r\n", "/**/", " /**/", "\\", " \\", " \u{A0}", "\u{2028}"] {
+        for next in samples {
+            let p = at_first_token("const$space$next");
+            assert p.token != .ConstKeyword || p.may_be_before_enum() || p.next_token() != .EnumKeyword;
+            for first in ["interface", "type", "module", "namespace", "declare", "enum", "a"] {
+                let p = at_first_token("$first$space$next b");
+                assert p.is_start_of_declaration() == p.look_ahead(Parser.scan_start_of_declaration);
+            }
+        }
+    }
+    for first in samples {
+        for space in [" ", "\n", ""] {
+            for next in ["(", ":", ";", ",", "=", "a", "\"s\"", "<", "?", "}", "", "[", "*", "1"] {
+                let p = at_first_token("$first$space$next");
+                assert p.is_list_element(.TypeMembers, false) == p.look_ahead(Parser.scan_type_member_start);
+                assert p.is_list_element(.ClassMembers, true) == p.look_ahead(Parser.scan_class_member_start);
+            }
+        }
+    }
+}
+
+/// Everything about the tree of `text` that does not depend on positions.
+fn shape(mut p: Parser, text: str) -> str {
+    let (nodes, texts, start) = (p.ast.node_count, p.ast.text_count, p.ast.lists.diagnostics.len());
+    let info = p.parse_source_file("/a.ts", ast.ExternalModuleIndicatorOptions.NONE, text, .TS);
+    let out = "${p.ast.node_count - nodes} ${p.ast.text_count - texts} ${p.identifier_count}";
+    let found: Vec<ast.NodeId> = [info.root];
+    let next: u64 = 0;
+    while next < found.len() {
+        let node = found[next];
+        next += 1;
+        out.push(" ${p.ast.kind(node).to_u32()}:${p.ast.flags(node)}");
+        let _ = p.ast.for_each_child(node, { child => found.push(child); false });
+    }
+    for d in p.ast.lists.diagnostics[start..] { out.push(" ${d.text()}"); }
+    out
+}
+
+test "looking at the next byte of a type finds what a look ahead finds" {
+    // The byte after a token can save the look ahead. A comment there never does.
+    let tokens = ["string", "A", "await", "is", "asserts", "readonly", "[k in K]", "{", "}", "[", "]", "?", "|", ".", "=>", "extends", ":"];
+    let p = Parser.new();
+    for (before, after) in [("type T =", ";"), ("function f():", "{}")] {
+        for a in tokens {
+            for b in tokens {
+                for c in tokens {
+                    assert shape(mut p, "$before $a $b $c $after") == shape(mut p, "$before/**/$a/**/$b/**/$c/**/$after");
+                }
+            }
+        }
+    }
+}
+
+test "an initializer that is not read again leaves the counts and parents of a second parse" {
+    // Go counts the nodes of both reads. The error in the first statement turns the reuse off.
+    let (empty, error) = (parse("/a.ts", "").info, parse("/a.ts", "let 1a;\n").info);
+    for text in ["(a = (b = c));", "(a = (b = (c = d) => e));", "(a = x ? (b = c) : d => e);", "(a = async (b = c));", "(a = [f(`t$${(b = 1)}`)]);"] {
+        let (reused, again) = (parse("/a.ts", text), parse("/a.ts", "let 1a;\n$text"));
+        assert reused.info.node_count - empty.node_count == again.info.node_count - error.node_count;
+        assert reused.info.identifier_count == again.info.identifier_count - error.identifier_count;
+        let _ = check_parents(reused.ast, reused.info.root);
+    }
+}

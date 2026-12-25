@@ -1,0 +1,305 @@
+/// `scan` has a short way through for most tokens. A scanner that keeps trivia has none, so these tests run one of each on
+/// the same text and compare all the state after every token.
+namespace scanner;
+
+/// How to set up both scanners. The bytes behind `cut` are there, but not part of the text.
+@derive(Copy)
+struct Setup {
+    cut: u64 = 0
+    asterisks: bool = false
+    base: u32 = 0
+}
+
+struct Pair {
+    fast: Scanner
+    slow: Scanner
+}
+
+fn pair() -> Pair { Pair { fast: Scanner.new(""), slow: Scanner.new("") } }
+
+/// The state of `s` after the next token that is not trivia. `s` keeps trivia, so this drops it the way Go does.
+fn scan_past_trivia(mut s: Scanner, asterisks: bool) -> ScannerState {
+    let start = s.token_end();
+    let flags: u32 = 0;
+    loop {
+        let token = s.scan();
+        flags |= s.token_flags();
+        if asterisks && token == .AsteriskToken
+            && flags & (ast.TokenFlags.PrecedingLineBreak | ast.TokenFlags.PrecedingJSDocLeadingAsterisks) == ast.TokenFlags.PrecedingLineBreak
+        {
+            flags |= ast.TokenFlags.PrecedingJSDocLeadingAsterisks;
+        } else if token is .WhitespaceTrivia | .NewLineTrivia | .SingleLineCommentTrivia | .MultiLineCommentTrivia | .ConflictMarkerTrivia {
+            // Only a comment that is a token of its own is marked as unterminated.
+            flags &= ~ast.TokenFlags.Unterminated;
+        } else {
+            break;
+        }
+    }
+    let state = s.state;
+    state.full_start_pos = start;
+    state.token_flags = flags;
+    state
+}
+
+/// The two scanners must agree on every token of `text`. The slow one gets only the part before the cut.
+fn compare(mut p: Pair, text: [u8], setup: Setup) {
+    let end = text.len() - setup.cut;
+    p.fast.reset(text);
+    p.slow.reset(text[..end]);
+    p.slow.skip_trivia = false;
+    p.fast.set_on_error(true);
+    p.slow.set_on_error(true);
+    p.fast.set_base(setup.base);
+    p.slow.set_base(setup.base);
+    if setup.cut != 0 { p.fast.set_text_end(end.to_u32()); }
+    if setup.asterisks { p.fast.set_skip_jsdoc_leading_asterisks(true); }
+    loop {
+        let token = p.fast.scan();
+        let expected = scan_past_trivia(mut p.slow, setup.asterisks);
+        if token != expected.token || !same_state(p.fast.state, expected) || !same_errors(p.fast.errors, p.slow.errors) {
+            dbg(text.to_vec());
+            dbg(setup.cut);
+            dbg(expected.token_start);
+            assert false;
+        }
+        if token == .EndOfFile { break; }
+    }
+    // The end of the text stays the end.
+    assert p.fast.scan() == .EndOfFile && p.fast.token_flags() == 0 && p.fast.token_start() == end.to_u32();
+}
+
+fn same_state(a: ScannerState, b: ScannerState) -> bool {
+    a.pos == b.pos && a.full_start_pos == b.full_start_pos && a.token_start == b.token_start && a.token == b.token
+        && a.token_value == b.token_value && a.token_flags == b.token_flags && a.comment_directives_len == b.comment_directives_len
+}
+
+fn same_errors(a: [ScanError], b: [ScanError]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0..a.len() {
+        if a[i].message != b[i].message || a[i].start != b[i].start || a[i].length != b[i].length { return false; }
+    }
+    true
+}
+
+fn compare_all_ways(mut p: Pair, text: [u8]) {
+    compare(mut p, text, Setup {});
+    compare(mut p, text, Setup { asterisks: true, base: 1000 });
+    if text.len() > 0 { compare(mut p, text, Setup { cut: 1 }); }
+    if text.len() > 1 { compare(mut p, text, Setup { cut: 2, base: 1000 }); }
+}
+
+/// Every text of `length` items of `alphabet`.
+fn each_text(alphabet: [u8], length: u64, f: |[u8]| -> ()) {
+    let at: Vec<u64> = [0 for _ in 0..length];
+    let text: Vec<u8> = [alphabet[0] for _ in 0..length];
+    loop {
+        f(text);
+        let i: u64 = 0;
+        while i < length && at[i] + 1 == alphabet.len() {
+            at[i] = 0;
+            text[i] = alphabet[0];
+            i += 1;
+        }
+        if i == length { return; }
+        at[i] += 1;
+        text[i] = alphabet[at[i]];
+    }
+}
+
+fn join(parts: [[u8]]) -> Vec<u8> {
+    let out: Vec<u8> = [];
+    for part in parts { out.push_bytes(part); }
+    out
+}
+
+fn run(byte: u8, count: u64) -> Vec<u8> { [byte for _ in 0..count] }
+
+const FIRST_KEYWORD: u32 = ast.Kind.FIRST_KEYWORD.to_u32();
+const AFTER_KEYWORDS: u32 = ast.Kind.LAST_KEYWORD.to_u32() + 1;
+
+/// Go `textToKeyword`, by a search of the list.
+fn keyword_of(s: [u8]) -> ast.Kind {
+    for kind in FIRST_KEYWORD..AFTER_KEYWORDS {
+        if s.eq(TOKEN_TEXTS[kind]) { return ast.Kind.from_u32(kind); }
+    }
+    .Identifier
+}
+
+test "every text of one and two bytes" {
+    let p = pair();
+    compare_all_ways(mut p, "");
+    for a in 0..256u32 {
+        compare_all_ways(mut p, [a.to_u8()]);
+        for b in 0..256u32 { compare_all_ways(mut p, [a.to_u8(), b.to_u8()]); }
+    }
+}
+
+test "every short text of difficult bytes" {
+    let p = pair();
+    compare_all_ways(mut p, "a/**/\n'b'");
+    let alphabet: Vec<u8> = ['a', 'n', '0', '7', '$', '\\', '\'', '/', '*', ' ', '\n', '\r', 0xC2, 0xA0];
+    for length in 3..5u64 { each_text(alphabet, length, { text => compare_all_ways(mut p, text); }); }
+    each_text(['i', '0', '$', '"', '/', '*', ' ', '\n', 0xC2], 5, { text => compare_all_ways(mut p, text); });
+}
+
+test "every operator" {
+    let p = pair();
+    let alphabet: Vec<u8> = ['!', '%', '&', '*', '+', '-', '.', '/', '<', '=', '>', '?', '^', '|', '0'];
+    for length in 3..5u64 { each_text(alphabet, length, { text => compare_all_ways(mut p, text); }); }
+    let markers: [u8] = "<=>|";
+    for byte in markers {
+        for count in 1..10u64 {
+            for before in ["", "a", "\n", "a\r", "\u{2028}"] {
+                for after in ["", " ", "a", " a\nb", " \n=======\nb\n>>>>>>> c\nd", "\n>>>>>>>\n", "\n>>>>>>> "] {
+                    compare_all_ways(mut p, join([before, run(byte, count), after]));
+                }
+            }
+        }
+    }
+}
+
+fn check_word(mut p: Pair, text: [u8]) {
+    assert get_identifier_token(text) == keyword_of(text);
+    for before in ["", " ", "\n  "] {
+        let s = join([before, text, ";"]);
+        compare_all_ways(mut p, s);
+        // `p.fast` stands at the end; scan the word again to see its kind.
+        p.fast.reset(s);
+        assert p.fast.scan() == keyword_of(text);
+    }
+}
+
+test "every keyword and what is almost one" {
+    let p = pair();
+    let others: [u8] = "aeostzAZ09_";
+    for kind in FIRST_KEYWORD..AFTER_KEYWORDS {
+        let k: [u8] = TOKEN_TEXTS[kind];
+        for count in 1..k.len() + 1 { check_word(mut p, k[..count]); }
+        for count in 1..k.len() { check_word(mut p, k[count..]); }
+        for byte in others {
+            check_word(mut p, join([k, [byte]]));
+            if byte > '9' { check_word(mut p, join([[byte], k])); }
+            for i in 1..k.len() { check_word(mut p, join([k[..i], [byte], k[i + 1..]])); }
+        }
+        for i in 0..k.len() {
+            check_word(mut p, join([k[..i], [k[i] - 0x20], k[i + 1..]]));
+            check_word(mut p, join([k[..i], k[i..i + 1], k[i..]]));
+        }
+        for byte in 0..256u32 { compare_all_ways(mut p, join([k, [byte.to_u8()], "x"])); }
+    }
+}
+
+test "identifiers and numbers of every length before every byte" {
+    let p = pair();
+    let firsts: [u8] = "bZ_$$90";
+    for first in firsts {
+        for count in 1..42u64 {
+            let word = run(if first == '_' { '9' } else { first }, count);
+            word[0] = first;
+            for byte in 0..256u32 {
+                let text = join([word, [byte.to_u8()], "e1 "]);
+                compare(mut p, text, Setup {});
+                compare(mut p, text, Setup { cut: 3 });
+            }
+            for cut in 0..count { compare(mut p, word, Setup { cut }); }
+            for escape in ["\\u0061", "\\u{62}c", "\\u002D", "\\", "\u{E9}", "\u{E9}$$", "\u{2028}", "\u{A0}a", "$$$$b", "$$\\u0061"] {
+                compare_all_ways(mut p, join([word, escape, "  a"]));
+            }
+        }
+    }
+    // The letter at every place of a word may be any byte.
+    for count in [6u64, 7, 8, 9, 15, 16, 17, 24, 25] {
+        for i in 1..count {
+            for byte in 0..256u32 {
+                let word = run('b', count);
+                word[i] = byte.to_u8();
+                compare(mut p, word, Setup {});
+            }
+        }
+    }
+}
+
+test "strings, comments and white space of every length" {
+    let p = pair();
+    let middles: Vec<str> = [
+        "", "'", "\"", "\\", "\\\n", "\\u{61}", "\n", "\r", "\r\n", "\u{2028}", "\u{A0}", "\u{E9}", "*", "*/", "**/", "/", "@", " ", "\t",
+        "@see ", "\n * @ts-ignore\n", "`", "\0",
+    ];
+    for start in ["'", "\"", "//", "/*", "/**", "\n", " ", "\t", "#!", "`", "/// @ts-ignore"] {
+        for middle in middles {
+            for before in 0..36u64 {
+                for after in [0u64, 1, 15, 16, 17] {
+                    let fill: u8 = if start is "\n" | " " | "\t" { ' ' } else { 'x' };
+                    let text = join([start, run(fill, before), middle, run(fill, after), start, "*/ x"]);
+                    compare(mut p, text, Setup {});
+                    compare(mut p, text, Setup { cut: 4 });
+                    compare(mut p, text, Setup { cut: 4 + start.len() + after / 2 });
+                }
+            }
+        }
+    }
+}
+
+fn check_trivia(mut p: Pair, text: [u8]) {
+    p.fast.reset(text);
+    p.slow.reset(text);
+    p.slow.skip_trivia = false;
+    let _ = p.fast.scan();
+    assert skip_trivia(text, 0) == p.fast.token_start();
+    let found: Vec<ast.CommentRange> = [];
+    loop {
+        let kind = p.slow.scan();
+        let is_comment = kind is .SingleLineCommentTrivia | .MultiLineCommentTrivia;
+        if p.slow.has_preceding_line_break() && !is_comment && found.len() > 0 { found[found.len() - 1].has_trailing_new_line = true; }
+        if is_comment {
+            found.push(ast.CommentRange { pos: p.slow.token_start(), end: p.slow.token_end(), kind, has_trailing_new_line: false });
+        } else if !(kind is .WhitespaceTrivia | .NewLineTrivia) {
+            break;
+        }
+    }
+    let ranges = get_leading_comment_ranges(text, 0);
+    assert ranges.len() == found.len();
+    for i in 0..ranges.len() {
+        let (a, b) = (ranges[i], found[i]);
+        assert a.pos == b.pos && a.end == b.end && a.kind == b.kind && a.has_trailing_new_line == b.has_trailing_new_line;
+    }
+}
+
+test "`skip_trivia` and the comment ranges agree with the scanner" {
+    let p = pair();
+    let alphabet: Vec<u8> = ['a', '/', '*', ' ', '\n', '\r', 0xC2, 0xA0, '#', '!'];
+    for length in 0..6u64 { each_text(alphabet, length, { text => check_trivia(mut p, text); }); }
+    for count in 0..50u64 {
+        for middle in ["", "\n", "\r", "\u{E9}", "\u{A0}", "*"] {
+            for start in ["//", "/*", "#!"] {
+                for after in [0u64, 1, 15, 16, 17] { check_trivia(mut p, join([start, run('x', count), middle, run('x', after), "\n//*/\n/**/ a"])); }
+            }
+        }
+    }
+}
+
+test "a comment ends at its own end" {
+    // Both ways to scan a comment share the code that runs over its text, so this counts.
+    for count in 0..50u64 {
+        for rest in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}", ""] {
+            for middle in ["", "\u{E9}", "\u{A0}", "*/", "\u{202A}", "'\0"] {
+                let comment = join(["//", run('/', count), middle, run('x', count / 3)]);
+                let s = Scanner.new(join([comment, rest, "a"]));
+                let token = s.scan();
+                assert token == (if rest == "" { ast.Kind.EndOfFile } else { .Identifier });
+                assert s.has_preceding_line_break() == (rest != "");
+                assert rest == "" || s.token_start().to_u64() == comment.len() + rest.len();
+                assert skip_trivia(s.text(), 0) == s.token_start();
+                assert get_leading_comment_ranges(s.text(), 0)[0].end.to_u64() == comment.len() + (if rest == "" { 1 } else { 0 });
+            }
+        }
+        for middle in ["", "\u{E9}", "\n", "\r", "\u{2028}", "*", "/", "/*", "\n*", "\0"] {
+            let comment = join(["/*", run('*', count % 5), run('x', count), middle, run(' ', count), "*/"]);
+            let s = Scanner.new(join([comment, "a*/"]));
+            assert s.scan() == .Identifier && s.token_start().to_u64() == comment.len();
+            assert s.has_preceding_line_break() == (middle is "\n" | "\r" | "\u{2028}" | "\n*");
+            assert skip_trivia(s.text(), 0) == s.token_start();
+            assert get_leading_comment_ranges(s.text(), 0)[0].end == s.token_start();
+        }
+    }
+}
