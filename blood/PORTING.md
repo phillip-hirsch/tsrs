@@ -8,15 +8,15 @@ diagnostics. This file covers what is different in Blood.
 ## Stages
 
 1. Scanner and parser, with the core and AST code they need. **Done.**
-2. Binder, module resolution, checker. Waits for a Blood release with configurable thread stacks: 0.0.22 gives every
-   thread 8 MB, and the Rust checker threads need 512 MB.
+2. Binder, module resolution, checker. The Rust checker threads need stacks of 512 MB, which `std.sys.Thread` can give
+   since Blood 0.0.23 (`stack_bytes`).
 3. JavaScript and declaration output, command line, incremental builds.
 4. Language server, API, lint.
 5. Remove the Rust code, once the Blood version passes the same tests.
 
 ## Commands
 
-`package.blood` pins Blood 0.0.22. Run these in `blood/`:
+`package.blood` pins Blood 0.0.23. Run these in `blood/`:
 
 ```sh
 blood check --all-errors
@@ -61,7 +61,7 @@ One namespace per Go package, one file per Go file where the size allows it: `co
 
 - Go's scanner calls the parser back on an error. Here it queues errors, and the parser calls `report_scan_errors`
   after each scan, which keeps Go's order.
-- The parser passes itself to function values, as Go does, and Blood 0.0.22 rejects that for a struct that holds
+- The parser passes itself to function values, as Go does, and Blood 0.0.23 rejects that for a struct that holds
   views. So the scanner owns its copy of the source.
 - Go makes a node and then calls `finishNode`. For the most frequent kinds the parser calls `new_finished_x` instead, which
   takes the range and the flags too. `FINISHED` in the generator lists these kinds.
