@@ -65,8 +65,9 @@ One namespace per Go package, one file per Go file where the size allows it: `co
 
 - Go's scanner calls the parser back on an error. Here it queues errors, and the parser calls `report_scan_errors`
   after each scan, which keeps Go's order.
-- The parser passes itself to function values, as Go does, and Blood 0.0.23 rejects that for a struct that holds
-  views. So the scanner owns its copy of the source.
+- The parser passes itself as `mut` to function values, as Go does. Blood 0.0.23 rejects that for a struct with a `[u8]`
+  field, whose bytes the function could write. It also rejects a read-only `view [u8]` field, which is a bug
+  (anomalyco/blood issue 244). So the scanner owns its copy of the source.
 - Go makes a node and then calls `finishNode`. For the most frequent kinds the parser calls `new_finished_x` instead, which
   takes the range and the flags too. `FINISHED` in the generator lists these kinds. Those for tokens, identifiers and
   literals are written by hand in `ast.blood`.

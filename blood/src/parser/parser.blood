@@ -115,10 +115,7 @@ pub struct Parser {
 
     pub identifier_count: u64
     pub not_parenthesized_arrow: Set<u32>
-    tried_initializer: Option<TriedInitializer>
-    failed_arrows: NodeCounts // see `useful_counts`
-    arrow_tries: Vec<ArrowTry>
-    list_recoveries: u64 // how often a list error asked which lists are around it
+    arrow_tries: Vec<ParserState>
     pub jsdoc_infos: Vec<JSDocInfo>
     jsdoc_file: Option<ast.NodeId> // the root of the file that `jsdoc_of` made the parser ready for
     possible_await_spans: Vec<u32>
@@ -158,10 +155,7 @@ pub fn Parser.new() -> Parser {
         has_parse_error: false,
         identifier_count: 0,
         not_parenthesized_arrow: [],
-        tried_initializer: .None,
-        failed_arrows: NodeCounts.NONE,
         arrow_tries: [],
-        list_recoveries: 0,
         jsdoc_infos: [],
         jsdoc_file: .None,
         possible_await_spans: [],
@@ -202,8 +196,6 @@ pub fn Parser.initialize_state(mut p: Parser, opts: ast.SourceFileParseOptions, 
     p.has_parse_error = false;
     p.identifier_count = 0;
     p.not_parenthesized_arrow.clear();
-    p.tried_initializer = .None;
-    p.failed_arrows = NodeCounts.NONE;
     p.arrow_tries.clear();
     p.jsdoc_infos.clear();
     p.jsdoc_file = .None;
@@ -315,126 +307,20 @@ pub fn Parser.look_ahead(mut p: Parser, callback: (mut Parser) -> bool) -> bool 
     result
 }
 
-/// What Go's node factory and parser count, garbage included.
-@derive(Copy)
-struct NodeCounts { nodes: u64, texts: u64, identifiers: u64 }
-
-const NodeCounts.NONE: NodeCounts = NodeCounts { nodes: 0, texts: 0, identifiers: 0 };
-
-fn Parser.node_counts(p: Parser) -> NodeCounts {
-    NodeCounts { nodes: p.ast.node_count, texts: p.ast.text_count, identifiers: p.identifier_count }
-}
-
-/// The counts without what was made while trying arrow functions that turned out not to be any.
-fn Parser.useful_counts(p: Parser) -> NodeCounts { p.node_counts().minus(p.failed_arrows) }
-
-fn NodeCounts.minus(a: NodeCounts, b: NodeCounts) -> NodeCounts {
-    NodeCounts { nodes: a.nodes - b.nodes, texts: a.texts - b.texts, identifiers: a.identifiers - b.identifiers }
-}
-
-/// The last parameter initializer that was read while trying `(x = ...)` as the start of an arrow function. When it is
-/// not one, the same text is read again as the right side of an assignment. Go parses it again, so nested
-/// `(a = (b = (c = ...` takes it quadratic time; here the second read takes the node of the first.
-///
-/// It is the node that a second parse makes: the scanner is at the same token, the context is the same, and what else
-/// can steer the parser or outlive the node was not touched (see `parse_tried_initializer`). The one difference is
-/// that the second parse knows which arrow functions inside fail and does not try them, so it makes fewer nodes.
-@derive(Copy)
-struct TriedInitializer {
-    pos: u32 // where its first token starts, white space included
-    context_flags: u32
-    parsing_contexts: u32
-    node: ast.NodeId
-    after: scanner.ScannerState
-    counts: NodeCounts // what a second parse adds
-}
-
-/// The lists around the parser, without the parameters that a try as an arrow function adds. No code asks for those
-/// except the recovery from list errors, which `list_recoveries` counts.
-fn Parser.contexts_around_initializer(p: Parser) -> u32 { p.parsing_contexts & ~ParsingContext.Parameters.bit() }
-
-/// Go `parseInitializer`, for a parameter of what may not be an arrow function.
-fn Parser.parse_tried_initializer(mut p: Parser) -> Option<ast.NodeId> {
-    if !p.parse_optional(.EqualsToken) { return .None; }
-    let pos = p.node_pos();
-    let (before, counts, recoveries) = (p.mark(), p.useful_counts(), p.list_recoveries);
-    let jsdoc_errors = p.jsdoc_diagnostics.len();
-    let node = p.parse_assignment_expression_or_higher();
-    // Without any error in the file so far, none was left out because it is at the position of another one.
-    if p.diagnostics.is_empty()
-        && !before.has_parse_error
-        && !p.has_parse_error
-        && !p.statement_has_await_identifier
-        && p.common_js_module_indicator.is_none()
-        && !p.jsdoc_has_common_js_construct
-        && p.js_diagnostics.len() == before.js_diagnostics_len
-        && p.jsdoc_diagnostics.len() == jsdoc_errors
-        && p.jsdoc_infos.len() == before.jsdoc_infos_len
-        && p.reparsed_clones.len() == before.reparsed_clones_len
-        && p.reparse_list.is_empty()
-        && p.scanner.comment_directives().len() == before.scanner_state.comment_directives_len
-        && p.list_recoveries == recoveries
-    {
-        p.tried_initializer = .Some(TriedInitializer {
-            pos,
-            context_flags: p.context_flags,
-            parsing_contexts: p.contexts_around_initializer(),
-            node,
-            after: p.scanner.mark(),
-            counts: p.useful_counts().minus(counts),
-        });
-    }
-    .Some(node)
-}
-
-/// Goes on after the `tried_initializer` if it starts here, and returns it.
-fn Parser.reuse_tried_initializer(mut p: Parser) -> Option<ast.NodeId> {
-    let .Some(tried) = p.tried_initializer else { return .None };
-    if tried.pos != p.node_pos()
-        || tried.context_flags != p.context_flags
-        || tried.parsing_contexts != p.contexts_around_initializer()
-        || p.has_parse_error
-        || !p.diagnostics.is_empty()
-    {
-        return .None;
-    }
-    let after = tried.after;
-    // The initializer added no comment directives, but a reparse of top-level awaits comes here with more than before.
-    after.comment_directives_len = p.scanner.comment_directives().len();
-    p.scanner.rewind(after);
-    p.token = p.scanner.token();
-    p.ast.node_count += tried.counts.nodes;
-    p.ast.text_count += tried.counts.texts;
-    p.identifier_count += tried.counts.identifiers;
-    .Some(tried.node)
-}
-
-/// What `parse_possible_parenthesized_arrow_function_expression` goes back to when it finds no arrow function. It is in
-/// a vector of the parser and not on the stack, because the body of an arrow function may be the next arrow function.
-@derive(Copy)
-struct ArrowTry {
-    state: ParserState
-    counts: NodeCounts // the `useful_counts`
-}
-
+/// Remembers where `parse_possible_parenthesized_arrow_function_expression` starts. The state is in a vector of the
+/// parser and not on the stack, because the body of an arrow function may be the next arrow function.
 @inline(never)
-fn Parser.start_arrow_try(mut p: Parser) {
-    p.arrow_tries.push(ArrowTry { state: p.mark(), counts: p.useful_counts() });
-}
+fn Parser.start_arrow_try(mut p: Parser) { p.arrow_tries.push(p.mark()); }
 
 /// If the last try failed, goes back to its start and remembers that no arrow function starts there.
 @inline(never)
 fn Parser.end_arrow_try(mut p: Parser, found: bool) {
     let last = p.arrow_tries.len() - 1;
-    let tried = p.arrow_tries[last];
+    let state = p.arrow_tries[last];
     p.arrow_tries.truncate(last);
     if found { return; }
-    let token_pos = tried.state.scanner_state.token_start;
-    p.not_parenthesized_arrow.insert(token_pos);
-    p.failed_arrows = p.node_counts().minus(tried.counts);
-    p.rewind(tried.state);
-    // The initializer may hold an arrow function there, from a try with another context.
-    if p.tried_initializer is .Some(tried) && token_pos >= tried.pos { p.tried_initializer = .None; }
+    p.not_parenthesized_arrow.insert(state.scanner_state.token_start);
+    p.rewind(state);
 }
 
 // ── Lists ─────────────────────────────────────────────────────────────────────
@@ -490,7 +376,6 @@ pub fn Parser.is_in_some_parsing_context(mut p: Parser) -> bool {
     // We should be in at least one parsing context, be it SourceElements while parsing
     // a SourceFile, or JSDocComment when lazily parsing JSDoc.
     assert(p.parsing_contexts != 0);
-    p.list_recoveries += 1;
     for context in CONTEXTS {
         if p.parsing_contexts & context.bit() == 0 { continue; }
         if p.is_list_element(context, true) || p.is_list_terminator(context) { return true; }
