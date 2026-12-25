@@ -1,22 +1,41 @@
-/// The two steps every ASCII identifier takes: find its end and look it up as a keyword. Both work on 16 bytes at
-/// once and without a branch per byte.
+/// The two steps every ASCII identifier takes: find its end and look it up as a keyword. Both work on whole words,
+/// without a branch per byte.
 namespace scanner;
 
-/// How many identifier bytes (`IS_ASCII_IDENTIFIER_PART`) the 16 bytes of `v` start with.
+/// The high bit of every byte of `word` outside `[A-Za-z0-9_]`. A caller has to look at the first such byte: `$`, `\`
+/// and a character that is not ASCII may continue the identifier. The next token starts where this one ends, so its
+/// delay counts for every identifier: plain words answer in half the time of a vector. A sum here never carries into the
+/// next byte, since both sides are below 0x80.
 @inline(always)
-pub fn identifier_run(v: simd<u8, 16>) -> u32 {
-    let letters = std.simd.u8x16.in_range(v | std.simd.u8x16.splat(0x20), 'a', 'z');
-    let digits = std.simd.u8x16.in_range(v, '0', '9');
-    let others = (v == std.simd.u8x16.splat('_')) | (v == std.simd.u8x16.splat('$'));
-    let ends = ~(letters | digits | others).bitmask() | 0x1_0000;
-    ends.trailing_zeros()
+@overflow(wrap)
+priv fn identifier_ends(word: u64) -> u64 {
+    let v = word & 0x7F7F_7F7F_7F7F_7F7F;
+    let lower = v | 0x2020_2020_2020_2020;
+    // `x + (0x80 - lo)` sets the high bit from `lo` on, `x + (0x7F - hi)` after `hi`, and `x + 0x7F` unless `x` is 0.
+    let letters = (lower + 0x1F1F_1F1F_1F1F_1F1F) ^ (lower + 0x0505_0505_0505_0505);
+    let digits = (v + 0x5050_5050_5050_5050) ^ (v + 0x4646_4646_4646_4646);
+    let not_underscore = (v ^ 0x5F5F_5F5F_5F5F_5F5F) + 0x7F7F_7F7F_7F7F_7F7F;
+    ((~(letters | digits) & not_underscore) | word) & 0x8080_8080_8080_8080
 }
+
+/// The bits of the bytes before the first one that `ends` marks.
+@inline(always)
+@overflow(wrap)
+priv fn bytes_before(ends: u64) -> u64 { (~ends & (ends - 1)) >> 7 }
 
 /// How many of the 16 bytes of `v` come before the first line break, `stop` or byte of a non-ASCII character.
 @inline(always)
 pub fn comment_run(v: simd<u8, 16>, stop: u8) -> u32 {
     let breaks = (v == std.simd.u8x16.splat('\n')) | (v == std.simd.u8x16.splat('\r'));
     let others = (v == std.simd.u8x16.splat(stop)) | (v >= std.simd.u8x16.splat(0x80));
+    ((breaks | others).bitmask() | 0x1_0000).trailing_zeros()
+}
+
+/// How many of the 16 bytes of `v` come before the first line break, backslash or `quote`.
+@inline(always)
+priv fn string_run(v: simd<u8, 16>, quote: u8) -> u32 {
+    let breaks = (v == std.simd.u8x16.splat('\n')) | (v == std.simd.u8x16.splat('\r'));
+    let others = (v == std.simd.u8x16.splat(quote)) | (v == std.simd.u8x16.splat('\\'));
     ((breaks | others).bitmask() | 0x1_0000).trailing_zeros()
 }
 
@@ -29,13 +48,12 @@ priv fn keyword_or_identifier(low: u64, high: u64) -> ast.Kind {
     if (low ^ KEYWORD_LOW[h]) | (high ^ KEYWORD_HIGH[h]) == 0 { KEYWORD_KINDS[h] } else { .Identifier }
 }
 
-/// The kind of the identifier of `count` bytes at `at`; 16 bytes from there must exist.
+/// The same for an identifier of at most 7 bytes. A longer keyword has 8 bytes in its first word, so that one differs.
 @inline(always)
-priv fn identifier_kind(bytes: [u8], at: u64, count: u64) -> ast.Kind {
-    if count > 16 { return .Identifier; }
-    let low = std.bytes.load_u64_le(bytes, at) & LOW_MASKS[count];
-    let high = std.bytes.load_u64_le(bytes, at + 8) & HIGH_MASKS[count];
-    keyword_or_identifier(low, high)
+@overflow(wrap)
+priv fn short_identifier_kind(word: u64) -> ast.Kind {
+    let h = (word * KEYWORD_HASH_MULTIPLIER) >> 56;
+    if word == KEYWORD_LOW[h] { KEYWORD_KINDS[h] } else { .Identifier }
 }
 
 /// Go `scanner.GetIdentifierToken`: the kind of the keyword `s` spells, or `.Identifier`.

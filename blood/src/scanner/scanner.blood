@@ -194,8 +194,12 @@ pub fn Scanner.mark(s: Scanner) -> ScannerState {
 /// Drops the items from `len` on, of which there are mostly none.
 @inline
 pub fn truncate<T>(mut v: Vec<T>, len: u64) {
-    if v.len() > len { v.truncate(len); }
+    if v.len() > len { truncate_some(mut v, len); }
 }
+
+/// Out of line, so that a rewind that drops nothing stays a few loads and stores.
+@cold
+priv fn truncate_some<T>(mut v: Vec<T>, len: u64) { v.truncate(len); }
 
 /// Restores a snapshot without changing text. Use `restore_state` after `set_text`.
 pub fn Scanner.rewind(mut s: Scanner, state: ScannerState) {
@@ -425,84 +429,165 @@ priv fn Scanner.concat_value(mut s: Scanner, a: core.Text, b: core.Text) -> core
     s.keep(out)
 }
 
+/// Scans the next token. This and `scan_after_white_space` finish the short tokens; the other functions are only called
+/// in tail position, so that the common way through here needs no stack frame. Kept out of line even with a profile:
+/// a copy in every caller costs more in the instruction cache than the call.
+@inline(never)
 @overflow(wrap)
 pub fn Scanner.scan(mut s: Scanner) -> ast.Kind {
-    if !s.skip_trivia { return s.scan_any(); }
     s.state.full_start_pos = s.state.pos;
     s.state.token_flags = ast.TokenFlags.None;
-    loop {
-        let start = s.state.pos.to_u64();
-        let pos = start;
-        let end = s.end.to_u64();
-        let bytes = s.bytes[..];
-        // The zeros after the text end these loops, so only a line break has to check that it is still in the text.
-        let byte = bytes[pos];
-        while byte <= ' ' {
-            if byte == ' ' || byte == '\t' || byte == 0x0B || byte == 0x0C {
-                pos += 1;
-            } else if (byte == '\n' || byte == '\r') && pos < end {
-                s.state.token_flags |= ast.TokenFlags.PrecedingLineBreak;
-                pos += 1;
-                // Most of the white space in a file is indentation.
-                loop {
-                    let run = (std.bytes.load_u64_le(bytes, pos) ^ 0x2020_2020_2020_2020).trailing_zeros() / 8;
-                    pos += run;
-                    if run < 8 { break; }
-                }
-            } else {
-                break;
-            }
-            byte = bytes[pos];
-        }
-        if pos >= end {
-            // The start is past the end only after a `reset_pos` there.
-            let pos = std.num.max(start, end).to_u32();
-            s.state.pos = pos;
-            s.state.token_start = pos;
-            s.state.token = .EndOfFile;
-            return .EndOfFile;
-        }
-        s.state.token_start = pos.to_u32();
-        let kind = START_KINDS[byte];
-        if kind == .Identifier {
-            let count = identifier_run(std.simd.u8x16.load(bytes, pos)).to_u64();
-            if count == 16 {
-                while IS_ASCII_IDENTIFIER_PART[bytes[pos + count]] { count += 1; }
-            }
-            let next = bytes[pos + count];
-            if pos + count > end {
-                count = end - pos;
-            } else if (next >= 0x80 || next == '\\') && pos + count < end {
-                // The generic scanner handles a Unicode continuation or escape from the original start, including
-                // malformed escapes and diagnostic positions.
-                s.state.pos = pos.to_u32();
-                let token = s.scan_identifier_slow();
-                s.state.token = token;
-                return token;
-            }
-            let token = identifier_kind(bytes, pos, count);
-            s.state.pos = (pos + count).to_u32();
-            s.state.token_value = core.Text { at: s.base + pos.to_u32(), count: count.to_u32() };
-            s.state.token = token;
-            return token;
-        }
-        if kind != .Unknown {
-            s.state.pos = pos.to_u32() + 1;
-            s.state.token = kind;
-            return kind;
-        }
-        s.state.pos = pos.to_u32();
-        if s.scan_byte(byte) is .Some(token) {
-            s.state.token = token;
-            return token;
-        }
-    }
+    let pos = s.state.pos.to_u64();
+    let end = s.end.to_u64();
+    if !s.skip_trivia || pos >= end { return s.scan_any(); }
+    // With the length written as `end + 16` the compiler sees that every read from a position before the end is in
+    // bounds, also one of 16 bytes.
+    let bytes = s.bytes[..end + PADDING.len()];
+    if bytes[pos] == ' ' { pos += 1; }
+    if bytes[pos] <= ' ' { return s.scan_after_white_space(pos); }
+    s.scan_short_token(pos)
 }
 
-/// `scan` one byte at a time, also for a scanner that keeps trivia. The tests compare the two.
-pub fn Scanner.scan_any(mut s: Scanner) -> ast.Kind {
-    s.state.full_start_pos = s.state.pos;
-    s.state.token_flags = ast.TokenFlags.None;
+/// Skips the white space at `pos`, and scans the token after it.
+@inline(never)
+@overflow(wrap)
+priv fn Scanner.scan_after_white_space(mut s: Scanner, pos: u64) -> ast.Kind {
+    let pos = pos;
+    let end = s.end.to_u64();
+    let bytes = s.bytes[..end + PADDING.len()];
+    while pos < end {
+        let byte = bytes[pos];
+        if byte == '\n' || byte == '\r' {
+            s.state.token_flags |= ast.TokenFlags.PrecedingLineBreak;
+            pos += 1;
+            // Most of the white space in a file is indentation.
+            while pos < end {
+                let run = (std.bytes.load_u64_le(bytes, pos) ^ 0x2020_2020_2020_2020).trailing_zeros() / 8;
+                pos += run;
+                if run < 8 { break; }
+            }
+        } else if byte == ' ' || byte == '\t' || byte == 0x0B || byte == 0x0C {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    s.scan_short_token(pos)
+}
+
+/// Scans the token at `pos`, itself if it is a short identifier or a token of one byte.
+@inline(always)
+@overflow(wrap)
+priv fn Scanner.scan_short_token(mut s: Scanner, pos: u64) -> ast.Kind {
+    let end = s.end.to_u64();
+    if pos >= end {
+        s.state.pos = end.to_u32();
+        return s.scan_any();
+    }
+    let bytes = s.bytes[..end + PADDING.len()];
+    let byte = bytes[pos];
+    let kind = START_KINDS[byte];
+    s.state.token_start = pos.to_u32();
+    if kind == .Identifier {
+        // Most identifiers have fewer than 8 bytes, and then one word holds the identifier and the byte after it.
+        let word = std.bytes.load_u64_le(bytes, pos);
+        let ends = identifier_ends(word);
+        let count = ends.trailing_zeros() / 8;
+        let next = bytes[pos + count];
+        if ends == 0 { return s.scan_long_identifier(pos); }
+        if pos + count > end || next >= 0x80 || next == '\\' || next == '$' { return s.scan_any_identifier(pos); }
+        return s.finish_identifier(pos, count, short_identifier_kind(word & bytes_before(ends)));
+    }
+    // An operator that the next byte may continue is left to `scan_byte`, like the strings, numbers and comments.
+    if kind != .Unknown && CONTINUED_BY[byte] & CONTINUES[bytes[pos + 1]] == 0 {
+        s.state.pos = pos.to_u32() + 1;
+        s.state.token = kind;
+        return kind;
+    }
+    s.state.pos = pos.to_u32();
+    if byte == '"' || byte == '\'' { return s.scan_plain_string(pos); }
+    if byte >= '0' && byte <= '9' { return s.scan_plain_integer(pos); }
+    s.scan_any()
+}
+
+/// A string without an escape that ends on its line. Like `scan`, this leaves the rest to `scan_any` in tail position.
+@inline(never)
+@overflow(wrap)
+priv fn Scanner.scan_plain_string(mut s: Scanner, start: u64) -> ast.Kind {
+    let end = s.end.to_u64();
+    let bytes = s.bytes[..end + PADDING.len()];
+    let quote = bytes[start];
+    let pos = start + 1;
+    while pos < end {
+        let run = string_run(std.simd.u8x16.load(bytes, pos), quote).to_u64();
+        pos += run;
+        if run < 16 { break; }
+    }
+    if pos >= end || bytes[pos] != quote { return s.scan_any(); }
+    if quote == '\'' { s.state.token_flags |= ast.TokenFlags.SingleQuote; }
+    s.state.token_value = core.Text { at: s.base + start.to_u32() + 1, count: (pos - start).to_u32() - 1 };
+    s.state.pos = pos.to_u32() + 1;
+    s.state.token = .StringLiteral;
+    .StringLiteral
+}
+
+/// A plain integer of at most 15 digits is its own canonical spelling.
+@inline(never)
+@overflow(wrap)
+priv fn Scanner.scan_plain_integer(mut s: Scanner, start: u64) -> ast.Kind {
+    let end = s.end.to_u64();
+    let bytes = s.bytes[..end + PADDING.len()];
+    let pos = start + 1;
+    while pos < end && bytes[pos] >= '0' && bytes[pos] <= '9' { pos += 1; }
+    let next = bytes[pos];
+    if pos >= end || pos - start > 15 || (bytes[start] == '0' && pos != start + 1)
+        || next >= 0x80 || next == '.' || next == '\\' || IS_ASCII_IDENTIFIER_PART[next]
+    {
+        return s.scan_any();
+    }
+    s.state.token_value = core.Text { at: s.base + start.to_u32(), count: (pos - start).to_u32() };
+    s.state.pos = pos.to_u32();
+    s.state.token = .NumericLiteral;
+    .NumericLiteral
+}
+
+/// An identifier of 8 to 15 bytes, the first 8 of which `scan` has checked.
+@inline(never)
+@overflow(wrap)
+priv fn Scanner.scan_long_identifier(mut s: Scanner, pos: u64) -> ast.Kind {
+    let end = s.end.to_u64();
+    let bytes = s.bytes[..end + PADDING.len()];
+    let word = std.bytes.load_u64_le(bytes, pos + 8);
+    let ends = identifier_ends(word);
+    let count = 8 + ends.trailing_zeros() / 8;
+    let next = bytes[pos + count];
+    if ends == 0 || pos + count > end || next >= 0x80 || next == '\\' || next == '$' { return s.scan_any_identifier(pos); }
+    let token = keyword_or_identifier(std.bytes.load_u64_le(bytes, pos), word & bytes_before(ends));
+    s.finish_identifier(pos, count, token)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Scanner.finish_identifier(mut s: Scanner, pos: u64, count: u64, token: ast.Kind) -> ast.Kind {
+    s.state.pos = (pos + count).to_u32();
+    s.state.token_value = core.Text { at: s.base + pos.to_u32(), count: count.to_u32() };
+    s.state.token = token;
+    token
+}
+
+/// An identifier of any length, also with an escape or a character that is not ASCII, or cut off by the end of the text.
+@inline(never)
+priv fn Scanner.scan_any_identifier(mut s: Scanner, pos: u64) -> ast.Kind {
+    s.state.pos = pos.to_u32();
+    let token = s.scan_byte_identifier();
+    s.state.token = token;
+    token
+}
+
+/// Scans the next token one byte at a time, also for a scanner that keeps trivia. `scan` starts the token and leaves
+/// everything but the short ones to this function.
+@inline(never)
+priv fn Scanner.scan_any(mut s: Scanner) -> ast.Kind {
     loop {
         let pos = s.state.pos;
         let bytes = s.bytes[..];
@@ -527,6 +612,8 @@ pub fn Scanner.scan_any(mut s: Scanner) -> ast.Kind {
                 break byte;
             }
         };
+        // The first token after a comment. An identifier never comes back here, so this cannot recurse.
+        if s.skip_trivia && START_KINDS[byte] == .Identifier { return s.scan_after_white_space(pos.to_u64()); }
         s.state.pos = pos;
         s.state.token_start = pos;
         if s.scan_byte(byte) is .Some(token) {
@@ -539,7 +626,7 @@ pub fn Scanner.scan_any(mut s: Scanner) -> ast.Kind {
 /// Scans the token that starts with `byte`, or returns `.None` for skipped trivia.
 priv fn Scanner.scan_byte(mut s: Scanner, byte: u8) -> Option<ast.Kind> {
     if IS_ASCII_IDENTIFIER_PART[byte] {
-        return if byte >= '0' && byte <= '9' { s.scan_byte_number() } else { s.scan_byte_identifier() };
+        return if byte >= '0' && byte <= '9' { s.scan_byte_number() } else { .Some(s.scan_byte_identifier()) };
     }
     match byte {
         '\t' | 0x0B | 0x0C | ' ' => s.scan_byte_whitespace()
@@ -835,19 +922,6 @@ priv fn Scanner.scan_multi_line_comment_tail(mut s: Scanner) -> (bool, u32) {
 }
 
 priv fn Scanner.scan_byte_number(mut s: Scanner) -> Option<ast.Kind> {
-    // A plain integer of at most 15 digits is its own canonical spelling.
-    let start = s.state.pos.to_u64();
-    let bytes = s.bytes[..];
-    let pos = start + 1;
-    while bytes[pos] >= '0' && bytes[pos] <= '9' { pos += 1; }
-    let next = bytes[pos];
-    if pos < s.end.to_u64() && pos - start <= 15 && (bytes[start] != '0' || pos == start + 1)
-        && next < 0x80 && next != '.' && next != '\\' && !IS_ASCII_IDENTIFIER_PART[next]
-    {
-        s.state.token_value = core.Text { at: s.base + s.state.pos, count: (pos - start).to_u32() };
-        s.state.pos = pos.to_u32();
-        return .Some(.NumericLiteral);
-    }
     let ch = s.char();
     if ch is .Some('0') {
         if s.char_at(1) is .Some('X') || s.char_at(1) is .Some('x') {
@@ -1019,19 +1093,19 @@ priv fn Scanner.scan_byte_bar(mut s: Scanner) -> Option<ast.Kind> {
     .Some(token)
 }
 
-priv fn Scanner.scan_byte_identifier(mut s: Scanner) -> Option<ast.Kind> {
+priv fn Scanner.scan_byte_identifier(mut s: Scanner) -> ast.Kind {
     let start = s.state.pos;
     s.state.pos += 1;
     s.scan_table_while(IS_ASCII_IDENTIFIER_PART);
     let ch = s.char();
     if !(ch is .Some(ch) && !(ch < stringutil.RUNE_SELF.to_u8() && ch != '\\')) {
         s.state.token_value = s.slice(start, s.state.pos);
-        return .Some(get_identifier_token(s.value(s.state.token_value)));
+        return get_identifier_token(s.value(s.state.token_value));
     }
     // The generic scanner handles a Unicode continuation or escape from the
     // original start, including malformed escapes and diagnostic positions.
     s.state.pos = start;
-    .Some(s.scan_identifier_slow())
+    s.scan_identifier_slow()
 }
 
 @inline(never)

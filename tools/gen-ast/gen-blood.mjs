@@ -483,12 +483,9 @@ function genScannerTables() {
         kinds[h] = kind;
     }
     const hex = (x) => `0x${x.toString(16).toUpperCase()}`;
-    const mask = (bytes) => hex((1n << BigInt(8 * bytes)) - 1n);
     out.push(`priv const KEYWORD_HASH_MULTIPLIER: u64 = ${hex(multiplier)};`, "");
     out.push("/// A perfect hash of the keywords, see `keyword_or_identifier`. An empty place is an `.Identifier`.");
     out.push(...table("KEYWORD_LOW", "u64", lows.map(hex)), ...table("KEYWORD_HIGH", "u64", highs.map(hex)), ...table("KEYWORD_KINDS", "ast.Kind", kinds.map((k) => `.${k}`)));
-    out.push("/// The bytes of the two words that an identifier of up to 16 bytes covers.");
-    out.push(...table("LOW_MASKS", "u64", Array.from({ length: 17 }, (_, n) => mask(Math.min(n, 8)))), ...table("HIGH_MASKS", "u64", Array.from({ length: 17 }, (_, n) => mask(Math.max(n - 8, 0)))));
     out.push("/// The keywords in Go's order.", ...table("KEYWORDS", "str", keywords.map((k) => str(k.text))));
 
     out.push("/// Go `getViableKeywordSuggestions`: the ones of three letters and more.", ...table("KEYWORD_SUGGESTIONS", "str", keywords.filter((k) => k.text.length > 2).map((k) => str(k.text))));
@@ -498,11 +495,19 @@ function genScannerTables() {
     out.push(...table("TOKEN_TEXTS", "str", kindNames.map((k) => str(byKind.get(k) ?? ""))));
 
     const oneByte = { "(": "OpenParen", ")": "CloseParen", ",": "Comma", ":": "Colon", ";": "Semicolon", "[": "OpenBracket", "]": "CloseBracket", "{": "OpenBrace", "}": "CloseBrace", "~": "Tilde", "@": "At" };
-    out.push("/// The token a byte is on its own, `.Identifier` for the start of an ASCII identifier and `.Unknown` for the rest.");
+    // Not "*", which can be trivia in a JSDoc comment.
+    const operators = { "=": "Equals", ".": "Dot", "<": "LessThan", ">": "GreaterThan", "+": "Plus", "-": "Minus", "|": "Bar", "&": "Ampersand", "?": "Question", "!": "Exclamation", "/": "Slash", "%": "Percent", "^": "Caret" };
+    Object.assign(oneByte, operators);
+    out.push("/// The token a byte is on its own, `.Identifier` for the start of an ASCII identifier and `.Unknown` for the rest.",
+        "/// It is that token unless `CONTINUED_BY` of the byte and `CONTINUES` of the next one have a bit in common.");
     out.push(...table("START_KINDS", "ast.Kind", Array.from({ length: 256 }, (_, b) => {
         const c = String.fromCharCode(b);
         return oneByte[c] ? `.${oneByte[c]}Token` : /[A-Za-z_$]/.test(c) ? ".Identifier" : ".Unknown";
     })));
+
+    const bits = (name, doc, value) => out.push(`/// ${doc}`, ...table(name, "u8", Array.from({ length: 256 }, (_, b) => `${value(String.fromCharCode(b))}`)));
+    bits("CONTINUED_BY", "What may continue the token that a byte starts: 1 for an operator byte and 2 for a digit.", (c) => c === "." ? 3 : operators[c] ? 1 : 0);
+    bits("CONTINUES", "Is the byte the second one of an operator or comment (1), or a digit (2)?", (c) => /[=.<>+\-|&?/*]/.test(c) ? 1 : /[0-9]/.test(c) ? 2 : 0);
 
     const bytes = (name, doc, test) => out.push(`/// ${doc}`, ...table(name, "bool", Array.from({ length: 256 }, (_, b) => b < 128 && test(String.fromCharCode(b)))));
     bytes("IS_ASCII_IDENTIFIER_PART", "Is the byte `[A-Za-z0-9_$]`?", (c) => /[A-Za-z0-9_$]/.test(c));
