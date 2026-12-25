@@ -68,6 +68,8 @@ One namespace per Go package, one file per Go file where the size allows it: `co
 - Where Go tests the token with a `switch` or a chain of calls on a hot path, the parser may first look it up in a table by kind
   (`ast.kind_table`). Such a table holds only tokens for which Go's answer needs no context and no look-ahead. The port of Go's
   function answers for the others.
+- The stack of a thread does not grow as Go's does. So on the way through nested code, the parser keeps rare branches and saved
+  states out of the frames that nest: in functions marked `@inline(never)`, or in a vector such as `arrow_tries`.
 - A view of one field can't be passed to a call that changes another field of the same parameter. `take_nodes` moves
   the node stack out of the parser for that reason.
 - Parameters can't be reassigned, so a function that changes one starts with `let pos = pos;`. `blood-lint.json`

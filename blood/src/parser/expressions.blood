@@ -33,8 +33,24 @@ priv fn Parser.parse_assignment_expression_or_higher_worker(
         }
         p.parse_binary_expression_rest(ast.OperatorPrecedence.LOWEST, operand, pos)
     } else {
-        if p.try_parse_yield_or_arrow_function(allow_return_type_in_arrow_function) is .Some(expression) {
+        // First, do the simple check if we have a YieldExpression (production '6').
+        if p.token == .YieldKeyword && p.is_yield_expression() { return p.parse_yield_expression(); }
+        // Then, check if we have an arrow function (production '4' and '5') that starts with a parenthesized
+        // parameter list or is an async arrow function.
+        // AsyncArrowFunctionExpression:
+        //      1) async[no LineTerminator here]AsyncArrowBindingIdentifier[?Yield][no LineTerminator here]=>AsyncConciseBody[?In]
+        //      2) CoverCallExpressionAndAsyncArrowHead[?Yield, ?Await][no LineTerminator here]=>AsyncConciseBody[?In]
+        // Production (1) of AsyncArrowFunctionExpression is parsed in "parseAsyncSimpleArrowFunctionExpression".
+        // And production (2) is parsed in "tryParseParenthesizedArrowFunctionExpression".
+        //
+        // If we do successfully parse arrow-function, we must *not* recurse for productions 1, 2 or 3. An ArrowFunction is
+        // not a LeftHandSideExpression, nor does it start a ConditionalExpression.  So we are done
+        // with AssignmentExpression if we see one.
+        if p.try_parse_parenthesized_arrow_function_expression(allow_return_type_in_arrow_function) is .Some(expression) {
             return expression;
+        }
+        if p.token == .AsyncKeyword && p.is_un_parenthesized_async_arrow_function() {
+            return p.parse_async_simple_arrow_function_expression(allow_return_type_in_arrow_function);
         }
         // Now try to see if we're in production '1', '2' or '3'.  A conditional expression can
         // start with a LogicalOrExpression, while the assignment productions can only start with
@@ -49,30 +65,6 @@ priv fn Parser.parse_assignment_expression_or_higher_worker(
     };
     if ends_expression(p.token) { return expr; }
     p.parse_assignment_expression_rest(pos, jsdoc, expr, allow_return_type_in_arrow_function)
-}
-
-@inline(never)
-priv fn Parser.try_parse_yield_or_arrow_function(mut p: Parser, allow_return_type_in_arrow_function: bool) -> Option<ast.NodeId> {
-    // First, do the simple check if we have a YieldExpression (production '6').
-    if p.is_yield_expression() {
-        return .Some(p.parse_yield_expression());
-    }
-    // Then, check if we have an arrow function (production '4' and '5') that starts with a parenthesized
-    // parameter list or is an async arrow function.
-    // AsyncArrowFunctionExpression:
-    //      1) async[no LineTerminator here]AsyncArrowBindingIdentifier[?Yield][no LineTerminator here]=>AsyncConciseBody[?In]
-    //      2) CoverCallExpressionAndAsyncArrowHead[?Yield, ?Await][no LineTerminator here]=>AsyncConciseBody[?In]
-    // Production (1) of AsyncArrowFunctionExpression is parsed in "tryParseAsyncSimpleArrowFunctionExpression".
-    // And production (2) is parsed in "tryParseParenthesizedArrowFunctionExpression".
-    //
-    // If we do successfully parse arrow-function, we must *not* recurse for productions 1, 2 or 3. An ArrowFunction is
-    // not a LeftHandSideExpression, nor does it start a ConditionalExpression.  So we are done
-    // with AssignmentExpression if we see one.
-    if p .try_parse_parenthesized_arrow_function_expression(allow_return_type_in_arrow_function) is .Some(arrow_expression)
-    {
-        return .Some(arrow_expression);
-    }
-    p.try_parse_async_simple_arrow_function_expression(allow_return_type_in_arrow_function)
 }
 
 priv fn Parser.parse_assignment_expression_rest(
@@ -116,6 +108,7 @@ priv fn Parser.parse_assignment_expression_rest(
     p.parse_conditional_expression_rest(expr, pos, allow_return_type_in_arrow_function)
 }
 
+@inline(never)
 priv fn Parser.is_yield_expression(mut p: Parser) -> bool {
     if p.token == .YieldKeyword {
         // If we have a 'yield' keyword, and this is a context where yield expressions are
@@ -144,6 +137,7 @@ priv fn Parser.is_yield_expression(mut p: Parser) -> bool {
     false
 }
 
+@inline(never)
 priv fn Parser.parse_yield_expression(mut p: Parser) -> ast.NodeId {
     let pos = p.node_pos();
     // YieldExpression[In] :
@@ -166,6 +160,7 @@ priv fn Parser.parse_yield_expression(mut p: Parser) -> ast.NodeId {
     p.finish_node(result, pos)
 }
 
+@inline(never)
 priv fn Parser.is_parenthesized_arrow_function_expression(mut p: Parser) -> core.Tristate {
     if p.token == .OpenParenToken
         || p.token == .LessThanToken
@@ -344,16 +339,10 @@ priv fn Parser.try_parse_parenthesized_arrow_function_expression_worker(
             true,
         );
     }
-    let state = p.mark();
-    let result = p.parse_possible_parenthesized_arrow_function_expression(
-        allow_return_type_in_arrow_function,
-    );
-    if result.is_none() {
-        p.rewind(state);
-    }
-    result
+    p.parse_possible_parenthesized_arrow_function_expression(allow_return_type_in_arrow_function)
 }
 
+@inline(never)
 priv fn Parser.parse_parenthesized_arrow_function_expression(
     mut p: Parser,
     allow_ambiguity: bool,
@@ -456,6 +445,24 @@ priv fn Parser.parse_parenthesized_arrow_function_expression(
             return .None;
         }
     }
+    let result = p.finish_arrow_function(pos, modifiers, type_parameters, parameters, return_type, equals_greater_than_token, body);
+    p.with_jsdoc(result, jsdoc);
+    p.check_js_syntax(result);
+    .Some(result)
+}
+
+// Out of line, so that nested arrow functions have no room for it on the stack.
+@inline(never)
+priv fn Parser.finish_arrow_function(
+    mut p: Parser,
+    pos: u32,
+    modifiers: Option<ast.ListId>,
+    type_parameters: Option<ast.ListId>,
+    parameters: ast.ListId,
+    return_type: Option<ast.NodeId>,
+    equals_greater_than_token: ast.NodeId,
+    body: ast.NodeId
+) -> ast.NodeId {
     let node = p.ast.new_arrow_function(
         modifiers,
         type_parameters,
@@ -465,10 +472,7 @@ priv fn Parser.parse_parenthesized_arrow_function_expression(
         .Some(equals_greater_than_token),
         .Some(body),
     );
-    let result = p.finish_node(node, pos);
-    p.with_jsdoc(result, jsdoc);
-    p.check_js_syntax(result);
-    .Some(result)
+    p.finish_node(node, pos)
 }
 
 priv fn Parser.parse_modifiers_for_arrow_function(mut p: Parser) -> Option<ast.ListId> {
@@ -537,46 +541,41 @@ priv fn Parser.is_start_of_expression_statement(mut p: Parser) -> bool {
         && p.is_start_of_expression()
 }
 
+/// Go rewinds in the caller. Here a failed try has rewound when this returns.
+@inline(never)
 priv fn Parser.parse_possible_parenthesized_arrow_function_expression(
     mut p: Parser,
     allow_return_type_in_arrow_function: bool
 ) -> Option<ast.NodeId> {
-    let token_pos = p.scanner.token_start();
-    if p.not_parenthesized_arrow.contains(token_pos) {
+    if p.not_parenthesized_arrow.contains(p.scanner.token_start()) {
         return .None;
     }
-    let counts = p.useful_counts();
+    p.start_arrow_try();
     let result = p.parse_parenthesized_arrow_function_expression(
         false,
         allow_return_type_in_arrow_function,
     );
-    if result.is_none() {
-        p.add_failed_arrow(token_pos, counts);
-    }
+    p.end_arrow_try(result.is_some());
     result
 }
 
-priv fn Parser.try_parse_async_simple_arrow_function_expression(
+/// Go `tryParseAsyncSimpleArrowFunctionExpression`, without the look-ahead: that is
+/// `is_un_parenthesized_async_arrow_function`, which the caller has asked.
+@inline(never)
+priv fn Parser.parse_async_simple_arrow_function_expression(
     mut p: Parser,
     allow_return_type_in_arrow_function: bool
-) -> Option<ast.NodeId> {
-    // We do a check here so that we won't be doing unnecessarily call to "lookAhead"
-    if p.token == .AsyncKeyword
-        && p.look_ahead(Parser.next_is_un_parenthesized_async_arrow_function)
-    {
-        let pos = p.node_pos();
-        let jsdoc = p.jsdoc_scanner_info();
-        let async_modifier = p.parse_modifiers_for_arrow_function();
-        let expr = p.parse_binary_expression_or_higher(ast.OperatorPrecedence.LOWEST);
-        return .Some(p.parse_simple_arrow_function_expression(
-            pos,
-            expr,
-            allow_return_type_in_arrow_function,
-            jsdoc,
-            async_modifier,
-        ));
-    }
-    .None
+) -> ast.NodeId {
+    let pos = p.node_pos();
+    let jsdoc = p.jsdoc_scanner_info();
+    let async_modifier = p.parse_modifiers_for_arrow_function();
+    let expr = p.parse_binary_expression_or_higher(ast.OperatorPrecedence.LOWEST);
+    p.parse_simple_arrow_function_expression(pos, expr, allow_return_type_in_arrow_function, jsdoc, async_modifier)
+}
+
+@inline(never)
+priv fn Parser.is_un_parenthesized_async_arrow_function(mut p: Parser) -> bool {
+    p.look_ahead(Parser.next_is_un_parenthesized_async_arrow_function)
 }
 
 priv fn Parser.next_is_un_parenthesized_async_arrow_function(mut p: Parser) -> bool {
@@ -600,6 +599,7 @@ priv fn Parser.next_is_un_parenthesized_async_arrow_function(mut p: Parser) -> b
     false
 }
 
+@inline(never)
 priv fn Parser.parse_simple_arrow_function_expression(
     mut p: Parser,
     pos: u32,
@@ -609,6 +609,19 @@ priv fn Parser.parse_simple_arrow_function_expression(
     async_modifier: Option<ast.ListId>
 ) -> ast.NodeId {
     assert(p.token == .EqualsGreaterThanToken);
+    let parameters = p.make_simple_arrow_function_parameters(identifier);
+    let equals_greater_than_token = p.parse_expected_token(.EqualsGreaterThanToken);
+    let body = p.parse_arrow_function_expression_body(
+        async_modifier.is_some(),
+        allow_return_type_in_arrow_function,
+    );
+    let result = p.finish_arrow_function(pos, async_modifier, .None, parameters, .None, equals_greater_than_token, body);
+    p.with_jsdoc(result, jsdoc);
+    result
+}
+
+@inline(never)
+priv fn Parser.make_simple_arrow_function_parameters(mut p: Parser, identifier: ast.NodeId) -> ast.ListId {
     let node = p.ast.new_parameter_declaration(
         .None,
         .None,
@@ -620,24 +633,7 @@ priv fn Parser.parse_simple_arrow_function_expression(
         node,
         p.ast.pos(identifier),
     );
-    let parameters = p.new_node_list(p.ast.loc(parameter), [parameter]);
-    let equals_greater_than_token = p.parse_expected_token(.EqualsGreaterThanToken);
-    let body = p.parse_arrow_function_expression_body(
-        async_modifier.is_some(),
-        allow_return_type_in_arrow_function,
-    );
-    let node = p.ast.new_arrow_function(
-        async_modifier,
-        .None,
-        .Some(parameters),
-        .None,
-        .None,
-        .Some(equals_greater_than_token),
-        .Some(body),
-    );
-    let result = p.finish_node(node, pos);
-    p.with_jsdoc(result, jsdoc);
-    result
+    p.new_node_list(p.ast.loc(parameter), [parameter])
 }
 
 priv fn Parser.parse_conditional_expression_rest(
@@ -1047,40 +1043,7 @@ priv fn Parser.parse_jsx_element_or_self_closing_element_or_fragment(
                     p.ast.tag_name(p.ast.jsx_element_closing_element(last_child)),
                 )
             {
-                // when an unclosed JsxOpeningElement incorrectly parses its parent's JsxClosingElement,
-                // restructure (<div>(...<span>...</div>)) --> (<div>(...<span>...</>)</div>)
-                // (no need to error; the parent will error)
-                let last_opening = p.ast.jsx_element_opening_element(last_child);
-                let last_children = p.ast.jsx_element_children(last_child);
-                let end = p.ast.list_end(last_children);
-                let missing = p.new_identifier(core.Text.EMPTY);
-                let missing_identifier = p.finish_node_with_end(missing, end, end);
-                let closing = p.ast.new_jsx_closing_element(missing_identifier);
-                let new_closing_element = p.finish_node_with_end(closing, end, end);
-                let element = p.ast.new_jsx_element(
-                    last_opening,
-                    last_children,
-                    new_closing_element,
-                );
-                let new_last = p.finish_node_with_end(
-                    element,
-                    p.ast.pos(last_opening),
-                    end,
-                );
-                // force reset parent pointers from discarded parse result
-                p.ast.set_parent(last_opening, .Some(new_last));
-                let kept = p.ast.nodes_of(last_children);
-                for i in 0..kept.count { p.ast.set_parent(p.ast.at(kept, i), .Some(new_last)); }
-                p.ast.set_parent(new_closing_element, .Some(new_last));
-                let nodes = p.ast.copy_nodes(p.ast.nodes_of(children));
-                nodes[nodes.len() - 1] = new_last;
-                children = p.new_node_list(
-                    core.new_text_range(
-                        p.ast.list_pos(children),
-                        p.ast.end(new_last),
-                    ),
-                    nodes,
-                );
+                children = p.close_jsx_child(children, last_child);
                 closing_element = p.ast.jsx_element_closing_element(last_child);
             } else {
                 closing_element =
@@ -1167,6 +1130,45 @@ priv fn Parser.parse_jsx_element_or_self_closing_element_or_fragment(
         result = p.finish_node(binary, pos);
     }
     result
+}
+
+// Out of line, so that nested elements have no room for it on the stack.
+@inline(never)
+priv fn Parser.close_jsx_child(mut p: Parser, children: ast.ListId, last_child: ast.NodeId) -> ast.ListId {
+    // when an unclosed JsxOpeningElement incorrectly parses its parent's JsxClosingElement,
+    // restructure (<div>(...<span>...</div>)) --> (<div>(...<span>...</>)</div>)
+    // (no need to error; the parent will error)
+    let last_opening = p.ast.jsx_element_opening_element(last_child);
+    let last_children = p.ast.jsx_element_children(last_child);
+    let end = p.ast.list_end(last_children);
+    let missing = p.new_identifier(core.Text.EMPTY);
+    let missing_identifier = p.finish_node_with_end(missing, end, end);
+    let closing = p.ast.new_jsx_closing_element(missing_identifier);
+    let new_closing_element = p.finish_node_with_end(closing, end, end);
+    let element = p.ast.new_jsx_element(
+        last_opening,
+        last_children,
+        new_closing_element,
+    );
+    let new_last = p.finish_node_with_end(
+        element,
+        p.ast.pos(last_opening),
+        end,
+    );
+    // force reset parent pointers from discarded parse result
+    p.ast.set_parent(last_opening, .Some(new_last));
+    let kept = p.ast.nodes_of(last_children);
+    for i in 0..kept.count { p.ast.set_parent(p.ast.at(kept, i), .Some(new_last)); }
+    p.ast.set_parent(new_closing_element, .Some(new_last));
+    let nodes = p.ast.copy_nodes(p.ast.nodes_of(children));
+    nodes[nodes.len() - 1] = new_last;
+    p.new_node_list(
+        core.new_text_range(
+            p.ast.list_pos(children),
+            p.ast.end(new_last),
+        ),
+        nodes,
+    )
 }
 
 priv fn Parser.parse_jsx_children(mut p: Parser, opening_tag: ast.NodeId) -> ast.ListId {
@@ -1328,6 +1330,7 @@ priv fn Parser.parse_jsx_closing_element(
     p.finish_node(node, pos)
 }
 
+@inline(never)
 priv fn Parser.parse_jsx_opening_or_self_closing_element_or_opening_fragment(
     mut p: Parser,
     in_expression_context: bool
@@ -1542,6 +1545,7 @@ pub fn Parser.parse_prefix_unary_expression(mut p: Parser) -> ast.NodeId {
     p.finish_node(node, pos)
 }
 
+@inline(never)
 priv fn Parser.parse_delete_expression(mut p: Parser) -> ast.NodeId {
     let pos = p.node_pos();
     p.next_token();
@@ -1550,6 +1554,7 @@ priv fn Parser.parse_delete_expression(mut p: Parser) -> ast.NodeId {
     p.finish_node(node, pos)
 }
 
+@inline(never)
 priv fn Parser.parse_type_of_expression(mut p: Parser) -> ast.NodeId {
     let pos = p.node_pos();
     p.next_token();
@@ -1558,6 +1563,7 @@ priv fn Parser.parse_type_of_expression(mut p: Parser) -> ast.NodeId {
     p.finish_node(node, pos)
 }
 
+@inline(never)
 priv fn Parser.parse_void_expression(mut p: Parser) -> ast.NodeId {
     let pos = p.node_pos();
     p.next_token();
@@ -1578,6 +1584,7 @@ priv fn Parser.is_await_expression(mut p: Parser) -> bool {
     false
 }
 
+@inline(never)
 priv fn Parser.parse_await_expression(mut p: Parser) -> ast.NodeId {
     let pos = p.node_pos();
     p.next_token();
@@ -1586,6 +1593,7 @@ priv fn Parser.parse_await_expression(mut p: Parser) -> ast.NodeId {
     p.finish_node(node, pos)
 }
 
+@inline(never)
 priv fn Parser.parse_type_assertion(mut p: Parser) -> ast.NodeId {
     assert(p.language_variant != core.LanguageVariant.JSX);
     let pos = p.node_pos();
@@ -3445,6 +3453,8 @@ pub fn Parser.set_context_flags(mut p: Parser, flags: u32, value: bool) {
     }
 }
 
+/// Inlined, so that each caller calls `f` directly and a nested expression or type has one frame less.
+@inline(always)
 pub fn Parser.do_in_context<T>(mut p: Parser, flags: u32, value: bool, f: (mut Parser) -> T) -> T {
     let save_context_flags = p.context_flags;
     p.set_context_flags(flags, value);
