@@ -326,10 +326,19 @@ pub fn Parser.parse_type(mut p: Parser) -> ast.NodeId {
     let save_context_flags = p.context_flags;
     p.set_context_flags(ast.NodeFlags.TypeExcludesFlags, false);
     let pos = p.node_pos();
-    let type_node = if p.token is .Identifier | .StringKeyword | .NumberKeyword | .BooleanKeyword | .AnyKeyword | .VoidKeyword {
-        // The common types start with a constituent and mostly end after it. None of these tokens starts a function type or is an
-        // operator of `parse_type_operator_or_higher`, so only what that function does for the rest is left.
-        let constituent = p.do_in_context(ast.NodeFlags.DisallowConditionalTypesContext, false, Parser.parse_postfix_type_or_higher);
+    let type_node = if STARTS_PLAIN_TYPE[p.token.to_u32()] {
+        // Most types start with a constituent and end after it. Only what `parse_type_operator_or_higher` does for the tokens that are
+        // no operator is left.
+        let context_flags = p.context_flags;
+        p.set_context_flags(ast.NodeFlags.DisallowConditionalTypesContext, false);
+        let constituent = if p.token == .Identifier { p.parse_type_reference() } else { p.parse_non_array_type() };
+        if !CONTINUES_TYPE[p.token.to_u32()] {
+            // Neither a postfix operator, another constituent nor a conditional type follows.
+            p.context_flags = save_context_flags;
+            return constituent;
+        }
+        if is_postfix_type_operator(p.token) { constituent = p.parse_postfix_type_rest(pos, constituent); }
+        p.context_flags = context_flags;
         if p.token is .AmpersandToken { constituent = p.parse_union_or_intersection_type_rest(.AmpersandToken, pos, constituent); }
         if p.token is .BarToken { constituent = p.parse_union_or_intersection_type_rest(.BarToken, pos, constituent); }
         constituent
@@ -375,6 +384,24 @@ pub fn Parser.parse_type(mut p: Parser) -> ast.NodeId {
     p.context_flags = save_context_flags;
     type_node
 }
+
+/// The tokens that are no `|` or `&`, start no function type and are no operator of `parse_type_operator_or_higher`. For them
+/// `parse_type` can skip all functions down to `parse_postfix_type_or_higher`.
+priv const STARTS_PLAIN_TYPE: [bool; 352] = ast.kind_table(true, starts_plain_type);
+
+priv fn starts_plain_type(token: ast.Kind) -> bool {
+    !(token is .BarToken | .AmpersandToken | .LessThanToken | .OpenParenToken | .NewKeyword | .AbstractKeyword | .KeyOfKeyword
+        | .UniqueKeyword | .ReadonlyKeyword | .InferKeyword)
+}
+
+/// The tokens that can go on with a type after its first constituent.
+priv const CONTINUES_TYPE: [bool; 352] = ast.kind_table(false, continues_type);
+
+priv fn continues_type(token: ast.Kind) -> bool {
+    is_postfix_type_operator(token) || token is .AmpersandToken | .BarToken | .ExtendsKeyword
+}
+
+priv fn is_postfix_type_operator(token: ast.Kind) -> bool { token is .ExclamationToken | .QuestionToken | .OpenBracketToken }
 
 priv fn Parser.parse_union_type_or_higher(mut p: Parser) -> ast.NodeId {
     p.parse_union_or_intersection_type(.BarToken)
@@ -507,9 +534,10 @@ priv fn Parser.try_parse_constraint_of_infer_type(mut p: Parser) -> Option<ast.N
 priv fn Parser.parse_postfix_type_or_higher(mut p: Parser) -> ast.NodeId {
     let pos = p.node_pos();
     let type_node = if p.token == .Identifier { p.parse_type_reference() } else { p.parse_non_array_type() };
-    if p.token is .ExclamationToken | .QuestionToken | .OpenBracketToken { p.parse_postfix_type_rest(pos, type_node) } else { type_node }
+    if is_postfix_type_operator(p.token) { p.parse_postfix_type_rest(pos, type_node) } else { type_node }
 }
 
+@inline(never)
 priv fn Parser.parse_postfix_type_rest(mut p: Parser, pos: u32, first: ast.NodeId) -> ast.NodeId {
     let type_node = first;
     while !p.has_preceding_line_break() {
@@ -565,7 +593,7 @@ priv fn Parser.parse_non_array_type(mut p: Parser) -> ast.NodeId {
         | .UndefinedKeyword
         | .NeverKeyword
         | .ObjectKeyword => {
-            if p.scanner.byte_after_space() is ';' | ',' | ')' | '{' | '}' | '[' | ']' | '>' | '|' | '&' | '=' { return p.parse_keyword_type_node(); }
+            if p.scanner.next_byte() is ';' | ',' | ')' | '{' | '}' | '[' | ']' | '>' | '|' | '&' | '=' { return p.parse_keyword_type_node(); }
             let state = p.mark();
             let keyword_type_node = p.parse_keyword_type_node();
             // If these are followed by a dot then parse these out as a dotted type reference instead
@@ -619,7 +647,7 @@ priv fn Parser.parse_non_array_type(mut p: Parser) -> ast.NodeId {
         }
         .OpenBraceToken => {
             // The common ways to start a type literal. A mapped type starts with `[`, `+`, `-` or `readonly`.
-            let next = p.scanner.byte_after_white_space();
+            let next = p.scanner.next_byte();
             if next != '}' && (next == 'r' || next < 'a' || next > 'z') && p.look_ahead(Parser.next_is_start_of_mapped_type) {
                 return p.parse_mapped_type();
             }
@@ -721,16 +749,14 @@ priv fn Parser.parse_literal_type_node(mut p: Parser, negative: bool) -> ast.Nod
         let node = p.ast.new_prefix_unary_expression(.MinusToken, expression);
         expression = p.finish_node(node, pos);
     }
-    let node = p.ast.new_literal_type_node(expression);
-    p.finish_node(node, pos)
+    p.ast.new_finished_literal_type_node(expression, p.range_from(pos), p.take_node_flags())
 }
 
 priv fn Parser.parse_type_reference(mut p: Parser) -> ast.NodeId {
     let pos = p.node_pos();
     let type_name = p.parse_entity_name_of_type_reference();
     let type_arguments = p.parse_type_arguments_of_type_reference();
-    let node = p.ast.new_type_reference_node(type_name, type_arguments);
-    p.finish_node(node, pos)
+    p.ast.new_finished_type_reference_node(type_name, type_arguments, p.range_from(pos), p.take_node_flags())
 }
 
 priv fn Parser.parse_entity_name_of_type_reference(mut p: Parser) -> ast.NodeId {
@@ -861,7 +887,6 @@ pub fn Parser.parse_private_identifier(mut p: Parser) -> ast.NodeId {
 
 @inline
 pub fn Parser.re_scan_less_than_token(mut p: Parser) -> ast.Kind {
-    if p.token != .LessThanLessThanToken { return p.token; }
     p.token = p.scanner.re_scan_less_than_token();
     p.report_scan_errors();
     p.token
@@ -1234,14 +1259,15 @@ fn Parser.parse_type_parameter(mut p: Parser) -> ast.NodeId {
     if p.parse_optional(.EqualsToken) {
         default_type = .Some(p.parse_type());
     }
-    let result = p.ast.new_type_parameter_declaration(
+    p.ast.new_finished_type_parameter_declaration(
         modifiers,
         name,
         constraint,
         expression,
         default_type,
-    );
-    p.finish_node(result, pos)
+        p.range_from(pos),
+        p.take_node_flags(),
+    )
 }
 
 pub fn Parser.parse_parameters(mut p: Parser, flags: u32) -> ast.ListId {
@@ -1350,15 +1376,16 @@ fn Parser.parse_parameter_ex(
     let question_token = p.parse_optional_token(.QuestionToken);
     let type_annotation = p.parse_type_annotation();
     let initializer = if allow_ambiguity { p.parse_initializer() } else { p.parse_tried_initializer() };
-    let result = p.ast.new_parameter_declaration(
+    let result = p.ast.new_finished_parameter_declaration(
         modifiers,
         dot_dot_dot_token,
         name,
         question_token,
         type_annotation,
         initializer,
+        p.range_from(pos),
+        p.take_node_flags(),
     );
-    let result = p.finish_node(result, pos);
     p.with_jsdoc(result, jsdoc);
     .Some(result)
 }
@@ -1420,8 +1447,9 @@ priv fn Parser.should_parse_return_type(mut p: Parser, return_token: ast.Kind, i
 }
 
 priv fn Parser.parse_type_or_type_predicate(mut p: Parser) -> ast.NodeId {
-    if p.is_identifier() && !p.scanner.next_may_be_is() {
-        // Go makes an identifier, finds no `is` after it and goes back to where it was.
+    let next = p.scanner.next_byte();
+    if p.is_identifier() && !(next is 'i' | ' ' | '\t' | 0x0B | 0x0C | '/' | '\\' || next >= 0x80) {
+        // No `is` follows on this line. Go makes an identifier, finds that out and goes back to where it was.
         p.ast.node_count += 1;
         p.ast.text_count += 1;
         p.identifier_count += 1;
@@ -2167,7 +2195,7 @@ priv fn Parser.parse_contextual_modifier_worker(mut p: Parser) -> bool {
 
 priv fn Parser.parse_any_contextual_modifier(mut p: Parser) -> bool {
     // Not a modifier: Go marks and rewinds an unchanged state (a no-op) before returning false.
-    if !ast.is_modifier_kind(p.token) {
+    if !ast.is_modifier_kind(p.token) || (p.token == .ConstKeyword && !p.may_be_before_enum()) {
         return false;
     }
     let state = p.mark();
@@ -2176,6 +2204,12 @@ priv fn Parser.parse_any_contextual_modifier(mut p: Parser) -> bool {
     }
     p.rewind(state);
     false
+}
+
+/// Whether the next token may be `enum`, by the byte that follows. For most tokens this answers without a look ahead.
+fn Parser.may_be_before_enum(p: Parser) -> bool {
+    let next = p.scanner.next_byte();
+    !(next >= 'A' && next <= 'z' && next != 'e' && next != '\\' || next is '{' | '$')
 }
 
 priv fn Parser.next_token_can_follow_modifier(mut p: Parser) -> bool {

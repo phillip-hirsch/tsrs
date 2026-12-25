@@ -26,9 +26,12 @@ priv fn Parser.parse_assignment_expression_or_higher_worker(
         // Neither '4', '5' nor '6' starts with one of these.
         let operand = p.parse_simple_operand();
         if ends_expression(p.token) { return operand; }
-        let left_operand = p.parse_simple_operand_rest(pos, operand);
-        if ends_expression(p.token) { return left_operand; }
-        p.parse_binary_expression_rest(ast.OperatorPrecedence.LOWEST, left_operand, pos)
+        // With a binary operator, `=>` or `=` next, the operand has no rest.
+        if CONTINUES_OPERAND[p.token.to_u32()] {
+            operand = p.parse_simple_operand_rest(pos, operand);
+            if ends_expression(p.token) { return operand; }
+        }
+        p.parse_binary_expression_rest(ast.OperatorPrecedence.LOWEST, operand, pos)
     } else {
         if p.try_parse_yield_or_arrow_function(allow_return_type_in_arrow_function) is .Some(expression) {
             return expression;
@@ -542,13 +545,13 @@ priv fn Parser.parse_possible_parenthesized_arrow_function_expression(
     if p.not_parenthesized_arrow.contains(token_pos) {
         return .None;
     }
-    let (counts, failed) = (p.node_counts(), p.failed_arrows);
+    let counts = p.useful_counts();
     let result = p.parse_parenthesized_arrow_function_expression(
         false,
         allow_return_type_in_arrow_function,
     );
     if result.is_none() {
-        p.add_failed_arrow(token_pos, counts, failed);
+        p.add_failed_arrow(token_pos, counts);
     }
     result
 }
@@ -832,14 +835,15 @@ pub fn Parser.make_binary_expression(
     right: ast.NodeId,
     pos: u32
 ) -> ast.NodeId {
-    let node = p.ast.new_binary_expression(
+    let node = p.ast.new_finished_binary_expression(
         .None,
         left,
         .None,
         operator_token,
         right,
+        p.range_from(pos),
+        p.take_node_flags(),
     );
-    let node = p.finish_node(node, pos);
     p.check_common_js_module_indicator(node)
 }
 
@@ -867,13 +871,19 @@ priv fn Parser.parse_simple_operand_rest(mut p: Parser, pos: u32, operand: ast.N
     p.parse_exponentiation_rest(pos, expression)
 }
 
+/// The tokens with which `parse_simple_operand_rest` does something.
+priv const CONTINUES_OPERAND: [bool; 352] = ast.kind_table(false, continues_operand);
+
+priv fn continues_operand(token: ast.Kind) -> bool {
+    starts_member_expression_rest(token) || token is .OpenParenToken | .PlusPlusToken | .MinusMinusToken | .AsteriskAsteriskToken
+}
+
 pub fn Parser.parse_unary_expression_or_higher(mut p: Parser) -> ast.NodeId {
     // The caller has ruled out an arrow function, so `(` starts a parenthesized expression.
     if is_simple_operand(p.token) || p.token == .OpenParenToken {
         let pos = p.node_pos();
         let operand = p.parse_simple_operand();
-        if ends_expression(p.token) { return operand; }
-        return p.parse_simple_operand_rest(pos, operand);
+        return if CONTINUES_OPERAND[p.token.to_u32()] { p.parse_simple_operand_rest(pos, operand) } else { operand };
     }
     // ES7 UpdateExpression:
     //      1) LeftHandSideExpression[?Yield]
@@ -982,7 +992,11 @@ priv fn Parser.parse_exponentiation_rest(mut p: Parser, pos: u32, update_express
 /// Whether no expression goes on with `token`: after an operand, every `..._rest` function would return at once. Most
 /// operands are the whole expression, so checking this early saves those calls.
 @inline(always)
-priv fn ends_expression(token: ast.Kind) -> bool {
+priv fn ends_expression(token: ast.Kind) -> bool { ENDS_EXPRESSION[token.to_u32()] }
+
+priv const ENDS_EXPRESSION: [bool; 352] = ast.kind_table(false, is_expression_end);
+
+priv fn is_expression_end(token: ast.Kind) -> bool {
     token is .CommaToken | .SemicolonToken | .ColonToken | .CloseParenToken | .CloseBracketToken | .CloseBraceToken | .EndOfFile
 }
 
@@ -1880,7 +1894,11 @@ pub fn Parser.parse_member_expression_rest(
 
 @inline
 priv fn Parser.is_start_of_member_expression_rest(p: Parser) -> bool {
-    (p.token is .DotToken
+    starts_member_expression_rest(p.token)
+}
+
+priv fn starts_member_expression_rest(token: ast.Kind) -> bool {
+    (token is .DotToken
             | .QuestionDotToken
             | .OpenBracketToken
             | .NoSubstitutionTemplateLiteral
@@ -1994,12 +2012,6 @@ priv fn Parser.parse_property_access_expression_rest(
     };
     let is_optional_chain =
         question_dot_token.is_some() || p.ast.try_reparse_optional_chain(expression);
-    let property_access = p.ast.new_property_access_expression(
-        expression,
-        question_dot_token,
-        name,
-        if is_optional_chain { ast.NodeFlags.OptionalChain } else { ast.NodeFlags.None },
-    );
     if is_optional_chain && p.ast.is_private_identifier(name) {
         let loc = p.skip_range_trivia(p.ast.loc(name));
         p.parse_error_at_range(
@@ -2024,7 +2036,14 @@ priv fn Parser.parse_property_access_expression_rest(
             [],
         );
     }
-    p.finish_node(property_access, pos)
+    p.ast.new_finished_property_access_expression(
+        expression,
+        question_dot_token,
+        name,
+        if is_optional_chain { ast.NodeFlags.OptionalChain } else { ast.NodeFlags.None },
+        p.range_from(pos),
+        p.take_node_flags(),
+    )
 }
 
 priv fn Parser.parse_element_access_expression_rest(
@@ -2048,13 +2067,14 @@ priv fn Parser.parse_element_access_expression_rest(
     p.parse_expected(.CloseBracketToken);
     let is_optional_chain =
         question_dot_token.is_some() || p.ast.try_reparse_optional_chain(expression);
-    let node = p.ast.new_element_access_expression(
+    p.ast.new_finished_element_access_expression(
         expression,
         question_dot_token,
         argument_expression,
         if is_optional_chain { ast.NodeFlags.OptionalChain } else { ast.NodeFlags.None },
-    );
-    p.finish_node(node, pos)
+        p.range_from(pos),
+        p.take_node_flags(),
+    )
 }
 
 @inline
@@ -2101,14 +2121,15 @@ priv fn Parser.parse_call_expression_rest_worker(
             let argument_list = p.parse_argument_list();
             let is_optional_chain =
                 question_dot_token.is_some() || p.ast.try_reparse_optional_chain(expression);
-            let node = p.ast.new_call_expression(
+            let node = p.ast.new_finished_call_expression(
                 expression,
                 question_dot_token,
                 type_arguments,
                 argument_list,
                 if is_optional_chain { ast.NodeFlags.OptionalChain } else { ast.NodeFlags.None },
+                p.range_from(pos),
+                p.take_node_flags(),
             );
-            let node = p.finish_node(node, pos);
             let node = p.check_js_syntax(node);
             expression = p.check_common_js_module_indicator(node);
             // Without type arguments the new call is the parent already.
@@ -2349,8 +2370,6 @@ pub fn Parser.parse_object_literal_expression(mut p: Parser) -> ast.NodeId {
 fn Parser.parse_object_literal_element(mut p: Parser) -> ast.NodeId {
     let pos = p.node_pos();
     let jsdoc = p.jsdoc_scanner_info();
-    // Most members start with their name: no spread, modifier, `get`, `set` or `*`.
-    if p.token is .Identifier | .StringLiteral | .NumericLiteral { return p.parse_object_literal_element_rest(pos, jsdoc, .None, .None); }
     if p.parse_optional(.DotDotDotToken) {
         let expression = p.parse_assignment_expression_or_higher();
         let node = p.ast.new_spread_assignment(expression);
@@ -2382,17 +2401,6 @@ fn Parser.parse_object_literal_element(mut p: Parser) -> ast.NodeId {
         );
     }
     let asterisk_token = p.parse_optional_token(.AsteriskToken);
-    p.parse_object_literal_element_rest(pos, jsdoc, modifiers, asterisk_token)
-}
-
-/// A member from its name on.
-priv fn Parser.parse_object_literal_element_rest(
-    mut p: Parser,
-    pos: u32,
-    jsdoc: u32,
-    modifiers: Option<ast.ListId>,
-    asterisk_token: Option<ast.NodeId>
-) -> ast.NodeId {
     let token_is_identifier = p.is_identifier();
     let name = p.parse_property_name();
     // Disallowing of optional property assignments and definite assignment assertion happens in the grammar checker.
@@ -2712,8 +2720,11 @@ priv fn Parser.parse_identifier_token(mut p: Parser) -> ast.NodeId {
         p.node_pos()
     };
     let text = p.token_value();
-    p.next_token_without_check();
-    p.count_identifier(text);
+    // The scanner gives this kind to every identifier that spells `await`, also with escapes, so this needs no look at the text.
+    if p.token == .AwaitKeyword { p.statement_has_await_identifier = true; }
+    p.identifier_count += 1;
+    p.token = p.scanner.scan_after_identifier(); // Go `nextTokenWithoutCheck`
+    p.report_scan_errors();
     let loc = core.new_text_range(pos, p.node_pos());
     p.ast.new_finished_identifier(text, loc, p.take_node_flags())
 }
@@ -2769,6 +2780,10 @@ priv fn Parser.create_missing_identifier_with_diagnostic(
     }
     p.create_missing_identifier()
 }
+
+/// The range of a node that starts at `pos` and is complete now.
+@inline
+pub fn Parser.range_from(p: Parser, pos: u32) -> core.TextRange { core.new_text_range(pos, p.node_pos()) }
 
 pub fn Parser.finish_node(mut p: Parser, node: ast.NodeId, pos: u32) -> ast.NodeId {
     let end = p.node_pos();
@@ -2913,12 +2928,22 @@ pub fn Parser.is_literal_property_name(p: Parser) -> bool {
 }
 
 @inline(always)
-pub fn Parser.is_start_of_statement(mut p: Parser) -> bool {
-    // The common tokens that start a statement whatever follows, close enough for one bit test.
-    p.token is .Identifier | .VarKeyword | .LetKeyword | .ConstKeyword | .FunctionKeyword | .ClassKeyword | .EnumKeyword | .IfKeyword
-        | .ForKeyword | .WhileKeyword | .ReturnKeyword | .ThrowKeyword | .TryKeyword | .BreakKeyword | .SwitchKeyword | .InterfaceKeyword
-        | .ThisKeyword | .SuperKeyword | .NewKeyword
-        || p.is_start_of_statement_worker()
+pub fn Parser.is_start_of_statement(mut p: Parser) -> bool { STARTS_STATEMENT[p.token.to_u32()] || p.is_start_of_statement_worker() }
+
+/// The tokens that start a statement whatever follows and in every context. One table for all of them, because a test for the common
+/// ones alone is a branch that nothing predicts.
+priv const STARTS_STATEMENT: [bool; 352] = ast.kind_table(false, starts_statement);
+
+priv fn starts_statement(token: ast.Kind) -> bool {
+    if token is .ImportKeyword | .ExportKeyword | .AccessorKeyword | .PublicKeyword | .PrivateKeyword | .ProtectedKeyword | .StaticKeyword
+        | .ReadonlyKeyword
+    {
+        return false;
+    }
+    token is .SemicolonToken | .VarKeyword | .LetKeyword | .ConstKeyword | .EnumKeyword | .IfKeyword | .DoKeyword | .WhileKeyword
+        | .ForKeyword | .ContinueKeyword | .BreakKeyword | .ReturnKeyword | .WithKeyword | .SwitchKeyword | .ThrowKeyword | .TryKeyword
+        | .DebuggerKeyword | .CatchKeyword | .FinallyKeyword
+        || starts_expression(token)
 }
 
 @inline(never)
@@ -2984,7 +3009,7 @@ pub fn Parser.is_start_of_declaration(mut p: Parser) -> bool {
     if p.token == .Identifier { return false; }
     if p.token is .VarKeyword | .LetKeyword | .ConstKeyword | .FunctionKeyword | .ClassKeyword | .EnumKeyword { return true; }
     // A capital letter after a space starts an identifier on the same line.
-    let next = p.scanner.byte_after_space();
+    let next = p.scanner.next_byte();
     if p.token is .InterfaceKeyword | .TypeKeyword | .ModuleKeyword | .NamespaceKeyword && next >= 'A' && next <= 'Z' { return true; }
     p.look_ahead_start_of_declaration()
 }
@@ -3111,8 +3136,18 @@ priv fn Parser.scan_start_of_declaration(mut p: Parser) -> bool {
 }
 
 @inline(always)
-pub fn Parser.is_start_of_expression(mut p: Parser) -> bool {
-    is_simple_operand(p.token) || p.is_start_of_expression_worker()
+pub fn Parser.is_start_of_expression(mut p: Parser) -> bool { STARTS_EXPRESSION[p.token.to_u32()] || p.is_start_of_expression_worker() }
+
+/// The tokens that start an expression whatever follows and in every context, like `STARTS_STATEMENT`.
+priv const STARTS_EXPRESSION: [bool; 352] = ast.kind_table(false, starts_expression);
+
+priv fn starts_expression(token: ast.Kind) -> bool {
+    is_simple_operand(token)
+        || token is .SuperKeyword | .OpenParenToken | .PlusToken | .MinusToken | .TildeToken | .ExclamationToken | .DeleteKeyword
+            | .TypeOfKeyword | .VoidKeyword | .PlusPlusToken | .MinusMinusToken | .LessThanToken | .AwaitKeyword | .YieldKeyword
+            | .PrivateIdentifier | .AtToken
+        // The other contextual keywords are identifiers everywhere. No kind of a token comes after them.
+        || token > ast.Kind.LAST_RESERVED_WORD && ast.is_keyword(token)
 }
 
 @inline(never)

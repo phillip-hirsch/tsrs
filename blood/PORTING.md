@@ -44,9 +44,11 @@ One namespace per Go package, one file per Go file where the size allows it: `co
 - `ast.Ast` holds the trees of the files one parser read. Nodes and lists are runs of words in the flat vector
   `Ast.words`, and `NodeId`, `ListId` and `Nodes` are indexes into it (`Texts` into `Ast.texts`). Index 0 is Go's nil.
   Go's `*Node` that can be nil is `Option<NodeId>`.
-- A node is a fixed header (kind, flags, position, end, parent) with its `u32` slots right after it. The generator
+- A node is a header of four words (kind and length, flags, position, parent) with its `u32` slots right after it. `Ast.end`
+  adds the length to the position; a node whose length does not fit in its bits has its end in `Ast.lists`. The generator
   decides the slot order and writes one accessor per field: `a.binary_expression_left(n)`.
-- A list has the same header with its nodes right after it. The stored parent of a node in a list is the list, and the
+- A list has a header of four words too (count and list bits, position, end, parent) with its nodes right after it, and
+  after them the modifier flags if it is a modifier list. The stored parent of a node in a list is the list, and the
   stored parent of the list is the node that has it. Read it with `Ast.parent`, which skips the list.
 - `ast.SourceFile` is the tree plus `FileInfo`, the fields of Go's `SourceFile`. Its slices (imports, diagnostics, pragmas)
   are runs in `Ast.lists`, because most files have none.
@@ -61,6 +63,11 @@ One namespace per Go package, one file per Go file where the size allows it: `co
   after each scan, which keeps Go's order.
 - The parser passes itself to function values, as Go does, and Blood 0.0.22 rejects that for a struct that holds
   views. So the scanner owns its copy of the source.
+- Go makes a node and then calls `finishNode`. For the most frequent kinds the parser calls `new_finished_x` instead, which
+  takes the range and the flags too. `FINISHED` in the generator lists these kinds.
+- Where Go tests the token with a `switch` or a chain of calls on a hot path, the parser may first look it up in a table by kind
+  (`ast.kind_table`). Such a table holds only tokens for which Go's answer needs no context and no look-ahead. The port of Go's
+  function answers for the others.
 - A view of one field can't be passed to a call that changes another field of the same parameter. `take_nodes` moves
   the node stack out of the parser for that reason.
 - Parameters can't be reassigned, so a function that changes one starts with `let pos = pos;`. `blood-lint.json`

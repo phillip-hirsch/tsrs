@@ -122,7 +122,7 @@ function oneLine(head, body) {
     let line = "    ";
     for (const [i, p] of parts.entries()) {
         const piece = (i ? "| " : "") + p + " ";
-        if (line.length + piece.length > 110) {
+        if (i && line.length + piece.length > 110) {
             lines.push(line.trimEnd());
             line = "        ";
         }
@@ -288,6 +288,12 @@ function genAccessors(out, n) {
     }
 }
 
+// The kinds with children that the parser makes most often. They get a second factory function, which takes the range and the
+// flags that `Ast.finish` would set.
+const FINISHED = new Set(["TypeReferenceNode", "BinaryExpression", "VariableDeclaration", "VariableDeclarationList", "VariableStatement",
+    "ExpressionStatement", "ParameterDeclaration", "Block", "PropertyAccessExpression", "CallExpression", "LiteralTypeNode",
+    "TypeParameterDeclaration", "FunctionDeclaration", "ElementAccessExpression", "ReturnStatement"]);
+
 const textKinds = []; // kinds whose factory counts a text (Go `NodeFactory.textCount`)
 
 function genFactory(out, n) {
@@ -322,13 +328,18 @@ function genFactory(out, n) {
     const children = members.filter((m) => m.isChild() && isStored(m)).map((m) => l.byName.get(m.name)).filter((f) => f.child);
     const adopts = children.filter((f) => f.storage === "nodes").map((f) => `    a.adopt_nodes(n, ${values.get(f)});`);
     const single = children.filter((f) => f.storage !== "nodes").map((f) => writeSlots(f, values.get(f))[0]);
-    if (single.length) adopts.push(`    a.adopt(n, [${single.join(", ")}]);`);
     const pushes = l.fields.flatMap((f) => (values.has(f) ? writeSlots(f, values.get(f)) : Array(STORAGE[f.storage].slots).fill("0")));
     for (const name of kind ? [n.name] : [n.syntaxKindName, ...n.kindAliases]) {
         const fnName = `new_${snake(name === n.syntaxKindName ? n.name : name)}`;
-        const create = `a.push_node(${kind ?? `.${name}`}, [${pushes.join(", ")}])`;
+        const create = `a.push_node(${kind ?? `.${name}`}, [${pushes.join(", ")}], [${single.join(", ")}])`;
         const body = [...before, `    let n = ${create};`];
         body.push(...adopts, ...after, "    n");
+        if (FINISHED.has(n.name)) {
+            const own = members.filter(isNodeFlags).map((m) => ` | ${ident(m.goParamName())}${m.bitmask ? ` & ${m.bitmask.replace("NodeFlags", "NodeFlags.")}` : ""}`);
+            const finished = `a.push_finished(.${name}, [${pushes.join(", ")}], [${single.join(", ")}], loc, node_flags${own.join("")})`;
+            const head = `${fnName.replace("new_", "new_finished_")}(mut a: Ast${params.map((p) => `, ${p}`).join("")}, loc: core.TextRange, node_flags: u32) -> NodeId`;
+            fn(out, head.slice(0, head.indexOf("(")), [INLINE, ...oneLine(`pub fn Ast.${head}`, finished)]);
+        }
         if (body.length === 2) fn(out, fnName, [INLINE, ...oneLine(`pub fn Ast.${fnName}(mut a: Ast${params.map((p) => `, ${p}`).join("")}) -> NodeId`, create)]);
         else fn(out, fnName, [INLINE, `pub fn Ast.${fnName}(mut a: Ast${params.map((p) => `, ${p}`).join("")}) -> NodeId {`, ...body, "}"]);
     }
