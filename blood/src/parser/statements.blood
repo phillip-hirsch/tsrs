@@ -224,6 +224,9 @@ fn Parser.parse_toplevel_statement(mut p: Parser, index: u32) -> ast.NodeId {
     statement
 }
 
+// This and the functions it is made of are inlined, so that each kind of list gets a loop that tests only its own tokens and calls
+// `parse_element` directly. `parse_delimited_list` is the same.
+@inline(always)
 pub fn Parser.parse_list(
     mut p: Parser,
     kind: ParsingContext,
@@ -250,6 +253,7 @@ fn Parser.take_nodes(mut p: Parser, start: u64) -> ast.Nodes {
 }
 
 // Return a non-nil (but possibly empty) slice if parsing was successful, or nil if parseElement returned nil
+@inline(always)
 pub fn Parser.parse_delimited_list(
     mut p: Parser,
     kind: ParsingContext,
@@ -276,35 +280,7 @@ pub fn Parser.parse_delimited_list(
             if p.is_list_terminator(kind) {
                 break;
             }
-            // We didn't get a comma, and the list wasn't terminated, explicitly parse
-            // out a comma so we give a good error message.
-            if p.token != .CommaToken && kind == .EnumMembers {
-                p.parse_error_at_current_token(
-                    diagnostics.AN_ENUM_MEMBER_NAME_MUST_BE_FOLLOWED_BY_A_OR,
-                    [],
-                );
-            } else {
-                p.parse_expected(.CommaToken);
-            }
-            // If the token was a semicolon, and the caller allows that, then skip it and
-            // continue.  This ensures we get back on track and don't result in tons of
-            // parse errors.  For example, this can happen when people do things like use
-            // a semicolon to delimit object literal members.   Note: we'll have already
-            // reported an error when we called parseExpected above.
-            if (kind == .ObjectLiteralMembers
-                || kind == .ImportAttributes)
-                && p.token == .SemicolonToken
-                && !p.has_preceding_line_break()
-            {
-                p.next_token();
-            }
-            if start_pos == p.node_pos() {
-                // What we're parsing isn't actually remotely recognizable as a element and we've consumed no tokens whatsoever
-                // Consume a token to advance the parser in some way and avoid an infinite loop
-                // This can happen when we're speculatively parsing parenthesized expressions which we think may be arrow functions,
-                // or when a modifier keyword which is disallowed as a parameter name (ie, `static` in strict mode) is supplied
-                p.next_token();
-            }
+            p.report_missing_comma(kind, start_pos);
             continue;
         }
         if p.is_list_terminator(kind) {
@@ -319,8 +295,44 @@ pub fn Parser.parse_delimited_list(
     .Some(p.finish_node_list(start, core.new_text_range(pos, end)))
 }
 
+// The rest of the loop above, for an element with no comma or end of the list after it.
+@cold
+priv fn Parser.report_missing_comma(mut p: Parser, kind: ParsingContext, start_pos: u32) {
+    // We didn't get a comma, and the list wasn't terminated, explicitly parse
+    // out a comma so we give a good error message.
+    if p.token != .CommaToken && kind == .EnumMembers {
+        p.parse_error_at_current_token(
+            diagnostics.AN_ENUM_MEMBER_NAME_MUST_BE_FOLLOWED_BY_A_OR,
+            [],
+        );
+    } else {
+        p.parse_expected(.CommaToken);
+    }
+    // If the token was a semicolon, and the caller allows that, then skip it and
+    // continue.  This ensures we get back on track and don't result in tons of
+    // parse errors.  For example, this can happen when people do things like use
+    // a semicolon to delimit object literal members.   Note: we'll have already
+    // reported an error when we called parseExpected above.
+    if (kind == .ObjectLiteralMembers
+        || kind == .ImportAttributes)
+        && p.token == .SemicolonToken
+        && !p.has_preceding_line_break()
+    {
+        p.next_token();
+    }
+    if start_pos == p.node_pos() {
+        // What we're parsing isn't actually remotely recognizable as a element and we've consumed no tokens whatsoever
+        // Consume a token to advance the parser in some way and avoid an infinite loop
+        // This can happen when we're speculatively parsing parenthesized expressions which we think may be arrow functions,
+        // or when a modifier keyword which is disallowed as a parameter name (ie, `static` in strict mode) is supplied
+        p.next_token();
+    }
+    ()
+}
+
 // Return a non-nil (but possibly empty) NodeList if parsing was successful, a missing NodeList if the opening
 // token wasn't found, or nil if parseElement returned nil.
+@inline(always)
 pub fn Parser.parse_bracketed_list(
     mut p: Parser,
     kind: ParsingContext,
@@ -329,7 +341,7 @@ pub fn Parser.parse_bracketed_list(
     closing: ast.Kind
 ) -> Option<ast.ListId> {
     if p.parse_expected(opening) {
-        let result = p.parse_delimited_list(kind, parse_element);
+        let result = p.parse_delimited_list(kind, { mut p => parse_element(mut p) });
         p.parse_expected(closing);
         return result;
     }
@@ -482,6 +494,7 @@ priv fn Parser.parsing_context_errors(mut p: Parser, context: ParsingContext) {
     }
 }
 
+@inline(always)
 fn Parser.is_list_element(
     mut p: Parser,
     parsing_context: ParsingContext,
@@ -497,8 +510,9 @@ fn Parser.is_list_element(
             // we're parsing.  For example, if we have a semicolon in the middle of a class, then
             // we really don't want to assume the class is over and we're on a statement in the
             // outer module.  We just want to consume and move on.
-            !(p.token == .SemicolonToken && in_error_recovery)
-                && p.is_start_of_statement()
+            // The first line has the usual tokens that `is_start_of_statement` accepts whatever follows.
+            p.token is .Identifier | .VarKeyword | .LetKeyword | .ConstKeyword | .FunctionKeyword | .ClassKeyword | .IfKeyword | .ForKeyword | .ReturnKeyword | .ThisKeyword | .InterfaceKeyword
+                || !(p.token == .SemicolonToken && in_error_recovery) && p.is_start_of_statement()
         }
         .SwitchClauses => {
             p.token == .CaseKeyword || p.token == .DefaultKeyword
@@ -516,6 +530,8 @@ fn Parser.is_list_element(
             // for statements.
             // `scan_class_member_start` accepts any of these whatever follows.
             p.token is .Identifier | .StringLiteral | .NumericLiteral | .PublicKeyword | .PrivateKeyword | .ProtectedKeyword | .StaticKeyword
+                    | .GetKeyword | .SetKeyword | .OpenBracketToken | .AsteriskToken | .AtToken
+                || p.token == .ConstructorKeyword && p.scanner.next_byte() == '('
                 || p.look_ahead(Parser.scan_class_member_start)
                 || p.token == .SemicolonToken && !in_error_recovery
         }
@@ -574,16 +590,18 @@ fn Parser.is_list_element(
                     return true;
                 }
             }
-            p.token == .DotDotDotToken || p.is_start_of_expression()
+            p.token == .Identifier
+                || p.token is .NumericLiteral | .StringLiteral | .OpenBraceToken | .OpenParenToken | .OpenBracketToken | .DotDotDotToken
+                || p.is_start_of_expression()
         }
         .Parameters => {
-            p.is_start_of_parameter(false)
+            p.token is .Identifier | .OpenBraceToken | .OpenBracketToken | .DotDotDotToken || p.is_start_of_parameter(false)
         }
         .JSDocParameters => {
             p.is_start_of_parameter(true)
         }
         .TypeArguments | .TupleElementTypes => {
-            p.token == .CommaToken
+            p.token is .Identifier | .CommaToken
                 || p.is_start_of_type(false)
         }
         .HeritageClauses => p.is_heritage_clause(),
@@ -607,6 +625,7 @@ fn Parser.is_list_element(
     }
 }
 
+@inline(always)
 fn Parser.is_list_terminator(mut p: Parser, kind: ParsingContext) -> bool {
     if p.token == .EndOfFile {
         return true;
@@ -925,7 +944,7 @@ priv fn Parser.parse_declaration(mut p: Parser) -> ast.NodeId {
         false,
         false,
     );
-    let is_ambient = (modifiers is .Some(modifiers) && p.ast.view_nodes(p.ast.nodes_of(modifiers)).any({ ix => { let m = ast.NodeId { ix }; is_declare_modifier(p.ast, m) } }));
+    let is_ambient = modifiers is .Some(modifiers) && p.ast.list_modifier_flags(modifiers) & ast.ModifierFlags.Ambient != 0;
     if is_ambient {
         // !!! incremental parsing
         // node := p.tryReuseAmbientDeclaration(pos)
@@ -999,10 +1018,6 @@ priv fn Parser.parse_declaration_worker(
         return p.finish_node(result, pos);
     }
     core.unreachable();
-}
-
-pub fn is_declare_modifier(a: ast.Ast, modifier: ast.NodeId) -> bool {
-    a.kind(modifier) == .DeclareKeyword
 }
 
 priv fn Parser.is_let_declaration(mut p: Parser) -> bool {
@@ -1731,10 +1746,10 @@ pub fn Parser.parse_class_declaration_or_expression(
     // We don't parse the name here in await context, instead we will report a grammar error in the checker.
     let name = p.parse_name_of_class_declaration_or_expression();
     let type_parameters = p.parse_type_parameters();
-    if modifiers.is_some()
+    if modifiers is .Some(modifiers)
         && p.parsing_contexts & ParsingContext.SourceElements.bit() != 0
         && p.parsing_contexts & (ParsingContext.BlockStatements.bit() | ParsingContext.SwitchClauseStatements.bit()) == 0
-        && p.ast.view_nodes(p.ast.nodes_of(core.unwrap(modifiers))).any({ ix => { let m = ast.NodeId { ix }; is_export_modifier(p.ast, m) } })
+        && p.ast.list_modifier_flags(modifiers) & ast.ModifierFlags.Export != 0
     {
         p.set_context_flags(ast.NodeFlags.AwaitContext, true);
     }
@@ -1749,7 +1764,7 @@ pub fn Parser.parse_class_declaration_or_expression(
         p.create_missing_list()
     };
     p.context_flags = save_context_flags;
-    if modifiers is .Some(modifiers) && p.ast.modifiers_to_flags(p.ast.nodes_of(modifiers)) & ast.ModifierFlags.Ambient != 0 {
+    if modifiers is .Some(modifiers) && p.ast.list_modifier_flags(modifiers) & ast.ModifierFlags.Ambient != 0 {
         p.statement_has_await_identifier = save_has_await_identifier;
     }
     let result = if kind == .ClassDeclaration {
@@ -1814,10 +1829,6 @@ priv fn Parser.is_implements_clause(mut p: Parser) -> bool {
 
 pub fn is_export_modifier(a: ast.Ast, modifier: ast.NodeId) -> bool {
     a.kind(modifier) == .ExportKeyword
-}
-
-pub fn is_async_modifier(a: ast.Ast, modifier: ast.NodeId) -> bool {
-    a.kind(modifier) == .AsyncKeyword
 }
 
 priv fn Parser.parse_heritage_clauses(mut p: Parser, is_interface: bool) -> Option<ast.ListId> {
@@ -1952,7 +1963,7 @@ fn Parser.parse_class_element(mut p: Parser) -> ast.NodeId {
         || p.token == .AsteriskToken
         || p.token == .OpenBracketToken
     {
-        let is_ambient = (modifiers is .Some(modifiers) && p.ast.view_nodes(p.ast.nodes_of(modifiers)).any({ ix => { let m = ast.NodeId { ix }; is_declare_modifier(p.ast, m) } }));
+        let is_ambient = modifiers is .Some(modifiers) && p.ast.list_modifier_flags(modifiers) & ast.ModifierFlags.Ambient != 0;
         if is_ambient {
             let m_nodes = p.ast.nodes_of(core.unwrap(modifiers));
             for m_ix in 0..m_nodes.count {
@@ -2112,7 +2123,7 @@ pub fn Parser.parse_method_declaration(
 }
 
 pub fn modifier_list_has_async(a: ast.Ast, modifiers: Option<ast.ListId>) -> bool {
-    (modifiers is .Some(modifiers) && a.view_nodes(a.nodes_of(modifiers)).any({ ix => { let m = ast.NodeId { ix }; is_async_modifier(a, m) } }))
+    modifiers is .Some(modifiers) && a.list_modifier_flags(modifiers) & ast.ModifierFlags.Async != 0
 }
 
 priv fn Parser.parse_property_declaration(
