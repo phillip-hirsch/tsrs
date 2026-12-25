@@ -1,6 +1,6 @@
-/// The scanner. It reads a slice of the file's bytes and never copies them: positions are byte offsets, and a token
-/// value is a `core.Text` handle to the source, or to `Scanner.pool` when it had to be computed (an escape, a
-/// numeric separator, a normalized number).
+/// The scanner. It owns a copy of the text, with zeros after it so that wide loads stay in bounds. Positions are byte offsets,
+/// and a token value is a `core.Text` handle to the source, or to `Scanner.pool` when it had to be computed (an escape,
+/// a numeric separator, a normalized number).
 ///
 /// Errors. Go calls `onError` at once. The parser owns the scanner here, so the scanner buffers its errors: the owner
 /// drains `take_errors` right after every call that may report, before it reports a diagnostic of its own, which
@@ -423,19 +423,14 @@ priv fn Scanner.concat_value(mut s: Scanner, a: core.Text, b: core.Text) -> core
 
 /// Scans the next token. Kept out of line even with a profile: a copy in every caller costs more in the instruction cache
 /// than the call.
+///
+/// This, `scan_after_space` and `scan_after_white_space` finish the short tokens, each with its own copy of
+/// `scan_short_token`: the processor predicts the kind of a token from the address of the branch, and what follows a space, a
+/// line break or another token differs. The other functions are only called in tail position, so that the common way through
+/// here needs no stack frame.
 @inline(never)
-pub fn Scanner.scan(mut s: Scanner) -> ast.Kind { s.scan_token() }
-
-/// The same as `scan`, to call when the current token is an identifier. The processor predicts the kind of a token from the
-/// address of the branch, and what follows an identifier, a space, a line break or another token differs, so each has its own copy.
-@inline(never)
-pub fn Scanner.scan_after_identifier(mut s: Scanner) -> ast.Kind { s.scan_token() }
-
-/// This and the two functions below finish the short tokens. The other functions are only called in tail position, so that
-/// the common way through here needs no stack frame.
-@inline(always)
 @overflow(wrap)
-priv fn Scanner.scan_token(mut s: Scanner) -> ast.Kind {
+pub fn Scanner.scan(mut s: Scanner) -> ast.Kind {
     s.state.full_start_pos = s.state.pos;
     s.state.token_flags = ast.TokenFlags.None;
     let pos = s.state.pos.to_u64();
@@ -499,7 +494,7 @@ priv fn Scanner.scan_short_token(mut s: Scanner, pos: u64) -> ast.Kind {
         if pos + count > end || next >= 0x80 || next == '\\' || next == '$' { return s.scan_any_identifier(pos); }
         return s.finish_identifier(pos, count, short_identifier_kind(word & bytes_before(ends)));
     }
-    // An operator that the next byte may continue is left to `scan_byte`, like the strings, numbers and comments.
+    // An operator that the next byte may continue is left to `scan_any`, like comments and most strings and numbers.
     if kind != .Unknown && CONTINUED_BY[byte] & CONTINUES[bytes[pos + 1]] == 0 {
         s.state.pos = pos.to_u32() + 1;
         s.state.token = kind;
@@ -558,7 +553,7 @@ priv fn Scanner.scan_plain_integer(mut s: Scanner, start: u64) -> ast.Kind {
     .NumericLiteral
 }
 
-/// An identifier of 8 to 15 bytes, the first 8 of which `scan` has checked.
+/// An identifier of 8 to 15 bytes, the first 8 of which `scan_short_token` has checked.
 @inline(never)
 @overflow(wrap)
 priv fn Scanner.scan_long_identifier(mut s: Scanner, pos: u64) -> ast.Kind {
@@ -626,8 +621,7 @@ priv fn Scanner.scan_any(mut s: Scanner) -> ast.Kind {
             }
             let byte = bytes[pos.to_u64()];
             if s.skip_trivia {
-                // Keep ASCII trivia out of the function table: even a single space
-                // otherwise pays for the frame of the Unicode trivia path.
+                // Skip ASCII white space here, without the frame of the Unicode trivia path.
                 match byte {
                     ' ' | '\t' | 0x0B | 0x0C => {}
                     '\r' | '\n' => s.state.token_flags |= ast.TokenFlags.PrecedingLineBreak,
@@ -1851,7 +1845,7 @@ priv fn Scanner.scan_string(mut s: Scanner, jsx_attribute_string: bool) -> core.
     }
     s.state.pos += 1;
     let start = s.state.pos;
-        if jsx_attribute_string {
+    if jsx_attribute_string {
         s.state.pos = s.text().find_byte(start.to_u64(), s.text_end.to_u64(), quote).to_u32();
     } else {
         s.scan_string_text(quote);

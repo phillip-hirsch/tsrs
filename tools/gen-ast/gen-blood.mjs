@@ -500,8 +500,6 @@ function genScannerTables() {
     out.push(`priv const KEYWORD_HASH_MULTIPLIER: u64 = ${hex(multiplier)};`, "");
     out.push("/// A perfect hash of the keywords, see `keyword_or_identifier`. An empty place is an `.Identifier`.");
     out.push(...table("KEYWORD_LOW", "u64", lows.map(hex)), ...table("KEYWORD_HIGH", "u64", highs.map(hex)), ...table("KEYWORD_KINDS", "ast.Kind", kinds.map((k) => `.${k}`)));
-    out.push("/// The keywords in Go's order.", ...table("KEYWORDS", "str", keywords.map((k) => str(k.text))));
-
     out.push("/// Go `getViableKeywordSuggestions`: the ones of three letters and more.", ...table("KEYWORD_SUGGESTIONS", "str", keywords.filter((k) => k.text.length > 2).map((k) => str(k.text))));
 
     const byKind = new Map(tokens.map((t) => [t.kind, t.text]));
