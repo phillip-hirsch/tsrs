@@ -1,0 +1,1407 @@
+/// The grammar check for regular expression literals.
+namespace scanner;
+
+@derive(Copy)
+pub struct RegularExpressionFlags {}
+
+pub const RegularExpressionFlags.None: u32 = 0;
+pub const RegularExpressionFlags.HasIndices: u32 = 1 << 0; // d
+pub const RegularExpressionFlags.Global: u32 = 1 << 1; // g
+pub const RegularExpressionFlags.IgnoreCase: u32 = 1 << 2; // i
+pub const RegularExpressionFlags.Multiline: u32 = 1 << 3; // m
+pub const RegularExpressionFlags.DotAll: u32 = 1 << 4; // s
+pub const RegularExpressionFlags.Unicode: u32 = 1 << 5; // u
+pub const RegularExpressionFlags.UnicodeSets: u32 = 1 << 6; // v
+pub const RegularExpressionFlags.Sticky: u32 = 1 << 7; // y
+pub const RegularExpressionFlags.AnyUnicodeMode: u32 = RegularExpressionFlags.Unicode | RegularExpressionFlags.UnicodeSets;
+pub const RegularExpressionFlags.Modifiers: u32 = RegularExpressionFlags.IgnoreCase | RegularExpressionFlags.Multiline | RegularExpressionFlags.DotAll;
+
+/// Go `charCodeToRegExpFlag[ch]` ("comma ok").
+pub fn char_code_to_reg_exp_flag(ch: u32) -> Option<u32> {
+    .Some(match ch {
+        0x64 => RegularExpressionFlags.HasIndices,
+        0x67 => RegularExpressionFlags.Global,
+        0x69 => RegularExpressionFlags.IgnoreCase,
+        0x6D => RegularExpressionFlags.Multiline,
+        0x73 => RegularExpressionFlags.DotAll,
+        0x75 => RegularExpressionFlags.Unicode,
+        0x76 => RegularExpressionFlags.UnicodeSets,
+        0x79 => RegularExpressionFlags.Sticky,
+        _ => return .None,
+    })
+}
+
+priv fn reg_exp_flag_to_first_available_language_version(flag: u32) -> Option<core.ScriptTarget> {
+    if flag == RegularExpressionFlags.HasIndices {
+        .Some(core.ScriptTarget.ES2022)
+    } else if flag == RegularExpressionFlags.DotAll {
+        .Some(core.ScriptTarget.ES2018)
+    } else if flag == RegularExpressionFlags.UnicodeSets {
+        .Some(core.ScriptTarget.ES2024)
+    } else {
+        .None
+    }
+}
+
+pub fn Scanner.check_regular_expression_flag_availability(mut s: Scanner, flag: u32, pos: u32, size: u32) {
+    if reg_exp_flag_to_first_available_language_version(flag) is .Some(available_from)
+        && s.language_version() < available_from
+    {
+        let name = available_from.lower_name();
+        s.error_at(diagnostics.THIS_REGULAR_EXPRESSION_FLAG_IS_ONLY_AVAILABLE_WHEN_TARGETING_0_OR_LATER, pos, size, [name]);
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ClassSetExpressionType {
+    ClassIntersection
+    ClassSubtraction
+}
+
+@derive(Copy)
+priv struct GroupNameReference {
+    pos: u32,
+    end: u32,
+    name: core.Text,
+}
+
+@derive(Copy)
+priv struct DecimalEscapeValue {
+    pos: u32,
+    end: u32,
+    value: i64,
+}
+
+pub struct RegExpParser {
+    scanner: Scanner,
+    end: u32,
+    any_unicode_mode: bool,
+    unicode_sets_mode: bool,
+    annex_b: bool,
+
+    any_unicode_mode_or_non_annex_b: bool,
+    named_capture_groups: bool,
+
+    // See scanClassSetExpression.
+    may_contain_strings: bool,
+    // The number of all (named and unnamed) capturing groups defined in the regex.
+    number_of_capturing_groups: u32,
+    // All named capturing groups defined in the regex, in the order of their definitions.
+    group_specifiers: Vec<str>,
+    // All references to named capturing groups in the regex.
+    group_name_references: Vec<GroupNameReference>,
+    // All numeric backreferences within the regex.
+    decimal_escapes: Vec<DecimalEscapeValue>,
+    // A stack of scopes for named capturing groups. See scanGroupName.
+    named_capturing_groups: Vec<Vec<str>>,
+
+    // pendingLowSurrogate holds the low surrogate to emit on the next
+    // scanSourceCharacter call when Corsa has to split a non-BMP rune into
+    // UTF-16 surrogate code units in non-unicode mode. Strada did not need
+    // this bookkeeping because its source text was already indexed as UTF-16.
+    pending_low_surrogate: Option<u32>,
+}
+
+/// Is the decimal number `a` larger than `b`?
+priv fn is_larger_decimal(a: [u8], b: [u8]) -> bool {
+    let a = trim_zeros(a);
+    let b = trim_zeros(b);
+    if a.len() != b.len() { return a.len() > b.len(); }
+    std.slice.cmp(a, b) is .Greater
+}
+
+priv fn trim_zeros(s: [u8]) -> [u8] {
+    let i: u64 = 0;
+    while i < s.len() && s[i] == '0' { i += 1; }
+    s[i..]
+}
+
+priv fn add_unique(mut set: Vec<str>, name: str) {
+    if !set.contains(name) { set.push(name.clone()); }
+}
+
+priv fn RegExpParser.pos(r: RegExpParser) -> u32 {
+    r.scanner.state.pos
+}
+
+priv fn RegExpParser.inc_pos(mut r: RegExpParser, n: u32) {
+    r.scanner.state.pos += n;
+}
+
+priv fn RegExpParser.dec_pos(mut r: RegExpParser, n: u32) {
+    r.scanner.state.pos -= n;
+}
+
+priv fn RegExpParser.char(r: RegExpParser) -> Option<u8> {
+    r.scanner.char()
+}
+
+priv fn RegExpParser.char_at(r: RegExpParser, pos: u32) -> Option<u8> {
+    r.scanner.char_at(pos - r.pos())
+}
+
+priv fn RegExpParser.error(
+    mut r: RegExpParser,
+    msg: diagnostics.Message,
+    pos: u32,
+    length: u32,
+    args: [str]
+) {
+    r.scanner.error_at(msg, pos, length, args);
+}
+
+priv fn RegExpParser.text_byte(r: RegExpParser, i: u32) -> u8 {
+    r.scanner.bytes[i.to_u64()]
+}
+
+// Disjunction ::= Alternative ('|' Alternative)*
+priv fn RegExpParser.scan_disjunction(mut r: RegExpParser, is_in_group: bool) {
+    // Names defined by any of this disjunction's alternatives. Since exactly one
+    // alternative is chosen at runtime, these names are unioned together (rather
+    // than intersected) and, when this disjunction is nested inside a group,
+    // bubbled up into the enclosing alternative's scope once the group closes.
+    // This ensures a name defined inside a nested group (e.g. `(?:(?<a>x))`) is
+    // still visible to a duplicate check for a sibling group later in the same
+    // enclosing alternative (e.g. `(?:(?<a>x))(?<a>z)`).
+    let disjunction_names: Vec<str> = [];
+    loop {
+        r.named_capturing_groups.push([]);
+        r.scan_alternative(is_in_group);
+        let alternative_names = core.unwrap(r.named_capturing_groups.try_pop());
+        for name in alternative_names {
+            add_unique(mut disjunction_names, name);
+        }
+        if !(r.char() is .Some('|')) {
+            break;
+        }
+        r.inc_pos(1);
+    }
+    if is_in_group && !r.named_capturing_groups.is_empty() {
+        let parent = r.named_capturing_groups.len() - 1;
+        for name in disjunction_names {
+            add_unique(mut r.named_capturing_groups[parent], name);
+        }
+    }
+}
+
+// Alternative ::= Term*
+// Term ::=
+//
+//	| Assertion
+//	| Atom Quantifier?
+//
+// Assertion ::=
+//
+//	| '^'
+//	| '$'
+//	| '\b'
+//	| '\B'
+//	| '(?=' Disjunction ')'
+//	| '(?!' Disjunction ')'
+//	| '(?<=' Disjunction ')'
+//	| '(?<!' Disjunction ')'
+//
+// Quantifier ::= QuantifierPrefix '?'?
+// QuantifierPrefix ::=
+//
+//	| '*'
+//	| '+'
+//	| '?'
+//	| '{' DecimalDigits (',' DecimalDigits?)? '}'
+//
+// Atom ::=
+//
+//	| PatternCharacter
+//	| '.'
+//	| '\' AtomEscape
+//	| CharacterClass
+//	| '(?<' RegExpIdentifierName '>' Disjunction ')'
+//	| '(?' RegularExpressionFlags ('-' RegularExpressionFlags)? ':' Disjunction ')'
+//
+// CharacterClass ::= unicodeMode
+//
+//	? '[' ClassRanges ']'
+//	: '[' ClassSetExpression ']'
+priv fn RegExpParser.scan_alternative(mut r: RegExpParser, is_in_group: bool) {
+    let is_previous_term_quantifiable = false;
+    while r.pos() < r.end {
+        let start = r.pos();
+        let ch = core.unwrap(r.char());
+        match ch {
+            0x5E | 0x24 => {
+                r.inc_pos(1);
+                is_previous_term_quantifiable = false;
+            }
+            0x5C => {
+                r.inc_pos(1);
+                if r.char() is .Some(0x62 | 0x42) {
+                    r.inc_pos(1);
+                    is_previous_term_quantifiable = false;
+                } else {
+                    r.scan_atom_escape();
+                    is_previous_term_quantifiable = true;
+                }
+            }
+            0x28 => {
+                r.inc_pos(1);
+                if r.char() is .Some('?') {
+                    r.inc_pos(1);
+                    match r.char() {
+                        .Some(0x3D | 0x21) => {
+                            r.inc_pos(1);
+                            // In Annex B, `(?=Disjunction)` and `(?!Disjunction)` are quantifiable
+                            is_previous_term_quantifiable = !r.any_unicode_mode_or_non_annex_b;
+                        }
+                        .Some(0x3C) => {
+                            let group_name_start = r.pos();
+                            r.inc_pos(1);
+                            if r.char() is .Some(0x3D | 0x21) {
+                                r.inc_pos(1);
+                                is_previous_term_quantifiable = false;
+                            } else {
+                                r.scan_group_name(false);
+                                r.scan_expected_char('>');
+                                if r.scanner.language_version() < core.ScriptTarget.ES2018 {
+                                    r.error(
+                                        diagnostics.NAMED_CAPTURING_GROUPS_ARE_ONLY_AVAILABLE_WHEN_TARGETING_ES2018_OR_LATER,
+                                        group_name_start,
+                                        r.pos() - group_name_start,
+                                        [],
+                                    );
+                                }
+                                r.number_of_capturing_groups += 1;
+                                is_previous_term_quantifiable = true;
+                            }
+                        }
+                        _ => {
+                            let flags_start = r.pos();
+                            let set_flags = r.scan_pattern_modifiers(RegularExpressionFlags.None);
+                            if r.char() is .Some('-') {
+                                r.inc_pos(1);
+                                r.scan_pattern_modifiers(set_flags);
+                                if r.pos() == flags_start + 1 {
+                                    r.error(
+                                        diagnostics.SUBPATTERN_FLAGS_MUST_BE_PRESENT_WHEN_THERE_IS_A_MINUS_SIGN,
+                                        flags_start,
+                                        r.pos() - flags_start,
+                                        [],
+                                    );
+                                }
+                            }
+                            // Modifier characters were consumed, so this is `(?flags:` rather than a plain `(?:` group.
+                            if r.pos() != flags_start && r.scanner.language_version() < core.ScriptTarget.ES2025 {
+                                let name = core.ScriptTarget.ES2025.lower_name();
+                                r.error(
+                                    diagnostics.REGULAR_EXPRESSION_PATTERN_MODIFIERS_ARE_ONLY_AVAILABLE_WHEN_TARGETING_0_OR_LATER,
+                                    flags_start,
+                                    r.pos() - flags_start,
+                                    [name],
+                                );
+                            }
+                            r.scan_expected_char(':');
+                            is_previous_term_quantifiable = true;
+                        }
+                    }
+                } else {
+                    r.number_of_capturing_groups += 1;
+                    is_previous_term_quantifiable = true;
+                }
+                r.scan_disjunction(true);
+                r.scan_expected_char(')');
+            }
+            0x7B | 0x2A | 0x2B | 0x3F => {
+                if ch == '{' {
+                    r.inc_pos(1);
+                    let digits_start = r.pos();
+                    r.scan_digits();
+                    let min_str = r.scanner.state.token_value;
+                    if !r.any_unicode_mode_or_non_annex_b && min_str.is_empty() {
+                        is_previous_term_quantifiable = true;
+                        continue;
+                    }
+                    if r.char() is .Some(',') {
+                        r.inc_pos(1);
+                        r.scan_digits();
+                        let max_str = r.scanner.state.token_value;
+                        if min_str.is_empty() {
+                            if !max_str.is_empty() || r.char() is .Some('}') {
+                                r.error(diagnostics.INCOMPLETE_QUANTIFIER_DIGIT_EXPECTED, digits_start, 0, []);
+                            } else {
+                                let s = std.text.from_scalar(ch.to_u32());
+                                r.error(diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, start, 1, [s]);
+                                is_previous_term_quantifiable = true;
+                                continue;
+                            }
+                        } else if !max_str.is_empty()
+                            && is_larger_decimal(r.scanner.value(min_str), r.scanner.value(max_str))
+                                && (r.any_unicode_mode_or_non_annex_b || r.char() is .Some('}'))
+                            {
+                                r.error(diagnostics.NUMBERS_OUT_OF_ORDER_IN_QUANTIFIER, digits_start, r.pos() - digits_start, []);
+                            }
+                    } else if min_str.is_empty() {
+                        if r.any_unicode_mode_or_non_annex_b {
+                            let s = std.text.from_scalar(ch.to_u32());
+                            r.error(diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, start, 1, [s]);
+                        }
+                        is_previous_term_quantifiable = true;
+                        continue;
+                    }
+                    if !(r.char() is .Some('}')) {
+                        if r.any_unicode_mode_or_non_annex_b {
+                            r.error(diagnostics.X_0_EXPECTED, r.pos(), 0, ["}"]);
+                            r.dec_pos(1);
+                        } else {
+                            is_previous_term_quantifiable = true;
+                            continue;
+                        }
+                    }
+                }
+                r.inc_pos(1);
+                if r.char() is .Some('?') {
+                    // Non-greedy
+                    r.inc_pos(1);
+                }
+                if !is_previous_term_quantifiable {
+                    r.error(diagnostics.THERE_IS_NOTHING_AVAILABLE_FOR_REPETITION, start, r.pos() - start, []);
+                }
+                is_previous_term_quantifiable = false;
+            }
+            0x2E => {
+                r.inc_pos(1);
+                is_previous_term_quantifiable = true;
+            }
+            0x5B => {
+                r.inc_pos(1);
+                if r.unicode_sets_mode {
+                    r.scan_class_set_expression();
+                } else {
+                    r.scan_class_ranges();
+                    r.pending_low_surrogate = .None;
+                }
+                r.scan_expected_char(']');
+                is_previous_term_quantifiable = true;
+            }
+            0x29 | 0x5D | 0x7D => {
+                if ch == ')' && is_in_group {
+                    return;
+                }
+                if r.any_unicode_mode_or_non_annex_b || ch == ')' {
+                    let s = std.text.from_scalar(ch.to_u32());
+                    r.error(diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, r.pos(), 1, [s]);
+                }
+                r.inc_pos(1);
+                is_previous_term_quantifiable = true;
+            }
+            0x2F | 0x7C => {
+                return;
+            }
+            _ => {
+                r.scan_source_character();
+                is_previous_term_quantifiable = true;
+            }
+        }
+    }
+}
+
+priv fn RegExpParser.scan_pattern_modifiers(mut r: RegExpParser, curr_flags: u32) -> u32 {
+    let curr_flags = curr_flags;
+    while r.pos() < r.end {
+        let (ch, size) = stringutil.decode_rune(r.scanner.text()[r.pos().to_u64()..]);
+        let size = size.to_u32();
+        if ch == stringutil.RUNE_ERROR || !is_identifier_part(ch) {
+            break;
+        }
+        match char_code_to_reg_exp_flag(ch) {
+            .None => {
+                r.error(
+                    diagnostics.UNKNOWN_REGULAR_EXPRESSION_FLAG,
+                    r.pos(),
+                    size,
+                    [],
+                );
+            }
+            .Some(flag) if (curr_flags & flag != 0) => {
+                r.error(
+                    diagnostics.DUPLICATE_REGULAR_EXPRESSION_FLAG,
+                    r.pos(),
+                    size,
+                    [],
+                );
+            }
+            .Some(flag) if (flag & RegularExpressionFlags.Modifiers == 0) => {
+                r.error(diagnostics.THIS_REGULAR_EXPRESSION_FLAG_CANNOT_BE_TOGGLED_WITHIN_A_SUBPATTERN, r.pos(), size, []);
+            }
+            .Some(flag) => {
+                // Modifier syntax itself requires ES2025, which is later than any flag that can appear
+                // here, so the group's own diagnostic already covers availability.
+                curr_flags |= flag;
+            }
+        }
+        r.inc_pos(size);
+    }
+    curr_flags
+}
+
+// AtomEscape ::=
+//
+//	| DecimalEscape
+//	| CharacterClassEscape
+//	| CharacterEscape
+//	| 'k<' RegExpIdentifierName '>'
+priv fn RegExpParser.scan_atom_escape(mut r: RegExpParser) {
+    assert(r.pos() > 0 && r.text_byte(r.pos() - 1) == '\\');
+    let ch = r.char();
+    if ch is .Some('k') {
+        r.inc_pos(1);
+        if r.char() is .Some('<') {
+            r.inc_pos(1);
+            r.scan_group_name(true);
+            r.scan_expected_char('>');
+        } else if r.any_unicode_mode_or_non_annex_b || r.named_capture_groups {
+            r.error(
+                diagnostics.X_K_MUST_BE_FOLLOWED_BY_A_CAPTURING_GROUP_NAME_ENCLOSED_IN_ANGLE_BRACKETS,
+                r.pos() - 2,
+                2,
+                [],
+            );
+        }
+        return;
+    }
+    if ch is .Some('q') && r.unicode_sets_mode {
+        r.inc_pos(1);
+        r.error(
+            diagnostics.X_Q_IS_ONLY_AVAILABLE_INSIDE_CHARACTER_CLASS,
+            r.pos() - 2,
+            2,
+            [],
+        );
+        return;
+    }
+    if !r.scan_character_class_escape() && !r.scan_decimal_escape() {
+        // Regex literals cannot contain line breaks here, so a character escape must consume something.
+        let escaped = r.scan_character_escape(true);
+        assert(!escaped.is_empty());
+    }
+}
+
+// DecimalEscape ::= [1-9] [0-9]*
+priv fn RegExpParser.scan_decimal_escape(mut r: RegExpParser) -> bool {
+    assert(r.pos() > 0 && r.text_byte(r.pos() - 1) == '\\');
+    if r.char() is .Some(ch) && ch >= '1' && ch <= '9' {
+        let start = r.pos();
+        r.scan_digits();
+        let val = parse_int(r.scanner.value(r.scanner.state.token_value), 10, MAX_I64);
+        r.decimal_escapes.push(DecimalEscapeValue {
+            pos: start,
+            end: r.pos(),
+            value: val,
+        });
+        return true;
+    }
+    false
+}
+
+// CharacterEscape ::=
+//
+//	| `c` ControlLetter
+//	| IdentityEscape
+//	| (Other sequences handled by `scanEscapeSequence`)
+//
+// IdentityEscape ::=
+//
+//	| '^' | '$' | '/' | '\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+//	| [~AnyUnicodeMode] (any other non-identifier characters)
+priv fn RegExpParser.scan_character_escape(mut r: RegExpParser, atom_escape: bool) -> core.Text {
+    assert(r.pos() > 0 && r.text_byte(r.pos() - 1) == '\\');
+    let ch = r.char();
+    match ch {
+        .None => {
+            r.error(diagnostics.UNDETERMINED_CHARACTER_ESCAPE, r.pos() - 1, 1, []);
+            r.scanner.keep("\\")
+        }
+        .Some(0x63) => {
+            r.inc_pos(1);
+            let ch = r.char();
+            if ch is .Some(ch) && stringutil.is_ascii_letter(ch.to_u32()) {
+                r.inc_pos(1);
+                return r.scanner.keep_rune((ch & 0x1F).to_u32());
+            }
+            if r.any_unicode_mode_or_non_annex_b {
+                r.error(diagnostics.X_C_MUST_BE_FOLLOWED_BY_AN_ASCII_LETTER, r.pos() - 2, 2, []);
+            } else if atom_escape {
+                r.dec_pos(1);
+                return r.scanner.keep("\\");
+            }
+            r.scanner.keep_rune(if ch is .Some(ch) { ch.to_u32() } else { stringutil.RUNE_ERROR })
+        }
+        .Some(ch) if ch is '^' | '$' | '/' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => {
+            r.inc_pos(1);
+            r.scanner.keep_rune(ch.to_u32())
+        }
+        _ => {
+            r.dec_pos(1); // back up to include the backslash for scanEscapeSequence
+            let flags = EscapeFlags.RegularExpression;
+            if r.annex_b {
+                flags |= EscapeFlags.AnnexB;
+            }
+            if r.any_unicode_mode {
+                flags |= EscapeFlags.AnyUnicodeMode;
+            }
+            if atom_escape {
+                flags |= EscapeFlags.AtomEscape;
+            }
+            r.scanner.scan_escape_sequence(flags)
+        }
+    }
+}
+
+priv fn RegExpParser.scan_group_name(mut r: RegExpParser, is_reference: bool) {
+    assert(r.pos() > 0 && r.text_byte(r.pos() - 1) == '<');
+    r.scanner.state.token_start = r.pos();
+    if !r.scanner.scan_identifier(0, .RegExpGroupName) {
+        r.error(diagnostics.EXPECTED_A_CAPTURING_GROUP_NAME, r.pos(), 0, []);
+    } else if is_reference {
+        r.group_name_references.push(GroupNameReference {
+            pos: r.scanner.state.token_start,
+            end: r.pos(),
+            name: r.scanner.state.token_value,
+        });
+    } else if r.named_capturing_groups_contains(core.display(r.scanner.value(r.scanner.state.token_value))) {
+        r.error(
+            diagnostics.NAMED_CAPTURING_GROUPS_WITH_THE_SAME_NAME_MUST_BE_MUTUALLY_EXCLUSIVE_TO_EACH_OTHER,
+            r.scanner.state.token_start,
+            r.pos() - r.scanner.state.token_start,
+            [],
+        );
+    } else {
+        let token_value = core.display(r.scanner.value(r.scanner.state.token_value));
+        // A previous definition can only have come from a mutually exclusive alternative.
+        // Below ES2018 the group itself is already reported, so don't stack a second error on it.
+        if r.group_specifiers.contains(token_value)
+            && r.scanner.language_version() >= core.ScriptTarget.ES2018
+            && r.scanner.language_version() < core.ScriptTarget.ES2025
+        {
+            let name = core.ScriptTarget.ES2025.lower_name();
+            r.error(
+                diagnostics.DUPLICATE_NAMED_CAPTURING_GROUPS_ARE_ONLY_AVAILABLE_WHEN_TARGETING_0_OR_LATER,
+                r.scanner.state.token_start,
+                r.pos() - r.scanner.state.token_start,
+                [name],
+            );
+        }
+        let scope = r.named_capturing_groups.len();
+        if scope != 0 { add_unique(mut r.named_capturing_groups[scope - 1], token_value); }
+        add_unique(mut r.group_specifiers, token_value);
+    }
+}
+
+priv fn RegExpParser.named_capturing_groups_contains(r: RegExpParser, name: str) -> bool {
+    r.named_capturing_groups.any({ group => group.contains(name) })
+}
+
+priv fn RegExpParser.is_class_content_exit(r: RegExpParser, ch: Option<u8>) -> bool {
+    ch is .Some(']') || r.pos() >= r.end
+}
+
+// ClassRanges ::= '^'? (ClassAtom ('-' ClassAtom)?)*
+priv fn RegExpParser.scan_class_ranges(mut r: RegExpParser) {
+    assert(r.pos() > 0 && r.text_byte(r.pos() - 1) == '[');
+    r.pending_low_surrogate = .None;
+    if r.char() is .Some('^') {
+        r.inc_pos(1);
+    }
+    while r.pos() < r.end {
+        let ch = r.char();
+        if r.is_class_content_exit(ch) {
+            return;
+        }
+        let min_start = r.pos();
+        let min_character = r.scan_class_atom();
+        if r.char() is .Some('-') {
+            r.inc_pos(1);
+            ch = r.char();
+            if r.is_class_content_exit(ch) {
+                return;
+            }
+            if min_character.is_empty() && r.any_unicode_mode_or_non_annex_b {
+                r.error(
+                    diagnostics.A_CHARACTER_CLASS_RANGE_MUST_NOT_BE_BOUNDED_BY_ANOTHER_CHARACTER_CLASS,
+                    min_start,
+                    r.pos() - 1 - min_start,
+                    [],
+                );
+            }
+            let max_start = r.pos();
+            let max_character = r.scan_class_atom();
+            if max_character.is_empty() && r.any_unicode_mode_or_non_annex_b {
+                r.error(
+                    diagnostics.A_CHARACTER_CLASS_RANGE_MUST_NOT_BE_BOUNDED_BY_ANOTHER_CHARACTER_CLASS,
+                    max_start,
+                    r.pos() - max_start,
+                    [],
+                );
+                continue;
+            }
+            if min_character.is_empty() {
+                continue;
+            }
+            let (min_character_value, min_size) =
+                stringutil.decode_js_string_rune(r.scanner.value(min_character));
+            let (max_character_value, max_size) =
+                stringutil.decode_js_string_rune(r.scanner.value(max_character));
+            if min_character.count.to_u64() == min_size
+                && max_character.count.to_u64() == max_size
+                && min_character_value > max_character_value
+            {
+                r.error(
+                    diagnostics.RANGE_OUT_OF_ORDER_IN_CHARACTER_CLASS,
+                    min_start,
+                    r.pos() - min_start,
+                    [],
+                );
+            }
+        }
+    }
+}
+
+// Static Semantics: MayContainStrings
+//     ClassUnion: ClassSetOperands.some(ClassSetOperand => ClassSetOperand.MayContainStrings)
+//     ClassIntersection: ClassSetOperands.every(ClassSetOperand => ClassSetOperand.MayContainStrings)
+//     ClassSubtraction: ClassSetOperands[0].MayContainStrings
+//     ClassSetOperand:
+//         || ClassStringDisjunctionContents.MayContainStrings
+//         || CharacterClassEscape.UnicodePropertyValueExpression.LoneUnicodePropertyNameOrValue.MayContainStrings
+//     ClassStringDisjunctionContents: ClassStrings.some(ClassString => ClassString.ClassSetCharacters.length !== 1)
+//     LoneUnicodePropertyNameOrValue: isBinaryUnicodePropertyOfStrings(LoneUnicodePropertyNameOrValue)
+
+// ClassSetExpression ::= '^'? (ClassUnion | ClassIntersection | ClassSubtraction)
+// ClassUnion ::= (ClassSetRange | ClassSetOperand)*
+// ClassIntersection ::= ClassSetOperand ('&&' ClassSetOperand)+
+// ClassSubtraction ::= ClassSetOperand ('--' ClassSetOperand)+
+// ClassSetRange ::= ClassSetCharacter '-' ClassSetCharacter
+priv fn RegExpParser.scan_class_set_expression(mut r: RegExpParser) {
+    assert(r.pos() > 0 && r.text_byte(r.pos() - 1) == '[');
+    let is_character_complement = false;
+    if r.char() is .Some('^') {
+        r.inc_pos(1);
+        is_character_complement = true;
+    }
+    let expression_may_contain_strings = false;
+    let ch = r.char();
+    if r.is_class_content_exit(ch) {
+        return;
+    }
+    let start = r.pos();
+    let operand = core.Text.EMPTY;
+    if r.at_double_operator() {
+        r.error(diagnostics.EXPECTED_A_CLASS_SET_OPERAND, r.pos(), 0, []);
+        r.may_contain_strings = false;
+    } else {
+        operand = r.scan_class_set_operand();
+    }
+    match r.char() {
+        .Some(0x2D) => {
+            if r.pos() + 1 < r.end && r.char_at(r.pos() + 1) is .Some('-') {
+                if is_character_complement && r.may_contain_strings {
+                    r.error(
+                        diagnostics.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                        start,
+                        r.pos() - start,
+                        [],
+                    );
+                }
+                expression_may_contain_strings = r.may_contain_strings;
+                r.scan_class_set_sub_expression(.ClassSubtraction);
+                r.may_contain_strings = !is_character_complement && expression_may_contain_strings;
+                return;
+            }
+        }
+        .Some(0x26) => {
+            if r.pos() + 1 < r.end && r.char_at(r.pos() + 1) is .Some('&') {
+                r.scan_class_set_sub_expression(.ClassIntersection);
+                if is_character_complement && r.may_contain_strings {
+                    r.error(
+                        diagnostics.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                        start,
+                        r.pos() - start,
+                        [],
+                    );
+                }
+                expression_may_contain_strings = r.may_contain_strings;
+                r.may_contain_strings = !is_character_complement && expression_may_contain_strings;
+                return;
+            }
+        }
+        _ => {
+            if is_character_complement && r.may_contain_strings {
+                r.error(
+                    diagnostics.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                    start,
+                    r.pos() - start,
+                    [],
+                );
+            }
+            expression_may_contain_strings = r.may_contain_strings;
+        }
+    }
+    while r.pos() < r.end {
+        ch = r.char();
+        if ch is .Some('-') {
+            r.inc_pos(1);
+            ch = r.char();
+            if r.is_class_content_exit(ch) {
+                r.may_contain_strings =
+                    !is_character_complement && expression_may_contain_strings;
+                return;
+            }
+            if ch is .Some('-') {
+                r.inc_pos(1);
+                r.error(
+                    diagnostics.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                    r.pos() - 2,
+                    2,
+                    [],
+                );
+                start = r.pos() - 2;
+                operand = r.scanner.slice(start, r.pos());
+                continue;
+            }
+            if operand.is_empty() {
+                r.error(
+                    diagnostics.A_CHARACTER_CLASS_RANGE_MUST_NOT_BE_BOUNDED_BY_ANOTHER_CHARACTER_CLASS,
+                    start,
+                    r.pos() - 1 - start,
+                    [],
+                );
+            }
+            let second_start = r.pos();
+            let second_operand = r.scan_class_set_operand();
+            if is_character_complement && r.may_contain_strings {
+                r.error(
+                    diagnostics.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                    second_start,
+                    r.pos() - second_start,
+                    [],
+                );
+            }
+            expression_may_contain_strings =
+                expression_may_contain_strings || r.may_contain_strings;
+            if second_operand.is_empty() {
+                r.error(
+                    diagnostics.A_CHARACTER_CLASS_RANGE_MUST_NOT_BE_BOUNDED_BY_ANOTHER_CHARACTER_CLASS,
+                    second_start,
+                    r.pos() - second_start,
+                    [],
+                );
+            } else if !operand.is_empty() {
+                let (min_character_value, min_size) =
+                    stringutil.decode_js_string_rune(r.scanner.value(operand));
+                let (max_character_value, max_size) =
+                    stringutil.decode_js_string_rune(r.scanner.value(second_operand));
+                if operand.count.to_u64() == min_size
+                    && second_operand.count.to_u64() == max_size
+                    && min_character_value > max_character_value
+                {
+                    r.error(
+                        diagnostics.RANGE_OUT_OF_ORDER_IN_CHARACTER_CLASS,
+                        start,
+                        r.pos() - start,
+                        [],
+                    );
+                }
+            }
+        } else if ch is .Some('&')
+            && r.pos() + 1 < r.end
+            && r.char_at(r.pos() + 1) is .Some('&')
+        {
+            start = r.pos();
+            r.inc_pos(2);
+            r.error(
+                    diagnostics.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                    r.pos() - 2,
+                    2,
+                    [],
+                );
+            if r.char() is .Some('&') {
+                let s = std.text.from_scalar(core.unwrap(ch).to_u32());
+                r.error(
+                    diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH,
+                    r.pos(),
+                    1,
+                    [s],
+                );
+                r.inc_pos(1);
+            }
+            operand = r.scanner.slice(start, r.pos());
+            continue;
+        }
+        if r.is_class_content_exit(r.char()) {
+            break;
+        }
+        start = r.pos();
+        if r.at_double_operator() {
+            r.error(
+                diagnostics.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                r.pos(),
+                2,
+                [],
+            );
+            r.inc_pos(2);
+            operand = r.scanner.slice(start, r.pos());
+        } else {
+            operand = r.scan_class_set_operand();
+            if is_character_complement && r.may_contain_strings {
+                r.error(
+                    diagnostics.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                    start,
+                    r.pos() - start,
+                    [],
+                );
+            }
+            expression_may_contain_strings =
+                expression_may_contain_strings || r.may_contain_strings;
+        }
+    }
+    r.may_contain_strings = !is_character_complement && expression_may_contain_strings;
+}
+
+/// Is `--` or `&&` next?
+priv fn RegExpParser.at_double_operator(r: RegExpParser) -> bool {
+    r.pos() + 1 < r.end && r.char() is .Some('-' | '&') && r.char_at(r.pos() + 1) == r.char()
+}
+
+priv fn RegExpParser.scan_class_set_sub_expression(
+    mut r: RegExpParser,
+    expression_type: ClassSetExpressionType
+) {
+    let expression_may_contain_strings = r.may_contain_strings;
+    while r.pos() < r.end {
+        let ch = r.char();
+        if r.is_class_content_exit(ch) {
+            break;
+        }
+        match ch {
+            .Some(0x2D) => {
+                r.inc_pos(1);
+                if r.char() is .Some('-') {
+                    r.inc_pos(1);
+                    if expression_type != .ClassSubtraction {
+                        r.error(
+                            diagnostics.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                            r.pos() - 2,
+                            2,
+                            [],
+                        );
+                    }
+                } else {
+                    r.error(
+                        diagnostics.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                        r.pos() - 1,
+                        1,
+                        [],
+                    );
+                }
+            }
+            .Some(0x26) => {
+                r.inc_pos(1);
+                if r.char() is .Some('&') {
+                    r.inc_pos(1);
+                    if expression_type != .ClassIntersection {
+                        r.error(
+                            diagnostics.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                            r.pos() - 2,
+                            2,
+                            [],
+                        );
+                    }
+                    if r.char() is .Some('&') {
+                        let s = std.text.from_scalar(core.unwrap(ch).to_u32());
+                        r.error(diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, r.pos(), 1, [s]);
+                        r.inc_pos(1);
+                    }
+                } else {
+                    let s = std.text.from_scalar(core.unwrap(ch).to_u32());
+                    r.error(diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, r.pos() - 1, 1, [s]);
+                }
+            }
+            _ => match expression_type {
+                .ClassSubtraction => {
+                    r.error(diagnostics.X_0_EXPECTED, r.pos(), 0, ["--"]);
+                }
+                .ClassIntersection => {
+                    r.error(diagnostics.X_0_EXPECTED, r.pos(), 0, ["&&"]);
+                }
+            },
+        }
+        ch = r.char();
+        if r.is_class_content_exit(ch) {
+            r.error(diagnostics.EXPECTED_A_CLASS_SET_OPERAND, r.pos(), 0, []);
+            break;
+        }
+        r.scan_class_set_operand();
+        if expression_type == .ClassIntersection {
+            expression_may_contain_strings =
+                expression_may_contain_strings && r.may_contain_strings;
+        }
+    }
+    r.may_contain_strings = expression_may_contain_strings;
+}
+
+// ClassSetOperand ::=
+//
+//	| '[' ClassSetExpression ']'
+//	| '\' CharacterClassEscape
+//	| '\q{' ClassStringDisjunctionContents '}'
+//	| ClassSetCharacter
+priv fn RegExpParser.scan_class_set_operand(mut r: RegExpParser) -> core.Text {
+    r.may_contain_strings = false;
+    match r.char() {
+        .Some(0x5B) => {
+            r.inc_pos(1);
+            r.scan_class_set_expression();
+            r.scan_expected_char(']');
+            core.Text.EMPTY
+        }
+        .Some(0x5C) => {
+            r.inc_pos(1);
+            if r.scan_character_class_escape() {
+                return core.Text.EMPTY;
+            } else if r.char() is .Some('q') {
+                r.inc_pos(1);
+                if r.char() is .Some('{') {
+                    r.inc_pos(1);
+                    r.scan_class_string_disjunction_contents();
+                    r.scan_expected_char('}');
+                    return core.Text.EMPTY;
+                }
+                r.error(diagnostics.X_Q_MUST_BE_FOLLOWED_BY_STRING_ALTERNATIVES_ENCLOSED_IN_BRACES, r.pos() - 2, 2, []);
+                return r.scanner.keep("q");
+            }
+            r.dec_pos(1);
+            r.scan_class_set_character()
+        }
+        _ => r.scan_class_set_character(),
+    }
+}
+
+// ClassStringDisjunctionContents ::= ClassSetCharacter* ('|' ClassSetCharacter*)*
+priv fn RegExpParser.scan_class_string_disjunction_contents(mut r: RegExpParser) {
+    assert(r.pos() > 0 && r.text_byte(r.pos() - 1) == '{');
+    let character_count: u32 = 0;
+    while r.pos() < r.end {
+        let ch = core.unwrap(r.char());
+        match ch {
+            0x7D => {
+                if character_count != 1 {
+                    r.may_contain_strings = true;
+                }
+                return;
+            }
+            0x7C => {
+                if character_count != 1 {
+                    r.may_contain_strings = true;
+                }
+                r.inc_pos(1);
+                character_count = 0;
+            }
+            _ => {
+                r.scan_class_set_character();
+                character_count += 1;
+            }
+        }
+    }
+}
+
+// ClassSetCharacter ::=
+//
+//	| SourceCharacter -- ClassSetSyntaxCharacter -- ClassSetReservedDoublePunctuator
+//	| '\' (CharacterEscape | ClassSetReservedPunctuator | 'b')
+priv fn RegExpParser.scan_class_set_character(mut r: RegExpParser) -> core.Text {
+    let ch = r.char();
+    if ch is .Some('\\') {
+        r.inc_pos(1);
+        let inner_ch = r.char();
+        match inner_ch {
+            .Some(0x62) => {
+                r.inc_pos(1);
+                return r.scanner.keep_rune(0x08);
+            }
+            .Some(inner_ch) if inner_ch is '&' | '-' | '!' | '#' | '%' | ',' | ':' | ';' | '<' | '=' | '>' | '@' | '`' | '~' => {
+                r.inc_pos(1);
+                return r.scanner.keep_rune(inner_ch.to_u32());
+            }
+            _ => return r.scan_character_escape(false),
+        }
+    } else if r.pos() + 1 < r.end
+        && r.char_at(r.pos() + 1) == ch
+        && ch is .Some(0x26 | 0x21 | 0x23 | 0x25 | 0x2A | 0x2B | 0x2C | 0x2E | 0x3A | 0x3B | 0x3C | 0x3D
+            | 0x3E | 0x3F | 0x40 | 0x60 | 0x7E)
+    {
+        r.error(
+                diagnostics.A_CHARACTER_CLASS_MUST_NOT_CONTAIN_A_RESERVED_DOUBLE_PUNCTUATOR_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH,
+                r.pos(),
+                2,
+                [],
+            );
+        r.inc_pos(2);
+        return r.scanner.slice(r.pos() - 2, r.pos());
+    }
+    if ch is .Some(ch) && ch is '/' | '(' | ')' | '[' | ']' | '{' | '}' | '-' | '|' {
+        let s = std.text.from_scalar(ch.to_u32());
+        r.error(
+            diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH,
+            r.pos(),
+            1,
+            [s],
+        );
+        r.inc_pos(1);
+        return r.scanner.keep_rune(ch.to_u32());
+    }
+    r.scan_source_character()
+}
+
+// ClassAtom ::=
+//
+//	| SourceCharacter but not one of '\' or ']'
+//	| '\' ClassEscape
+//
+// ClassEscape ::=
+//
+//	| 'b'
+//	| '-'
+//	| CharacterClassEscape
+//	| CharacterEscape
+priv fn RegExpParser.scan_class_atom(mut r: RegExpParser) -> core.Text {
+    if r.char() is .Some('\\') {
+        r.inc_pos(1);
+        let ch = core.unwrap(r.char());
+        match ch {
+            0x62 => {
+                r.inc_pos(1);
+                r.scanner.keep_rune(0x08)
+            }
+            0x2D => {
+                r.inc_pos(1);
+                r.scanner.keep_rune('-')
+            }
+            _ => {
+                if r.scan_character_class_escape() {
+                    return core.Text.EMPTY;
+                }
+                r.scan_character_escape(false)
+            }
+        }
+    } else {
+        r.scan_source_character()
+    }
+}
+
+// CharacterClassEscape ::=
+//
+//	| 'd' | 'D' | 's' | 'S' | 'w' | 'W'
+//	| [+AnyUnicodeMode] ('P' | 'p') '{' UnicodePropertyValueExpression '}'
+priv fn RegExpParser.scan_character_class_escape(mut r: RegExpParser) -> bool {
+    assert(r.pos() > 0 && r.text_byte(r.pos() - 1) == '\\');
+    let is_character_complement = false;
+    let start = r.pos() - 1;
+    let ch = r.char();
+    match ch {
+        .Some(0x64 | 0x44 | 0x73 | 0x53 | 0x77 | 0x57) => {
+            r.inc_pos(1);
+            true
+        }
+        .Some(ch) if ch is 'P' | 'p' => {
+            if ch == 'P' {
+                is_character_complement = true;
+            }
+            r.inc_pos(1);
+            if r.char() is .Some('{') {
+                r.inc_pos(1);
+                let property_name_or_value_start = r.pos();
+                let property_name_or_value = r.scan_word_characters();
+                if r.char() is .Some('=') {
+                    let property_name = non_binary_unicode_property(r.scanner.value(property_name_or_value));
+                    if r.pos() == property_name_or_value_start {
+                        r.error(diagnostics.EXPECTED_A_UNICODE_PROPERTY_NAME, r.pos(), 0, []);
+                    } else if property_name.is_empty() {
+                        r.error(
+                            diagnostics.UNKNOWN_UNICODE_PROPERTY_NAME,
+                            property_name_or_value_start,
+                            r.pos() - property_name_or_value_start,
+                            [],
+                        );
+                        let suggestion = core.get_spelling_suggestion_for_strings(r.scanner.value(property_name_or_value), NON_BINARY_UNICODE_PROPERTIES);
+                        if suggestion is .Some(suggestion) {
+                            r.error(
+                                diagnostics.DID_YOU_MEAN_0,
+                                property_name_or_value_start,
+                                r.pos() - property_name_or_value_start,
+                                [suggestion],
+                            );
+                        }
+                    }
+                    r.inc_pos(1);
+                    let property_value_start = r.pos();
+                    let property_value = r.scan_word_characters();
+                    if r.pos() == property_value_start {
+                        r.error(diagnostics.EXPECTED_A_UNICODE_PROPERTY_VALUE, r.pos(), 0, []);
+                    } else if !property_name.is_empty()
+                        && !contains(values_of_non_binary_unicode_property(property_name), r.scanner.value(property_value)) {
+                                r.error(
+                                    diagnostics.UNKNOWN_UNICODE_PROPERTY_VALUE,
+                                    property_value_start,
+                                    r.pos() - property_value_start,
+                                    [],
+                                );
+                                let suggestion = core.get_spelling_suggestion_for_strings(r.scanner.value(property_value), values_of_non_binary_unicode_property(property_name));
+                                if suggestion is .Some(suggestion) {
+                                    r.error(
+                                        diagnostics.DID_YOU_MEAN_0,
+                                        property_value_start,
+                                        r.pos() - property_value_start,
+                                        [suggestion],
+                                    );
+                                }
+                            }
+                } else if r.pos() == property_name_or_value_start {
+                    r.error(diagnostics.EXPECTED_A_UNICODE_PROPERTY_NAME_OR_VALUE, r.pos(), 0, []);
+                } else if contains(BINARY_UNICODE_PROPERTIES_OF_STRINGS, r.scanner.value(property_name_or_value)) {
+                    if !r.unicode_sets_mode {
+                        r.error(
+                            diagnostics.ANY_UNICODE_PROPERTY_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_ONLY_AVAILABLE_WHEN_THE_UNICODE_1528,
+                            property_name_or_value_start,
+                            r.pos() - property_name_or_value_start,
+                            [],
+                        );
+                    } else if is_character_complement {
+                        r.error(
+                            diagnostics.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                            property_name_or_value_start,
+                            r.pos() - property_name_or_value_start,
+                            [],
+                        );
+                    } else {
+                        r.may_contain_strings = true;
+                    }
+                } else if !contains(GENERAL_CATEGORY_VALUES, r.scanner.value(property_name_or_value)) && !contains(BINARY_UNICODE_PROPERTIES, r.scanner.value(property_name_or_value)) {
+                    r.error(
+                        diagnostics.UNKNOWN_UNICODE_PROPERTY_NAME_OR_VALUE,
+                        property_name_or_value_start,
+                        r.pos() - property_name_or_value_start,
+                        [],
+                    );
+                    let candidates: Vec<str> = [];
+                    candidates.append_cloned(GENERAL_CATEGORY_VALUES.to_vec());
+                    candidates.append_cloned(BINARY_UNICODE_PROPERTIES.to_vec());
+                    candidates.append_cloned(BINARY_UNICODE_PROPERTIES_OF_STRINGS.to_vec());
+                    let suggestion = core.get_spelling_suggestion_for_strings(r.scanner.value(property_name_or_value), candidates);
+                    if suggestion is .Some(suggestion) {
+                        r.error(
+                            diagnostics.DID_YOU_MEAN_0,
+                            property_name_or_value_start,
+                            r.pos() - property_name_or_value_start,
+                            [suggestion],
+                        );
+                    }
+                }
+                r.scan_expected_char('}');
+                if !r.any_unicode_mode {
+                    r.error(
+                        diagnostics.UNICODE_PROPERTY_VALUE_EXPRESSIONS_ARE_ONLY_AVAILABLE_WHEN_THE_UNICODE_U_FLAG_OR_THE_UNICODE_SETS_V_FLAG_IS_SET,
+                        start,
+                        r.pos() - start,
+                        [],
+                    );
+                }
+            } else if r.any_unicode_mode_or_non_annex_b {
+                let s = std.text.from_scalar(ch.to_u32());
+                r.error(
+                    diagnostics.X_0_MUST_BE_FOLLOWED_BY_A_UNICODE_PROPERTY_VALUE_EXPRESSION_ENCLOSED_IN_BRACES,
+                    r.pos() - 2,
+                    2,
+                    [s],
+                );
+            } else {
+                r.dec_pos(1);
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+// Table 66: Non-binary Unicode property aliases and their canonical property names
+// https://tc39.es/ecma262/#table-nonbinary-unicode-properties
+priv const NON_BINARY_UNICODE_PROPERTIES: [str; 6] = ["General_Category", "gc", "Script", "sc", "Script_Extensions", "scx"];
+
+/// Go `nonBinaryUnicodeProperties[name]`: the canonical name, or an empty one.
+priv fn non_binary_unicode_property(name: [u8]) -> str {
+    if name.eq("General_Category") || name.eq("gc") { return "General_Category"; }
+    if name.eq("Script") || name.eq("sc") { return "Script"; }
+    if name.eq("Script_Extensions") || name.eq("scx") { return "Script_Extensions"; }
+    ""
+}
+
+/// Go `valuesOfNonBinaryUnicodeProperties[name]`. The Script_Extensions property of a character contains one or more
+/// Script values, but a property value expression only allows one, so its values are those of Script.
+/// See https://www.unicode.org/reports/tr24/#Script_Extensions
+priv fn values_of_non_binary_unicode_property(name: str) -> Vec<str> {
+    if name == "General_Category" { return GENERAL_CATEGORY_VALUES.to_vec(); }
+    SCRIPT_VALUES.to_vec()
+}
+
+priv fn contains(names: [str], name: [u8]) -> bool { names.any({ n => name.eq(n) }) }
+
+priv fn RegExpParser.scan_word_characters(mut r: RegExpParser) -> core.Text {
+    let start = r.pos();
+    while r.pos() < r.end {
+        let ch = core.unwrap(r.char());
+        if !is_word_character(ch.to_u32()) {
+            break;
+        }
+        r.inc_pos(1);
+    }
+    r.scanner.slice(start, r.pos())
+}
+
+priv fn RegExpParser.scan_source_character(mut r: RegExpParser) -> core.Text {
+    if r.pos() >= r.end {
+        return core.Text.EMPTY;
+    }
+    let text = r.scanner.text();
+    if !r.any_unicode_mode {
+        if r.pending_low_surrogate is .Some(low) {
+            r.pending_low_surrogate = .None;
+            // Second of two surrogate code units for the same non-BMP character.
+            // Now advance past the full UTF-8 sequence (the high surrogate call did not advance).
+            let (_, size) = stringutil.decode_rune(text[r.pos().to_u64()..]);
+            r.inc_pos(size.to_u32());
+            return r.scanner.keep_rune(low);
+        }
+        let (ch, size) = stringutil.decode_rune(text[r.pos().to_u64()..]);
+        // utf8.RuneError is U+FFFD. A real U+FFFD decodes with size 3; only size 1
+        // means the input byte was not valid UTF-8 (see utf8.DecodeRune).
+        if size == 0 {
+            return core.Text.EMPTY;
+        }
+        if ch == stringutil.RUNE_ERROR && size == 1 {
+            // Not a valid rune; consume one raw byte.
+            r.inc_pos(1);
+            // Go `string(byte)`. Source text is valid UTF-8 (invalid bytes are read as U+FFFD), so this
+            // needs a text that ends inside a character (`Scanner::set_text_with_end`).
+            return r.scanner.keep_rune(r.text_byte(r.pos() - 1).to_u32());
+        }
+        if ch >= 0x10000 {
+            // Non-BMP character: emit the high surrogate first WITHOUT advancing.
+            // The low surrogate will be emitted on the next call, which also advances.
+            let (high, low) = stringutil.code_point_to_surrogate_pair(ch);
+            r.pending_low_surrogate = .Some(low);
+            return r.scanner.keep_rune(high);
+        }
+        r.inc_pos(size.to_u32());
+        return r.scanner.slice(r.pos() - size.to_u32(), r.pos());
+    }
+    let (ch, size) = stringutil.decode_rune(text[r.pos().to_u64()..]);
+    if size == 0 {
+        return core.Text.EMPTY;
+    }
+    if ch == stringutil.RUNE_ERROR && size == 1 {
+        // Invalid UTF-8; consume the byte to avoid infinite loops.
+        r.inc_pos(1);
+        return core.Text.EMPTY;
+    }
+    r.inc_pos(size.to_u32());
+    r.scanner.slice(r.pos() - size.to_u32(), r.pos())
+}
+
+priv fn RegExpParser.scan_expected_char(mut r: RegExpParser, ch: u8) {
+    if r.char() == .Some(ch) {
+        r.inc_pos(1);
+    } else {
+        let s = std.text.from_scalar(ch.to_u32());
+        r.error(diagnostics.X_0_EXPECTED, r.pos(), 0, [s]);
+    }
+}
+
+priv fn RegExpParser.scan_digits(mut r: RegExpParser) {
+    let start = r.pos();
+    while r.pos() < r.end
+        && (r.char() is .Some(ch) && stringutil.is_digit(ch.to_u32()))
+    {
+        r.inc_pos(1);
+    }
+    r.scanner.state.token_value = r.scanner.slice(start, r.pos());
+}
+
+pub fn RegExpParser.run(mut r: RegExpParser) {
+    // Regular expressions are checked more strictly when either in 'u' or 'v' mode, or
+    // when not using the looser interpretation of the syntax from ECMA-262 Annex B.
+    r.any_unicode_mode_or_non_annex_b = r.any_unicode_mode || !r.annex_b;
+
+    r.scan_disjunction(false);
+
+    let references = std.mem.take(mut r.group_name_references);
+    for reference in references {
+        let name = core.display(r.scanner.value(reference.name));
+        if r.group_specifiers.contains(name) { continue; }
+        let length = reference.end - reference.pos;
+        r.error(diagnostics.THERE_IS_NO_CAPTURING_GROUP_NAMED_0_IN_THIS_REGULAR_EXPRESSION, reference.pos, length, [name.clone()]);
+        if core.get_spelling_suggestion_for_strings(name, r.group_specifiers) is .Some(suggestion) {
+            r.error(diagnostics.DID_YOU_MEAN_0, reference.pos, length, [suggestion]);
+        }
+    }
+    let escapes = std.mem.take(mut r.decimal_escapes);
+    for escape in escapes {
+        // Although a DecimalEscape with a value greater than the number of capturing groups
+        // is treated as either a LegacyOctalEscapeSequence or an IdentityEscape in Annex B,
+        // an error is nevertheless reported since it's most likely a mistake.
+        if escape.value > r.number_of_capturing_groups.to_i64() {
+            if r.number_of_capturing_groups > 0 {
+                let n = r.number_of_capturing_groups;
+                r.error(
+                    diagnostics.THIS_BACKREFERENCE_REFERS_TO_A_GROUP_THAT_DOES_NOT_EXIST_THERE_ARE_ONLY_0_CAPTURING_GROUPS_IN_THIS_REGULAR_EXPRESSION,
+                    escape.pos,
+                    escape.end - escape.pos,
+                    ["$n"],
+                );
+            } else {
+                r.error(
+                    diagnostics.THIS_BACKREFERENCE_REFERS_TO_A_GROUP_THAT_DOES_NOT_EXIST_THERE_ARE_NO_CAPTURING_GROUPS_IN_THIS_REGULAR_EXPRESSION,
+                    escape.pos,
+                    escape.end - escape.pos,
+                    [],
+                );
+            }
+        }
+    }
+}
+
+/// Checks the body of the regular expression literal that ends at `end`, from the current position.
+pub fn Scanner.check_reg_exp(mut s: Scanner, end: u32, flags: u32, named_capture_groups: bool) {
+    // The regexp parser owns a scanner of its own: it works on the same text and gives its errors back.
+    let inner = Scanner.new(s.text());
+    inner.set_base(s.base);
+    inner.script_target = s.script_target;
+    inner.on_error = s.on_error;
+    inner.state = s.state;
+    inner.end = end;
+    let parser = RegExpParser {
+        scanner: inner,
+        end,
+        any_unicode_mode: flags & RegularExpressionFlags.AnyUnicodeMode != 0,
+        unicode_sets_mode: flags & RegularExpressionFlags.UnicodeSets != 0,
+        annex_b: true,
+        any_unicode_mode_or_non_annex_b: false,
+        named_capture_groups,
+        may_contain_strings: false,
+        number_of_capturing_groups: 0,
+        group_specifiers: [],
+        group_name_references: [],
+        decimal_escapes: [],
+        named_capturing_groups: [],
+        pending_low_surrogate: .None,
+    };
+    parser.run();
+    for e in move parser.scanner.errors { s.errors.push(e); }
+}

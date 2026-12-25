@@ -1,0 +1,68 @@
+namespace parser;
+
+pub fn collect_external_module_references(mut a: ast.Ast, mut file: ast.FileInfo) {
+    let statements = a.nodes_of(a.source_file_statements(file.root));
+    for i in 0..statements.count {
+        collect_module_references(mut a, mut file, a.at(statements, i), false);
+    }
+    if a.flags(file.root) & ast.NodeFlags.PossiblyContainsDynamicImport != 0 || a.is_in_js_file(file.root) {
+        a.collect_dynamic_import_or_require_calls(file);
+    }
+    file.imports.close(a.lists.imports);
+    file.module_augmentations.close(a.lists.module_augmentations);
+    file.ambient_module_names.close(a.lists.ambient_module_names);
+}
+
+priv fn collect_module_references(mut a: ast.Ast, mut file: ast.FileInfo, node: ast.NodeId, in_ambient_module: bool) {
+    if a.is_any_import_or_re_export(node) {
+        // TypeScript 1.0 spec (April 2014): 12.1.6
+        // An ExternalImportDeclaration in an AmbientExternalModuleDeclaration may reference other external modules
+        // only through top - level external module names. Relative external module names are not permitted.
+        let .Some(module_name_expr) = a.get_external_module_name(node) else { return };
+        if !a.is_string_literal(module_name_expr) { return; }
+        let module_name = a.bytes(a.string_literal_text(module_name_expr));
+        if module_name.len() == 0 || in_ambient_module && tspath.is_external_module_name_relative(module_name) { return; }
+        // !!! removed `&& p.currentNodeModulesDepth == 0`
+        if file.uses_uri_style_node_core_modules != .True && !file.is_declaration_file {
+            if module_name.starts_with("node:") && !core.is_exclusively_prefixed_node_core_module(module_name) {
+                // Presence of `node:` prefix takes precedence over unprefixed node core modules
+                file.uses_uri_style_node_core_modules = .True;
+            } else if file.uses_uri_style_node_core_modules == .Unknown && core.is_unprefixed_node_core_module(module_name) {
+                // Avoid `unprefixedNodeCoreModules.has` for every import
+                file.uses_uri_style_node_core_modules = .False;
+            }
+        }
+        a.lists.imports.push(module_name_expr);
+        return;
+    }
+    if !a.is_ambient_module(node)
+        || !(in_ambient_module || a.has_syntactic_modifier(node, ast.ModifierFlags.Ambient) || file.is_declaration_file)
+    {
+        return;
+    }
+    let name = a.module_declaration_name(node);
+    // Ambient module declarations can be interpreted as augmentations for some existing external modules.
+    // This will happen in two cases:
+    // - if current file is external module then module augmentation is a ambient module declaration defined in the top level scope
+    // - if current file is not external module then module augmentation is an ambient module declaration with non-relative module name
+    //   immediately nested in top level ambient module declaration .
+    if file.external_module_indicator.is_some()
+        || in_ambient_module && !tspath.is_external_module_name_relative(a.bytes(a.text(name)))
+    {
+        a.lists.module_augmentations.push(name);
+    } else if !in_ambient_module {
+        a.lists.ambient_module_names.push(a.text(name));
+        // An AmbientExternalModuleDeclaration declares an external module.
+        // This type of declaration is permitted only in the global module.
+        // The StringLiteral must specify a top - level external module name.
+        // Relative external module names are not permitted
+        // NOTE: body of ambient module is always a module block, if it exists
+        if a.body(node) is .Some(body) {
+            let statements = a.nodes_of_opt(a.statement_list(body));
+            for i in 0..statements.count {
+                let statement = a.at(statements, i);
+                collect_module_references(mut a, mut file, statement, true);
+            }
+        }
+    }
+}

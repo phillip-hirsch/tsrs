@@ -1,0 +1,531 @@
+/// The syntax trees of the files one parser read. Nodes and lists are runs of words in one flat vector and refer to each other by
+/// index, so trees are built and dropped without touching nodes one by one. See PORTING.md, "Tree".
+namespace ast;
+
+@derive(Copy, Eq)
+pub struct NodeId { pub ix: u32 }
+
+/// A Go `NodeList` or `ModifierList`.
+@derive(Copy, Eq)
+pub struct ListId { pub ix: u32 }
+
+/// A Go `[]*Node`: a run of indexes in `Ast.words`.
+@derive(Copy, Eq)
+pub struct Nodes {
+    pub start: u32
+    pub count: u32
+}
+
+/// A Go `[]string`: a run in `Ast.texts`.
+@derive(Copy, Eq)
+pub struct Texts {
+    pub start: u32
+    pub count: u32
+}
+
+pub const Nodes.EMPTY: Nodes = Nodes { start: 0, count: 0 };
+pub const Texts.EMPTY: Texts = Texts { start: 0, count: 0 };
+
+// Word 0 of `Ast.words` is never handed out: a stored 0 is Go's nil.
+
+pub fn NodeId.from_slot(ix: u32) -> Option<NodeId> {
+    if ix == 0 { return .None; }
+    .Some(NodeId { ix })
+}
+
+pub fn ListId.from_slot(ix: u32) -> Option<ListId> {
+    if ix == 0 { return .None; }
+    .Some(ListId { ix })
+}
+
+pub fn NodeId.to_slot(n: Option<NodeId>) -> u32 {
+    if n is .Some(n) { n.ix } else { 0 }
+}
+
+pub fn ListId.to_slot(l: Option<ListId>) -> u32 {
+    if l is .Some(l) { l.ix } else { 0 }
+}
+
+// The words every node starts with. The kind's `SLOT_COUNTS` slots follow. The first word also holds the length of the
+// node, from bit `LENGTH_SHIFT` on. If the length needs more than `LENGTH_BITS`, `LONG` is there, and the end is in
+// `FileLists.long_ends`.
+priv const KIND: u64 = 0;
+priv const FLAGS: u64 = 1;
+priv const POS: u64 = 2;
+priv const PARENT: u64 = 3;
+pub const HEADER: u64 = 4;
+priv const LENGTH_SHIFT: u32 = 9;
+priv const KIND_MASK: u32 = (1 << LENGTH_SHIFT) - 1;
+priv const LENGTH_BITS: u32 = 21;
+priv const LONG: u32 = (1 << 22) - 1;
+
+// A list has as many words: `LIST` plus the number of its nodes instead of a kind, and its position and end in the next two. Its
+// nodes follow. The parent of a node in a list is the list, and the parent of the list is the node that has it, so a node adopts
+// a list of any length with one write.
+priv const LIST: u32 = 1 << 31;
+priv const LIST_POS: u64 = 1;
+priv const LIST_END: u64 = 2;
+
+/// Go's `missingListNodes`: the parser made this list up after an error.
+priv const MISSING_LIST: u32 = 1 << 30;
+
+/// The modifier flags of the list are in one more word after its nodes.
+priv const MODIFIER_LIST: u32 = 1 << 29;
+priv const COUNT_MASK: u32 = MODIFIER_LIST - 1;
+
+pub struct Ast {
+    /// All nodes, lists and runs, in the order they were made. The words from `used` on are zero, so that a new node
+    /// needs one check for room and its empty slots no write.
+    words: Vec<u32>
+    pub used: u32
+    pub node_count: u64 // with those that Go makes and drops and this parser can do without
+    pub texts: Vec<core.Text>
+    pub source: Vec<u8>
+    pub pool: Vec<u8>
+    pub text_count: u64
+    pub lists: FileLists
+    pub facts: Vec<u32> // of the nodes from `facts_start` on, once `subtree_facts` was called
+    pub facts_start: u64
+}
+
+/// Node and list 0, which stand for none. They stay zero except for the parent.
+priv const NONE_WORDS: u64 = HEADER + 1;
+
+pub fn Ast.new() -> Ast {
+    Ast {
+        words: Vec.filled(NONE_WORDS, 0u32),
+        used: NONE_WORDS.to_u32(),
+        node_count: 0,
+        texts: [],
+        source: [],
+        pool: [],
+        text_count: 0,
+        lists: FileLists.new(),
+        facts: [],
+        facts_start: 0,
+    }
+}
+
+/// Makes room for the trees of files with `count` bytes in total. The conformance tests need two words per byte. Pages
+/// that no node reaches cost nothing: the system hands out zero pages on first use. The pool holds the file names.
+pub fn Ast.reserve(mut a: Ast, count: u64) {
+    let words = core.min(count * 5 / 2 + 64, MAX_WORDS - a.used.to_u64());
+    if a.used.to_u64() + words > a.words.len() { a.grow(words); }
+    a.source.reserve_u8(count);
+    a.pool.reserve_u8(count / 2);
+}
+
+/// The words an index can reach, 16 GB.
+priv const MAX_WORDS: u64 = (1 << 32) - 1;
+
+/// Makes `words` twice as long, or more if that has no room for `count` more.
+@cold
+priv fn Ast.grow(mut a: Ast, count: u64) {
+    let used = a.used.to_u64();
+    assert(used + count <= MAX_WORDS);
+    let words = Vec.filled(core.min(used + core.max(used, count), MAX_WORDS), 0u32);
+    for i in 0..used { words[i] = a.words[i]; }
+    a.words = words;
+}
+
+/// Hands out the next `count` words. They are zero.
+@inline(always)
+@overflow(wrap)
+priv fn Ast.take(mut a: Ast, count: u64) -> [u32] {
+    let start = a.used.to_u64();
+    let end = start + count;
+    if end > a.words.len() {
+        a.grow(count);
+        a.used = end.to_u32();
+        return a.words.slice_mut(start, end);
+    }
+    // The branch above does not come here, so that the compiler needs no second check for room.
+    a.used = end.to_u32();
+    a.words.slice_mut(start, end)
+}
+
+/// Adds the text of a file.
+pub fn Ast.add_source(mut a: Ast, source: [u8]) -> core.Text {
+    if a.used.to_u64() == NONE_WORDS { a.reserve(source.len()); }
+    assert(a.source.len() + source.len() <= core.Text.POOLED.to_u64()); // an `Ast` holds 2 GB of source
+    let text = core.Text { at: a.source.len().to_u32(), count: source.len().to_u32() };
+    a.source.push_bytes(source);
+    text
+}
+
+// ── Text ──────────────────────────────────────────────────────────────────────
+
+pub fn Ast.bytes(a: Ast, t: core.Text) -> [u8] { t.bytes_in(a.source, a.pool) }
+pub fn Ast.intern(mut a: Ast, bytes: [u8]) -> core.Text { core.intern(mut a.pool, bytes) }
+pub fn Ast.new_texts(mut a: Ast, ts: [core.Text]) -> Texts {
+    let start = a.texts.len().to_u32();
+    for t in ts { a.texts.push(t); }
+    Texts { start, count: ts.len().to_u32() }
+}
+
+// ── Nodes ─────────────────────────────────────────────────────────────────────
+
+/// Adds a node of a kind that has the slots `slots`, and makes it the parent of the nodes and lists `children`, as `adopt`
+/// does. `finish` gives it its range and flags.
+@inline(always)
+pub fn Ast.push_node(mut a: Ast, kind: Kind, slots: [u32], children: [u32]) -> NodeId {
+    a.push_finished(kind, slots, children, core.TextRange.UNDEFINED, 0)
+}
+
+/// Adds a node whose range and flags are known already, so that `finish` does not have to find it again. The parser
+/// uses it for the most frequent kinds. One view of the words serves for the node and its children.
+@inline(always)
+@overflow(wrap)
+pub fn Ast.push_finished(mut a: Ast, kind: Kind, slots: [u32], children: [u32], loc: core.TextRange, flags: u32) -> NodeId {
+    let n = NodeId { ix: a.used };
+    let start = n.ix.to_u64();
+    let end = start + HEADER + slots.len();
+    if end > a.words.len() { a.grow(HEADER + slots.len()); }
+    a.node_count += 1;
+    a.used = end.to_u32();
+    let length = loc.end - loc.pos;
+    let w = a.words.slice_mut(0, end);
+    w[start + KIND] = kind.to_u32() | length << LENGTH_SHIFT;
+    w[start + FLAGS] = flags;
+    w[start + POS] = loc.pos;
+    for i in 0..slots.len() { w[start + HEADER + i] = slots[i]; }
+    for child in children { w[child.to_u64() + PARENT] = n.ix; }
+    if length >> LENGTH_BITS != 0 { a.keep_long_end(n, loc.end); }
+    n
+}
+
+/// Adds a node whose `slots` slots are zero.
+pub fn Ast.push_empty_node(mut a: Ast, kind: Kind, slots: u64) -> NodeId {
+    let n = a.push_node(kind, [], []);
+    let _ = a.take(slots);
+    n
+}
+
+/// `new_string_literal`, `new_numeric_literal`, `new_big_int_literal` or `new_regular_expression_literal`, finished.
+/// They have the same slots.
+pub fn Ast.new_finished_literal(mut a: Ast, kind: Kind, text: core.Text, token_flags: u32, loc: core.TextRange, flags: u32) -> NodeId {
+    a.text_count += 1;
+    let mask = match kind {
+        .StringLiteral => TokenFlags.StringLiteralFlags,
+        .NumericLiteral | .BigIntLiteral => TokenFlags.NumericLiteralFlags,
+        .RegularExpressionLiteral => TokenFlags.RegularExpressionLiteralFlags,
+        _ => core.unreachable()
+    };
+    a.push_finished(kind, [text.at, text.count, token_flags & mask], [], loc, flags)
+}
+
+/// Go `NodeFactory.NewToken`. A kind that has its own struct (`null`, `this`) gets that struct's empty slots.
+pub fn Ast.new_token(mut a: Ast, kind: Kind) -> NodeId {
+    assert(is_token_kind(kind));
+    a.push_empty_node(kind, SLOT_COUNTS[kind.to_u32()].to_u64())
+}
+
+/// `new_token` for a token that is complete.
+pub fn Ast.new_finished_token(mut a: Ast, kind: Kind, loc: core.TextRange, flags: u32) -> NodeId {
+    assert(is_token_kind(kind));
+    let n = a.push_finished(kind, [], [], loc, flags);
+    let _ = a.take(SLOT_COUNTS[kind.to_u32()].to_u64());
+    n
+}
+
+/// `new_identifier` for an identifier that is complete.
+pub fn Ast.new_finished_identifier(mut a: Ast, text: core.Text, loc: core.TextRange, flags: u32) -> NodeId {
+    a.text_count += 1;
+    a.push_finished(.Identifier, [text.at, text.count], [], loc, flags)
+}
+
+/// For a node whose length does not fit in its first word, or that ends before it starts. It is called when the node is
+/// written, so that the common way keeps nothing alive across the call.
+@cold
+priv fn Ast.keep_long_end(mut a: Ast, n: NodeId, end: u32) {
+    let h = a.header(n);
+    h[KIND] = h[KIND] & KIND_MASK | LONG << LENGTH_SHIFT;
+    a.lists.long_ends.insert(n.ix, end);
+}
+
+pub fn Ast.kind(a: Ast, n: NodeId) -> Kind { Kind.from_u32(a.words[n.ix.to_u64() + KIND] & KIND_MASK) }
+pub fn Ast.flags(a: Ast, n: NodeId) -> u32 { a.words[n.ix.to_u64() + FLAGS] }
+pub fn Ast.pos(a: Ast, n: NodeId) -> u32 { a.words[n.ix.to_u64() + POS] }
+@inline
+@overflow(wrap)
+pub fn Ast.end(a: Ast, n: NodeId) -> u32 {
+    let length = a.words[n.ix.to_u64() + KIND] >> LENGTH_SHIFT;
+    if length == LONG { a.long_end(n) } else { a.pos(n) + length }
+}
+@cold
+priv fn Ast.long_end(a: Ast, n: NodeId) -> u32 { a.lists.long_ends.get(n.ix) ?? core.NO_POS }
+pub fn Ast.parent(a: Ast, n: NodeId) -> Option<NodeId> {
+    let parent = a.words[n.ix.to_u64() + PARENT];
+    if a.words[parent.to_u64()] & LIST != 0 { parent = a.words[parent.to_u64() + PARENT]; }
+    NodeId.from_slot(parent)
+}
+
+pub fn Ast.loc(a: Ast, n: NodeId) -> core.TextRange {
+    core.TextRange { pos: a.pos(n), end: a.end(n) }
+}
+
+pub fn Ast.set_flags(mut a: Ast, n: NodeId, flags: u32) { a.words[n.ix.to_u64() + FLAGS] = flags; }
+pub fn Ast.add_flags(mut a: Ast, n: NodeId, flags: u32) { a.words[n.ix.to_u64() + FLAGS] |= flags; }
+pub fn Ast.set_parent(mut a: Ast, n: NodeId, parent: Option<NodeId>) { a.words[n.ix.to_u64() + PARENT] = NodeId.to_slot(parent); }
+
+pub fn Ast.set_loc(mut a: Ast, n: NodeId, loc: core.TextRange) {
+    a.finish(n, loc, 0);
+}
+
+/// The first words of a node, to change several of them with one bounds check.
+priv fn Ast.header(mut a: Ast, n: NodeId) -> [u32] { a.words.slice_mut(n.ix.to_u64(), n.ix.to_u64() + HEADER) }
+
+/// Sets the range and adds the flags of a node that is complete.
+@overflow(wrap)
+pub fn Ast.finish(mut a: Ast, n: NodeId, loc: core.TextRange, flags: u32) {
+    let length = loc.end - loc.pos;
+    let h = a.header(n);
+    h[KIND] = h[KIND] & KIND_MASK | length << LENGTH_SHIFT;
+    h[FLAGS] |= flags;
+    h[POS] = loc.pos;
+    if length >> LENGTH_BITS != 0 { a.keep_long_end(n, loc.end); }
+}
+
+/// Where slot `i` of `n` is in `words`.
+priv fn slot_at(n: NodeId, i: u32) -> u64 { n.ix.to_u64() + HEADER + i.to_u64() }
+
+/// Slot `i` of a node that must have struct `tag` (Go's `node.AsX()` casts panic on another one).
+pub fn Ast.slot(a: Ast, n: NodeId, tag: Tag, i: u32) -> u32 {
+    assert(tag_of(a.kind(n)) == tag);
+    a.words[slot_at(n, i)]
+}
+
+pub fn Ast.set_slot(mut a: Ast, n: NodeId, tag: Tag, i: u32, v: u32) {
+    assert(tag_of(a.kind(n)) == tag);
+    a.words[slot_at(n, i)] = v;
+}
+
+/// Slot `i` of the base struct whose first slot per kind is in `slots`.
+pub fn Ast.base_slot(a: Ast, n: NodeId, slots: [u8], i: u32) -> u32 {
+    let base = slots[a.kind(n).to_u32()];
+    assert(base != 255);
+    a.words[slot_at(n, base.to_u32() + i)]
+}
+
+pub fn Ast.set_base_slot(mut a: Ast, n: NodeId, slots: [u8], i: u32, v: u32) {
+    let base = slots[a.kind(n).to_u32()];
+    assert(base != 255);
+    a.words[slot_at(n, base.to_u32() + i)] = v;
+}
+
+pub fn Ast.name(a: Ast, n: NodeId) -> Option<NodeId> {
+    let slot = NAME_SLOT[a.kind(n).to_u32()];
+    if slot == 255 { return .None; }
+    NodeId.from_slot(a.words[slot_at(n, slot.to_u32())])
+}
+
+pub fn Ast.modifiers(a: Ast, n: NodeId) -> Option<ListId> {
+    let slot = MODIFIERS_SLOT[a.kind(n).to_u32()];
+    if slot == 255 { return .None; }
+    ListId.from_slot(a.words[slot_at(n, slot.to_u32())])
+}
+
+pub fn Ast.set_modifiers(mut a: Ast, n: NodeId, modifiers: Option<ListId>) {
+    let slot = MODIFIERS_SLOT[a.kind(n).to_u32()];
+    if slot != 255 { a.words[slot_at(n, slot.to_u32())] = ListId.to_slot(modifiers); }
+}
+
+// ── Lists ─────────────────────────────────────────────────────────────────────
+
+/// Copies `nodes` into the tree.
+pub fn Ast.new_nodes(mut a: Ast, nodes: [NodeId]) -> Nodes {
+    let run = Nodes { start: a.used, count: nodes.len().to_u32() };
+    let w = a.take(nodes.len());
+    for i in 0..nodes.len() { w[i] = nodes[i].ix; }
+    run
+}
+
+/// Go `NodeFactory.NewNodeList`, with its range. The list also becomes the parent of `nodes`, unlike in Go (`PORTING.md`).
+@overflow(wrap)
+pub fn Ast.new_list(mut a: Ast, loc: core.TextRange, nodes: [NodeId]) -> ListId {
+    let l = ListId { ix: a.used };
+    let start = l.ix.to_u64();
+    let run = start + HEADER;
+    let end = run + nodes.len();
+    if end > a.words.len() { return a.new_list_after_growing(loc, nodes); }
+    a.used = end.to_u32();
+    // One view for the list and its nodes, which are all before it.
+    let w = a.words.slice_mut(0, end);
+    w[start + KIND] = LIST | nodes.len().to_u32();
+    w[start + LIST_POS] = loc.pos;
+    w[start + LIST_END] = loc.end;
+    let last = nodes.len() - 1;
+    if last >= COUNT_MASK.to_u64() {
+        assert(nodes.len() == 0); // -1 wraps. No other length may reach the bits above the count.
+        return l;
+    }
+    // One node or two: the last one is written again rather than decided about, since no history predicts the length.
+    for i in 0..2 {
+        let at = if i < last { i } else { last };
+        let n = nodes[at].ix;
+        w[run + at] = n;
+        w[n.to_u64() + PARENT] = l.ix;
+    }
+    for i in 2..nodes.len() {
+        w[run + i] = nodes[i].ix;
+        w[nodes[i].ix.to_u64() + PARENT] = l.ix;
+    }
+    l
+}
+
+@cold
+priv fn Ast.new_list_after_growing(mut a: Ast, loc: core.TextRange, nodes: [NodeId]) -> ListId {
+    a.grow(HEADER + nodes.len());
+    a.new_list(loc, nodes)
+}
+
+/// Go `NodeFactory.NewModifierList`.
+pub fn Ast.new_modifier_list(mut a: Ast, loc: core.TextRange, nodes: [NodeId]) -> ListId {
+    let l = a.new_list(loc, nodes);
+    let flags = a.modifiers_to_flags(a.nodes_of(l));
+    a.words[l.ix.to_u64() + KIND] |= MODIFIER_LIST;
+    let w = a.take(1);
+    w[0] = flags;
+    l
+}
+
+pub fn Ast.is_modifier_list(a: Ast, l: ListId) -> bool { a.words[l.ix.to_u64() + KIND] & MODIFIER_LIST != 0 }
+pub fn Ast.mark_missing_list(mut a: Ast, l: ListId) { a.words[l.ix.to_u64() + KIND] |= MISSING_LIST; }
+pub fn Ast.is_missing_list(a: Ast, l: ListId) -> bool { a.words[l.ix.to_u64() + KIND] & MISSING_LIST != 0 }
+
+pub fn Ast.nodes_of(a: Ast, l: ListId) -> Nodes {
+    Nodes { start: l.ix + HEADER.to_u32(), count: a.words[l.ix.to_u64() + KIND] & COUNT_MASK }
+}
+pub fn Ast.list_pos(a: Ast, l: ListId) -> u32 { a.words[l.ix.to_u64() + LIST_POS] }
+pub fn Ast.list_end(a: Ast, l: ListId) -> u32 { a.words[l.ix.to_u64() + LIST_END] }
+
+/// The flags of a modifier list, or none for list 0. Any other list gives a wrong number: a check here costs 0.1 ms of 35.
+pub fn Ast.list_modifier_flags(a: Ast, l: ListId) -> u32 {
+    let nodes = a.nodes_of(l);
+    a.words[(nodes.start + nodes.count).to_u64()]
+}
+
+pub fn Ast.list_loc(a: Ast, l: ListId) -> core.TextRange {
+    core.TextRange { pos: a.list_pos(l), end: a.list_end(l) }
+}
+
+/// The nodes of an optional list, none for `.None`.
+pub fn Ast.nodes_of_opt(a: Ast, l: Option<ListId>) -> Nodes {
+    match l {
+        .Some(l) => a.nodes_of(l)
+        .None => Nodes.EMPTY
+    }
+}
+
+pub fn Ast.at(a: Ast, ns: Nodes, i: u32) -> NodeId {
+    assert(i < ns.count);
+    NodeId { ix: a.words[(ns.start + i).to_u64()] }
+}
+
+/// The indexes of the nodes, to iterate over while the tree is not changed.
+pub fn Ast.view_nodes(a: Ast, ns: Nodes) -> [u32] {
+    let start = ns.start.to_u64();
+    a.words[start..start + ns.count.to_u64()]
+}
+
+pub fn Ast.copy_nodes(a: Ast, ns: Nodes) -> Vec<NodeId> { [NodeId { ix } for ix in a.view_nodes(ns)] }
+
+pub fn Ast.last(a: Ast, ns: Nodes) -> Option<NodeId> {
+    if ns.count == 0 { return .None; }
+    .Some(a.at(ns, ns.count - 1))
+}
+
+/// The run without its first `n` nodes.
+pub fn Nodes.skip(ns: Nodes, n: u32) -> Nodes { Nodes { start: ns.start + n, count: ns.count - n } }
+pub fn Nodes.is_empty(ns: Nodes) -> bool { ns.count == 0 }
+
+// ── Children ──────────────────────────────────────────────────────────────────
+
+/// The run of `CHILD_SLOTS` that lists the child fields of `n`, in Go's `ForEachChild` order.
+pub fn Ast.child_slots(a: Ast, n: NodeId) -> (u32, u32) {
+    let kind = a.kind(n).to_u32();
+    let start = CHILD_START[kind].to_u32();
+    let end = CHILD_END[kind].to_u32();
+    if tag_of(a.kind(n)) != .JSDocParameterOrPropertyTag { return (start, end); }
+    let half = (end - start) / 2;
+    if a.jsdoc_parameter_or_property_tag_is_name_first(n) { (start + half, end) } else { (start, start + half) }
+}
+
+/// Go `Node.ForEachChild`: calls `f` on each child until it returns true, and says whether it did.
+pub fn Ast.for_each_child(a: Ast, n: NodeId, f: NodeId -> bool) -> bool {
+    let (start, end) = a.child_slots(n);
+    for i in start..end {
+        let c = CHILD_SLOTS[i].to_u32();
+        let v = a.words[slot_at(n, c / 4)];
+        if c % 4 == 0 {
+            if v != 0 && f(NodeId { ix: v }) { return true; }
+        } else {
+            for ix in a.view_nodes(a.child_run(n, c)) {
+                let x = NodeId { ix };
+                if f(x) { return true; }
+            }
+        }
+    }
+    false
+}
+
+/// The nodes behind the list or raw-list child slot `c` of `n`.
+pub fn Ast.child_run(a: Ast, n: NodeId, c: u32) -> Nodes {
+    let v = a.words[slot_at(n, c / 4)];
+    if c % 4 == 1 { return a.nodes_of_opt(ListId.from_slot(v)); }
+    Nodes { start: v, count: a.words[slot_at(n, c / 4 + 1)] }
+}
+
+/// Makes `n` the parent of the children in the slot values `children`, nodes or lists. Node 0 takes the write for an
+/// absent one.
+@inline(always)
+pub fn Ast.adopt(mut a: Ast, n: NodeId, children: [u32]) {
+    let w = a.words.view_of_mut();
+    for child in children { w[child.to_u64() + PARENT] = n.ix; }
+}
+
+pub fn Ast.adopt_nodes(mut a: Ast, n: NodeId, children: Nodes) {
+    for j in children.start..children.start + children.count { a.adopt(n, [a.words[j.to_u64()]]); }
+}
+
+/// Makes `n` the parent of its children. The factory has done it for the ones a node was made with.
+pub fn Ast.set_parent_in_children(mut a: Ast, n: NodeId) {
+    let (start, end) = a.child_slots(n);
+    for i in start..end {
+        let c = CHILD_SLOTS[i].to_u32();
+        let v = a.words[slot_at(n, c / 4)];
+        if c % 4 == 2 { a.adopt_nodes(n, a.child_run(n, c)); } else { a.adopt(n, [v]); }
+        // A node can have got another parent since it was put in the list.
+        if c % 4 == 1 { a.adopt_nodes(NodeId { ix: v }, a.child_run(n, c)); }
+    }
+}
+
+/// Go `Node.IterChildren`.
+pub fn Ast.children_of(a: Ast, n: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = [];
+    let _ = a.for_each_child(n, { c => { out.push(c); false } });
+    out
+}
+
+/// Whether `t` spells `s`.
+pub fn Ast.text_is(a: Ast, t: core.Text, s: str) -> bool { a.bytes(t).eq(s) }
+
+pub fn Ast.same_text(a: Ast, t: core.Text, u: core.Text) -> bool { t == u || a.bytes(t).eq(a.bytes(u)) }
+
+pub fn Ast.first(a: Ast, ns: Nodes) -> Option<NodeId> {
+    if ns.count == 0 { return .None; }
+    .Some(a.at(ns, 0))
+}
+
+/// Go `list.Nodes = append(list.Nodes, more...)` for a list of `owner`. A list cannot grow in place, so `owner` gets a copy.
+/// The caller must call `set_parent_in_children(owner)` after it, as the reparser does through `finish_mutated_node`.
+pub fn Ast.append_to_list(mut a: Ast, owner: NodeId, list: ListId, more: [NodeId]) {
+    let nodes = a.copy_nodes(a.nodes_of(list));
+    for node in more { nodes.push(node); }
+    let longer = a.new_list(a.list_loc(list), nodes);
+    let (start, end) = a.child_slots(owner);
+    for i in start..end {
+        let c = CHILD_SLOTS[i].to_u32();
+        if c % 4 == 1 && a.words[slot_at(owner, c / 4)] == list.ix { a.words[slot_at(owner, c / 4)] = longer.ix; }
+    }
+}

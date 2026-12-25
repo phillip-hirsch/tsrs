@@ -1,0 +1,431 @@
+/// The parser (Go `internal/parser`). See PORTING.md for how this port differs in shape from the Go code.
+namespace parser;
+
+@derive(Copy, Eq)
+@repr(u8)
+pub enum ParsingContext {
+    SourceElements // Elements in source file
+    BlockStatements // Statements in block
+    SwitchClauses // Clauses in switch statement
+    SwitchClauseStatements // Statements in switch clause
+    TypeMembers // Members in interface or type literal
+    ClassMembers // Members in class declaration
+    EnumMembers // Members in enum declaration
+    HeritageClauseElement // Elements in a heritage clause
+    VariableDeclarations // Variable declarations in variable statement
+    ObjectBindingElements // Binding elements in object binding list
+    ArrayBindingElements // Binding elements in array binding list
+    ArgumentExpressions // Expressions in argument list
+    ObjectLiteralMembers // Members in object literal
+    JsxAttributes // Attributes in jsx element
+    JsxChildren // Things between opening and closing JSX tags
+    ArrayLiteralMembers // Members in array literal
+    Parameters // Parameters in parameter list
+    JSDocParameters // JSDoc parameters in parameter list of JSDoc function type
+    RestProperties // Property names in a rest type list
+    TypeParameters // Type parameters in type parameter list
+    TypeArguments // Type arguments in type argument list
+    TupleElementTypes // Element types in tuple element type list
+    HeritageClauses // Heritage clauses for a class or interface declaration.
+    ImportOrExportSpecifiers // Named import clause's import specifier list
+    ImportAttributes // Import attributes
+    JSDocComment // Parsing via JSDocParser
+}
+
+priv const CONTEXTS: [ParsingContext; 26] = [
+    .SourceElements, .BlockStatements, .SwitchClauses, .SwitchClauseStatements, .TypeMembers, .ClassMembers, .EnumMembers,
+    .HeritageClauseElement, .VariableDeclarations, .ObjectBindingElements, .ArrayBindingElements, .ArgumentExpressions,
+    .ObjectLiteralMembers, .JsxAttributes, .JsxChildren, .ArrayLiteralMembers, .Parameters, .JSDocParameters,
+    .RestProperties, .TypeParameters, .TypeArguments, .TupleElementTypes, .HeritageClauses, .ImportOrExportSpecifiers,
+    .ImportAttributes, .JSDocComment,
+];
+
+/// The bit of `c` in `Parser.parsing_contexts`.
+pub fn ParsingContext.bit(c: ParsingContext) -> u32 {
+    match c {
+        .SourceElements => 1 << 0
+        .BlockStatements => 1 << 1
+        .SwitchClauses => 1 << 2
+        .SwitchClauseStatements => 1 << 3
+        .TypeMembers => 1 << 4
+        .ClassMembers => 1 << 5
+        .EnumMembers => 1 << 6
+        .HeritageClauseElement => 1 << 7
+        .VariableDeclarations => 1 << 8
+        .ObjectBindingElements => 1 << 9
+        .ArrayBindingElements => 1 << 10
+        .ArgumentExpressions => 1 << 11
+        .ObjectLiteralMembers => 1 << 12
+        .JsxAttributes => 1 << 13
+        .JsxChildren => 1 << 14
+        .ArrayLiteralMembers => 1 << 15
+        .Parameters => 1 << 16
+        .JSDocParameters => 1 << 17
+        .RestProperties => 1 << 18
+        .TypeParameters => 1 << 19
+        .TypeArguments => 1 << 20
+        .TupleElementTypes => 1 << 21
+        .HeritageClauses => 1 << 22
+        .ImportOrExportSpecifiers => 1 << 23
+        .ImportAttributes => 1 << 24
+        .JSDocComment => 1 << 25
+    }
+}
+
+@derive(Copy)
+pub struct JSDocInfo {
+    pub parent: ast.NodeId
+    pub js_docs: ast.Nodes
+}
+
+/// A flag set: what the scanner saw in the JSDoc comment before a token. These are the scanner's own token flags.
+@derive(Copy)
+pub struct JsdocScannerInfo {}
+
+pub const JsdocScannerInfo.HasJSDoc: u32 = ast.TokenFlags.PrecedingJSDocComment;
+pub const JsdocScannerInfo.HasDeprecated: u32 = ast.TokenFlags.PrecedingJSDocWithDeprecated;
+pub const JsdocScannerInfo.HasSeeOrLink: u32 = ast.TokenFlags.PrecedingJSDocWithSeeOrLink;
+pub const JsdocScannerInfo.ALL: u32 = JsdocScannerInfo.HasJSDoc | JsdocScannerInfo.HasDeprecated | JsdocScannerInfo.HasSeeOrLink;
+
+pub struct Parser {
+    pub scanner: scanner.Scanner
+    pub ast: ast.Ast
+
+    opts: ast.SourceFileParseOptions
+    file_text: core.Text
+    nodes_before: u64 // of the files parsed earlier into the same `ast`
+    texts_before: u64
+    script_kind: core.ScriptKind
+    pub language_variant: core.LanguageVariant
+    pub diagnostics: Vec<ast.Diagnostic>
+    pub js_diagnostics: Vec<ast.Diagnostic>
+    pub jsdoc_diagnostics: Vec<ast.Diagnostic>
+
+    pub token: ast.Kind
+    pub source_flags: u32
+    pub context_flags: u32
+    pub parsing_contexts: u32
+    // The last token for which `look_ahead_start_of_declaration` found a declaration, and the context flags there.
+    pub declaration_start: u32
+    pub declaration_token: ast.Kind
+    pub declaration_context: u32
+    pub statement_has_await_identifier: bool
+    pub has_deprecated_tag: bool
+    pub has_parse_error: bool
+
+    pub identifier_count: u64
+    pub not_parenthesized_arrow: Set<u32>
+    arrow_tries: Vec<ParserState>
+    pub jsdoc_infos: Vec<JSDocInfo>
+    jsdoc_file: Option<ast.NodeId> // the root of the file that `jsdoc_of` made the parser ready for
+    possible_await_spans: Vec<u32>
+    pub reparse_list: Vec<ast.NodeId>
+    pub reparsed_clones: Vec<ast.NodeId>
+
+    common_js_module_indicator: Option<ast.NodeId>
+    jsdoc_has_common_js_construct: bool
+
+    // Go builds each list in its own slice. Here a nested list pushes above its parent's elements and pops them
+    // when it is done, so building a list allocates nothing.
+    pub node_stack: Vec<ast.NodeId>
+}
+
+pub fn Parser.new() -> Parser {
+    Parser {
+        scanner: scanner.Scanner.new(""),
+        ast: ast.Ast.new(),
+        opts: NO_OPTIONS,
+        file_text: core.Text.EMPTY,
+        nodes_before: 0,
+        texts_before: 0,
+        script_kind: .Unknown,
+        language_variant: .Standard,
+        diagnostics: [],
+        js_diagnostics: [],
+        jsdoc_diagnostics: [],
+        token: .Unknown,
+        source_flags: ast.NodeFlags.None,
+        context_flags: ast.NodeFlags.None,
+        parsing_contexts: 0,
+        declaration_start: core.NO_POS,
+        declaration_token: .Unknown,
+        declaration_context: 0,
+        statement_has_await_identifier: false,
+        has_deprecated_tag: false,
+        has_parse_error: false,
+        identifier_count: 0,
+        not_parenthesized_arrow: [],
+        arrow_tries: [],
+        jsdoc_infos: [],
+        jsdoc_file: .None,
+        possible_await_spans: [],
+        reparse_list: [],
+        reparsed_clones: [],
+        common_js_module_indicator: .None,
+        jsdoc_has_common_js_construct: false,
+        node_stack: [],
+    }
+}
+
+/// Go `initializeState`, for a parser that may have parsed another file. `file_text` is `source_text` in the tree.
+pub fn Parser.initialize_state(mut p: Parser, opts: ast.SourceFileParseOptions, source_text: [u8], file_text: core.Text, script_kind: core.ScriptKind) {
+    p.opts = opts;
+    p.file_text = file_text;
+    p.nodes_before = p.ast.node_count;
+    p.texts_before = p.ast.text_count;
+    p.script_kind = script_kind;
+    p.language_variant = get_language_variant(script_kind);
+    p.scanner.reset(source_text);
+    p.scanner.set_base(file_text.at);
+    p.scanner.set_on_error(true);
+    p.scanner.set_language_variant(p.language_variant);
+    p.diagnostics.clear();
+    p.js_diagnostics.clear();
+    p.jsdoc_diagnostics.clear();
+    p.token = .Unknown;
+    p.source_flags = ast.NodeFlags.None;
+    p.context_flags = match script_kind {
+        .JS | .JSX => ast.NodeFlags.JavaScriptFile
+        .JSON => ast.NodeFlags.JavaScriptFile | ast.NodeFlags.JsonFile
+        _ => ast.NodeFlags.None
+    };
+    p.parsing_contexts = 0;
+    p.declaration_start = core.NO_POS;
+    p.statement_has_await_identifier = false;
+    p.has_deprecated_tag = false;
+    p.has_parse_error = false;
+    p.identifier_count = 0;
+    p.not_parenthesized_arrow.clear();
+    p.arrow_tries.clear();
+    p.jsdoc_infos.clear();
+    p.jsdoc_file = .None;
+    p.possible_await_spans.clear();
+    p.reparse_list.clear();
+    p.reparsed_clones.clear();
+    p.common_js_module_indicator = .None;
+    p.jsdoc_has_common_js_construct = false;
+    p.node_stack.clear();
+}
+
+/// The current token's value as a text of the tree.
+@inline
+pub fn Parser.token_value(mut p: Parser) -> core.Text {
+    let value = p.scanner.token_value();
+    if value.is_pooled() { p.keep_token_value(value) } else { value }
+}
+
+@inline(never)
+priv fn Parser.keep_token_value(mut p: Parser, value: core.Text) -> core.Text {
+    let bytes = p.scanner.value(value).to_vec();
+    p.ast.intern(bytes)
+}
+
+/// A text of the tree as a diagnostic argument.
+pub fn Parser.display(p: Parser, text: core.Text) -> str { core.display(p.ast.bytes(text)) }
+
+/// Reports what Go's scanner reports through its error callback. It must run right after every scanner call that can
+/// report (`scan`, `re_scan_*`, `scan_jsx_*`, `scan_jsdoc_*`), so that scanner and parser errors keep Go's order.
+@inline
+pub fn Parser.report_scan_errors(mut p: Parser) {
+    if p.scanner.has_errors() { p.report_pending_scan_errors(); }
+}
+
+@cold
+priv fn Parser.report_pending_scan_errors(mut p: Parser) {
+    for error in p.scanner.take_errors() {
+        p.parse_error_at_range(core.new_text_range(error.start, error.start + error.length), error.message, error.args);
+    }
+}
+
+/// Reports an error, unless the last one is at the same position. Go returns the
+/// diagnostic; a caller that adds related information checks that `diagnostics` grew.
+@cold
+pub fn Parser.parse_error_at_range(mut p: Parser, loc: core.TextRange, message: diagnostics.Message, args: [str]) {
+    p.has_parse_error = true;
+    let n = p.diagnostics.len();
+    if n != 0 && p.diagnostics[n - 1].loc.pos == loc.pos { return; }
+    p.diagnostics.push(ast.new_diagnostic(loc, message, args));
+}
+
+/// Adds to the error reported last.
+pub fn Parser.add_related_info(mut p: Parser, move related: ast.Diagnostic) {
+    let last = p.diagnostics.len() - 1;
+    p.diagnostics[last].related_information.push(related);
+}
+
+// ── Speculation ───────────────────────────────────────────────────────────────
+
+@derive(Copy)
+pub struct ParserState {
+    scanner_state: scanner.ScannerState
+    context_flags: u32
+    diagnostics_len: u64
+    js_diagnostics_len: u64
+    jsdoc_infos_len: u64
+    reparsed_clones_len: u64
+    statement_has_await_identifier: bool
+    has_parse_error: bool
+    common_js_module_indicator: Option<ast.NodeId>
+    jsdoc_has_common_js_construct: bool
+}
+
+pub fn Parser.mark(p: Parser) -> ParserState {
+    ParserState {
+        scanner_state: p.scanner.mark(),
+        context_flags: p.context_flags,
+        diagnostics_len: p.diagnostics.len(),
+        js_diagnostics_len: p.js_diagnostics.len(),
+        jsdoc_infos_len: p.jsdoc_infos.len(),
+        reparsed_clones_len: p.reparsed_clones.len(),
+        statement_has_await_identifier: p.statement_has_await_identifier,
+        has_parse_error: p.has_parse_error,
+        common_js_module_indicator: p.common_js_module_indicator,
+        jsdoc_has_common_js_construct: p.jsdoc_has_common_js_construct,
+    }
+}
+
+/// Goes back to `state`. The nodes made since then stay in the tree without a parent, as Go's garbage does until it
+/// is collected.
+pub fn Parser.rewind(mut p: Parser, state: ParserState) {
+    p.scanner.rewind(state.scanner_state);
+    p.token = p.scanner.token();
+    p.context_flags = state.context_flags;
+    scanner.truncate(mut p.diagnostics, state.diagnostics_len);
+    scanner.truncate(mut p.js_diagnostics, state.js_diagnostics_len);
+    scanner.truncate(mut p.jsdoc_infos, state.jsdoc_infos_len);
+    scanner.truncate(mut p.reparsed_clones, state.reparsed_clones_len);
+    p.statement_has_await_identifier = state.statement_has_await_identifier;
+    p.has_parse_error = state.has_parse_error;
+    p.common_js_module_indicator = state.common_js_module_indicator;
+    p.jsdoc_has_common_js_construct = state.jsdoc_has_common_js_construct;
+}
+
+pub fn Parser.look_ahead(mut p: Parser, callback: (mut Parser) -> bool) -> bool {
+    let state = p.mark();
+    let result = callback(mut p);
+    p.rewind(state);
+    result
+}
+
+/// Remembers where `parse_possible_parenthesized_arrow_function_expression` starts. The state is in a vector of the
+/// parser and not on the stack, because the body of an arrow function may be the next arrow function.
+@inline(never)
+fn Parser.start_arrow_try(mut p: Parser) { p.arrow_tries.push(p.mark()); }
+
+/// If the last try failed, goes back to its start and remembers that no arrow function starts there.
+@inline(never)
+fn Parser.end_arrow_try(mut p: Parser, found: bool) {
+    let last = p.arrow_tries.len() - 1;
+    let state = p.arrow_tries[last];
+    p.arrow_tries.truncate(last);
+    if found { return; }
+    p.not_parenthesized_arrow.insert(state.scanner_state.token_start);
+    p.rewind(state);
+}
+
+// ── Lists ─────────────────────────────────────────────────────────────────────
+
+/// Go `parseListIndex`, with the elements left on `node_stack` above the returned index.
+@inline(always)
+pub fn Parser.parse_list_index(mut p: Parser, kind: ParsingContext, parse_element: (mut Parser, u32) -> ast.NodeId) -> u64 {
+    let save_parsing_contexts = p.parsing_contexts;
+    p.parsing_contexts |= kind.bit();
+    let outer_reparse_list = std.mem.take(mut p.reparse_list);
+    let start = p.node_stack.len();
+    while !p.is_list_terminator(kind) {
+        if p.is_list_element(kind, false) {
+            let index = (p.node_stack.len() - start).to_u32();
+            let elt = parse_element(mut p, index);
+            if !p.reparse_list.is_empty() {
+                for e in std.mem.take(mut p.reparse_list) {
+                    // Propagate @typedef type alias declarations outwards to a context that permits them.
+                    if (p.ast.is_js_type_alias_declaration(e) || p.ast.is_js_import_declaration(e))
+                        && kind != .SourceElements
+                        && kind != .BlockStatements
+                    {
+                        outer_reparse_list.push(e);
+                    } else {
+                        p.node_stack.push(e);
+                    }
+                }
+            }
+            p.node_stack.push(elt);
+            continue;
+        }
+        if p.abort_parsing_list_or_move_to_next_token(kind) { break; }
+    }
+    p.reparse_list = outer_reparse_list;
+    p.parsing_contexts = save_parsing_contexts;
+    start
+}
+
+/// Go returns a list that shares one `missingListNodes` slice; here the list says so itself.
+@cold
+pub fn Parser.create_missing_list(mut p: Parser) -> ast.ListId {
+    let list = p.parse_empty_node_list();
+    p.ast.mark_missing_list(list);
+    list
+}
+
+pub fn is_missing_node_list(a: ast.Ast, list: Option<ast.ListId>) -> bool {
+    list is .Some(list) && a.is_missing_list(list)
+}
+
+/// True if positioned at element or terminator of the current list or any enclosing list.
+pub fn Parser.is_in_some_parsing_context(mut p: Parser) -> bool {
+    // We should be in at least one parsing context, be it SourceElements while parsing
+    // a SourceFile, or JSDocComment when lazily parsing JSDoc.
+    assert(p.parsing_contexts != 0);
+    for context in CONTEXTS {
+        if p.parsing_contexts & context.bit() == 0 { continue; }
+        if p.is_list_element(context, true) || p.is_list_terminator(context) { return true; }
+    }
+    false
+}
+
+pub fn Parser.new_node_list(mut p: Parser, loc: core.TextRange, nodes: [ast.NodeId]) -> ast.ListId {
+    p.ast.new_list(loc, nodes)
+}
+
+pub fn Parser.new_modifier_list(mut p: Parser, loc: core.TextRange, nodes: [ast.NodeId]) -> ast.ListId {
+    p.ast.new_modifier_list(loc, nodes)
+}
+
+pub fn Parser.finish_node_with_end(mut p: Parser, node: ast.NodeId, pos: u32, end: u32) -> ast.NodeId {
+    p.ast.finish(node, core.new_text_range(pos, end), p.take_node_flags());
+    node
+}
+
+/// The flags of a node that is complete now.
+@inline
+pub fn Parser.take_node_flags(mut p: Parser) -> u32 {
+    let flags = p.context_flags;
+    if p.has_parse_error {
+        flags |= ast.NodeFlags.ThisNodeHasError;
+        p.has_parse_error = false;
+    }
+    flags
+}
+
+/// The source text of `node` as a diagnostic argument.
+pub fn Parser.text_of_node(p: Parser, node: ast.NodeId) -> str {
+    core.display(scanner.get_text_of_node_from_source_text(p.ast, p.scanner.text(), node, false))
+}
+
+/// Go `core.FindIndex`.
+pub fn Parser.find_index(p: Parser, nodes: ast.Nodes, matches: ast.NodeId -> bool) -> Option<u32> {
+    for i in 0..nodes.count {
+        if matches(p.ast.at(nodes, i)) { return .Some(i); }
+    }
+    .None
+}
+
+/// The suggestion to put a space after the keyword that `expression_text` starts with, or "".
+pub fn get_space_suggestion(expression_text: [u8]) -> str {
+    for keyword in scanner.KEYWORD_SUGGESTIONS {
+        if expression_text.len() > keyword.len() + 2 && expression_text.starts_with(keyword) {
+            return "$keyword ${core.display(expression_text[keyword.len()..])}";
+        }
+    }
+    ""
+}

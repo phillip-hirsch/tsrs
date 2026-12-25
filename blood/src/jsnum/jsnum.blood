@@ -1,0 +1,159 @@
+/// JavaScript numbers: `f64`s that parse and print as ECMAScript says.
+namespace jsnum;
+
+pub const NAN_BITS: u64 = 0x7FF8_0000_0000_0000;
+pub const INFINITY_BITS: u64 = 0x7FF0_0000_0000_0000;
+priv const NEGATIVE_BIT: u64 = 0x8000_0000_0000_0000;
+
+priv fn nan() -> f64 { std.f64.from_bits(NAN_BITS) }
+
+/// https://tc39.es/ecma262/2024/multipage/ecmascript-data-types-and-values.html#sec-numeric-types-number-tostring
+pub fn to_string(x: f64) -> str {
+    let bits = x.to_bits();
+    let sign = if bits & NEGATIVE_BIT != 0 && x != 0.0 { "-" } else { "" };
+    let magnitude = bits & ~NEGATIVE_BIT;
+    if magnitude > INFINITY_BITS { return "NaN"; }
+    if magnitude == INFINITY_BITS { return "${sign}Infinity"; }
+    if x == 0.0 { return "0"; }
+
+    // std prints the shortest digits that read back as `x`, but lays them out its own way.
+    let printed = "";
+    std.text.push_f64_shortest_compact(mut printed, std.f64.from_bits(magnitude));
+    let digits: Vec<u8> = [];
+    let point: i64 = 0; // where the decimal point goes, counted from the first digit
+    let seen_point = false;
+    let source: [u8] = printed;
+    let i: u64 = 0;
+    while i < source.len() && source[i] != 'e' {
+        let b = source[i];
+        i += 1;
+        if b == '.' {
+            seen_point = true;
+            continue;
+        }
+        if b == '0' && digits.len() == 0 {
+            if seen_point { point -= 1; }
+            continue;
+        }
+        digits.push(b);
+        if !seen_point { point += 1; }
+    }
+    if i < source.len() {
+        i += 1;
+        let negative = source[i] == '-';
+        if negative || source[i] == '+' { i += 1; }
+        let e: i64 = 0;
+        while i < source.len() {
+            e = e * 10 + (source[i] - '0').to_i64();
+            i += 1;
+        }
+        point += if negative { -e } else { e };
+    }
+    while digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1); }
+
+    let text = core.display(digits);
+    let count = digits.len().to_i64();
+    if count <= point && point <= 21 {
+        return "$sign$text${std.text.repeat("0", (point - count).to_u64())}";
+    }
+    if 0 < point && point <= 21 {
+        let at = point.to_u64();
+        return "$sign${text[..at]}.${text[at..]}";
+    }
+    if -6 < point && point <= 0 {
+        return "${sign}0.${std.text.repeat("0", (0 - point).to_u64())}$text";
+    }
+    let e = point - 1;
+    let exponent = if e < 0 { "e-${0 - e}" } else { "e+$e" };
+    if count == 1 { return "$sign$text$exponent"; }
+    "$sign${text[..1]}.${text[1..]}$exponent"
+}
+
+/// https://tc39.es/ecma262/2024/multipage/abstract-operations.html#sec-stringtonumber
+pub fn from_string(text: [u8]) -> f64 {
+    let s = trim_white_space(text);
+    if s.len() == 0 { return 0.0; }
+    if s.eq("Infinity") || s.eq("+Infinity") { return std.f64.from_bits(INFINITY_BITS); }
+    if s.eq("-Infinity") { return std.f64.from_bits(INFINITY_BITS | NEGATIVE_BIT); }
+    if s.len() > 2 && s[0] == '0' {
+        match s[1] | 0x20 {
+            'b' => return parse_radix(s[2..], 1)
+            'o' => return parse_radix(s[2..], 3)
+            'x' => return parse_radix(s[2..], 4)
+            _ => {}
+        }
+    }
+    // std's parser takes `inf` and `nan` too.
+    if !s.all({ b => b >= '0' && b <= '9' || b == '.' || b == '-' || b == '+' || b == 'e' || b == 'E' }) { return nan(); }
+    std.num.parse_f64_bytes(s) ?? nan()
+}
+
+priv fn trim_white_space(s: [u8]) -> [u8] {
+    let start: u64 = 0;
+    let end = s.len();
+    while start < end {
+        let (r, size) = stringutil.decode_rune(s[start..end]);
+        if !is_str_white_space(r) { break; }
+        start += size;
+    }
+    while end > start {
+        let (r, size) = stringutil.decode_last_rune(s[start..end]);
+        if !is_str_white_space(r) { break; }
+        end -= size;
+    }
+    s[start..end]
+}
+
+/// The line terminators and white space of ECMAScript, unlike `stringutil.is_white_space_like`.
+priv fn is_str_white_space(r: u32) -> bool { stringutil.is_white_space_like(r) && r != 0x0085 && r != 0x200B }
+
+/// The digits of a binary (`bits` 1), octal (3) or hexadecimal (4) integer, rounded to the nearest number.
+priv fn parse_radix(digits: [u8], bits: u32) -> f64 {
+    // Keep at least 54 significant bits and note whether a later one was set: converting then rounds once, to even.
+    let significand: u64 = 0;
+    let exponent: u64 = 0;
+    let sticky = false;
+    for b in digits {
+        let .Some(value) = digit_value(b) else { return nan() };
+        if value >= 1 << bits { return nan(); }
+        if significand < 1 << 55 {
+            significand = significand << bits | value.to_u64();
+        } else {
+            exponent = core.min(exponent + bits.to_u64(), 1024);
+            sticky = sticky || value != 0;
+        }
+    }
+    if exponent > 1023 { return std.f64.from_bits(INFINITY_BITS); }
+    if sticky { significand |= 1; }
+    significand.to_f64() * std.f64.from_bits((exponent + 1023) << 52)
+}
+
+priv fn digit_value(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()); }
+    let lower = b | 0x20;
+    if lower >= 'a' && lower <= 'f' { return .Some((lower - 'a').to_u32() + 10); }
+    .None
+}
+
+/// The digits of a bigint literal in base 10 with no leading zeros, `0` for zero.
+pub fn parse_pseudo_big_int(literal: [u8]) -> str {
+    let s = if literal.ends_with("n") { literal[..literal.len() - 1] } else { literal };
+    let radix: u32 = 0;
+    if s.len() > 1 {
+        radix = match s[1] | 0x20 {
+            'b' => 2
+            'o' => 8
+            'x' => 16
+            _ => 0
+        };
+    }
+    if radix == 0 {
+        let start: u64 = 0;
+        while start < s.len() && s[start] == '0' { start += 1; }
+        if start == s.len() { return "0"; }
+        return core.display(s[start..]);
+    }
+    // The scanner found only digits of `radix`.
+    let value = try { std.bigint.BigInt.parse_radix(core.display(s[2..]), radix)? } catch { std.Malformed { .. } => core.unreachable() };
+    value.to_str()
+}

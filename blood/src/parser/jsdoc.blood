@@ -1,0 +1,1659 @@
+namespace parser;
+
+@derive(Copy, Eq)
+enum JsdocState {
+    BeginningOfLine
+    SawAsterisk
+    SavingComments
+    SavingBackticks
+}
+
+/// A flag set.
+@derive(Copy)
+struct PropertyLikeParse {}
+
+const PropertyLikeParse.Property: u32 = 1 << 0;
+const PropertyLikeParse.Parameter: u32 = 1 << 1;
+const PropertyLikeParse.CallbackParameter: u32 = 1 << 2;
+
+pub fn Parser.with_jsdoc(mut p: Parser, node: ast.NodeId, info: u32) -> ast.Nodes {
+    if (info & JsdocScannerInfo.HasJSDoc == 0) {
+        return ast.Nodes.EMPTY;
+    }
+    p.with_jsdoc_worker(node, info)
+}
+
+priv fn Parser.with_jsdoc_worker(mut p: Parser, node: ast.NodeId, info: u32) -> ast.Nodes {
+    // For TS/TSX files, defer JSDoc parsing to first access, unless the comment
+    // contains @see/@link (needed for unused-identifier checks).
+    // @deprecated is detected via cheap text scan to set PossiblyContainsDeprecatedTag;
+    // callers must confirm via JSDoc lookup.
+    if !p.is_java_script() {
+        p.ast.add_flags(node, ast.NodeFlags.HasJSDoc);
+        if (info & JsdocScannerInfo.HasDeprecated != 0) {
+            p.ast.add_flags(node, ast.NodeFlags.PossiblyContainsDeprecatedTag);
+        }
+        if (info & JsdocScannerInfo.HasSeeOrLink == 0) {
+            return ast.Nodes.EMPTY;
+        }
+        // Fall through to eager parse for @see/@link
+    }
+
+    // Should only be called once per node
+    p.has_deprecated_tag = false;
+    let start = p.parse_jsdoc_comments(node);
+    if p.node_stack.len() > start {
+        if (p.ast.flags(node) & ast.NodeFlags.HasJSDoc == 0) {
+            p.ast.add_flags(node, ast.NodeFlags.HasJSDoc);
+        }
+        if p.has_deprecated_tag {
+            p.has_deprecated_tag = false;
+            p.ast.add_flags(node, ast.NodeFlags.PossiblyContainsDeprecatedTag);
+        }
+        let jsdoc = p.take_nodes(start);
+        if p.is_java_script() {
+            p.reparse_tags(node, jsdoc);
+        }
+        p.jsdoc_infos.push(JSDocInfo { parent: node, js_docs: jsdoc });
+        return jsdoc;
+    }
+    ast.Nodes.EMPTY
+}
+
+/// Parses the JSDoc comments before `node` onto `node_stack` and returns the index of the first; the caller copies
+/// the rest of `node_stack` out with `take_nodes`.
+fn Parser.parse_jsdoc_comments(mut p: Parser, node: ast.NodeId) -> u64 {
+    let ranges = get_jsdoc_comment_ranges(p.ast, node, p.scanner.text());
+    let start = p.node_stack.len();
+    let pos = p.ast.pos(node);
+    for comment in ranges {
+        if p.parse_jsdoc_comment(comment.pos, comment.end, pos) is .Some(parsed) {
+            p.ast.set_parent(parsed, .Some(node));
+            p.node_stack.push(parsed);
+            pos = p.ast.end(parsed);
+        }
+    }
+    start
+}
+
+priv fn Parser.parse_jsdoc_type_expression(mut p: Parser, may_omit_braces: bool) -> ast.NodeId {
+    let pos = p.node_pos();
+    let has_brace = if may_omit_braces {
+        p.parse_optional(.OpenBraceToken)
+    } else {
+        p.parse_expected(.OpenBraceToken)
+    };
+    let save_context_flags = p.context_flags;
+    p.set_context_flags(ast.NodeFlags.JSDoc, true);
+    let t = p.parse_jsdoc_type();
+    p.context_flags = save_context_flags;
+    if has_brace {
+        p.parse_expected_jsdoc(.CloseBraceToken);
+    }
+
+    let node = p.ast.new_jsdoc_type_expression(t);
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.parse_jsdoc_name_reference(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos();
+    let has_brace = p.parse_optional(.OpenBraceToken);
+    let entity_name = p.parse_jsdoc_link_name();
+    if has_brace {
+        p.parse_expected_jsdoc(.CloseBraceToken);
+    }
+    let full_start = p.scanner.token_full_start();
+    p.scanner.reset_pos(full_start);
+    p.next_token_jsdoc();
+    let node = p.ast.new_jsdoc_name_reference(core.unwrap(entity_name));
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.parse_jsdoc_comment(
+    mut p: Parser,
+    start: u32,
+    end: u32,
+    full_start: u32
+) -> Option<ast.NodeId> {
+    // Check for /** (JSDoc opening part)
+    if !is_jsdoc_like_text(p.scanner.text()[start.to_u64()..]) {
+        // TODO: This should be a panic, unless parseSingleJSDocComment is calling this (not ported yet)
+        return .None;
+    }
+
+    let save_token = p.token;
+    let save_context_flags = p.context_flags;
+    let save_parsing_contexts = p.parsing_contexts;
+    let save_scanner_state = p.scanner.take_state();
+    let save_diagnostics_length = p.diagnostics.len();
+    let save_has_parse_error = p.has_parse_error;
+    let save_has_await_identifier = p.statement_has_await_identifier;
+
+    // initial indent is start+4 to account for leading `/** `
+    let line_start = if p.scanner.text()[..start.to_u64()].rfind_byte('\n') is .Some(i) { i.to_u32() + 1 } else { 0 };
+    let initial_indent = start + 4 - line_start;
+    // -2 for trailing `*/`
+    p.scanner.set_text_end(end - 2);
+    // +3 for leading `/**`
+    p.scanner.reset_pos(start + 3);
+    p.set_context_flags(ast.NodeFlags.JSDoc, true);
+    p.parsing_contexts |= ParsingContext.JSDocComment.bit();
+
+    let comment = p.parse_jsdoc_comment_worker(start, end, full_start, initial_indent);
+    // move jsdoc diagnostics to jsdocDiagnostics -- for JS files only
+    if p.context_flags & ast.NodeFlags.JavaScriptFile != 0 {
+        for i in save_diagnostics_length..p.diagnostics.len() { p.jsdoc_diagnostics.push(p.diagnostics[i].clone()); }
+    }
+    p.diagnostics.truncate(save_diagnostics_length);
+
+    p.scanner.restore_text();
+    p.parsing_contexts = save_parsing_contexts;
+    p.context_flags = save_context_flags;
+    p.scanner.restore_state(save_scanner_state);
+    p.token = save_token;
+    p.has_parse_error = save_has_parse_error;
+    p.statement_has_await_identifier = save_has_await_identifier;
+
+    .Some(comment)
+}
+
+priv fn Parser.parse_jsdoc_comment_worker(
+    mut p: Parser,
+    start: u32,
+    end: u32,
+    full_start: u32,
+    start_indent: u32
+) -> ast.NodeId {
+    let indent = start_indent;
+    // Initially we can parse out a tag.  We also have seen a starting asterisk.
+    // This is so that /** * @type */ doesn't parse.
+    let tags: Vec<ast.NodeId> = [];
+    let tags_pos: Option<u32> = .None;
+    let tags_end: u32 = 0;
+    let state = JsdocState.SawAsterisk;
+    let backtick_count: u32 = 0;
+    let in_fenced_code_block = false;
+    let comment_parts: Vec<ast.NodeId> = [];
+    let comments: Vec<core.Text> = [];
+    let comments_pos: Option<u32> = .None;
+    let link_end = start;
+    let margin: Option<u32> = .None;
+
+    p.next_token_jsdoc();
+    while p.parse_optional_jsdoc(.WhitespaceTrivia) {}
+    if p.parse_optional_jsdoc(.NewLineTrivia) {
+        state = .BeginningOfLine;
+        indent = 0;
+    }
+    loop {
+        // Detect fenced code blocks by counting consecutive backtick tokens.
+        // Three or more consecutive backticks toggle the fenced code block state.
+        if p.token != .BacktickToken && backtick_count > 0 {
+            if backtick_count >= 3 {
+                in_fenced_code_block = !in_fenced_code_block;
+            }
+            backtick_count = 0;
+        }
+        let is_default = false;
+        match p.token {
+            .AtToken => {
+                if in_fenced_code_block || !p.scanner.can_follow_jsdoc_at() {
+                    if in_fenced_code_block {
+                        state = .SavingBackticks;
+                    } else {
+                        state = .SavingComments;
+                    }
+                    if margin.is_none() { margin = .Some(indent); }
+                    indent += push_comment(mut comments, p.scanner.token_text());
+                } else {
+                    p.remove_trailing_whitespace(mut comments);
+                    if comments_pos.is_none() {
+                        comments_pos = .Some(p.node_pos());
+                    }
+                    let tag = p.parse_tag(tags, indent);
+                    if tags_pos.is_none() {
+                        tags_pos =
+                            .Some(p.ast.pos(tag));
+                    }
+                    tags.push(tag);
+                    tags_end = p.ast.end(tag);
+                    // NOTE: According to usejsdoc.org, a tag goes to end of line, except the last tag.
+                    // Real-world comments may break this rule, so "BeginningOfLine" will not be a real line beginning
+                    // for malformed examples like `/** @param {string} x @returns {number} the length */`
+                    state = .BeginningOfLine;
+                    margin = .None;
+                }
+            }
+            .NewLineTrivia => {
+                comments.push(p.scanner.token_text());
+                state = .BeginningOfLine;
+                indent = 0;
+            }
+            .AsteriskToken => {
+                let asterisk = p.scanner.token_text();
+                if state == .SawAsterisk {
+                    // If we've already seen an asterisk, then we can no longer parse a tag on this line
+                    state = .SavingComments;
+                    if margin.is_none() { margin = .Some(indent); }
+                    indent += push_comment(mut comments, asterisk);
+                } else {
+                    assert(state == .BeginningOfLine);
+                    // Ignore the first asterisk on a line
+                    state = .SawAsterisk;
+                    indent += asterisk.count;
+                }
+            }
+            .WhitespaceTrivia => {
+                assert(!(state == .SavingComments
+                        || state == .SavingBackticks));
+                // only collect whitespace if we're already saving comments or have just crossed the comment indent margin
+                let whitespace = p.scanner.token_text();
+                let whitespace_len = whitespace.count;
+                if margin is .Some(margin) && indent + whitespace_len > margin {
+                    let existing_indent = if margin >= indent {
+                        margin - indent
+                    } else {
+                        core.saturating_sub(whitespace_len, indent - margin)
+                    };
+                    comments.push(slice_jsdoc_indentation(whitespace, existing_indent));
+                }
+                indent += whitespace_len;
+            }
+            .EndOfFile => { break; }
+            .JSDocCommentTextToken => {
+                if state != .SavingBackticks {
+                    if in_fenced_code_block {
+                        state = .SavingBackticks;
+                    } else {
+                        state = .SavingComments;
+                    }
+                }
+                if margin.is_none() { margin = .Some(indent); }
+                indent += push_comment(mut comments, p.token_value());
+            }
+            .BacktickToken => {
+                backtick_count += 1;
+                if state == .SavingBackticks {
+                    state = .SavingComments;
+                } else {
+                    state = .SavingBackticks;
+                }
+                if margin.is_none() { margin = .Some(indent); }
+                indent += push_comment(mut comments, p.scanner.token_text());
+            }
+            .OpenBraceToken => {
+                if in_fenced_code_block {
+                    state = .SavingBackticks;
+                    if margin.is_none() { margin = .Some(indent); }
+                    indent += push_comment(mut comments, p.scanner.token_text());
+                } else {
+                    state = .SavingComments;
+                    let comment_end = p.scanner.token_full_start();
+                    let link_start = p.scanner.token_end() - 1;
+                    let link = p.parse_jsdoc_link(link_start);
+                    if link is .Some(link) {
+                        if link_end == start {
+                            p.remove_leading_newlines(mut comments);
+                        }
+                        let text = p.ast.new_jsdoc_text(p.ast.new_texts(comments));
+                        let jsdoc_text = p.finish_node_with_end(text, link_end, comment_end);
+                        comment_parts.push(jsdoc_text);
+                        comment_parts.push(link);
+                        comments.clear();
+                        link_end = p.scanner.token_end();
+                    } else {
+                        is_default = true;
+                    }
+                }
+            }
+            _ => { is_default = true; }
+        }
+        if is_default {
+            // Anything else is doc comment text. We just save it. Because it
+            // wasn't a tag, we can no longer parse a tag on this line until we hit the next
+            // line break.
+            if state != .SavingBackticks {
+                if in_fenced_code_block {
+                    state = .SavingBackticks;
+                } else {
+                    state = .SavingComments;
+                }
+            }
+            if margin.is_none() { margin = .Some(indent); }
+            indent += push_comment(mut comments, p.scanner.token_text());
+        }
+        if state == .SavingComments || state == .SavingBackticks {
+            let _ = p.next_jsdoc_comment_text_token(state == .SavingBackticks);
+        } else {
+            let _ = p.next_token_jsdoc();
+        }
+    }
+
+    let comments_pos = comments_pos ?? p.scanner.token_full_start();
+
+    if !comments.is_empty() {
+        let last = comments.len() - 1;
+        comments[last] = p.trim_right(comments[last], stringutil.is_space);
+        let text = p.ast.new_jsdoc_text(p.ast.new_texts(comments));
+        let jsdoc_text = p.finish_node_with_end(text, link_end, comments_pos);
+        comment_parts.push(jsdoc_text);
+    }
+
+    let tags_node_list: Option<ast.ListId> = .None;
+    if tags_pos is .Some(tags_pos) {
+        tags_node_list = .Some(p.new_node_list(core.new_text_range(tags_pos, tags_end), tags));
+    }
+
+    let comment_list = p.new_node_list(core.new_text_range(start, comments_pos), comment_parts);
+    let jsdoc_comment = p.ast.new_jsdoc(comment_list, tags_node_list);
+    p.finish_node_with_end(jsdoc_comment, full_start, end)
+}
+
+priv fn Parser.is_next_nonwhitespace_token_end_of_file(mut p: Parser) -> bool {
+    // We must use infinite lookahead, as there could be any number of newlines :(
+    loop {
+        p.next_token_jsdoc();
+        if p.token == .EndOfFile {
+            return true;
+        }
+        if !(p.token == .WhitespaceTrivia || p.token == .NewLineTrivia) {
+            return false;
+        }
+    }
+}
+
+priv fn Parser.skip_whitespace(mut p: Parser) {
+    if (p.token == .WhitespaceTrivia || p.token == .NewLineTrivia)
+        && p.look_ahead(Parser.is_next_nonwhitespace_token_end_of_file)
+    {
+        return;
+        // Don't skip whitespace prior to EoF (or end of comment) - that shouldn't be included in any node's range
+    }
+    while p.token == .WhitespaceTrivia || p.token == .NewLineTrivia {
+        p.next_token_jsdoc();
+    }
+}
+
+priv fn Parser.skip_whitespace_or_asterisk(mut p: Parser) -> core.Text {
+    if (p.token == .WhitespaceTrivia || p.token == .NewLineTrivia)
+        && p.look_ahead(Parser.is_next_nonwhitespace_token_end_of_file)
+    {
+        return core.Text.EMPTY;
+        // Don't skip whitespace prior to EoF (or end of comment) - that shouldn't be included in any node's range
+    }
+
+    let preceding_line_break = p.scanner.has_preceding_line_break();
+    let seen_line_break = false;
+    // The tokens since the last line break are adjacent in the text (JSDoc scanning returns trivia as
+    // tokens), so the indent is one slice of it, not a list of token texts joined at the end.
+    let indent_start: Option<u32> = .None;
+    let indent_end: u32 = 0;
+    while (preceding_line_break && p.token == .AsteriskToken)
+        || p.token == .WhitespaceTrivia
+        || p.token == .NewLineTrivia
+    {
+        if p.token == .NewLineTrivia {
+            preceding_line_break = true;
+            seen_line_break = true;
+            indent_start = .None;
+        } else {
+            if indent_start.is_none() {
+                indent_start = .Some(p.scanner.token_start());
+            }
+            indent_end = p.scanner.token_end();
+            if p.token == .AsteriskToken {
+                preceding_line_break = false;
+            }
+        }
+        p.next_token_jsdoc();
+    }
+    let .Some(start) = indent_start else { return core.Text.EMPTY };
+    if seen_line_break { p.scanner.slice(start, indent_end) } else { core.Text.EMPTY }
+}
+
+priv fn Parser.parse_tag(mut p: Parser, tags: [ast.NodeId], margin: u32) -> ast.NodeId {
+    assert(p.token == .AtToken);
+    let start = p.scanner.token_start();
+    p.next_token_jsdoc();
+
+    let tag_name = p.parse_jsdoc_identifier_name(.Some(diagnostics.IDENTIFIER_EXPECTED));
+    let indent_text = p.skip_whitespace_or_asterisk();
+
+    match p.display(p.ast.text(tag_name)) {
+        "implements" => p.parse_implements_tag(start, tag_name, margin, indent_text),
+        "augments" | "extends" => {
+            p.parse_augments_tag(start, tag_name, margin, indent_text)
+        }
+        "public" => p.parse_simple_tag(
+            start,
+            .JSDocPublicTag,
+            tag_name,
+            margin,
+            indent_text,
+        ),
+        "private" => p.parse_simple_tag(
+            start,
+            .JSDocPrivateTag,
+            tag_name,
+            margin,
+            indent_text,
+        ),
+        "protected" => p.parse_simple_tag(
+            start,
+            .JSDocProtectedTag,
+            tag_name,
+            margin,
+            indent_text,
+        ),
+        "readonly" => p.parse_simple_tag(
+            start,
+            .JSDocReadonlyTag,
+            tag_name,
+            margin,
+            indent_text,
+        ),
+        "override" => p.parse_simple_tag(
+            start,
+            .JSDocOverrideTag,
+            tag_name,
+            margin,
+            indent_text,
+        ),
+        "deprecated" => {
+            p.has_deprecated_tag = true;
+            p.parse_simple_tag(
+                start,
+                .JSDocDeprecatedTag,
+                tag_name,
+                margin,
+                indent_text,
+            )
+        }
+        "this" => p.parse_this_tag(start, tag_name, margin, indent_text),
+        "arg" | "argument" | "param" => p.parse_parameter_or_property_tag(
+            start,
+            tag_name,
+            PropertyLikeParse.Parameter,
+            margin,
+        ),
+        "return" | "returns" => {
+            p.parse_return_tag(tags, start, tag_name, margin, indent_text)
+        }
+        "template" => p.parse_template_tag(start, tag_name, margin, indent_text),
+        "type" => p.parse_type_tag(tags, start, tag_name, .Some(margin), indent_text),
+        "typedef" => p.parse_typedef_tag(start, tag_name, margin, indent_text),
+        "callback" => p.parse_callback_tag(start, tag_name, margin, indent_text),
+        "overload" => p.parse_overload_tag(start, tag_name, margin, indent_text),
+        "satisfies" => p.parse_satisfies_tag(start, tag_name, margin, indent_text),
+        "see" => p.parse_see_tag(start, tag_name, margin, indent_text),
+        "exception" | "throws" => p.parse_throws_tag(start, tag_name, margin, indent_text),
+        "import" => p.parse_import_tag(start, tag_name, margin, indent_text),
+        _ => p.parse_unknown_tag(start, tag_name, margin, indent_text),
+    }
+}
+
+priv fn Parser.parse_trailing_tag_comments(
+    mut p: Parser,
+    pos: u32,
+    end: u32,
+    start_margin: u32,
+    indent_text: core.Text
+) -> Option<ast.ListId> {
+    let margin = start_margin;
+    // some tags, like typedef and callback, have already parsed their comments earlier
+    if indent_text.is_empty() {
+        margin += end - pos;
+    }
+    let initial_margin = core.Text.EMPTY;
+    if margin < indent_text.count {
+        initial_margin = slice_jsdoc_indentation(indent_text, margin);
+    }
+    p.parse_tag_comments(margin, .Some(initial_margin))
+}
+
+priv fn Parser.parse_tag_comments(
+    mut p: Parser,
+    start_indent: u32,
+    initial_margin: Option<core.Text>
+) -> Option<ast.ListId> {
+    let indent = start_indent;
+    let comments_pos = p.node_pos();
+    let comments: Vec<core.Text> = [];
+    let parts: Vec<ast.NodeId> = [];
+    let link_end: Option<u32> = .None;
+    let state = JsdocState.BeginningOfLine;
+    let backtick_count: u32 = 0;
+    let in_fenced_code_block = false;
+    let margin: Option<u32> = .None;
+
+    if initial_margin is .Some(initial_margin) {
+        // jump straight to saving comments if there is some initial indentation
+        if !initial_margin.is_empty() {
+            if margin.is_none() { margin = .Some(indent); }
+            indent += push_comment(mut comments, initial_margin);
+        }
+        state = .SawAsterisk;
+    }
+    let tok = p.token;
+    loop {
+        // Detect fenced code blocks by counting consecutive backtick tokens.
+        // Three or more consecutive backticks toggle the fenced code block state.
+        if tok != .BacktickToken && backtick_count > 0 {
+            if backtick_count >= 3 {
+                in_fenced_code_block = !in_fenced_code_block;
+            }
+            backtick_count = 0;
+        }
+        let is_default = false;
+        match tok {
+            .NewLineTrivia => {
+                state = .BeginningOfLine;
+                // don't use pushComment here because we want to keep the margin unchanged
+                comments.push(p.scanner.token_text());
+                indent = 0;
+            }
+            .AtToken => {
+                if !in_fenced_code_block && p.scanner.can_follow_jsdoc_at() {
+                    let pos = p.scanner.token_end() - 1;
+                    p.scanner.reset_pos(pos);
+                    break;
+                }
+                if in_fenced_code_block {
+                    state = .SavingBackticks;
+                } else {
+                    state = .SavingComments;
+                }
+                if margin.is_none() { margin = .Some(indent); }
+                indent += push_comment(mut comments, p.scanner.token_text());
+            }
+            .EndOfFile => {
+                // Done
+                break;
+            }
+            .WhitespaceTrivia => {
+                assert(!(state == .SavingComments
+                        || state == .SavingBackticks));
+                let whitespace = p.scanner.token_text();
+                let whitespace_len = whitespace.count;
+                if margin is .Some(margin) && indent + whitespace_len > margin {
+                    comments.push(slice_jsdoc_indentation(whitespace, core.saturating_sub(margin, indent)));
+                    if in_fenced_code_block {
+                        state = .SavingBackticks;
+                    } else {
+                        state = .SavingComments;
+                    }
+                }
+                indent += whitespace_len;
+            }
+            .OpenBraceToken => {
+                if in_fenced_code_block {
+                    state = .SavingBackticks;
+                    if margin.is_none() { margin = .Some(indent); }
+                    indent += push_comment(mut comments, p.scanner.token_text());
+                } else {
+                    state = .SavingComments;
+                    let comment_end = p.scanner.token_full_start();
+                    let link_start = p.scanner.token_end() - 1;
+                    let link = p.parse_jsdoc_link(link_start);
+                    if link is .Some(link) {
+                        let comment_start = (link_end ?? comments_pos);
+                        let text = p.ast.new_jsdoc_text(p.ast.new_texts(comments));
+                        let text = p.finish_node_with_end(text, comment_start, comment_end);
+                        parts.push(text);
+                        parts.push(link);
+                        comments.clear();
+                        link_end = .Some(p.scanner.token_end());
+                    } else {
+                        if margin.is_none() { margin = .Some(indent); }
+                        indent += push_comment(mut comments, p.scanner.token_text());
+                    }
+                }
+            }
+            .BacktickToken => {
+                backtick_count += 1;
+                if state == .SavingBackticks {
+                    state = .SavingComments;
+                } else {
+                    state = .SavingBackticks;
+                }
+                if margin.is_none() { margin = .Some(indent); }
+                indent += push_comment(mut comments, p.scanner.token_text());
+            }
+            .JSDocCommentTextToken => {
+                if state != .SavingBackticks {
+                    if in_fenced_code_block {
+                        state = .SavingBackticks;
+                    } else {
+                        state = .SavingComments;
+                    }
+                    // leading identifiers start recording as well
+                }
+                if margin.is_none() { margin = .Some(indent); }
+                indent += push_comment(mut comments, p.token_value());
+            }
+            .AsteriskToken => {
+                if state == .BeginningOfLine {
+                    // leading asterisks start recording on the *next* (non-whitespace) token
+                    state = .SawAsterisk;
+                    indent += 1;
+                } else {
+                    // record the * as a comment
+                    is_default = true;
+                }
+            }
+            _ => { is_default = true; }
+        }
+        if is_default {
+            if state != .SavingBackticks {
+                if in_fenced_code_block {
+                    state = .SavingBackticks;
+                } else {
+                    state = .SavingComments;
+                }
+                // leading identifiers start recording as well
+            }
+            if margin.is_none() { margin = .Some(indent); }
+            indent += push_comment(mut comments, p.scanner.token_text());
+        }
+        if state == .SavingComments || state == .SavingBackticks {
+            tok = p.next_jsdoc_comment_text_token(state == .SavingBackticks);
+        } else {
+            tok = p.next_token_jsdoc();
+        }
+    }
+
+    p.remove_leading_newlines(mut comments);
+    p.remove_trailing_whitespace(mut comments);
+    if !comments.is_empty() {
+        let comment_start = (link_end ?? comments_pos);
+        let text = p.ast.new_jsdoc_text(p.ast.new_texts(comments));
+        let text = p.finish_node(text, comment_start);
+        parts.push(text);
+    }
+
+    let result = if parts.is_empty() {
+        .None
+    } else {
+        let end = p.scanner.token_end();
+        Option.Some(p.new_node_list(core.new_text_range(comments_pos, end), parts))
+    };
+    result
+}
+
+priv fn Parser.parse_jsdoc_link(mut p: Parser, start: u32) -> Option<ast.NodeId> {
+    let state = p.mark();
+    let .Some(link_type) = p.parse_jsdoc_link_prefix() else {
+        p.rewind(state);
+        return .None;
+    };
+    p.next_token_jsdoc();
+    // start at token after link, then skip any whitespace
+    p.skip_whitespace();
+    let name = p.parse_jsdoc_link_name();
+    let link_text: Vec<core.Text> = [];
+    while p.token != .CloseBraceToken
+        && p.token != .NewLineTrivia
+        && p.token != .EndOfFile
+    {
+        link_text.push(p.scanner.token_text());
+        p.next_token_jsdoc(); // Couldn't this be nextTokenCommentJSDoc?
+    }
+    let text = p.ast.new_texts(link_text);
+    let create = match p.display(link_type) {
+        "link" => p.ast.new_jsdoc_link(name, text),
+        "linkcode" => p.ast.new_jsdoc_link_code(name, text),
+        _ => p.ast.new_jsdoc_link_plain(name, text),
+    };
+    let end = p.scanner.token_end();
+    .Some(p.finish_node_with_end(create, start, end))
+}
+
+priv fn Parser.parse_jsdoc_link_name(mut p: Parser) -> Option<ast.NodeId> {
+    if token_is_identifier_or_keyword(p.token) {
+        let pos = p.node_pos();
+        let name = p.parse_identifier_name();
+        while p.parse_optional(.DotToken) {
+            let right = if p.token == .PrivateIdentifier {
+                p.create_missing_identifier()
+            } else {
+                p.parse_identifier_name()
+            };
+            let qualified = p.ast.new_qualified_name(name, right);
+            name = p.finish_node(qualified, pos);
+        }
+        while p.token == .PrivateIdentifier {
+            p.scanner.re_scan_hash_token();
+            p.report_scan_errors();
+            p.next_token_jsdoc();
+            let right = p.parse_identifier();
+            let qualified = p.ast.new_qualified_name(name, right);
+            name = p.finish_node(qualified, pos);
+        }
+        return .Some(name);
+    }
+    .None
+}
+
+priv fn Parser.parse_jsdoc_link_prefix(mut p: Parser) -> Option<core.Text> {
+    p.skip_whitespace_or_asterisk();
+    if p.token == .OpenBraceToken
+        && p.next_token_jsdoc() == .AtToken
+        && token_is_identifier_or_keyword(p.next_token_jsdoc())
+    {
+        let kind = p.token_value();
+        if is_jsdoc_link_tag(p.ast.bytes(kind)) {
+            return .Some(kind);
+        }
+    }
+    .None
+}
+
+priv fn Parser.parse_unknown_tag(
+    mut p: Parser,
+    start: u32,
+    tag_name: ast.NodeId,
+    indent: u32,
+    indent_text: core.Text
+) -> ast.NodeId {
+    let pos = p.node_pos();
+    let comments = p.parse_trailing_tag_comments(start, pos, indent, indent_text);
+    let node = p.ast.new_jsdoc_unknown_tag(tag_name, comments);
+    p.finish_node(node, start)
+}
+
+priv fn Parser.try_parse_type_expression(mut p: Parser) -> Option<ast.NodeId> {
+    p.skip_whitespace_or_asterisk();
+    // An inline link starts the tag's description, not a type annotation.
+    if p.token == .OpenBraceToken
+        && p.look_ahead({ p => p.parse_jsdoc_link_prefix().is_none() })
+    {
+        .Some(p.parse_jsdoc_type_expression(false))
+    } else {
+        .None
+    }
+}
+
+priv fn Parser.parse_bracket_name_in_property_and_param_tag(
+    mut p: Parser,
+    target: u32
+) -> (ast.NodeId, bool) {
+    // Looking for something like '[foo]', 'foo', '[foo.bar]' or 'foo.bar'
+    let is_bracketed = p.parse_optional_jsdoc(.OpenBracketToken);
+    if is_bracketed {
+        p.skip_whitespace();
+    }
+    // a markdown-quoted name: `arg` is not legal jsdoc, but occurs in the wild
+    let is_backquoted = p.parse_optional_jsdoc(.BacktickToken);
+    let name = p.parse_jsdoc_entity_name(if target == PropertyLikeParse.Parameter {
+        .None
+    } else {
+        .Some(diagnostics.IDENTIFIER_EXPECTED)
+    });
+    if is_backquoted {
+        p.parse_expected_token_jsdoc(.BacktickToken);
+    }
+    if is_bracketed {
+        p.skip_whitespace();
+        // May have an optional default, e.g. '[foo = 42]'
+        if p.parse_optional_token(.EqualsToken).is_some() {
+            p.parse_expression();
+        }
+
+        p.parse_expected(.CloseBracketToken);
+    }
+
+    (name, is_bracketed)
+}
+
+priv fn Parser.parse_parameter_or_property_tag(
+    mut p: Parser,
+    start: u32,
+    tag_name: ast.NodeId,
+    target: u32,
+    indent: u32
+) -> ast.NodeId {
+    let type_expression = p.try_parse_type_expression();
+    let is_name_first = type_expression.is_none();
+    p.skip_whitespace_or_asterisk();
+
+    let (name, is_bracketed) = p.parse_bracket_name_in_property_and_param_tag(target);
+    let indent_text = p.skip_whitespace_or_asterisk();
+
+    if is_name_first {
+        type_expression = p.try_parse_type_expression();
+    }
+
+    let pos = p.node_pos();
+    let comment = p.parse_trailing_tag_comments(start, pos, indent, indent_text);
+
+    let nested_type_literal =
+        p.parse_nested_type_literal(type_expression, name, target, indent);
+    if nested_type_literal.is_some() {
+        type_expression = nested_type_literal;
+        is_name_first = true;
+    }
+    let kind = if target == PropertyLikeParse.Property {
+        ast.Kind.JSDocPropertyTag
+    } else {
+        ast.Kind.JSDocParameterTag
+    };
+    let result = p.ast.new_jsdoc_parameter_or_property_tag(
+        kind,
+        tag_name,
+        name,
+        is_bracketed,
+        type_expression,
+        is_name_first,
+        comment,
+    );
+    p.finish_node(result, start)
+}
+
+priv fn Parser.parse_nested_type_literal(
+    mut p: Parser,
+    type_expression: Option<ast.NodeId>,
+    name: ast.NodeId,
+    target: u32,
+    indent: u32
+) -> Option<ast.NodeId> {
+    if type_expression is .Some(type_expression)
+        && is_object_or_object_array_type_reference(p.ast, core.unwrap(p.ast.type_node(type_expression)))
+    {
+        let pos = p.node_pos();
+        let children_start = p.node_stack.len();
+        loop {
+            let state = p.mark();
+            let child = p.parse_child_parameter_or_property_tag(target, indent, .Some(name));
+            let .Some(child) = child else {
+                p.rewind(state);
+                break;
+            };
+            match p.ast.kind(child) {
+                .JSDocParameterTag | .JSDocPropertyTag => {
+                    p.node_stack.push(child);
+                }
+                .JSDocTemplateTag => {
+                    p.parse_error_at_range(
+                            p.ast.loc(p.ast.tag_name(child)),
+                            diagnostics.A_JSDOC_TEMPLATE_TAG_MAY_NOT_FOLLOW_A_TYPEDEF_CALLBACK_OR_OVERLOAD_TAG,
+                            [],
+                        );
+                }
+                _ => {}
+            }
+        }
+        if p.node_stack.len() > children_start {
+            let is_array_type = p.ast.kind(core.unwrap(p.ast.type_node(type_expression))) == .ArrayType;
+            let children = p.take_nodes(children_start);
+            let literal = p.ast.new_jsdoc_type_literal(children, is_array_type);
+            let literal = p.finish_node(literal, pos);
+            let node = p.ast.new_jsdoc_type_expression(literal);
+            return .Some(p.finish_node(node, pos));
+        }
+    }
+    .None
+}
+
+priv fn Parser.parse_return_tag(
+    mut p: Parser,
+    previous_tags: [ast.NodeId],
+    start: u32,
+    tag_name: ast.NodeId,
+    indent: u32,
+    indent_text: core.Text
+) -> ast.NodeId {
+    if previous_tags.any({ t => p.ast.is_jsdoc_return_tag(t) }) {
+        let end = p.scanner.token_start();
+        p.parse_error_at(
+            p.ast.pos(tag_name),
+            end,
+            diagnostics.X_0_TAG_ALREADY_SPECIFIED,
+            [p.display(p.ast.text(tag_name))],
+        );
+    }
+
+    let type_expression = p.try_parse_type_expression();
+    let pos = p.node_pos();
+    let comments = p.parse_trailing_tag_comments(start, pos, indent, indent_text);
+    let node = p.ast.new_jsdoc_return_tag(tag_name, type_expression, comments);
+    p.finish_node(node, start)
+}
+
+priv fn Parser.parse_type_tag(
+    mut p: Parser,
+    previous_tags: [ast.NodeId],
+    start: u32,
+    tag_name: ast.NodeId,
+    indent: Option<u32>,
+    indent_text: core.Text
+) -> ast.NodeId {
+    if previous_tags.any({ t => p.ast.is_jsdoc_type_tag(t) }) {
+        let end = p.scanner.token_start();
+        p.parse_error_at(
+            p.ast.pos(tag_name),
+            end,
+            diagnostics.X_0_TAG_ALREADY_SPECIFIED,
+            [p.display(p.ast.text(tag_name))],
+        );
+    }
+
+    let type_expression = p.parse_jsdoc_type_expression(true);
+    let comments: Option<ast.ListId> = .None;
+    if indent is .Some(indent) {
+        let pos = p.node_pos();
+        comments = p.parse_trailing_tag_comments(start, pos, indent, indent_text);
+    }
+    let node = p.ast.new_jsdoc_type_tag(tag_name, type_expression, comments);
+    p.finish_node(node, start)
+}
+
+priv fn Parser.parse_see_tag(
+    mut p: Parser,
+    start: u32,
+    tag_name: ast.NodeId,
+    indent: u32,
+    indent_text: core.Text
+) -> ast.NodeId {
+    let has_name_reference = p.is_identifier()
+        && !p.scanner.text()[p.scanner.token_end().to_u64()..].starts_with("://")
+        || p.token == .OpenBraceToken
+            && p.look_ahead(Parser.next_token_is_identifier_or_keyword);
+    let name_expression: Option<ast.NodeId> = .None;
+    if has_name_reference {
+        name_expression = .Some(p.parse_jsdoc_name_reference());
+    }
+    let pos = p.node_pos();
+    let comments = p.parse_trailing_tag_comments(start, pos, indent, indent_text);
+    let node = p.ast.new_jsdoc_see_tag(tag_name, name_expression, comments);
+    p.finish_node(node, start)
+}
+
+priv fn Parser.parse_implements_tag(
+    mut p: Parser,
+    start: u32,
+    tag_name: ast.NodeId,
+    margin: u32,
+    indent_text: core.Text
+) -> ast.NodeId {
+    let class_name = p.parse_jsdoc_heritage_type_reference();
+    let pos = p.node_pos();
+    let comments = p.parse_trailing_tag_comments(start, pos, margin, indent_text);
+    let node = p.ast.new_jsdoc_implements_tag(tag_name, class_name, comments);
+    p.finish_node(node, start)
+}
+
+priv fn Parser.parse_augments_tag(
+    mut p: Parser,
+    start: u32,
+    tag_name: ast.NodeId,
+    margin: u32,
+    indent_text: core.Text
+) -> ast.NodeId {
+    let class_name = p.parse_jsdoc_heritage_type_reference();
+    let pos = p.node_pos();
+    let comments = p.parse_trailing_tag_comments(start, pos, margin, indent_text);
+    let node = p.ast.new_jsdoc_augments_tag(tag_name, class_name, comments);
+    p.finish_node(node, start)
+}
+
+priv fn Parser.parse_satisfies_tag(
+    mut p: Parser,
+    start: u32,
+    tag_name: ast.NodeId,
+    margin: u32,
+    indent_text: core.Text
+) -> ast.NodeId {
+    let type_expression = p.parse_jsdoc_type_expression(false);
+    let pos = p.node_pos();
+    let comments = p.parse_trailing_tag_comments(start, pos, margin, indent_text);
+    let node = p.ast.new_jsdoc_satisfies_tag(tag_name, type_expression, comments);
+    p.finish_node(node, start)
+}
+
+priv fn Parser.parse_throws_tag(
+    mut p: Parser,
+    start: u32,
+    tag_name: ast.NodeId,
+    margin: u32,
+    indent_text: core.Text
+) -> ast.NodeId {
+    let type_expression = p.try_parse_type_expression();
+    let pos = p.node_pos();
+    let comment = p.parse_trailing_tag_comments(start, pos, margin, indent_text);
+    let node = p.ast.new_jsdoc_throws_tag(tag_name, type_expression, comment);
+    p.finish_node(node, start)
+}
+
+priv fn Parser.parse_import_tag(
+    mut p: Parser,
+    start: u32,
+    tag_name: ast.NodeId,
+    margin: u32,
+    indent_text: core.Text
+) -> ast.NodeId {
+    let after_import_tag_pos = p.scanner.token_full_start();
+
+    let identifier: Option<ast.NodeId> = .None;
+    if p.is_identifier() {
+        identifier = .Some(p.parse_identifier());
+    }
+
+    let import_clause = p.try_parse_import_clause(
+        identifier,
+        after_import_tag_pos,
+        .TypeKeyword,
+        true,
+    );
+    let module_specifier = p.parse_module_specifier();
+    let attributes = p.try_parse_import_attributes();
+
+    let pos = p.node_pos();
+    let comments = p.parse_trailing_tag_comments(start, pos, margin, indent_text);
+    let node = p.ast.new_jsdoc_import_tag(
+        tag_name,
+        import_clause,
+        module_specifier,
+        attributes,
+        comments,
+    );
+    p.finish_node(node, start)
+}
+
+priv fn Parser.parse_jsdoc_heritage_type_reference(mut p: Parser) -> ast.NodeId {
+    let used_brace = p.parse_optional(.OpenBraceToken);
+    let pos = p.node_pos();
+    let type_name =
+        p.parse_jsdoc_identifier_name(.Some(diagnostics.IDENTIFIER_EXPECTED));
+    while p.parse_optional(.DotToken) {
+        let name = p.parse_jsdoc_identifier_name(.Some(diagnostics.IDENTIFIER_EXPECTED));
+        let qualified = p.ast.new_qualified_name(type_name, name);
+        type_name = p.finish_node(qualified, pos);
+    }
+    p.scanner.set_skip_jsdoc_leading_asterisks(true);
+    let type_arguments = p.parse_type_arguments();
+    p.scanner.set_skip_jsdoc_leading_asterisks(false);
+    let node = p.ast.new_type_reference_node(type_name, type_arguments);
+    let node = p.finish_node(node, pos);
+    if used_brace {
+        p.skip_whitespace();
+        p.parse_expected(.CloseBraceToken);
+    }
+    node
+}
+
+priv fn Parser.parse_simple_tag(
+    mut p: Parser,
+    start: u32,
+    kind: ast.Kind,
+    tag_name: ast.NodeId,
+    margin: u32,
+    indent_text: core.Text
+) -> ast.NodeId {
+    let pos = p.node_pos();
+    let comments = p.parse_trailing_tag_comments(start, pos, margin, indent_text);
+    let node = match kind {
+        .JSDocPublicTag => p.ast.new_jsdoc_public_tag(tag_name, comments)
+        .JSDocPrivateTag => p.ast.new_jsdoc_private_tag(tag_name, comments)
+        .JSDocProtectedTag => p.ast.new_jsdoc_protected_tag(tag_name, comments)
+        .JSDocReadonlyTag => p.ast.new_jsdoc_readonly_tag(tag_name, comments)
+        .JSDocOverrideTag => p.ast.new_jsdoc_override_tag(tag_name, comments)
+        _ => p.ast.new_jsdoc_deprecated_tag(tag_name, comments)
+    };
+    p.finish_node(node, start)
+}
+
+priv fn Parser.parse_this_tag(
+    mut p: Parser,
+    start: u32,
+    tag_name: ast.NodeId,
+    margin: u32,
+    indent_text: core.Text
+) -> ast.NodeId {
+    let type_expression = p.parse_jsdoc_type_expression(true);
+    p.skip_whitespace();
+    let pos = p.node_pos();
+    let comments = p.parse_trailing_tag_comments(start, pos, margin, indent_text);
+    let result = p.ast.new_jsdoc_this_tag(tag_name, type_expression, comments);
+    p.finish_node(result, start)
+}
+
+priv fn Parser.parse_jsdoc_type_name_with_namespace(mut p: Parser, nested: bool) -> Option<ast.NodeId> {
+    let start = p.scanner.token_start();
+    if !token_is_identifier_or_keyword(p.token) {
+        return .None;
+    }
+    let type_name_or_namespace_name = p.parse_jsdoc_identifier_name(.None);
+    if p.parse_optional_jsdoc(.DotToken) {
+        let body = p.parse_jsdoc_type_name_with_namespace(true);
+        let jsdoc_namespace_node = p.ast.new_module_declaration(
+            .None,
+            .NamespaceKeyword,
+            type_name_or_namespace_name,
+            .None,
+            body,
+        );
+        if nested {
+            p.ast.add_flags(jsdoc_namespace_node, ast.NodeFlags.NestedNamespace);
+        }
+        return .Some(p.finish_node(jsdoc_namespace_node, start));
+    }
+    if nested {
+        p.ast.add_flags(type_name_or_namespace_name, ast.NodeFlags.IdentifierIsInJSDocNamespace);
+    }
+    .Some(type_name_or_namespace_name)
+}
+
+priv fn Parser.parse_typedef_tag(
+    mut p: Parser,
+    start: u32,
+    tag_name: ast.NodeId,
+    indent: u32,
+    indent_text: core.Text
+) -> ast.NodeId {
+    let type_expression = p.try_parse_type_expression();
+    p.skip_whitespace_or_asterisk();
+    let full_name = p.parse_jsdoc_type_name_with_namespace(false);
+    if full_name.is_none() {
+        full_name =
+            .Some(p.parse_jsdoc_identifier_name(.Some(diagnostics.IDENTIFIER_EXPECTED)));
+    }
+    p.skip_whitespace();
+    let comment = p.parse_tag_comments(indent, .None);
+
+    let end: Option<u32> = .None;
+    let has_children = false;
+    if type_expression.is_none()
+        || is_object_or_object_array_type_reference(p.ast, 
+            core.unwrap(p.ast.type_node(core.unwrap(type_expression))),
+        )
+    {
+        let child_type_tag: Option<ast.NodeId> = .None;
+        let property_tags_start = p.node_stack.len();
+        loop {
+            let state = p.mark();
+            let child = p.parse_child_property_tag(indent);
+            let .Some(child) = child else {
+                p.rewind(state);
+                break;
+            };
+            has_children = true;
+            match p.ast.kind(child) {
+                .JSDocTemplateTag => {
+                    p.parse_error_at_range(
+                        p.ast.loc(p.ast.tag_name(child)),
+                        diagnostics.A_JSDOC_TEMPLATE_TAG_MAY_NOT_FOLLOW_A_TYPEDEF_CALLBACK_OR_OVERLOAD_TAG,
+                        [],
+                    );
+                }
+                .JSDocTypeTag => {
+                    if child_type_tag.is_none() {
+                        child_type_tag = .Some(child);
+                    } else {
+                        let n = p.diagnostics.len();
+                        p.parse_error_at_current_token(
+                            diagnostics.A_JSDOC_TYPEDEF_COMMENT_MAY_NOT_CONTAIN_MULTIPLE_TYPE_TAGS,
+                            [],
+                        );
+                        if p.diagnostics.len() > n {
+                            let related = ast.new_diagnostic(core.new_text_range(0, 0),
+                                diagnostics.THE_TAG_WAS_FIRST_SPECIFIED_HERE,
+                                [],
+                            );
+                            p.add_related_info(related);
+                        }
+                    }
+                }
+                _ => { p.node_stack.push(child); }
+            }
+        }
+        if has_children {
+            let is_array_type = (type_expression is .Some(t) && p.ast.kind(core.unwrap(p.ast.type_node(t))) == .ArrayType);
+            let jsdoc_property_tags = p.take_nodes(property_tags_start);
+            let first_pos: Option<u32> = if p.ast.first(jsdoc_property_tags) is .Some(t) { .Some(p.ast.pos(t)) } else { .None };
+            let jsdoc_type_literal =
+                p.ast.new_jsdoc_type_literal(jsdoc_property_tags, is_array_type);
+            let child_type_expression: Option<ast.NodeId> =
+                if child_type_tag is .Some(t) { .Some(p.ast.jsdoc_type_tag_type_expression(t)) } else { .None };
+            if child_type_expression is .Some(child_type_expression)
+                && !is_object_or_object_array_type_reference(p.ast, core.unwrap(p.ast.type_node(child_type_expression)))
+            {
+                type_expression = .Some(child_type_expression);
+            } else {
+                // !!! This differs from Strada but prevents a crash
+                let pos = first_pos ?? start;
+                type_expression = .Some(p.finish_node(jsdoc_type_literal, pos));
+            }
+            end = .Some(p.ast.end(core.unwrap(type_expression)));
+        }
+    }
+
+    // Only include the characters between the name end and the next token if a comment was actually parsed out - otherwise it's just whitespace
+    let end = end ?? (
+        if has_children && type_expression is .Some(type_expression) {
+            p.ast.end(type_expression)
+        } else if comment.is_some() {
+            p.node_pos()
+        } else if full_name is .Some(full_name) {
+            p.ast.end(full_name)
+        } else if type_expression is .Some(type_expression) {
+            p.ast.end(type_expression)
+        } else {
+            p.ast.end(tag_name)
+        }
+    );
+
+    if comment.is_none() {
+        comment = p.parse_trailing_tag_comments(start, end, indent, indent_text);
+    }
+
+    let typedef_tag =
+        p.ast.new_jsdoc_typedef_tag(tag_name, type_expression, full_name, comment);
+    let typedef_tag = p.finish_node_with_end(typedef_tag, start, end);
+    if type_expression is .Some(type_expression) {
+        p.ast.set_parent(type_expression, .Some(typedef_tag)); // forcibly overwrite parent potentially set by inner type expression parse
+    }
+    typedef_tag
+}
+
+priv fn Parser.parse_callback_tag_parameters(mut p: Parser, indent: u32) -> ast.ListId {
+    let parameters_start = p.node_stack.len();
+    let pos = p.node_pos();
+    loop {
+        let state = p.mark();
+        let child = p.parse_child_parameter_or_property_tag(
+            PropertyLikeParse.CallbackParameter,
+            indent,
+            .None,
+        );
+        let .Some(child) = child else {
+            p.rewind(state);
+            break;
+        };
+        if p.ast.kind(child) == .JSDocTemplateTag {
+            p.parse_error_at_range(
+                p.ast.loc(p.ast.tag_name(child)),
+                diagnostics.A_JSDOC_TEMPLATE_TAG_MAY_NOT_FOLLOW_A_TYPEDEF_CALLBACK_OR_OVERLOAD_TAG,
+                [],
+            );
+        } else {
+            p.node_stack.push(child);
+        }
+    }
+    let end = p.node_pos();
+    p.finish_node_list(parameters_start, core.new_text_range(pos, end))
+}
+
+priv fn Parser.parse_jsdoc_signature(mut p: Parser, start: u32, indent: u32) -> ast.NodeId {
+    let parameters = p.parse_callback_tag_parameters(indent);
+    let return_tag: Option<ast.NodeId> = .None;
+    let state = p.mark();
+    if p.parse_optional_jsdoc(.AtToken) {
+        let tag = p.parse_tag([], indent);
+        if p.ast.kind(tag) == .JSDocReturnTag {
+            return_tag = .Some(tag);
+        }
+    }
+    if return_tag.is_none() {
+        p.rewind(state);
+    }
+    let node = p.ast.new_jsdoc_signature(.None, parameters, return_tag);
+    p.finish_node(node, start)
+}
+
+priv fn Parser.parse_callback_tag(
+    mut p: Parser,
+    start: u32,
+    tag_name: ast.NodeId,
+    indent: u32,
+    indent_text: core.Text
+) -> ast.NodeId {
+    let full_name = p.parse_jsdoc_type_name_with_namespace(false);
+    if full_name.is_none() {
+        full_name =
+            .Some(p.parse_jsdoc_identifier_name(.Some(diagnostics.IDENTIFIER_EXPECTED)));
+    }
+    p.skip_whitespace();
+    let comment = p.parse_tag_comments(indent, .None);
+    let pos = p.node_pos();
+    let type_expression = p.parse_jsdoc_signature(pos, indent);
+    if comment.is_none() {
+        let pos = p.node_pos();
+        comment = p.parse_trailing_tag_comments(start, pos, indent, indent_text);
+    }
+    let end = if comment.is_some() {
+        p.node_pos()
+    } else {
+        p.ast.end(type_expression)
+    };
+    let node =
+        p.ast.new_jsdoc_callback_tag(tag_name, type_expression, full_name, comment);
+    p.finish_node_with_end(node, start, end)
+}
+
+priv fn Parser.parse_overload_tag(
+    mut p: Parser,
+    start: u32,
+    tag_name: ast.NodeId,
+    indent: u32,
+    indent_text: core.Text
+) -> ast.NodeId {
+    p.skip_whitespace();
+    let comment = p.parse_tag_comments(indent, .None);
+    let type_expression = p.parse_jsdoc_signature(start, indent);
+    if comment.is_none() {
+        let pos = p.node_pos();
+        comment = p.parse_trailing_tag_comments(start, pos, indent, indent_text);
+    }
+    let end = if comment.is_some() {
+        p.node_pos()
+    } else {
+        p.ast.end(type_expression)
+    };
+    let node = p.ast.new_jsdoc_overload_tag(tag_name, type_expression, comment);
+    p.finish_node_with_end(node, start, end)
+}
+
+priv fn Parser.parse_child_property_tag(mut p: Parser, indent: u32) -> Option<ast.NodeId> {
+    p.parse_child_parameter_or_property_tag(PropertyLikeParse.Property, indent, .None)
+}
+
+priv fn Parser.parse_child_parameter_or_property_tag(
+    mut p: Parser,
+    target: u32,
+    indent: u32,
+    name: Option<ast.NodeId>
+) -> Option<ast.NodeId> {
+    let can_parse_tag = true;
+    let seen_asterisk = false;
+    loop {
+        match p.next_token_jsdoc() {
+            .AtToken => {
+                if can_parse_tag && p.scanner.can_follow_jsdoc_at() {
+                    let child = p.try_parse_child_tag(target, indent);
+                    if child is .Some(child) && name is .Some(name)
+                        && (p.ast.kind(child) == .JSDocParameterTag
+                            || p.ast.kind(child) == .JSDocPropertyTag)
+                        && !p.ast.node_is_missing(core.unwrap(p.ast.name(child)))
+                        && (p.ast.is_identifier(core.unwrap(p.ast.name(child)))
+                            || !texts_equal(p.ast,
+                                name,
+                                p.ast.qualified_name_left(core.unwrap(p.ast.name(child))),
+                            ))
+                    {
+                        return .None;
+                    }
+                    return child;
+                }
+                seen_asterisk = false;
+            }
+            .NewLineTrivia => {
+                can_parse_tag = true;
+                seen_asterisk = false;
+            }
+            .AsteriskToken => {
+                if seen_asterisk {
+                    can_parse_tag = false;
+                }
+                seen_asterisk = true;
+            }
+            .Identifier => {
+                can_parse_tag = false;
+            }
+            .EndOfFile => {
+                return .None;
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn Parser.try_parse_child_tag(
+    mut p: Parser,
+    target: u32,
+    indent: u32
+) -> Option<ast.NodeId> {
+    assert(p.token == .AtToken);
+    let start = p.scanner.token_full_start();
+    p.next_token_jsdoc();
+
+    let tag_name = p.parse_jsdoc_identifier_name(.Some(diagnostics.IDENTIFIER_EXPECTED));
+    let indent_text = p.skip_whitespace_or_asterisk();
+    let t = 0;
+    match p.display(p.ast.text(tag_name)) {
+        "type" => {
+            if target == PropertyLikeParse.Property {
+                return .Some(p.parse_type_tag([], start, tag_name, .None, core.Text.EMPTY));
+            }
+        }
+        "prop" | "property" => {
+            t = PropertyLikeParse.Property;
+        }
+        "arg" | "argument" | "param" => {
+            t = PropertyLikeParse.Parameter | PropertyLikeParse.CallbackParameter;
+        }
+        "template" => {
+            return .Some(p.parse_template_tag(start, tag_name, indent, indent_text));
+        }
+        "this" => {
+            return .Some(p.parse_this_tag(start, tag_name, indent, indent_text));
+        }
+        _ => return .None,
+    }
+    if (target & t == 0) {
+        return .None;
+    }
+    .Some(p.parse_parameter_or_property_tag(start, tag_name, target, indent))
+}
+
+priv fn Parser.parse_template_tag_type_parameter(mut p: Parser) -> Option<ast.NodeId> {
+    let type_parameter_pos = p.node_pos();
+    let is_bracketed = p.parse_optional_jsdoc(.OpenBracketToken);
+    if is_bracketed {
+        p.skip_whitespace();
+    }
+
+    let modifiers = p.parse_modifiers_ex(false, true, false);
+    let name = p.parse_jsdoc_identifier_name(.Some(diagnostics.UNEXPECTED_TOKEN_A_TYPE_PARAMETER_NAME_WAS_EXPECTED_WITHOUT_CURLY_BRACES));
+    let default_type: Option<ast.NodeId> = .None;
+    if is_bracketed {
+        p.skip_whitespace();
+        p.parse_expected(.EqualsToken);
+        let save_context_flags = p.context_flags;
+        p.set_context_flags(ast.NodeFlags.JSDoc, true);
+        default_type = .Some(p.parse_jsdoc_type());
+        p.context_flags = save_context_flags;
+        p.parse_expected(.CloseBracketToken);
+    }
+
+    if p.ast.node_is_missing(name) {
+        return .None;
+    }
+    let node = p.ast.new_type_parameter_declaration(
+        modifiers,
+        name,
+        .None,
+        .None,
+        default_type,
+    );
+    .Some(p.finish_node(node, type_parameter_pos))
+}
+
+priv fn Parser.parse_template_tag_type_parameters(mut p: Parser) -> ast.ListId {
+    let start = p.node_stack.len();
+    loop {
+        // do-while loop
+        p.skip_whitespace();
+        let node = p.parse_template_tag_type_parameter();
+        if node is .Some(node) {
+            p.node_stack.push(node);
+        }
+        p.skip_whitespace_or_asterisk();
+        if !p.parse_optional_jsdoc(.CommaToken) {
+            break;
+        }
+    }
+    // Go builds a zero-valued ast.TypeParameterList{} literal, whose Loc is (0, 0).
+    p.finish_node_list(start, core.new_text_range(0, 0))
+}
+
+priv fn Parser.parse_template_tag(
+    mut p: Parser,
+    start: u32,
+    tag_name: ast.NodeId,
+    indent: u32,
+    indent_text: core.Text
+) -> ast.NodeId {
+    // The template tag looks like one of the following:
+    //   @template T,U,V
+    //   @template {Constraint} T
+    //
+    // According to the [closure docs](https://github.com/google/closure-compiler/wiki/Generic-Types#multiple-bounded-template-types):
+    //   > Multiple bounded generics cannot be declared on the same line. For the sake of clarity, if multiple templates share the same
+    //   > type bound they must be declared on separate lines.
+    //
+    // TODO: Determine whether we should enforce this in the checker.
+    // TODO: Consider moving the `constraint` to the first type parameter as we could then remove `getEffectiveConstraintOfTypeParameter`.
+    // TODO: Consider only parsing a single type parameter if there is a constraint.
+    let constraint: Option<ast.NodeId> = .None;
+    if p.token == .OpenBraceToken {
+        constraint = .Some(p.parse_jsdoc_type_expression(false));
+    }
+    let type_parameters = p.parse_template_tag_type_parameters();
+    let pos = p.node_pos();
+    let comments = p.parse_trailing_tag_comments(start, pos, indent, indent_text);
+    let result =
+        p.ast.new_jsdoc_template_tag(tag_name, constraint, type_parameters, comments);
+    p.finish_node(result, start)
+}
+
+priv fn Parser.parse_optional_jsdoc(mut p: Parser, t: ast.Kind) -> bool {
+    if p.token == t {
+        p.next_token_jsdoc();
+        return true;
+    }
+    false
+}
+
+priv fn Parser.parse_jsdoc_entity_name(
+    mut p: Parser,
+    diagnostic_message: Option<diagnostics.Message>
+) -> ast.NodeId {
+    let entity = p.parse_jsdoc_identifier_name(diagnostic_message);
+    if p.parse_optional(.OpenBracketToken) {
+        p.parse_expected(.CloseBracketToken);
+        // Note that y[] is accepted as an entity name, but the postfix brackets are not saved for checking.
+        // Technically usejsdoc.org requires them for specifying a property of a type equivalent to Array<{ x: ...}>
+        // but it's not worth it to enforce that restriction.
+    }
+    while p.parse_optional(.DotToken) {
+        let name = p.parse_jsdoc_identifier_name(.Some(diagnostics.IDENTIFIER_EXPECTED));
+        if p.parse_optional(.OpenBracketToken) {
+            p.parse_expected(.CloseBracketToken);
+        }
+        let pos = p.ast.pos(entity);
+        let qualified = p.ast.new_qualified_name(entity, name);
+        entity = p.finish_node(qualified, pos);
+    }
+    entity
+}
+
+priv fn Parser.parse_jsdoc_identifier_name(
+    mut p: Parser,
+    diagnostic_message: Option<diagnostics.Message>
+) -> ast.NodeId {
+    if !token_is_identifier_or_keyword(p.token) {
+        if diagnostic_message is .Some(diagnostic_message) {
+            p.parse_error_at_current_token(diagnostic_message, []);
+        } else if is_reserved_word(p.token) {
+            let text = p.display(p.scanner.token_text());
+            p.parse_error_at_current_token(
+                diagnostics.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_THAT_CANNOT_BE_USED_HERE,
+                [text],
+            );
+        }
+        let identifier = p.new_identifier(core.Text.EMPTY);
+        let pos = p.node_pos();
+        return p.finish_node(identifier, pos);
+    }
+    let pos = p.scanner.token_start();
+    let end = p.scanner.token_end();
+    let text = p.token_value();
+    p.next_token_jsdoc();
+    let identifier = p.new_identifier(text);
+    p.finish_node_with_end(identifier, pos, end)
+}
+
+fn slice_jsdoc_indentation(text: core.Text, start: u32) -> core.Text {
+    core.Text { at: text.at + start, count: text.count - start }
+}
+
+/// Go `pushComment`, without its first statement: a margin that is not set yet becomes the indent.
+fn push_comment(mut comments: Vec<core.Text>, text: core.Text) -> u32 {
+    comments.push(text);
+    text.count
+}
+
+fn Parser.remove_leading_newlines(p: Parser, mut comments: Vec<core.Text>) {
+    let i: u64 = 0;
+    while i < comments.len() && p.ast.bytes(comments[i]).all({ b => b == '\r' || b == '\n' }) { i += 1; }
+    for k in i..comments.len() { comments[k - i] = comments[k]; }
+    comments.truncate(comments.len() - i);
+}
+
+fn Parser.trim_right(p: Parser, text: core.Text, is_trimmed: u32 -> bool) -> core.Text {
+    let bytes = p.ast.bytes(text);
+    let end = bytes.len();
+    while end > 0 {
+        let (ch, size) = stringutil.decode_last_rune(bytes[..end]);
+        if !is_trimmed(ch) { break; }
+        end -= size;
+    }
+    core.Text { at: text.at, count: end.to_u32() }
+}
+
+fn Parser.remove_trailing_whitespace(p: Parser, mut comments: Vec<core.Text>) {
+    while comments.len() > 0 {
+        let last = comments.len() - 1;
+        let trimmed = p.trim_right(comments[last], stringutil.is_white_space_like);
+        if !trimmed.is_empty() {
+            comments[last] = trimmed;
+            return;
+        }
+        comments.truncate(last);
+    }
+}
+
+fn is_jsdoc_link_tag(kind: [u8]) -> bool { kind.eq("link") || kind.eq("linkcode") || kind.eq("linkplain") }
+
+fn texts_equal(a: ast.Ast, first: ast.NodeId, second: ast.NodeId) -> bool {
+    let (x, y) = (first, second);
+    while !a.is_identifier(x) || !a.is_identifier(y) {
+        if a.is_identifier(x)
+            || a.is_identifier(y)
+            || !a.same_text(a.text(a.qualified_name_right(x)), a.text(a.qualified_name_right(y)))
+        {
+            return false;
+        }
+        x = a.qualified_name_left(x);
+        y = a.qualified_name_left(y);
+    }
+    a.same_text(a.text(x), a.text(y))
+}
+
+priv fn is_object_or_object_array_type_reference(a: ast.Ast, node: ast.NodeId) -> bool {
+    match a.kind(node) {
+        .ObjectKeyword => true,
+        .ArrayType => {
+            is_object_or_object_array_type_reference(a, a.array_type_node_element_type(node))
+        }
+        _ => {
+            if a.is_type_reference_node(node) {
+                let ref = node;
+                return a.is_identifier(a.type_reference_node_type_name(ref))
+                    && a.text_is(a.text(a.type_reference_node_type_name(ref)), "Object")
+                    && a.type_reference_node_type_arguments(ref).is_none();
+            }
+            false
+        }
+    }
+}
