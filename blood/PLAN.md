@@ -1,0 +1,65 @@
+# Plan for the Blood version
+
+The five stages in [PORTING.md](PORTING.md) are split into parts. Each part gets its own thread, branch and pull request, and
+starts from `main` after the pull request of the part before it is merged. One thread works at a time, because the computer
+crashed when several heavy jobs ran together. A part's pull request updates its row here.
+
+Line counts are Go lines without tests, at the pinned commit. "Same as Go" means the existing comparison program in
+`tools/oracle` or the reference baselines in `ts-ref` show no difference.
+
+| Part | Work | Go lines | Done when | State |
+| --- | --- | --- | --- | --- |
+| 1 | Scanner and parser | | Trees same as Go | Merged (PR 1) |
+| 2a | How trees, symbols and types are shared by threads; binder | 4k | `tools/oracle/binder` same as Go | |
+| 2b | File system, package.json, module resolution, tsconfig, loading a program | 25k | `tools/oracle/module` same as Go; same file lists and config diagnostics | |
+| 2c | What the checker imports: printer, source maps, evaluator, pseudochecker, astnav, module specifiers | 18k | `tools/oracle/printer` and `modulespecifiers` same as Go | |
+| 2d | Checker, first half, and the test runner | 30k | Every conformance test that reaches no unported function matches its baselines; the others are listed | |
+| 2e | Checker, second half | 33k | All `.errors.txt`, `.types` and `.symbols` baselines pass that the Rust version passes | |
+| 2f | Checker threads, speed and memory of the whole check | | Same results at 1, 4 and 8 checkers; the speed rule holds for complete checks, against the default and the fast mode of Rust | |
+| 3a | JavaScript output and source maps | 20k | `.js`, `.js.map` and `.sourcemap.txt` baselines | |
+| 3b | Declaration output | 4k | `.d.ts` parts of the baselines | |
+| 3c | Command line, incremental builds, `--build`, watch | 17k | `tools/oracle/tsctests` and `incremental` same as Go | |
+| 4a | Language service features and formatting | 47k | Fourslash groups that the Rust version passes | |
+| 4b | Language server and project system | 36k | `tools/oracle/lsp`; Fourslash through the server | |
+| 4c | API server | 18k | The API checks that the Rust version passes | |
+| 4d | Lint (the Rust crate and tsgolint are the reference) | | The lint baselines that the Rust version passes | |
+| 5 | Switch the npm packages, WebAssembly and playground to Blood; remove the Rust code | | Every check above with Blood only | |
+
+A part that turns out too large for one thread is split in two before the work starts, and this table says so.
+
+## Rules for every part
+
+- `AGENTS.md`, `docs/PORTING.md` and `PORTING.md` apply. The Go code at the pinned commit decides; the Rust code is only a second
+  opinion. Never edit files in `ts-ref`.
+- Results stay identical to Go. No speedup is worth a different result, a skipped check or a data race.
+- Every part must be faster than the Rust version. See "Speed" below.
+- Say exactly what was checked and what was not. Never weaken a comparison or leave out a file to make it pass; list what differs.
+- Reuse the comparison programs in `tools/oracle`. A new one is a small addition there, in Go and Blood, with a job in
+  `.github/workflows/blood.yml`.
+- A function that is not ported yet stops the program with its Go name. It never returns a made-up value.
+- One heavy job at a time, at most four worker processes, no memory stress tests.
+- When something in Blood blocks the work, make the smallest program that shows it and write it down in `PORTING.md` with the
+  workaround.
+- The pull request goes to the fork, never to its parent. It stays open until the maintainer merges it.
+- Before the pull request, update `PORTING.md` with what the next part must know.
+
+## Speed
+
+The maintainer requires maximum performance in every part, for real use and not only for benchmarks. A part is not done while it is
+slower than Rust.
+
+- Compare wall time, instructions retired and peak memory with the Rust version: same machine, input and thread count, release
+  against release and PGO against PGO, repeated and interleaved. Blood must win on wall time and instructions, and must not use more
+  memory.
+- Both sides do the same work and keep the same results. Work that is left out or put off to a later phase does not count as a gain.
+- Measure what users run: the projects in `bench/projects.json` as soon as a part can load them, small and large files, cold and
+  warm runs, one thread and the default number, and for the language server the time per request. Before that, use the conformance
+  and library files.
+- Report each project or kind of input, not only the total. One that is slower than Rust is a defect to fix, even when the total is
+  faster. Also look for inputs whose time grows faster than their size, and compare them with Go and Rust.
+- Nothing may depend on recognizing a benchmark: no special cases for its files, names or sizes, and no limits tuned to it. Keep
+  some inputs out of tuning and PGO training, and check the final numbers on those.
+- Choose data layouts for speed from the start: they are hard to change later. After the port is correct, profile and improve until
+  the profile shows no clear waste, not only until Rust is beaten.
+- A later part must not slow down an earlier one. Measure the earlier parts again before the pull request.
+- If a part cannot reach this, it is blocked, not done: report the numbers, the profile, what was tried and the options.

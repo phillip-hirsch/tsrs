@@ -135,7 +135,8 @@ function oneLine(head, body) {
 
 function genFlags() {
     const out = ["namespace ast;", "", "// Flag sets are plain `u32`s: test with `f & NodeFlags.X != 0`, combine with `|`.", ""];
-    for (const [file, type] of [["nodeflags", "NodeFlags"], ["tokenflags", "TokenFlags"], ["modifierflags", "ModifierFlags"]]) {
+    const sources = [["nodeflags", "NodeFlags"], ["tokenflags", "TokenFlags"], ["modifierflags", "ModifierFlags"], ["symbolflags", "SymbolFlags"], ["checkflags", "CheckFlags"], ["flow", "FlowFlags"]];
+    for (const [file, type] of sources) {
         out.push(`/// Go \`ast.${type}\`.`, "@derive(Copy)", `pub struct ${type} {}`, "");
         for (const line of goBlock(read(`ast/${file}.go`))) {
             const [, code, comment] = /^([^/]*?)\s*(\/\/.*)?$/.exec(line);
@@ -145,7 +146,7 @@ function genFlags() {
             }
             const m = new RegExp(`^${type}(\\w+)(?:\\s+${type})?\\s*=\\s*(.*)$`).exec(code);
             if (!m) throw new Error(`bad flag line: ${line}`);
-            const value = m[2].replace(new RegExp(`\\b${type}(\\w+)`, "g"), `${type}.$1`).replace(/& \^/g, "& ~").replace(/1<<30 - 1/, "(1 << 30) - 1").replace(/&\^/g, "& ~");
+            const value = m[2].replace(new RegExp(`\\b${type}(\\w+)`, "g"), `${type}.$1`).replace(/&? ?\^/g, (m) => (m.includes("&") ? "& ~" : "~")).replace(/1<<30 - 1/, "(1 << 30) - 1");
             out.push(`pub const ${type}.${m[1]}: u32 = ${value};${comment ? ` ${comment}` : ""}`);
         }
         out.push("");
@@ -184,7 +185,8 @@ function storageOf(m) {
 
 const isNodeFlags = (m) => m.type.kind === "primitive" && m.type.name === "NodeFlags";
 const isAny = (m) => m.type.kind === "primitive" && m.type.name === "any";
-// Go-only members (symbols, locals, flow nodes) belong to the binder.
+// Go-only members (symbols, locals, flow nodes) are written by the binder. They follow the other slots, and the parser leaves them zero.
+const isBound = (m) => m.goOnly && m.name !== "facts";
 const isStored = (m) => !m.noGo && !m.goOnly && !m.isKindParam() && !isNodeFlags(m) && !isAny(m);
 
 function makeField(owner, m) {
@@ -220,6 +222,17 @@ function layoutOf(owner, own, bases, seen = new Set()) {
     return { fields, offsets, slots };
 }
 
+function boundMembers(own, bases, seen = new Set()) {
+    const names = own.filter(isBound).map((m) => m.name);
+    for (const key of bases) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const base = api.getBase(key);
+        names.push(...boundMembers(base.fields, base.extendsKeys, seen));
+    }
+    return names;
+}
+
 const nodes = api.nodes();
 const byKind = new Map();
 for (const n of nodes) for (const k of n.allKinds()) byKind.set(k.name, n);
@@ -234,6 +247,8 @@ for (const n of nodes) {
     // The shallowest field of a name wins, as Go promotes embedded fields.
     l.byName = new Map();
     for (const f of l.fields) if (!l.byName.has(f.name)) l.byName.set(f.name, f);
+    l.bound = boundMembers(n.members.filter((m) => !m.inherited), n.extendsKeys);
+    if (n.name === "SourceFile") l.bound.push("File"); // where its `FileInfo` is
     layouts.set(n.name, l);
 }
 const canonicalKinds = (node) => [...byKind].filter(([, n]) => n === node).map(([k]) => k);
@@ -268,6 +283,7 @@ function writeSlots(f, v) {
 // Bases whose fields are read on any node that has them (Go's `FunctionLikeData()`, `BodyData()`, ...).
 const BASE_ACCESSORS = ["BodyBase", "CaseOrDefaultClauseBase", "ClassLikeBase", "FunctionLikeBase", "JSDocTagBase", "LiteralLikeNodeBase", "TemplateLiteralLikeNodeBase"];
 const NO_SLOT = 255;
+const HEADER_WORDS = 4; // `HEADER` in ast.blood
 
 const emitted = new Set();
 function fn(out, name, lines) {
@@ -365,6 +381,14 @@ function genNodes() {
     const perKind = (value) => kindNames.map((k) => (byKind.has(k) ? value(byKind.get(k)) : value()));
     out.push("/// How many slots each kind's nodes have.");
     out.push(...table("SLOT_COUNTS", "u8", perKind((n) => (n ? layouts.get(n.name).slots : 0))));
+
+    out.push("/// How many slots of the binder follow those.");
+    out.push(...table("BINDER_SLOT_COUNTS", "u8", perKind((n) => (n ? layouts.get(n.name).bound.length : 0))));
+    out.push("// The place of each word that the binder sets, counted from the start of the node, 0 in a kind without it.");
+    for (const name of [...new Set(nodes.flatMap((n) => layouts.get(n.name).bound))]) {
+        const place = (l) => (l.bound.includes(name) ? HEADER_WORDS + l.slots + l.bound.indexOf(name) : 0);
+        out.push(...table(`${screamingSnakeCase(name)}_SLOT`, "u8", perKind((n) => (n ? place(layouts.get(n.name)) : 0))));
+    }
 
     // Children in Go's ForEachChild order. A JSDoc parameter tag visits its name first or last (`IsNameFirst`), so it
     // has a second run, right after the first.

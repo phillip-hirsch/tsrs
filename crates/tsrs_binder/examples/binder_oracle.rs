@@ -2,6 +2,13 @@
 //
 //   binder_oracle dump FILE        print the binder dump of FILE
 //   binder_oracle hash < filelist  print "hash path" for every file named on stdin
+//   binder_oracle parse|both|bind [ROUNDS] [THREADS] < list
+//                                  time parsing every listed file ("path[\tFLAGS]"), parsing and binding it, or only
+//                                  binding it after all files are parsed
+
+// Same allocator as the tsrs binary, so the timings measure what tsrs does.
+#[global_allocator]
+static GLOBAL: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
 use rustc_hash::FxHashMap;
 use std::fmt::Write as _;
@@ -313,6 +320,72 @@ fn main() {
                 }
             }
         }
+        mode @ ("parse" | "both" | "bind") => {
+            let number = |i: usize| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1);
+            bench(mode, number(2), number(3));
+        }
         _ => {}
+    }
+}
+
+fn bench(mode: &str, rounds: usize, threads: usize) {
+    let mut inputs = Vec::new();
+    for line in std::io::stdin().lock().lines() {
+        let line = line.unwrap();
+        let (path, flags) = line.split_once('\t').unwrap_or((&line, ""));
+        let text = tsrs_vfs::internal::decode_bytes(std::fs::read(path).unwrap());
+        let opts = SourceFileParseOptions {
+            file_name: path.to_string(),
+            path: Path::new(path.to_string()),
+            external_module_indicator_options:
+                tsrs_ast::parseoptions::ExternalModuleIndicatorOptions {
+                    jsx: flags.contains('j'),
+                    force: flags.contains('f'),
+                },
+        };
+        inputs.push((text, opts, tsrs_core::ensure_script_kind_from_file_name(path)));
+    }
+    let bytes: usize = inputs.iter().map(|(text, ..)| text.len()).sum();
+    // Each thread takes the next file that no thread has taken, and binds the files it parsed.
+    for _ in 0..rounds {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let parsed = std::sync::Barrier::new(threads);
+        let work = || {
+            let mut files = Vec::new();
+            let mut symbols = 0;
+            let mut start = std::time::Instant::now();
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((text, opts, script_kind)) = inputs.get(i) else { break };
+                let file = tsrs_parser::parse_source_file(opts.clone(), text, *script_kind);
+                if mode == "both" {
+                    tsrs_binder::bind_source_file(file);
+                    symbols += file.symbol_count.get();
+                }
+                files.push(file);
+            }
+            if mode == "bind" {
+                parsed.wait();
+                start = std::time::Instant::now();
+                for file in files {
+                    tsrs_binder::bind_source_file(file);
+                    symbols += file.symbol_count.get();
+                }
+            }
+            (symbols, start.elapsed())
+        };
+        // The time of the slowest thread, without the time to start them.
+        let done: Vec<_> = std::thread::scope(|scope| {
+            let spawn = |_| std::thread::Builder::new().stack_size(512 << 20).spawn_scoped(scope, work);
+            let threads: Vec<_> = (0..threads).map(spawn).collect();
+            threads.into_iter().map(|t| t.unwrap().join().unwrap()).collect()
+        });
+        println!(
+            "rust {mode}: {} files, {} kB, {} symbols, {threads} threads, {} us",
+            inputs.len(),
+            bytes / 1000,
+            done.iter().map(|d| d.0).sum::<usize>(),
+            done.iter().map(|d| d.1).max().unwrap().as_micros()
+        );
     }
 }

@@ -7,6 +7,8 @@ diagnostics. This file covers what is different in Blood.
 
 ## Stages
 
+[`PLAN.md`](PLAN.md) splits the stages into parts, one pull request each, and has the state of each part.
+
 1. Scanner and parser, with the core and AST code they need. **Done.**
 2. Binder, module resolution, checker. The Rust checker threads need stacks of 512 MB, which `std.sys.Thread` can give
    since Blood 0.0.23 (`stack_bytes`).

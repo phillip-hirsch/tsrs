@@ -1,0 +1,481 @@
+// Symbols and symbol tables (Go `symbol.go`). They are runs of `Ast.words`, like nodes. See PORTING.md, "Symbols and flow nodes".
+namespace ast;
+
+/// A Go `*Symbol`. `SymbolId.NONE` is Go's nil. Reading it gives no flags, an empty name and no declarations.
+@derive(Copy, Eq)
+pub struct SymbolId { pub ix: u32 }
+
+/// A Go `SymbolTable`. `TableId.NONE` is Go's nil, an empty table that can be read but not written.
+@derive(Copy, Eq)
+pub struct TableId { pub ix: u32 }
+
+/// Where the position and the length of a text are in `Ast.words`. The name of a symbol is one word this way, also when the
+/// symbol belongs to another `Ast` than the text. The names in `INTERNAL_NAMES` have the same id in every `Ast`.
+@derive(Copy, Eq)
+pub struct NameId { pub ix: u32 }
+
+/// A name with its hash, to look it up in several tables.
+@derive(Copy)
+pub struct Name {
+    pub id: NameId
+    pub hash: u32
+}
+
+pub const SymbolId.NONE: SymbolId = SymbolId { ix: 0 };
+pub const TableId.NONE: TableId = TableId { ix: 0 };
+
+priv const SYMBOL_FLAGS: u64 = 0;
+priv const CHECK_FLAGS: u64 = 1;
+priv const SYMBOL_NAME: u64 = 2;
+priv const DECLARATION: u64 = 3; // the only declaration, or the start of a run of them
+priv const VALUE_DECLARATION: u64 = 4;
+priv const SYMBOL_PARENT: u64 = 5;
+priv const EXTRA: u64 = 6; // three words, or 0 when all three are 0
+priv const DECLARATION_COUNT: u64 = 7;
+pub const SYMBOL_WORDS: u64 = 8;
+
+priv const EXTRA_MEMBERS: u64 = 0;
+priv const EXTRA_EXPORTS: u64 = 1;
+priv const EXTRA_EXPORT_SYMBOL: u64 = 2;
+priv const EXTRA_WORDS: u64 = 3;
+
+pub fn Ast.new_symbol(mut a: Ast, flags: u32, name: NameId) -> SymbolId {
+    let s = SymbolId { ix: a.next_id() };
+    let w = a.take(SYMBOL_WORDS);
+    w[SYMBOL_FLAGS] = flags;
+    w[SYMBOL_NAME] = name.ix;
+    s
+}
+
+pub fn Ast.symbol_flags(a: Ast, s: SymbolId) -> u32 { a.words[a.word_at(s.ix) + SYMBOL_FLAGS] }
+pub fn Ast.set_symbol_flags(mut a: Ast, s: SymbolId, flags: u32) { a.words[a.word_at(s.ix) + SYMBOL_FLAGS] = flags; }
+pub fn Ast.add_symbol_flags(mut a: Ast, s: SymbolId, flags: u32) { a.words[a.word_at(s.ix) + SYMBOL_FLAGS] |= flags; }
+pub fn Ast.remove_symbol_flags(mut a: Ast, s: SymbolId, flags: u32) { a.words[a.word_at(s.ix) + SYMBOL_FLAGS] &= ~flags; }
+pub fn Ast.symbol_check_flags(a: Ast, s: SymbolId) -> u32 { a.words[a.word_at(s.ix) + CHECK_FLAGS] }
+pub fn Ast.set_symbol_check_flags(mut a: Ast, s: SymbolId, flags: u32) { a.words[a.word_at(s.ix) + CHECK_FLAGS] = flags; }
+pub fn Ast.symbol_name(a: Ast, s: SymbolId) -> NameId { NameId { ix: a.words[a.word_at(s.ix) + SYMBOL_NAME] } }
+pub fn Ast.set_symbol_name(mut a: Ast, s: SymbolId, name: NameId) { a.words[a.word_at(s.ix) + SYMBOL_NAME] = name.ix; }
+pub fn Ast.symbol_parent(a: Ast, s: SymbolId) -> SymbolId { SymbolId { ix: a.words[a.word_at(s.ix) + SYMBOL_PARENT] } }
+pub fn Ast.set_symbol_parent(mut a: Ast, s: SymbolId, parent: SymbolId) { a.words[a.word_at(s.ix) + SYMBOL_PARENT] = parent.ix; }
+
+pub fn Ast.value_declaration(a: Ast, s: SymbolId) -> Option<NodeId> {
+    NodeId.from_slot(a.words[a.word_at(s.ix) + VALUE_DECLARATION])
+}
+
+pub fn Ast.set_value_declaration(mut a: Ast, s: SymbolId, node: NodeId) {
+    a.words[a.word_at(s.ix) + VALUE_DECLARATION] = node.ix;
+}
+
+/// Go `Symbol.Declarations`.
+pub fn Ast.declarations(a: Ast, s: SymbolId) -> Nodes {
+    let at = a.word_at(s.ix);
+    let count = a.words[at + DECLARATION_COUNT];
+    let start = if count > 1 { a.words[at + DECLARATION] } else { s.ix + DECLARATION.to_u32() };
+    Nodes { start, count }
+}
+
+/// Go `symbol.SetDeclarations(append(symbol.Declarations(), node))`. The runs of declarations have a power of two as length.
+pub fn Ast.add_declaration(mut a: Ast, s: SymbolId, node: NodeId) {
+    let at = a.word_at(s.ix);
+    let count = a.words[at + DECLARATION_COUNT];
+    a.words[at + DECLARATION_COUNT] = count + 1;
+    if count == 0 {
+        a.words[at + DECLARATION] = node.ix;
+        return;
+    }
+    if count & (count - 1) == 0 {
+        let from = if count == 1 { at + DECLARATION } else { a.word_at(a.words[at + DECLARATION]) };
+        let run = a.next_id();
+        let _ = a.take(count.to_u64() * 2);
+        a.copy_words(from, a.word_at(run), count.to_u64());
+        a.words[at + DECLARATION] = run;
+    }
+    let run = a.words[at + DECLARATION];
+    let slot = a.word_at(run) + count.to_u64();
+    a.words[slot] = node.ix;
+}
+
+priv fn Ast.extra(a: Ast, s: SymbolId, field: u64) -> u32 {
+    // A symbol without them has extra 0, whose words are 0.
+    a.words[a.word_at(a.words[a.word_at(s.ix) + EXTRA]) + field]
+}
+
+/// Go `Symbol.ensureExtra`: where the three words are.
+priv fn Ast.ensure_extra(mut a: Ast, s: SymbolId) -> u64 {
+    let at = a.word_at(s.ix) + EXTRA;
+    if a.words[at] == 0 {
+        let extra = a.next_id();
+        let _ = a.take(EXTRA_WORDS);
+        a.words[at] = extra;
+    }
+    a.word_at(a.words[at])
+}
+
+pub fn Ast.symbol_members(a: Ast, s: SymbolId) -> TableId { TableId { ix: a.extra(s, EXTRA_MEMBERS) } }
+pub fn Ast.symbol_exports(a: Ast, s: SymbolId) -> TableId { TableId { ix: a.extra(s, EXTRA_EXPORTS) } }
+pub fn Ast.export_symbol(a: Ast, s: SymbolId) -> SymbolId { SymbolId { ix: a.extra(s, EXTRA_EXPORT_SYMBOL) } }
+
+pub fn Ast.set_symbol_members(mut a: Ast, s: SymbolId, table: TableId) {
+    let at = a.ensure_extra(s) + EXTRA_MEMBERS;
+    a.words[at] = table.ix;
+}
+
+pub fn Ast.set_symbol_exports(mut a: Ast, s: SymbolId, table: TableId) {
+    let at = a.ensure_extra(s) + EXTRA_EXPORTS;
+    a.words[at] = table.ix;
+}
+
+pub fn Ast.set_export_symbol(mut a: Ast, s: SymbolId, export: SymbolId) {
+    let at = a.ensure_extra(s) + EXTRA_EXPORT_SYMBOL;
+    a.words[at] = export.ix;
+}
+
+/// Go `Symbol.IsExternalModule`.
+pub fn Ast.is_external_module_symbol(a: Ast, s: SymbolId) -> bool {
+    a.symbol_flags(s) & SymbolFlags.Module != 0 && is_ambient_module_symbol_name(a.name_bytes(a.symbol_name(s)))
+}
+
+/// Go `Symbol.CombinedLocalAndExportSymbolFlags`. See the comment on `declare_module_member` in the binder.
+pub fn Ast.combined_local_and_export_symbol_flags(a: Ast, s: SymbolId) -> u32 {
+    a.symbol_flags(s) | a.symbol_flags(a.export_symbol(s))
+}
+
+/// Go `SymbolName`.
+pub fn Ast.symbol_display_name(a: Ast, s: SymbolId) -> [u8] {
+    if a.value_declaration(s) is .Some(declaration) && a.is_private_identifier_class_element_declaration(declaration) {
+        return a.bytes(a.text(core.unwrap(a.name(declaration))));
+    }
+    a.name_bytes(a.symbol_name(s))
+}
+
+// ── Names ─────────────────────────────────────────────────────────────────────
+
+pub fn Ast.name_text(a: Ast, name: NameId) -> core.Text {
+    let at = a.word_at(name.ix);
+    core.Text { at: a.words[at], count: a.words[at + 1] }
+}
+
+pub fn Ast.name_bytes(a: Ast, name: NameId) -> [u8] { a.bytes(a.name_text(name)) }
+
+/// The text of an identifier or literal as a name: the slots of the node that hold its text.
+pub fn Ast.text_name(a: Ast, n: NodeId) -> NameId {
+    let slot: u32 = match a.kind(n) {
+        .Identifier | .PrivateIdentifier | .StringLiteral | .NumericLiteral => 0,
+        .NoSubstitutionTemplateLiteral => 3,
+        _ => core.unreachable(),
+    };
+    NameId { ix: n.ix + HEADER.to_u32() + slot }
+}
+
+/// The name whose text is at `id`.
+pub fn Ast.name_at(a: Ast, id: NameId) -> Name { Name { id, hash: hash_name(a.name_bytes(id)) } }
+
+/// A name that is not the text of a node.
+pub fn Ast.new_name(mut a: Ast, bytes: [u8]) -> Name {
+    let text = a.intern(bytes);
+    let id = NameId { ix: a.next_id() };
+    let w = a.take(2);
+    w[0] = text.at;
+    w[1] = text.count;
+    Name { id, hash: hash_name(bytes) }
+}
+
+pub fn Ast.same_name(a: Ast, x: NameId, y: NameId) -> bool {
+    if x == y { return true; }
+    a.same_text(a.name_text(x), a.name_text(y))
+}
+
+/// The hash of a name. It is the same in every `Ast` and on every thread.
+@overflow(wrap)
+pub fn hash_name(bytes: [u8]) -> u32 {
+    let n = bytes.len();
+    let h = n;
+    let i: u64 = 0;
+    while i + 8 <= n {
+        h = std.hash.wymix(h ^ std.bytes.load_u64_le(bytes, i), HASH_FACTOR);
+        i += 8;
+    }
+    if i < n { h = std.hash.wymix(h ^ last_bytes(bytes, i), HASH_FACTOR); }
+    ((h ^ h >> 32) & 0xFFFF_FFFF).to_u32()
+}
+
+priv const HASH_FACTOR: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// The bytes from `at` on, fewer than eight.
+priv fn last_bytes(bytes: [u8], at: u64) -> u64 {
+    let n = bytes.len();
+    if n >= 8 { return std.bytes.load_u64_le(bytes, n - 8) >> (8 - (n - at)) * 8; }
+    let v: u64 = 0;
+    for i in at..n { v = v << 8 | bytes[n - 1 - (i - at)].to_u64(); }
+    v
+}
+
+// ── Symbol tables ─────────────────────────────────────────────────────────────
+
+// Go's `SymbolMap`: the entries are in the order they were added, and a table with room for more than `LINEAR_MAX` also has an index. An
+// entry is the hash of its name and its symbol, so most entries with another name are skipped without a look at the symbol. As in
+// Go, an entry under another name than the symbol's own holds a proxy symbol, with that name and the symbol as its parent.
+priv const TABLE_COUNT: u64 = 0;
+priv const TABLE_CAPACITY: u64 = 1; // a power of two
+priv const TABLE_ENTRIES: u64 = 2;
+priv const TABLE_INDEX: u64 = 3; // twice `TABLE_CAPACITY` words with the position of an entry plus 1, or 0
+priv const TABLE_WORDS: u64 = 4;
+priv const ENTRY_WORDS: u64 = 2;
+priv const FIRST_CAPACITY: u64 = 2; // most tables hold one or two entries
+priv const LINEAR_MAX: u32 = 8;
+
+pub fn Ast.new_symbol_table(mut a: Ast) -> TableId { a.new_symbol_table_with_capacity(FIRST_CAPACITY) }
+
+pub fn Ast.new_symbol_table_with_capacity(mut a: Ast, capacity: u64) -> TableId {
+    let room = FIRST_CAPACITY;
+    while room < capacity { room *= 2; }
+    let t = TableId { ix: a.next_id() };
+    let w = a.take(TABLE_WORDS + room * ENTRY_WORDS);
+    w[TABLE_CAPACITY] = room.to_u32();
+    w[TABLE_ENTRIES] = t.ix + TABLE_WORDS.to_u32();
+    if room > LINEAR_MAX.to_u64() { a.build_index(t); }
+    t
+}
+
+pub fn Ast.table_len(a: Ast, t: TableId) -> u32 { a.words[a.word_at(t.ix) + TABLE_COUNT] }
+
+/// The symbol of entry `i`.
+pub fn Ast.table_symbol(a: Ast, t: TableId, i: u32) -> SymbolId {
+    let s = a.table_entry(t, i);
+    if a.symbol_flags(s) == SymbolFlags.NameProxy { a.symbol_parent(s) } else { s }
+}
+
+/// The name of entry `i`.
+pub fn Ast.table_name(a: Ast, t: TableId, i: u32) -> NameId { a.symbol_name(a.table_entry(t, i)) }
+
+priv fn Ast.table_entry(a: Ast, t: TableId, i: u32) -> SymbolId {
+    assert(i < a.table_len(t));
+    SymbolId { ix: a.words[a.entries_at(t) + i.to_u64() * ENTRY_WORDS + 1] }
+}
+
+priv fn Ast.entries_at(a: Ast, t: TableId) -> u64 { a.word_at(a.words[a.word_at(t.ix) + TABLE_ENTRIES]) }
+
+/// Go `SymbolMap.Find`: the position of the entry for `name`, or `NOT_FOUND`.
+priv fn Ast.find_entry(a: Ast, t: TableId, name: Name) -> u32 {
+    let at = a.word_at(t.ix);
+    let count = a.words[at + TABLE_COUNT];
+    let entries = a.word_at(a.words[at + TABLE_ENTRIES]);
+    if a.words[at + TABLE_CAPACITY] > LINEAR_MAX { return a.find_in_index(t, entries, name); }
+    for i in 0..count {
+        let entry = entries + i.to_u64() * ENTRY_WORDS;
+        if a.words[entry] == name.hash && a.same_name(a.symbol_name(SymbolId { ix: a.words[entry + 1] }), name.id) { return i; }
+    }
+    NOT_FOUND
+}
+
+priv const NOT_FOUND: u32 = 0xFFFF_FFFF;
+
+priv fn Ast.find_in_index(a: Ast, t: TableId, entries: u64, name: Name) -> u32 {
+    let at = a.word_at(t.ix);
+    let index = a.word_at(a.words[at + TABLE_INDEX]);
+    let mask = a.words[at + TABLE_CAPACITY] * 2 - 1;
+    let slot = name.hash & mask;
+    loop {
+        let i = a.words[index + slot.to_u64()];
+        if i == 0 { return NOT_FOUND; }
+        let entry = entries + (i - 1).to_u64() * ENTRY_WORDS;
+        if a.words[entry] == name.hash && a.same_name(a.symbol_name(SymbolId { ix: a.words[entry + 1] }), name.id) { return i - 1; }
+        slot = slot + 1 & mask;
+    }
+}
+
+/// Go `SymbolMap.Get`.
+pub fn Ast.table_get(a: Ast, t: TableId, name: Name) -> SymbolId {
+    let i = a.find_entry(t, name);
+    if i == NOT_FOUND { return SymbolId.NONE; }
+    a.table_symbol(t, i)
+}
+
+/// Go `SymbolMap.Set`: replaces the symbol of an existing name in place, or adds the name at the end.
+pub fn Ast.table_set(mut a: Ast, t: TableId, name: Name, symbol: SymbolId) {
+    let i = a.find_entry(t, name);
+    if i == NOT_FOUND { return a.table_add(t, name, symbol); }
+    let entry = a.make_entry(name.id, symbol);
+    let at = a.entries_at(t) + i.to_u64() * ENTRY_WORDS + 1;
+    a.words[at] = entry.ix;
+}
+
+/// `table_set` for a name that the table does not have.
+pub fn Ast.table_add(mut a: Ast, t: TableId, name: Name, symbol: SymbolId) {
+    assert(t != TableId.NONE);
+    let entry = a.make_entry(name.id, symbol);
+    let at = a.word_at(t.ix);
+    let count = a.words[at + TABLE_COUNT];
+    if count == a.words[at + TABLE_CAPACITY] { a.grow_table(t); }
+    a.words[at + TABLE_COUNT] = count + 1;
+    let slot = a.entries_at(t) + count.to_u64() * ENTRY_WORDS;
+    a.words[slot] = name.hash;
+    a.words[slot + 1] = entry.ix;
+    if a.words[at + TABLE_CAPACITY] > LINEAR_MAX { a.insert_index(t, name.hash, count); }
+}
+
+priv fn Ast.make_entry(mut a: Ast, name: NameId, symbol: SymbolId) -> SymbolId {
+    if a.same_name(name, a.symbol_name(symbol)) { return symbol; }
+    let proxy = a.new_symbol(SymbolFlags.NameProxy, name);
+    a.set_symbol_parent(proxy, symbol);
+    proxy
+}
+
+priv fn Ast.grow_table(mut a: Ast, t: TableId) {
+    let at = a.word_at(t.ix);
+    let capacity = a.words[at + TABLE_CAPACITY].to_u64() * 2;
+    let from = a.entries_at(t);
+    let entries = a.next_id();
+    let _ = a.take(capacity * ENTRY_WORDS);
+    a.copy_words(from, a.word_at(entries), a.table_len(t).to_u64() * ENTRY_WORDS);
+    a.words[at + TABLE_CAPACITY] = capacity.to_u32();
+    a.words[at + TABLE_ENTRIES] = entries;
+    if capacity > LINEAR_MAX.to_u64() { a.build_index(t); }
+}
+
+priv fn Ast.build_index(mut a: Ast, t: TableId) {
+    let at = a.word_at(t.ix);
+    let index = a.next_id();
+    let _ = a.take(a.words[at + TABLE_CAPACITY].to_u64() * 2);
+    a.words[at + TABLE_INDEX] = index;
+    a.fill_index(t);
+}
+
+priv fn Ast.fill_index(mut a: Ast, t: TableId) {
+    let entries = a.entries_at(t);
+    for i in 0..a.table_len(t) { a.insert_index(t, a.words[entries + i.to_u64() * ENTRY_WORDS], i); }
+}
+
+priv fn Ast.insert_index(mut a: Ast, t: TableId, hash: u32, i: u32) {
+    let at = a.word_at(t.ix);
+    let index = a.word_at(a.words[at + TABLE_INDEX]);
+    let mask = a.words[at + TABLE_CAPACITY] * 2 - 1;
+    let slot = hash & mask;
+    while a.words[index + slot.to_u64()] != 0 { slot = slot + 1 & mask; }
+    a.words[index + slot.to_u64()] = i + 1;
+}
+
+/// Go `SymbolMap.Delete`.
+pub fn Ast.table_delete(mut a: Ast, t: TableId, name: Name) {
+    let d = a.find_entry(t, name);
+    if d == NOT_FOUND { return; }
+    let count = a.table_len(t);
+    let entries = a.entries_at(t);
+    a.copy_words(entries + (d + 1).to_u64() * ENTRY_WORDS, entries + d.to_u64() * ENTRY_WORDS, (count - d - 1).to_u64() * ENTRY_WORDS);
+    let at = a.word_at(t.ix);
+    a.words[at + TABLE_COUNT] = count - 1;
+    let capacity = a.words[at + TABLE_CAPACITY];
+    if capacity <= LINEAR_MAX { return; }
+    let index = a.word_at(a.words[at + TABLE_INDEX]);
+    for i in index..index + capacity.to_u64() * 2 { a.words[i] = 0; }
+    a.fill_index(t);
+}
+
+/// Go `GetMembers`: the members table of the symbol, which gets one if it has none.
+pub fn Ast.get_members(mut a: Ast, s: SymbolId) -> TableId { a.get_extra_table(s, EXTRA_MEMBERS) }
+
+/// Go `GetExports`.
+pub fn Ast.get_exports(mut a: Ast, s: SymbolId) -> TableId { a.get_extra_table(s, EXTRA_EXPORTS) }
+
+priv fn Ast.get_extra_table(mut a: Ast, s: SymbolId, field: u64) -> TableId {
+    let at = a.ensure_extra(s) + field;
+    if a.words[at] == 0 {
+        let t = a.new_symbol_table();
+        a.words[at] = t.ix;
+    }
+    TableId { ix: a.words[at] }
+}
+
+// ── What the binder keeps in a node ───────────────────────────────────────────
+
+/// Go `Node.Symbol`, `SymbolId.NONE` also for a node that cannot have one.
+pub fn Ast.symbol(a: Ast, n: NodeId) -> SymbolId { SymbolId { ix: a.binder_slot(n, SYMBOL_SLOT) } }
+pub fn Ast.set_symbol(mut a: Ast, n: NodeId, s: SymbolId) { a.set_binder_slot(n, SYMBOL_SLOT, s.ix); }
+
+/// Go `Node.LocalSymbol`.
+pub fn Ast.local_symbol(a: Ast, n: NodeId) -> SymbolId { SymbolId { ix: a.binder_slot(n, LOCAL_SYMBOL_SLOT) } }
+pub fn Ast.set_local_symbol(mut a: Ast, n: NodeId, s: SymbolId) { a.set_binder_slot(n, LOCAL_SYMBOL_SLOT, s.ix); }
+
+/// Go `Node.Locals`.
+pub fn Ast.locals(a: Ast, n: NodeId) -> TableId { TableId { ix: a.binder_slot(n, LOCALS_SLOT) } }
+
+/// Go `GetLocals`: the locals table of the container, which gets one if it has none.
+pub fn Ast.get_locals(mut a: Ast, container: NodeId) -> TableId {
+    let t = a.locals(container);
+    if t == TableId.NONE {
+        t = a.new_symbol_table();
+        a.set_binder_slot(container, LOCALS_SLOT, t.ix);
+    }
+    t
+}
+
+pub fn Ast.next_container(a: Ast, n: NodeId) -> Option<NodeId> { NodeId.from_slot(a.binder_slot(n, NEXT_CONTAINER_SLOT)) }
+pub fn Ast.set_next_container(mut a: Ast, n: NodeId, next: NodeId) { a.set_binder_slot(n, NEXT_CONTAINER_SLOT, next.ix); }
+
+/// Go `IsLocalsContainer`.
+pub fn Ast.is_locals_container(a: Ast, n: NodeId) -> bool { LOCALS_SLOT[a.kind(n).to_u32()] != 0 }
+
+/// Go `IsDeclarationNode`.
+pub fn Ast.is_declaration_node(a: Ast, n: NodeId) -> bool { SYMBOL_SLOT[a.kind(n).to_u32()] != 0 }
+
+// ── Internal names ────────────────────────────────────────────────────────────
+
+/// Go `InternalSymbolNamePrefix`, a byte that UTF-8 never has.
+pub const INTERNAL_SYMBOL_NAME_PREFIX: u8 = 0xFE;
+
+/// How many names of `INTERNAL_NAMES` start with the prefix.
+priv const PREFIXED_NAMES: u64 = 16;
+
+priv const INTERNAL_NAMES: [str; 23] = [
+    "call", "constructor", "new", "index", "export", "global", "missing", "type", "object", "jsxAttributes", "class", "function",
+    "computed", "assignment", "instantiationExpression", "importAttributes",
+    "export=", "default", "this", "module.exports", "prototype", "module", "exports",
+];
+
+priv const FIRST_NAME: u32 = SYMBOL_WORDS.to_u32();
+
+pub const NameId.CALL: NameId = NameId { ix: FIRST_NAME }; // Call signatures
+pub const NameId.CONSTRUCTOR: NameId = NameId { ix: FIRST_NAME + 2 }; // Constructor implementations
+pub const NameId.NEW: NameId = NameId { ix: FIRST_NAME + 4 }; // Constructor signatures
+pub const NameId.INDEX: NameId = NameId { ix: FIRST_NAME + 6 }; // Index signatures
+pub const NameId.EXPORT_STAR: NameId = NameId { ix: FIRST_NAME + 8 }; // Module export * declarations
+pub const NameId.GLOBAL: NameId = NameId { ix: FIRST_NAME + 10 }; // Global self-reference
+pub const NameId.MISSING: NameId = NameId { ix: FIRST_NAME + 12 }; // Indicates missing symbol
+pub const NameId.TYPE: NameId = NameId { ix: FIRST_NAME + 14 }; // Anonymous type literal symbol
+pub const NameId.OBJECT: NameId = NameId { ix: FIRST_NAME + 16 }; // Anonymous object literal declaration
+pub const NameId.JSX_ATTRIBUTES: NameId = NameId { ix: FIRST_NAME + 18 }; // Anonymous JSX attributes object literal declaration
+pub const NameId.CLASS: NameId = NameId { ix: FIRST_NAME + 20 }; // Unnamed class expression
+pub const NameId.FUNCTION: NameId = NameId { ix: FIRST_NAME + 22 }; // Unnamed function expression
+pub const NameId.COMPUTED: NameId = NameId { ix: FIRST_NAME + 24 }; // Computed property name declaration with dynamic name
+pub const NameId.ASSIGNMENT_DECLARATION: NameId = NameId { ix: FIRST_NAME + 26 }; // Assignment declarations
+pub const NameId.INSTANTIATION_EXPRESSION: NameId = NameId { ix: FIRST_NAME + 28 }; // Instantiation expressions
+pub const NameId.IMPORT_ATTRIBUTES: NameId = NameId { ix: FIRST_NAME + 30 };
+pub const NameId.EXPORT_EQUALS: NameId = NameId { ix: FIRST_NAME + 32 }; // Export assignment symbol
+pub const NameId.DEFAULT: NameId = NameId { ix: FIRST_NAME + 34 }; // Default export symbol
+pub const NameId.THIS: NameId = NameId { ix: FIRST_NAME + 36 };
+pub const NameId.MODULE_EXPORTS: NameId = NameId { ix: FIRST_NAME + 38 };
+pub const NameId.PROTOTYPE: NameId = NameId { ix: FIRST_NAME + 40 };
+pub const NameId.MODULE: NameId = NameId { ix: FIRST_NAME + 42 };
+pub const NameId.EXPORTS: NameId = NameId { ix: FIRST_NAME + 44 };
+
+/// Puts `INTERNAL_NAMES` at their places in an empty `Ast`.
+fn Ast.add_internal_names(mut a: Ast) {
+    for i in 0..INTERNAL_NAMES.len() {
+        let at = a.pool.len().to_u32();
+        if i < PREFIXED_NAMES { a.pool.push(INTERNAL_SYMBOL_NAME_PREFIX); }
+        a.pool.push_bytes(INTERNAL_NAMES[i]);
+        let count = a.pool.len().to_u32() - at;
+        let w = a.take(2);
+        w[0] = at | core.Text.POOLED;
+        w[1] = count;
+    }
+}
+
+/// Go `EscapeAllInternalSymbolNames`: replaces the internal prefix with `__`.
+pub fn escape_all_internal_symbol_names(name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [];
+    for b in name {
+        if b == INTERNAL_SYMBOL_NAME_PREFIX { out.push_bytes("__"); } else { out.push(b); }
+    }
+    out
+}
