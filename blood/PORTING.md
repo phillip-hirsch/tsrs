@@ -41,10 +41,13 @@ One namespace per Go package, one file per Go file where the size allows it: `co
 
 ## Tree
 
-- `ast.Ast` is one file's tree. Nodes, lists and field slots are flat vectors, and `NodeId`, `ListId`, `Nodes` and
-  `Texts` are indexes into them. Index 0 is Go's nil. Go's `*Node` that can be nil is `Option<NodeId>`.
-- A node is a fixed header (kind, flags, position, parent) plus a run of `u32` slots in `Ast.extra`. The generator
+- `ast.Ast` holds the trees of the files one parser read. Nodes and lists are runs of words in the flat vector
+  `Ast.words`, and `NodeId`, `ListId` and `Nodes` are indexes into it (`Texts` into `Ast.texts`). Index 0 is Go's nil.
+  Go's `*Node` that can be nil is `Option<NodeId>`.
+- A node is a fixed header (kind, flags, position, end, parent) with its `u32` slots right after it. The generator
   decides the slot order and writes one accessor per field: `a.binary_expression_left(n)`.
+- A list has the same header with its nodes right after it. The stored parent of a node in a list is the list, and the
+  stored parent of the list is the node that has it. Read it with `Ast.parent`, which skips the list.
 - `ast.SourceFile` is the tree plus `FileInfo`, the fields of Go's `SourceFile`.
 - JSDoc of a TypeScript file is parsed when `parser.jsdoc_of` first asks for it, except that a comment with `@see`
   or a `@link` tag is parsed with the file, as in Go.

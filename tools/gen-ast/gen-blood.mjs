@@ -4,7 +4,7 @@
 //
 // Usage: node tools/gen-ast/gen-blood.mjs [--check]     --check fails when a file would change
 //
-// A Blood node is a fixed header plus a run of `u32` slots in `Ast.extra` (blood/PORTING.md, "Tree"). This file
+// A Blood node is a fixed header plus a run of `u32` slots in `Ast.words` (blood/PORTING.md, "Tree"). This file
 // decides the slot order; everything that walks nodes generically (children, clones, the oracle's field dump)
 // reads the tables written here.
 import fs from "node:fs";
@@ -74,13 +74,21 @@ for (const line of goBlock(read("ast/kind_generated.go"))) {
     }
 }
 
+// The guards that the parser asks for most tokens and whose kinds are too far apart for a bit test.
+const TABLE_GUARDS = new Set(["is_modifier_kind"]);
+
 function genKinds() {
     const markers = constantNames(kindMarkers.map(([n]) => n));
     const out = ["namespace ast;", "", "@repr(u16)", "@derive(Copy, Eq, Ord, Show)", "pub enum Kind {", ...kindLines, "}", ""];
     for (const [n, v] of kindMarkers) out.push(`pub const Kind.${markers.get(n)}: Kind = ${markers.has(v) ? `Kind.${markers.get(v)}` : `.${v}`};`);
-    out.push("", "/// Every kind in discriminant order: `KINDS[k.to_u32()] == k`.", ...table("KINDS", "Kind", kindNames.map((n) => `.${n}`)));
+    out.push("");
     out.push("/// The discriminant. The match is the identity, so it compiles to a widening move.");
     out.push("pub fn Kind.to_u32(k: Kind) -> u32 {", "    match k {", ...kindNames.map((n, i) => `        .${n} => ${i},`), "    }", "}", "");
+    out.push("/// The kind with discriminant `v`, the inverse of `to_u32`. It compiles to one comparison.");
+    out.push("pub fn Kind.from_u32(v: u32) -> Kind {", "    match v {", ...kindNames.map((n, i) => `        ${i} => .${n},`), "        _ => core.unreachable()", "    }", "}", "");
+    out.push("/// What `f` returns for each kind, for a constant. A lookup has no branch, where a `match` over kinds that are far apart is", "/// an indirect jump that the processor often predicts wrong.");
+    out.push(`pub fn kind_table<T: std.Copy>(first: T, f: Kind -> T) -> [T; ${kindNames.length}] {`);
+    out.push(`    let t: [T; ${kindNames.length}] = [first; ${kindNames.length}];`, `    for i in 0..${kindNames.length} { t[i] = f(Kind.from_u32(i.to_u32())); }`, "    t", "}", "");
     out.push("/// The name without its enum, as Go's `Kind.String` prints it.");
     out.push("pub fn Kind.name(k: Kind) -> str { KIND_NAMES[k.to_u32()].clone() }", "");
     out.push(...table("KIND_NAMES", "str", kindNames.map((n) => `"${n}"`)));
@@ -90,7 +98,15 @@ function genKinds() {
         const body = g.type === "range"
             ? `k >= Kind.${screamingSnakeCase(g.first)} && k <= Kind.${screamingSnakeCase(g.last)}`
             : `k is ${api.expandKindAliasMembers(g.aliasName).map((k) => `.${k.name}`).join(" | ")}`;
-        out.push(...oneLine(`pub fn ${snake(name)}(k: Kind) -> bool`, body), "");
+        const fn = snake(name);
+        if (g.type === "range" || !TABLE_GUARDS.has(fn)) {
+            out.push(...oneLine(`pub fn ${fn}(k: Kind) -> bool`, body), "");
+            continue;
+        }
+        const table = fn.toUpperCase();
+        out.push(`pub fn ${fn}(k: Kind) -> bool { ${table}[k.to_u32()] }`, "");
+        out.push(`priv const ${table}: [bool; ${kindNames.length}] = kind_table(false, ${fn}_slow);`, "");
+        out.push(...oneLine(`priv fn ${fn}_slow(k: Kind) -> bool`, body), "");
     }
     write("ast/kind.blood", out);
 }
@@ -229,7 +245,7 @@ function readSlot(f, slot) {
         case "strings": return `Texts { start: ${slot(0)}, count: ${slot(1)} }`;
         case "string": return `core.Text { at: ${slot(0)}, count: ${slot(1)} }`;
         case "bool": return `${slot(0)} != 0`;
-        case "kind": return `KINDS[${slot(0)}]`;
+        case "kind": return `Kind.from_u32(${slot(0)})`;
         default: return slot(0);
     }
 }
@@ -300,14 +316,16 @@ function genFactory(out, n) {
         textKinds.push(...n.kindTypes().map((k) => k.name));
     }
     // A new node becomes the parent of its children here, where their slots are known.
-    const adopts = members.filter((m) => m.isChild() && isStored(m)).map((m) => l.byName.get(m.name)).filter((f) => f.child).map((f) =>
-        f.storage === "nodes" ? `    a.adopt_nodes(n, ${values.get(f)});` : `    a.adopt${f.storage === "list" ? "_list" : ""}(n, ${writeSlots(f, values.get(f))[0]});`);
+    const children = members.filter((m) => m.isChild() && isStored(m)).map((m) => l.byName.get(m.name)).filter((f) => f.child);
+    const adopts = children.filter((f) => f.storage === "nodes").map((f) => `    a.adopt_nodes(n, ${values.get(f)});`);
+    const single = children.filter((f) => f.storage !== "nodes").map((f) => writeSlots(f, values.get(f))[0]);
+    if (single.length) adopts.push(`    a.adopt(n, [${single.join(", ")}]);`);
     const pushes = l.fields.flatMap((f) => (values.has(f) ? writeSlots(f, values.get(f)) : Array(STORAGE[f.storage].slots).fill("0")));
     for (const name of kind ? [n.name] : [n.syntaxKindName, ...n.kindAliases]) {
         const fnName = `new_${snake(name === n.syntaxKindName ? n.name : name)}`;
-        const create = `a.push_node(${kind ?? `.${name}`})`;
+        const create = `a.push_node(${kind ?? `.${name}`}, [${pushes.join(", ")}])`;
         const body = [...before, `    let n = ${create};`];
-        body.push(...pushes.map((v) => `    a.extra.push(${v});`), ...adopts, ...after, "    n");
+        body.push(...adopts, ...after, "    n");
         if (body.length === 2) fn(out, fnName, oneLine(`pub fn Ast.${fnName}(mut a: Ast${params.map((p) => `, ${p}`).join("")}) -> NodeId`, create));
         else fn(out, fnName, [`pub fn Ast.${fnName}(mut a: Ast${params.map((p) => `, ${p}`).join("")}) -> NodeId {`, ...body, "}"]);
     }
@@ -382,7 +400,7 @@ function genNodes() {
     for (const n of nodes) genAccessors(out, n);
     write("ast/generated.blood", out);
 
-    const make = ["namespace ast;", "", "// Go `NodeFactory.NewX`. The node's slots follow `push_node` in slot order.", ""];
+    const make = ["namespace ast;", "", "// Go `NodeFactory.NewX`. `push_node` takes the slots in slot order.", ""];
     for (const n of nodes) genFactory(make, n);
     make.push("/// Whether Go's factory counts the text of a new node of this kind.", "pub fn counts_text(k: Kind) -> bool {", `    k is ${textKinds.map((k) => `.${k}`).join("\n        | ")}`, "}", "");
     write("ast/factory.blood", make);
