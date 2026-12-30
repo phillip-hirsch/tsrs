@@ -42,8 +42,9 @@ pub fn Ast.node_is_present<S: TreeStore>(a: Ast<S>, node: Option<NodeId>) -> boo
 }
 
 pub fn Ast.is_destructuring_assignment<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
-    a.is_assignment_expression(node, true)
+    a.is_binary_expression(node)
         && a.kind(a.binary_expression_left(node)) is .ObjectLiteralExpression | .ArrayLiteralExpression
+        && a.is_assignment_expression(node, true)
 }
 
 pub fn Ast.is_binding_pattern<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
@@ -269,20 +270,7 @@ pub fn Ast.is_prologue_directive<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool 
 
 /// Returns the `SourceFile` node.
 pub fn Ast.get_source_file_of_node<S: TreeStore>(a: Ast<S>, start: NodeId) -> Option<NodeId> {
-    a.find_ancestor(start, { node => a.kind(node) == .SourceFile })
-}
-
-/// Iterates through the parent chain of a node and performs the callback on each parent until the callback
-/// returns a truthy value, then returns that value.
-/// If no such value is found, it applies the callback until the parent pointer is undefined or the callback returns "quit"
-/// At that point findAncestor returns undefined.
-pub fn Ast.find_ancestor<S: TreeStore>(a: Ast<S>, start: NodeId, callback: NodeId -> bool) -> Option<NodeId> {
-    let node = start;
-    while node != NodeId.NONE {
-        if callback(node) { return .Some(node); }
-        node = a.up(node);
-    }
-    .None
+    a.find_ancestor(start, { _, kind => kind == .SourceFile })
 }
 
 pub fn Ast.has_accessor_modifier<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.has_syntactic_modifier(node, ModifierFlags.Accessor) }
@@ -458,11 +446,6 @@ pub fn try_get_ambient_module_name_from_symbol_name(s: [u8]) -> Option<core.Text
 
 pub fn Ast.is_external_module<S: TreeStore>(a: Ast<S>, file: NodeId) -> bool { a.file(file).external_module_indicator.is_some() }
 
-pub fn Ast.is_external_or_common_js_module<S: TreeStore>(a: Ast<S>, file: NodeId) -> bool {
-    let file = a.file(file);
-    file.external_module_indicator.is_some() || file.common_js_module_indicator.is_some()
-}
-
 pub fn Ast.is_module_augmentation_external<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
     // external module augmentation is a ambient module declaration that is either:
     // - defined in the top level scope and source file is an external module
@@ -479,7 +462,7 @@ pub fn Ast.is_module_augmentation_external<S: TreeStore>(a: Ast<S>, node: NodeId
 }
 
 pub fn Ast.get_containing_class<S: TreeStore>(a: Ast<S>, node: NodeId) -> Option<NodeId> {
-    a.find_ancestor(a.up(node), { node => a.is_class_like(node) })
+    a.find_ancestor(a.up(node), { _, kind => kind is .ClassDeclaration | .ClassExpression })
 }
 
 pub fn Ast.is_part_of_type_query<S: TreeStore>(a: Ast<S>, start: NodeId) -> bool {
@@ -696,8 +679,8 @@ pub fn Ast.find_constructor_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -
 pub fn Ast.module_export_name_is_default<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.text_is(a.text(node), "default") }
 
 pub fn Ast.get_declaration_container<S: TreeStore>(a: Ast<S>, node: NodeId) -> NodeId {
-    let container = a.find_ancestor(a.get_root_declaration(node), { node =>
-        !(a.kind(node) is .VariableDeclaration
+    let container = a.find_ancestor(a.get_root_declaration(node), { _, kind =>
+        !(kind is .VariableDeclaration
             | .VariableDeclarationList
             | .ImportSpecifier
             | .NamedImports
@@ -823,40 +806,39 @@ pub fn modifier_to_flag(token: Kind) -> u32 {
 pub fn Ast.get_assignment_declaration_kind<S: TreeStore>(a: Ast<S>, node: NodeId) -> JSDeclarationKind {
     match a.kind(node) {
         .BinaryExpression => {
-            let bin = node;
-            if a.kind(a.binary_expression_operator_token(bin)) == .EqualsToken && a.is_access_expression(a.binary_expression_left(bin)) {
-                if a.is_in_js_file(a.binary_expression_left(bin)) {
-                    if a.is_module_exports_access_expression(a.binary_expression_left(bin))
-                        && !a.is_exports_identifier(a.binary_expression_right(bin))
-                    {
-                        return .ModuleExports;
+            if a.kind(a.binary_expression_operator_token(node)) != .EqualsToken { return .None; }
+            let left = a.binary_expression_left(node);
+            if !a.is_access_expression(left) { return .None; }
+            let is_property_access = a.is_property_access_expression(left);
+            let left_expression = if is_property_access { a.property_access_expression_expression(left) } else { a.element_access_expression_expression(left) };
+            let in_js_file = a.is_in_js_file(left);
+            // Go makes each of its tests with all it needs. Here the kind of `left_expression` comes first, because it leaves few of them.
+            match a.kind(left_expression) {
+                .Identifier => {
+                    if in_js_file {
+                        let name = a.identifier_text(left_expression);
+                        if a.text_is(name, "module")
+                            && a.is_module_exports_access_expression(left)
+                            && !a.is_exports_identifier(a.binary_expression_right(node))
+                        {
+                            return .ModuleExports;
+                        }
+                        if a.text_is(name, "exports") && a.get_element_or_property_access_name(left).is_some() { return .ExportsProperty; }
                     }
-                    let left_expression = core.unwrap(a.expression(a.binary_expression_left(bin)));
-                    if (a.is_module_exports_access_expression(left_expression)
-                        || a.is_exports_identifier(left_expression))
-                        && a.get_element_or_property_access_name(a.binary_expression_left(bin)).is_some()
+                }
+                .ThisKeyword => { return if in_js_file { .ThisProperty } else { .None }; }
+                .PropertyAccessExpression | .ElementAccessExpression => {
+                    if in_js_file
+                        && a.is_module_exports_access_expression(left_expression)
+                        && a.get_element_or_property_access_name(left).is_some()
                     {
                         return .ExportsProperty;
                     }
-                    if a.kind(left_expression) == .ThisKeyword {
-                        return .ThisProperty;
-                    }
+                    if !a.is_entity_name_expression_ex(left_expression, in_js_file) { return .None; }
                 }
-                if a.kind(a.binary_expression_left(bin)) == .PropertyAccessExpression
-                    && a.is_entity_name_expression_ex(
-                        core.unwrap(a.expression(a.binary_expression_left(bin))),
-                        a.is_in_js_file(a.binary_expression_left(bin)),
-                    )
-                    && a.is_identifier(core.unwrap(a.name(a.binary_expression_left(bin))))
-                    || a.kind(a.binary_expression_left(bin)) == .ElementAccessExpression
-                        && a.is_entity_name_expression_ex(
-                            core.unwrap(a.expression(a.binary_expression_left(bin))),
-                            a.is_in_js_file(a.binary_expression_left(bin)),
-                        )
-                {
-                    return .Property;
-                }
+                _ => { return .None; }
             }
+            if !is_property_access || a.is_identifier(a.property_access_expression_name(left)) { return .Property; }
         }
         .CallExpression => {
             if a.is_in_js_file(node) && a.is_bindable_object_define_property_call(node) {
@@ -880,17 +862,19 @@ pub fn Ast.is_access_expression<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
 }
 
 pub fn Ast.is_module_exports_access_expression<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
-    if a.is_access_expression(node)
-        && a.is_module_identifier(core.unwrap(a.expression(node)))
-        && a.get_element_or_property_access_name(node) is .Some(name)
-    {
+    let expression = match a.kind(node) {
+        .PropertyAccessExpression => a.property_access_expression_expression(node)
+        .ElementAccessExpression => a.element_access_expression_expression(node)
+        _ => { return false; }
+    };
+    if a.is_module_identifier(expression) && a.get_element_or_property_access_name(node) is .Some(name) {
         return a.text_is(a.text(name), "exports");
     }
     false
 }
 
 pub fn Ast.is_module_identifier<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
-    a.is_identifier(node) && a.text_is(a.text(node), "module")
+    a.is_identifier(node) && a.text_is(a.identifier_text(node), "module")
 }
 
 // Does not handle signed numeric names like `a[+0]` - handling those would require handling prefix unary expressions
@@ -955,7 +939,7 @@ pub fn Ast.is_string_literal_like<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool
 }
 
 pub fn Ast.is_exports_identifier<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
-    a.is_identifier(node) && a.text_is(a.text(node), "exports")
+    a.is_identifier(node) && a.text_is(a.identifier_text(node), "exports")
 }
 
 priv fn Ast.is_entity_name_expression_ex<S: TreeStore>(a: Ast<S>, node: NodeId, allow_js: bool) -> bool {
@@ -1238,7 +1222,7 @@ pub fn is_function_like_kind(kind: Kind) -> bool {
     }
 }
 
-priv fn is_function_like_declaration_kind(kind: Kind) -> bool {
+pub fn is_function_like_declaration_kind(kind: Kind) -> bool {
     (kind is .FunctionDeclaration
             | .MethodDeclaration
             | .Constructor

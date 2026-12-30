@@ -5,10 +5,10 @@ test "ranges of ids are aligned and do not overlap" {
     let first = core.unwrap(space.take(1));
     let second = core.unwrap(space.take(3 * BLOCK_WORDS));
     let third = core.unwrap(space.take(BLOCK_WORDS));
-    assert first == (IdRange { base: 0, mask: 0xF_FFFF });
+    assert first == (IdRange { base: 0x10_0000, mask: 0xF_FFFF });
     assert second == (IdRange { base: 0x40_0000, mask: 0x3F_FFFF });
     assert third == (IdRange { base: 0x80_0000, mask: 0xF_FFFF });
-    assert space.take(1 << 32) == .None;
+    assert space.take(1 << 32) == .None && space.take(0xFFFF_FFFF_FFFF_FFFF) == .None;
 }
 
 test "a node of a checker has children from two files" {
@@ -22,13 +22,50 @@ test "a node of a checker has children from two files" {
         trees.push(a);
     }
     let forest = Forest.new(trees);
+    let reader = forest.open();
     let own = Ast.new_in(core.unwrap(space.take(100)));
     own.set_adopts(false);
     let n = own.new_qualified_name(names[0], names[1]);
     let made = own.new_name("made");
-    let a = own.with_forest(forest);
+    let a = own.with_forest(reader);
     assert a.kind(n) == .QualifiedName && a.text_is(a.text(a.qualified_name_left(n)), "left");
     assert a.text_is(a.text(a.qualified_name_right(n)), "right") && a.text_is(made.id, "made");
     assert a.parent(names[0]) == .None && a.parent(names[1]) == .None;
     assert a.end(names[1]) == 5 && a.kind(NodeId.NONE) == .Unknown && a.text_is(NameId.PROTOTYPE, "prototype");
+}
+
+test "a symbol table of a checker holds symbols of a file" {
+    let space = IdSpace.new();
+    let own = Ast.new_in(core.unwrap(space.take(100))); // the first range, whose first ids must not be those that all have
+    own.set_adopts(false);
+    let file = Ast.new_in(core.unwrap(space.take(100)));
+    let (left, right) = (file.new_name("left"), file.new_name("right"));
+    let (left_symbol, right_symbol) = (file.new_symbol(SymbolFlags.Class, left.id), file.new_symbol(SymbolFlags.Class, right.id));
+    let forest = Forest.new([file]);
+    let reader = forest.open();
+    for others in [0u32, 20] {
+        let table = own.new_symbol_table();
+        for i in 0..others {
+            let name = own.new_name("other$i");
+            own.table_set_shared(reader, table, name, own.new_symbol(SymbolFlags.Class, name.id));
+        }
+        let made = own.new_name("made");
+        let same_hash = Name { id: right.id, hash: left.hash };
+        own.table_set_shared(reader, table, left, left_symbol);
+        own.table_set_shared(reader, table, made, right_symbol);
+        own.table_set_shared(reader, table, same_hash, right_symbol);
+        let a = own.with_forest(reader);
+        assert a.table_len(table) == others + 3 && a.table_name(table, others) == left.id && a.table_name(table, others + 1) == made.id;
+        assert a.table_get(table, left) == left_symbol && a.table_get(table, made) == right_symbol && a.table_get(table, same_hash) == right_symbol;
+        own.table_set_shared(reader, table, own.new_name("left"), right_symbol);
+        let a = own.with_forest(reader);
+        assert a.table_len(table) == others + 3 && a.table_get(table, left) == right_symbol && a.table_get(table, same_hash) == right_symbol;
+    }
+    let stops: [u8; 352] = [0; 352];
+    stops[Kind.Unknown.to_u32()] = 1;
+    let inner = own.new_token(.ThisKeyword);
+    let outer = own.new_parenthesized_expression(inner);
+    own.set_parent(inner, .Some(outer));
+    let end = own.with_forest(reader).climb(inner, stops);
+    assert end.node == NodeId.NONE && end.below == outer;
 }

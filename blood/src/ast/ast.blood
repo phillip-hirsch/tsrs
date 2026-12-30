@@ -38,11 +38,32 @@ pub const IdRange.ALL: IdRange = IdRange { base: 0, mask: 0xFFFF_FFFF };
 pub trait TreeStore {
     /// The `Trees` that handed out id `ix`.
     fn holder(s: Self, ix: u32) -> view Trees;
+    /// The word `offset` words after id `ix`.
+    fn word(s: Self, ix: u32, offset: u64) -> u32;
+    /// The `count` words from id `ix` on.
+    fn view_words(s: Self, ix: u32, count: u64) -> [u32];
+    /// All words from id `ix` on, to read several of them with one search.
+    fn words_from(s: Self, ix: u32) -> [u32];
 }
 
 impl TreeStore for Trees {
     @inline(always)
     fn holder(s: Self, ix: u32) -> view Trees { s }
+
+    @inline(always)
+    @overflow(wrap)
+    fn word(s: Self, ix: u32, offset: u64) -> u32 { s.words[s.word_at(ix) + offset] }
+
+    @inline(always)
+    @overflow(wrap)
+    fn view_words(s: Self, ix: u32, count: u64) -> [u32] {
+        let start = s.word_at(ix);
+        s.words[start..start + count]
+    }
+
+    @inline(always)
+    @overflow(wrap)
+    fn words_from(s: Self, ix: u32) -> [u32] { s.words[s.word_at(ix)..s.words.len()] }
 }
 
 @inline(always)
@@ -57,22 +78,14 @@ priv fn Trees.word_at(t: Trees, ix: u32) -> u64 { (ix & t.mask).to_u64() }
 @overflow(wrap)
 pub fn Ast.word_at(a: Ast, ix: u32) -> u64 { a.store.word_at(ix) }
 
-/// The word `offset` words after id `ix`.
 @inline(always)
-@overflow(wrap)
-fn Ast.word<S: TreeStore>(a: Ast<S>, ix: u32, offset: u64) -> u32 {
-    let t = a.holder(ix);
-    t.words[t.word_at(ix) + offset]
-}
+fn Ast.word<S: TreeStore>(a: Ast<S>, ix: u32, offset: u64) -> u32 { a.store.word(ix, offset) }
 
-/// The `count` words from id `ix` on.
 @inline(always)
-@overflow(wrap)
-fn Ast.view_words<S: TreeStore>(a: Ast<S>, ix: u32, count: u64) -> [u32] {
-    let t = a.holder(ix);
-    let start = t.word_at(ix);
-    t.words[start..start + count]
-}
+fn Ast.view_words<S: TreeStore>(a: Ast<S>, ix: u32, count: u64) -> [u32] { a.store.view_words(ix, count) }
+
+@inline(always)
+fn Ast.words_from<S: TreeStore>(a: Ast<S>, ix: u32) -> [u32] { a.store.words_from(ix) }
 
 /// The id of the next word that `take` hands out.
 @inline(always)
@@ -106,9 +119,8 @@ pub fn ListId.to_slot(l: Option<ListId>) -> u32 {
 }
 
 // The words every node starts with. The kind's `SLOT_COUNTS` slots follow, and then the `BINDER_SLOT_COUNTS` ones that only the
-// binder writes. The first word also holds the length of the
-// node, from bit `LENGTH_SHIFT` on. If the length needs more than `LENGTH_BITS`, `LONG` is there, and the end is in
-// `FileLists.long_ends`.
+// binder writes. The first word also holds the length of the node, from bit `LENGTH_SHIFT` on. If the length needs more than `LENGTH_BITS`,
+// `LONG` is there, and the end is in `FileLists.long_ends`.
 priv const KIND: u64 = 0;
 priv const FLAGS: u64 = 1;
 priv const POS: u64 = 2;
@@ -119,12 +131,12 @@ priv const KIND_MASK: u32 = (1 << LENGTH_SHIFT) - 1;
 priv const LENGTH_BITS: u32 = 21;
 priv const LONG: u32 = (1 << 22) - 1;
 
-// A list has as many words: `LIST` plus the number of its nodes instead of a kind, and its position and end in the next two. Its
-// nodes follow. The parent of a node in a list is the list, and the parent of the list is the node that has it, so a node adopts
-// a list of any length with one write.
-priv const LIST: u32 = 1 << 31;
+// A list has three words before its nodes: their number, and its position and end. No node and no list says which list it belongs to: the
+// parent of a node is always a node, so that going up is one read.
+priv const LIST_COUNT: u64 = 0;
 priv const LIST_POS: u64 = 1;
 priv const LIST_END: u64 = 2;
+priv const LIST_HEADER: u64 = 3;
 
 /// Go's `missingListNodes`: the parser made this list up after an error.
 priv const MISSING_LIST: u32 = 1 << 30;
@@ -188,10 +200,10 @@ pub fn Ast.new_in(range: IdRange) -> Ast {
 pub fn Ast.set_adopts(mut a: Ast, adopts: bool) { a.store.adopt_mask = if adopts { a.store.mask } else { 0 }; }
 
 /// Makes room for files with `count` bytes in total. The trees of the conformance tests need two words per byte and what the binder
-/// adds almost one; dense code needs up to six together. Pages that no node reaches cost no memory: the system hands out zero pages on
-/// first use. The pool holds the file names.
+/// adds almost one; code full of short expressions or decorators needs more than six together. Pages that no node reaches cost no memory:
+/// the system hands out zero pages on first use. But a `grow` holds the old and the new words for a moment. The pool holds the file names.
 pub fn Ast.reserve(mut a: Ast, count: u64) {
-    let words = core.min(count * 6 + 64, a.max_words() - a.store.used.to_u64());
+    let words = core.min(count * 8 + 64, a.max_words() - a.store.used.to_u64());
     if a.store.used.to_u64() + words > a.store.words.len() { a.grow(words); }
     a.store.source.reserve_u8(count);
     a.store.pool.reserve_u8(count / 2);
@@ -286,18 +298,18 @@ pub fn Texts.at(ts: Texts, i: u32) -> NameId {
 
 // ── Nodes ─────────────────────────────────────────────────────────────────────
 
-/// Adds a node of a kind that has the slots `slots`, and makes it the parent of the nodes and lists `children`, as `adopt`
-/// does. `finish` gives it its range and flags.
+/// Adds a node of a kind that has the slots `slots`, and makes it the parent of the nodes `children` and of those in `lists`. `finish` gives
+/// it its range and flags.
 @inline(always)
-pub fn Ast.push_node(mut a: Ast, kind: Kind, slots: [u32], children: [u32]) -> NodeId {
-    a.push_finished(kind, slots, children, core.TextRange.UNDEFINED, 0)
+pub fn Ast.push_node(mut a: Ast, kind: Kind, slots: [u32], children: [u32], lists: [u32]) -> NodeId {
+    a.push_finished(kind, slots, children, lists, core.TextRange.UNDEFINED, 0)
 }
 
 /// Adds a node whose range and flags are known already, so that `finish` does not have to find it again. The parser
 /// uses it for the most frequent kinds. One view of the words serves for the node and its children.
 @inline(always)
 @overflow(wrap)
-pub fn Ast.push_finished(mut a: Ast, kind: Kind, slots: [u32], children: [u32], loc: core.TextRange, flags: u32) -> NodeId {
+pub fn Ast.push_finished(mut a: Ast, kind: Kind, slots: [u32], children: [u32], lists: [u32], loc: core.TextRange, flags: u32) -> NodeId {
     let n = NodeId { ix: a.next_id() };
     let start = a.word_at(n.ix);
     let end = start + HEADER + slots.len() + BINDER_SLOT_COUNTS[kind.to_u32()].to_u64();
@@ -312,13 +324,21 @@ pub fn Ast.push_finished(mut a: Ast, kind: Kind, slots: [u32], children: [u32], 
     w[start + POS] = loc.pos;
     for i in 0..slots.len() { w[start + HEADER + i] = slots[i]; }
     for child in children { w[(child & mask).to_u64() + PARENT] = n.ix; }
+    for list in lists {
+        let nodes = (list & mask).to_u64() + LIST_HEADER;
+        let last = (w[nodes - LIST_HEADER] & COUNT_MASK).to_u64() - 1;
+        if last >= COUNT_MASK.to_u64() { continue; } // -1 wraps
+        // One node or two: the last one is written again rather than decided about, since no history predicts the length.
+        for i in 0..2 { w[(w[nodes + if i < last { i } else { last }] & mask).to_u64() + PARENT] = n.ix; }
+        for i in 2..last + 1 { w[(w[nodes + i] & mask).to_u64() + PARENT] = n.ix; }
+    }
     if length >> LENGTH_BITS != 0 { a.keep_long_end(n, loc.end); }
     n
 }
 
 /// Adds a node whose `slots` slots are zero.
 pub fn Ast.push_empty_node(mut a: Ast, kind: Kind, slots: u64) -> NodeId {
-    let n = a.push_node(kind, [], []);
+    let n = a.push_node(kind, [], [], []);
     let _ = a.take(slots);
     n
 }
@@ -333,7 +353,7 @@ pub fn Ast.new_finished_literal(mut a: Ast, kind: Kind, text: core.Text, token_f
         .RegularExpressionLiteral => TokenFlags.RegularExpressionLiteralFlags,
         _ => core.unreachable()
     };
-    a.push_finished(kind, [text.at, text.count, token_flags & mask], [], loc, flags)
+    a.push_finished(kind, [text.at, text.count, token_flags & mask], [], [], loc, flags)
 }
 
 /// Go `NodeFactory.NewToken`. A kind that has its own struct (`null`, `this`) gets that struct's empty slots.
@@ -345,7 +365,7 @@ pub fn Ast.new_token(mut a: Ast, kind: Kind) -> NodeId {
 /// `new_token` for a token that is complete.
 pub fn Ast.new_finished_token(mut a: Ast, kind: Kind, loc: core.TextRange, flags: u32) -> NodeId {
     assert(is_token_kind(kind));
-    let n = a.push_finished(kind, [], [], loc, flags);
+    let n = a.push_finished(kind, [], [], [], loc, flags);
     let _ = a.take(SLOT_COUNTS[kind.to_u32()].to_u64());
     n
 }
@@ -353,7 +373,7 @@ pub fn Ast.new_finished_token(mut a: Ast, kind: Kind, loc: core.TextRange, flags
 /// `new_identifier` for an identifier that is complete. `may_be_reserved` is false if its text is no reserved word in any context.
 pub fn Ast.new_finished_identifier(mut a: Ast, text: core.Text, loc: core.TextRange, flags: u32, may_be_reserved: bool) -> NodeId {
     a.store.text_count += 1;
-    let n = a.push_finished(.Identifier, [text.at, text.count], [], loc, flags);
+    let n = a.push_finished(.Identifier, [text.at, text.count], [], [], loc, flags);
     if may_be_reserved { a.mark_identifier(n); }
     n
 }
@@ -385,6 +405,9 @@ priv fn Ast.keep_long_end(mut a: Ast, n: NodeId, end: u32) {
 }
 
 pub fn Ast.kind<S: TreeStore>(a: Ast<S>, n: NodeId) -> Kind { Kind.from_u32(a.word(n.ix, KIND) & KIND_MASK) }
+/// The number of the kind, for a test that needs no `Kind`.
+@inline(always)
+pub fn Ast.kind_number(a: Ast, n: NodeId) -> u32 { a.word(n.ix, KIND) & KIND_MASK }
 pub fn Ast.flags<S: TreeStore>(a: Ast<S>, n: NodeId) -> u32 { a.word(n.ix, FLAGS) }
 pub fn Ast.pos<S: TreeStore>(a: Ast<S>, n: NodeId) -> u32 { a.word(n.ix, POS) }
 @inline
@@ -401,10 +424,64 @@ pub fn Ast.parent<S: TreeStore>(a: Ast<S>, n: NodeId) -> Option<NodeId> {
 
 /// The parent, or `NodeId.NONE` for a root. It saves the checks of `parent` where a node without a parent cannot be, or where
 /// the kind of the parent decides.
-pub fn Ast.up<S: TreeStore>(a: Ast<S>, n: NodeId) -> NodeId {
-    let parent = a.word(n.ix, PARENT);
-    if a.word(parent, 0) & LIST != 0 { parent = a.word(parent, PARENT); }
-    NodeId { ix: parent }
+@inline(always)
+pub fn Ast.up<S: TreeStore>(a: Ast<S>, n: NodeId) -> NodeId { NodeId { ix: a.word(n.ix, PARENT) } }
+
+/// Where `Ast.climb` stopped.
+@derive(Copy)
+pub struct Climbed {
+    pub node: NodeId
+    pub kind: Kind
+    pub below: NodeId // the node before it on the way, or none if `node` is the first
+}
+
+/// The part of an id that `Ast.climb` can change without another search. An `Ast` has whole blocks of so many ids.
+priv const NEARBY: u32 = (1 << 20) - 1;
+
+/// How far `ix` is after `first`. It wraps for one before it.
+@inline(always)
+@overflow(wrap)
+priv fn distance(first: u32, ix: u32) -> u64 { (ix - first).to_u64() }
+
+/// Go `FindAncestor`: the first one of `start` and its ancestors that `callback` returns true for. The callback gets the kind too,
+/// because almost every one asks for it and it is next to the parent. If only the kind decides, `climb` is faster.
+@inline
+pub fn Ast.find_ancestor<S: TreeStore>(a: Ast<S>, start: NodeId, callback: (NodeId, Kind) -> bool) -> Option<NodeId> {
+    let at = start.ix;
+    while at != 0 {
+        let first = at & ~NEARBY; // as in `climb`
+        let words = a.words_from(first);
+        while at != 0 {
+            let i = distance(first, at);
+            if i + PARENT >= words.len() { break; }
+            if callback(NodeId { ix: at }, Kind.from_u32(words[i] & KIND_MASK)) { return .Some(NodeId { ix: at }); }
+            at = words[i + PARENT];
+        }
+    }
+    .None
+}
+
+/// The first one of `start` and its ancestors that `stops` has a number other than 0 for. It is `NodeId.NONE` of the kind `Unknown`, which
+/// must stop it, when there is no more parent.
+@inline(always)
+@overflow(wrap)
+pub fn Ast.climb<S: TreeStore>(a: Ast<S>, start: NodeId, stops: [u8; 352]) -> Climbed {
+    let at = start.ix;
+    let below: u32 = 0;
+    while at != 0 {
+        // The ancestors of a node are mostly a little after it in the same tree, so one search serves for all of them.
+        let first = at & ~NEARBY;
+        let words = a.words_from(first);
+        loop {
+            let i = distance(first, at);
+            if i + PARENT >= words.len() { break; }
+            let kind = words[i] & KIND_MASK;
+            if stops[kind] != 0 { return Climbed { node: NodeId { ix: at }, kind: Kind.from_u32(kind), below: NodeId { ix: below } }; }
+            below = at;
+            at = words[i + PARENT];
+        }
+    }
+    Climbed { node: NodeId.NONE, kind: .Unknown, below: NodeId { ix: below } }
 }
 
 pub fn Ast.loc<S: TreeStore>(a: Ast<S>, n: NodeId) -> core.TextRange {
@@ -521,62 +598,42 @@ pub fn Ast.new_nodes(mut a: Ast, nodes: [NodeId]) -> Nodes {
     run
 }
 
-/// Go `NodeFactory.NewNodeList`, with its range. The list also becomes the parent of `nodes`, unlike in Go (`PORTING.md`).
+/// Go `NodeFactory.NewNodeList`, with its range. The parents of `nodes` do not change until a node gets the list.
 @overflow(wrap)
 pub fn Ast.new_list(mut a: Ast, loc: core.TextRange, nodes: [NodeId]) -> ListId {
     let l = ListId { ix: a.next_id() };
-    let start = a.word_at(l.ix);
-    let run = start + HEADER;
-    let end = run + nodes.len();
-    if end > a.store.words.len() { return a.new_list_after_growing(loc, nodes); }
-    a.store.used = end.to_u32();
-    // One view for the list and its nodes, which are all before it.
-    let mask = a.store.adopt_mask;
-    let w = a.store.words.slice_mut(0, end);
-    w[start + KIND] = LIST | nodes.len().to_u32();
-    w[start + LIST_POS] = loc.pos;
-    w[start + LIST_END] = loc.end;
+    assert(nodes.len() <= COUNT_MASK.to_u64());
+    let w = a.take(LIST_HEADER + nodes.len());
+    w[LIST_COUNT] = nodes.len().to_u32();
+    w[LIST_POS] = loc.pos;
+    w[LIST_END] = loc.end;
     let last = nodes.len() - 1;
-    if last >= COUNT_MASK.to_u64() {
-        assert(nodes.len() == 0); // -1 wraps. No other length may reach the bits above the count.
-        return l;
-    }
-    // One node or two: the last one is written again rather than decided about, since no history predicts the length.
+    if last >= COUNT_MASK.to_u64() { return l; } // -1 wraps
+    // As in `push_finished`.
     for i in 0..2 {
         let at = if i < last { i } else { last };
-        let n = nodes[at].ix;
-        w[run + at] = n;
-        w[(n & mask).to_u64() + PARENT] = l.ix;
+        w[LIST_HEADER + at] = nodes[at].ix;
     }
-    for i in 2..nodes.len() {
-        w[run + i] = nodes[i].ix;
-        w[(nodes[i].ix & mask).to_u64() + PARENT] = l.ix;
-    }
+    for i in 2..nodes.len() { w[LIST_HEADER + i] = nodes[i].ix; }
     l
-}
-
-@cold
-priv fn Ast.new_list_after_growing(mut a: Ast, loc: core.TextRange, nodes: [NodeId]) -> ListId {
-    a.grow(HEADER + nodes.len());
-    a.new_list(loc, nodes)
 }
 
 /// Go `NodeFactory.NewModifierList`.
 pub fn Ast.new_modifier_list(mut a: Ast, loc: core.TextRange, nodes: [NodeId]) -> ListId {
     let l = a.new_list(loc, nodes);
     let flags = a.modifiers_to_flags(a.nodes_of(l));
-    a.store.words[a.word_at(l.ix) + KIND] |= MODIFIER_LIST;
+    a.store.words[a.word_at(l.ix) + LIST_COUNT] |= MODIFIER_LIST;
     let w = a.take(1);
     w[0] = flags;
     l
 }
 
-pub fn Ast.is_modifier_list<S: TreeStore>(a: Ast<S>, l: ListId) -> bool { a.word(l.ix, KIND) & MODIFIER_LIST != 0 }
-pub fn Ast.mark_missing_list(mut a: Ast, l: ListId) { a.store.words[a.word_at(l.ix) + KIND] |= MISSING_LIST; }
-pub fn Ast.is_missing_list<S: TreeStore>(a: Ast<S>, l: ListId) -> bool { a.word(l.ix, KIND) & MISSING_LIST != 0 }
+pub fn Ast.is_modifier_list<S: TreeStore>(a: Ast<S>, l: ListId) -> bool { a.word(l.ix, LIST_COUNT) & MODIFIER_LIST != 0 }
+pub fn Ast.mark_missing_list(mut a: Ast, l: ListId) { a.store.words[a.word_at(l.ix) + LIST_COUNT] |= MISSING_LIST; }
+pub fn Ast.is_missing_list<S: TreeStore>(a: Ast<S>, l: ListId) -> bool { a.word(l.ix, LIST_COUNT) & MISSING_LIST != 0 }
 
 pub fn Ast.nodes_of<S: TreeStore>(a: Ast<S>, l: ListId) -> Nodes {
-    Nodes { start: l.ix + HEADER.to_u32(), count: a.word(l.ix, KIND) & COUNT_MASK }
+    Nodes { start: l.ix + LIST_HEADER.to_u32(), count: a.word(l.ix, LIST_COUNT) & COUNT_MASK }
 }
 pub fn Ast.list_pos<S: TreeStore>(a: Ast<S>, l: ListId) -> u32 { a.word(l.ix, LIST_POS) }
 pub fn Ast.list_end<S: TreeStore>(a: Ast<S>, l: ListId) -> u32 { a.word(l.ix, LIST_END) }
@@ -584,7 +641,7 @@ pub fn Ast.list_end<S: TreeStore>(a: Ast<S>, l: ListId) -> u32 { a.word(l.ix, LI
 /// The flags of a modifier list, or none for list 0. Any other list gives a wrong number: a check here costs 0.1 ms of 35.
 pub fn Ast.list_modifier_flags<S: TreeStore>(a: Ast<S>, l: ListId) -> u32 {
     let nodes = a.nodes_of(l);
-    a.word(nodes.start + nodes.count, 0)
+    a.word(if l.ix == 0 { 0 } else { nodes.start + nodes.count }, 0)
 }
 
 pub fn Ast.list_loc<S: TreeStore>(a: Ast<S>, l: ListId) -> core.TextRange {
@@ -607,6 +664,14 @@ pub fn Ast.at<S: TreeStore>(a: Ast<S>, ns: Nodes, i: u32) -> NodeId {
 /// The indexes of the nodes, to iterate over while the tree is not changed.
 pub fn Ast.view_nodes<S: TreeStore>(a: Ast<S>, ns: Nodes) -> [u32] {
     a.view_words(ns.start, ns.count.to_u64())
+}
+
+/// The indexes of the nodes of `l`.
+@inline(always)
+@overflow(wrap)
+pub fn Ast.view_list<S: TreeStore>(a: Ast<S>, l: ListId) -> [u32] {
+    let words = a.words_from(l.ix);
+    words[LIST_HEADER..LIST_HEADER + (words[LIST_COUNT] & COUNT_MASK).to_u64()]
 }
 
 pub fn Ast.copy_nodes<S: TreeStore>(a: Ast<S>, ns: Nodes) -> Vec<NodeId> { [NodeId { ix } for ix in a.view_nodes(ns)] }
@@ -632,60 +697,64 @@ pub fn Ast.child_slots<S: TreeStore>(a: Ast<S>, n: NodeId) -> (u32, u32) {
     if a.jsdoc_parameter_or_property_tag_is_name_first(n) { (start + half, end) } else { (start, start + half) }
 }
 
-/// The child fields of a node in Go's `ForEachChild` order, as values of `CHILD_SLOTS`. A kind with up to eight of them needs one load.
+/// The child fields of a node in Go's `ForEachChild` order, with `CHILD_BITS` bits each, the first one lowest. A field is a value of
+/// `CHILD_SLOTS` whose slot counts from the start of the node and not from the end of its header, so it is never 0.
+/// No kind has more than nine, so all of them take one load.
 @derive(Copy)
-pub struct ChildSlots {
-    packed: u64 // the next ones plus 1, the first in the lowest byte
-    start: u32 // the later ones are `CHILD_SLOTS[start..end]`
-    end: u32
-}
+pub struct ChildSlots { packed: u64 }
 
-priv const PACKED_CHILD_SLOTS: [u64; 352] = kind_table(0, pack_child_slots);
+priv const CHILD_BITS: u32 = 7;
 
-/// 0 also for a kind that has more, or where the node decides.
-priv fn pack_child_slots(kind: Kind) -> u64 {
-    let start = CHILD_START[kind.to_u32()].to_u64();
-    let end = CHILD_END[kind.to_u32()].to_u64();
-    if end - start > 8 || tag_of(kind) == .JSDocParameterOrPropertyTag { return 0; }
+priv const PACKED_CHILD_SLOTS: [u64; 352] = kind_table(0, { kind => pack_child_slots(CHILD_START[kind.to_u32()].to_u32(), CHILD_END[kind.to_u32()].to_u32()) });
+
+priv fn pack_child_slots(start: u32, end: u32) -> u64 {
     let packed: u64 = 0;
-    for i in start..end { packed |= (CHILD_SLOTS[i].to_u64() + 1) << (8 * (i - start)); }
+    for i in start..end { packed |= (CHILD_SLOTS[i].to_u64() + HEADER * 4) << (CHILD_BITS * (i - start)).to_u64(); }
     packed
 }
 
 @inline(always)
 pub fn ChildSlots.of<S: TreeStore>(a: Ast<S>, n: NodeId, kind: Kind) -> ChildSlots {
-    let packed = PACKED_CHILD_SLOTS[kind.to_u32()];
-    if packed != 0 { return ChildSlots { packed, start: 0, end: 0 }; }
+    if kind is .JSDocParameterTag | .JSDocPropertyTag { return a.jsdoc_parameter_child_slots(n); }
+    ChildSlots { packed: PACKED_CHILD_SLOTS[kind.to_u32()] }
+}
+
+@cold
+priv fn Ast.jsdoc_parameter_child_slots<S: TreeStore>(a: Ast<S>, n: NodeId) -> ChildSlots {
     let (start, end) = a.child_slots(n);
-    ChildSlots { packed: 0, start, end }
+    ChildSlots { packed: pack_child_slots(start, end) }
 }
 
 @inline(always)
 @overflow(wrap)
 pub fn ChildSlots.next(mut s: ChildSlots) -> Option<u32> {
-    if s.packed != 0 {
-        let c = (s.packed & 0xFF).to_u32() - 1;
-        s.packed >>= 8;
-        return .Some(c);
-    }
-    if s.start == s.end { return .None; }
-    s.start += 1;
-    .Some(CHILD_SLOTS[s.start - 1].to_u32())
+    if s.packed == 0 { return .None; }
+    let c = (s.packed & (1 << CHILD_BITS.to_u64()) - 1).to_u32();
+    s.packed >>= CHILD_BITS.to_u64();
+    .Some(c)
 }
 
-/// Go `Node.ForEachChild`: calls `f` on each child until it returns true, and says whether it did.
-pub fn Ast.for_each_child<S: TreeStore>(a: Ast<S>, n: NodeId, f: NodeId -> bool) -> bool {
+// The parts of `for_each_child`.
+
+fn Ast.visit_list<S: TreeStore>(a: Ast<S>, l: u32, f: NodeId -> bool) -> bool {
+    for ix in a.view_list(ListId { ix: l }) { if f(NodeId { ix }) { return true; } }
+    false
+}
+
+fn Ast.visit_run<S: TreeStore>(a: Ast<S>, start: u32, count: u32, f: NodeId -> bool) -> bool {
+    for ix in a.view_words(start, count.to_u64()) { if f(NodeId { ix }) { return true; } }
+    false
+}
+
+/// For the kinds whose order depends on the node. All their children are in slots of their own or in lists.
+@cold
+fn Ast.visit_child_slots<S: TreeStore>(a: Ast<S>, n: NodeId, f: NodeId -> bool) -> bool {
     let (start, end) = a.child_slots(n);
     for i in start..end {
         let c = CHILD_SLOTS[i].to_u32();
         let v = a.any_slot(n, c / 4);
-        if c % 4 == 0 {
-            if v != 0 && f(NodeId { ix: v }) { return true; }
-        } else {
-            for ix in a.view_nodes(a.child_run(n, c)) {
-                let x = NodeId { ix };
-                if f(x) { return true; }
-            }
+        for ix in if c % 4 == 1 { a.view_list(ListId { ix: v }) } else { a.view_words(n.ix + HEADER.to_u32() + c / 4, if v == 0 { 0 } else { 1 }) } {
+            if f(NodeId { ix }) { return true; }
         }
     }
     false
@@ -703,8 +772,33 @@ pub fn Ast.child_run<S: TreeStore>(a: Ast<S>, n: NodeId, c: u32) -> Nodes {
     Nodes { start: v, count: a.any_slot(n, c / 4 + 1) }
 }
 
-/// Makes `n` the parent of the children in the slot values `children`, nodes or lists. Node 0 takes the write for an
-/// absent one.
+/// The value of the field `c` of `ChildSlots` of `n`, or 0 if it has no child.
+@inline(always)
+pub fn Ast.child_value(a: Ast, n: NodeId, c: u32) -> u32 { a.word(n.ix, (c / 4).to_u64()) }
+
+/// Where the nodes of the list or raw-list field `c` of `ChildSlots` of `n` are, whose value is `v`. The place stays the same when the tree
+/// grows, so that a loop over them can add to the tree. See `node_in`.
+@inline(always)
+@overflow(wrap)
+pub fn Ast.child_places(a: Ast, n: NodeId, c: u32, v: u32) -> (u64, u64) {
+    if c % 4 == 1 { return a.list_places(ListId { ix: v }); }
+    let at = a.word_at(v);
+    (at, at + a.word(n.ix, (c / 4 + 1).to_u64()).to_u64())
+}
+
+/// `child_places` for the nodes of a list.
+@inline(always)
+@overflow(wrap)
+pub fn Ast.list_places(a: Ast, l: ListId) -> (u64, u64) {
+    let at = a.word_at(l.ix);
+    (at + LIST_HEADER, at + LIST_HEADER + (a.store.words[at + LIST_COUNT] & COUNT_MASK).to_u64())
+}
+
+/// The node at one of the places of `child_places`.
+@inline(always)
+pub fn Ast.node_in(a: Ast, place: u64) -> NodeId { NodeId { ix: a.store.words[place] } }
+
+/// Makes `n` the parent of the nodes in the slot values `children`. Node 0 takes the write for an absent one.
 @inline(always)
 pub fn Ast.adopt(mut a: Ast, n: NodeId, children: [u32]) {
     let mask = a.store.adopt_mask;
@@ -722,10 +816,7 @@ pub fn Ast.set_parent_in_children(mut a: Ast, n: NodeId) {
     let (start, end) = a.child_slots(n);
     for i in start..end {
         let c = CHILD_SLOTS[i].to_u32();
-        let v = a.any_slot(n, c / 4);
-        if c % 4 == 2 { a.adopt_nodes(n, a.child_run(n, c)); } else { a.adopt(n, [v]); }
-        // A node can have got another parent since it was put in the list.
-        if c % 4 == 1 { a.adopt_nodes(NodeId { ix: v }, a.child_run(n, c)); }
+        if c % 4 == 0 { a.adopt(n, [a.any_slot(n, c / 4)]); } else { a.adopt_nodes(n, a.child_run(n, c)); }
     }
 }
 
@@ -737,9 +828,29 @@ pub fn Ast.children_of<S: TreeStore>(a: Ast<S>, n: NodeId) -> Vec<NodeId> {
 }
 
 /// Whether `t` spells `s`.
-pub fn Ast.text_is<S: TreeStore>(a: Ast<S>, t: NameId, s: str) -> bool { a.bytes(t).eq(s) }
+@inline(always)
+pub fn Ast.text_is<S: TreeStore>(a: Ast<S>, t: NameId, s: str) -> bool { a.text_len(t).to_u64() == s.len() && a.bytes(t).eq(s) }
 
-pub fn Ast.same_text<S: TreeStore>(a: Ast<S>, t: NameId, u: NameId) -> bool { t == u || a.bytes(t).eq(a.bytes(u)) }
+@inline(never)
+@overflow(wrap)
+pub fn Ast.same_text<S: TreeStore>(a: Ast<S>, t: NameId, u: NameId) -> bool {
+    if t == u { return true; }
+    let (x, y) = (a.view_words(t.ix, 2), a.view_words(u.ix, 2));
+    let count = x[1];
+    if count != y[1] { return false; }
+    let (s, r) = (a.holder(t.ix).text_store(x[0]), a.holder(u.ix).text_store(y[0]));
+    let (i, j) = ((x[0] & ~core.Text.POOLED).to_u64(), (y[0] & ~core.Text.POOLED).to_u64());
+    // Most names have at most eight bytes, and mostly the text goes on after them.
+    if count < 8 && i + 8 <= s.len() && j + 8 <= r.len() {
+        let mask: u64 = (1 << (count * 8).to_u64()) - 1;
+        return (std.bytes.load_u64_le(s, i) ^ std.bytes.load_u64_le(r, j)) & mask == 0;
+    }
+    s[i..i + count.to_u64()].eq(r[j..j + count.to_u64()])
+}
+
+/// The bytes that a text which starts at `at` is in.
+@inline(always)
+priv fn Trees.text_store(t: Trees, at: u32) -> [u8] { if at & core.Text.POOLED != 0 { t.pool.view_of() } else { t.source.view_of() } }
 
 pub fn Ast.first<S: TreeStore>(a: Ast<S>, ns: Nodes) -> Option<NodeId> {
     if ns.count == 0 { return .None; }

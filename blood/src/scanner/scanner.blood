@@ -87,7 +87,7 @@ pub struct Scanner {
 }
 
 /// The zeros after the text. They end every run of white space or identifier bytes, and `scan` reads 16 bytes at once.
-priv const PADDING: [u8; 16] = [0; 16];
+pub const PADDING: [u8; 16] = [0; 16];
 
 pub fn Scanner.new(text: [u8]) -> Scanner {
     let s = Scanner {
@@ -110,12 +110,19 @@ pub fn Scanner.new(text: [u8]) -> Scanner {
 
 /// Makes this a new scanner of `text`, in the memory of the last one.
 pub fn Scanner.reset(mut s: Scanner, text: [u8]) {
-    s.bytes.clear();
-    s.bytes.reserve_u8(text.len() + PADDING.len());
-    s.bytes.push_bytes(text);
-    s.bytes.push_bytes(PADDING);
+    let bytes = std.mem.take(mut s.bytes);
+    bytes.clear();
+    bytes.reserve_u8(text.len() + PADDING.len());
+    bytes.push_bytes(text);
+    s.reset_to(move bytes);
+}
+
+/// `reset` without a copy, if `text` has room for `PADDING` after it.
+pub fn Scanner.reset_to(mut s: Scanner, move text: Vec<u8>) {
     s.base = 0;
     s.text_end = text.len().to_u32();
+    s.bytes = text;
+    s.bytes.push_bytes(PADDING);
     s.end = s.text_end;
     s.language_variant = .Standard;
     s.script_target = core.ScriptTarget.NONE;
@@ -145,8 +152,35 @@ pub fn Scanner.value(s: Scanner, t: core.Text) -> [u8] {
     core.Text { at: t.at - s.base, count: t.count }.bytes_in(s.bytes, [])
 }
 
+/// The bytes of the values that this scanner made and still holds.
+@inline(always)
+pub fn Scanner.held(s: Scanner) -> u64 { s.pool.len() }
+
+/// Drops all values it made but that of the current token. No state from before may be used any more.
+@cold
+pub fn Scanner.drop_values(mut s: Scanner) {
+    let value = s.value(s.state.token_value).to_vec();
+    s.pool.clear();
+    if s.state.token_value.is_pooled() { s.state.token_value = s.keep(value); }
+}
+
 /// Keeps computed bytes as a value.
 pub fn Scanner.keep(mut s: Scanner, bytes: [u8]) -> core.Text { core.intern(mut s.pool, bytes) }
+
+/// Appends a source slice, or what was kept just now, to the bytes that will be one value. So a value with escapes needs no buffer, and the
+/// parts leave nothing in the pool.
+priv fn Scanner.append(mut s: Scanner, part: core.Text) {
+    if part.count == 0 || part.is_pooled() { return; }
+    let start = (part.at - s.base).to_u64();
+    s.pool.push_bytes(s.bytes[start..start + part.count.to_u64()]);
+}
+
+/// The value that `append` and `keep` made after the pool had `start` bytes.
+priv fn Scanner.kept_since(s: Scanner, start: u64) -> core.Text {
+    if s.pool.len() == start { return core.Text.EMPTY; }
+    assert(s.pool.len() <= core.Text.POOLED.to_u64());
+    core.Text { at: start.to_u32() | core.Text.POOLED, count: (s.pool.len() - start).to_u32() }
+}
 
 /// Go `len(s.text)`: the end of the scanned bytes in `text`.
 pub fn Scanner.text_end(s: Scanner) -> u32 {
@@ -415,6 +449,10 @@ priv fn Scanner.concat_value(mut s: Scanner, a: core.Text, b: core.Text) -> core
     if b.is_empty() { return a; }
     if a.is_empty() { return b; }
     if !a.is_pooled() && !b.is_pooled() && a.at + a.count == b.at { return core.Text { at: a.at, count: a.count + b.count }; }
+    if a.is_pooled() && !b.is_pooled() && (a.at & ~core.Text.POOLED).to_u64() + a.count.to_u64() == s.pool.len() {
+        s.append(b);
+        return core.Text { at: a.at, count: a.count + b.count };
+    }
     let out: Vec<u8> = [];
     out.push_bytes(s.value(a));
     out.push_bytes(s.value(b));
@@ -1868,9 +1906,9 @@ priv fn Scanner.scan_string_text(mut s: Scanner, quote: u8) {
 
 priv fn Scanner.scan_string_slow(mut s: Scanner, quote: u8, start: u32) -> core.Text {
     let start = start;
-    let sb: Vec<u8> = [];
+    let value = s.pool.len();
     loop {
-        sb.push_bytes(s.value(s.slice(start, s.state.pos)));
+        s.append(s.slice(start, s.state.pos));
         let .Some(ch) = s.char() else {
             s.state.token_flags |= ast.TokenFlags.Unterminated;
             s.error(diagnostics.UNTERMINATED_STRING_LITERAL);
@@ -1882,7 +1920,7 @@ priv fn Scanner.scan_string_slow(mut s: Scanner, quote: u8, start: u32) -> core.
         }
         if ch == '\\' {
             let escaped = s.scan_escape_sequence(EscapeFlags.String | EscapeFlags.ReportErrors);
-            sb.push_bytes(s.value(escaped));
+            s.append(escaped);
             start = s.state.pos;
             s.scan_string_text(quote);
             continue;
@@ -1891,7 +1929,7 @@ priv fn Scanner.scan_string_slow(mut s: Scanner, quote: u8, start: u32) -> core.
         s.error(diagnostics.UNTERMINATED_STRING_LITERAL);
         break;
     }
-    s.keep(sb)
+    s.kept_since(value)
 }
 
 priv fn Scanner.scan_template_and_set_token_value(mut s: Scanner, should_emit_invalid_escape_error: bool) -> ast.Kind {
@@ -1899,7 +1937,7 @@ priv fn Scanner.scan_template_and_set_token_value(mut s: Scanner, should_emit_in
     s.state.pos += 1;
     let start = s.state.pos;
     // Go collects the parts in a slice and joins them; a single untouched part is a source slice.
-    let parts: Vec<u8> = [];
+    let value = s.pool.len();
     let is_computed = false;
     loop {
         s.scan_ascii_while({ b => b != '`' && b != '$' && b != '\\' && b != '\r' });
@@ -1908,35 +1946,35 @@ priv fn Scanner.scan_template_and_set_token_value(mut s: Scanner, should_emit_in
             .None => {
                 s.state.token_flags |= ast.TokenFlags.Unterminated;
                 s.error(diagnostics.UNTERMINATED_TEMPLATE_LITERAL);
-                s.finish_template_parts(mut parts, is_computed, start, part_end);
+                s.finish_template_parts(value, is_computed, start, part_end);
                 return if started_with_backtick { .NoSubstitutionTemplateLiteral } else { .TemplateTail };
             }
             .Some('`') => {
                 s.state.pos += 1;
-                s.finish_template_parts(mut parts, is_computed, start, part_end);
+                s.finish_template_parts(value, is_computed, start, part_end);
                 return if started_with_backtick { .NoSubstitutionTemplateLiteral } else { .TemplateTail };
             }
             .Some('$') if s.char_at(1) is .Some('{') => {
                 s.state.pos += 2;
-                s.finish_template_parts(mut parts, is_computed, start, part_end);
+                s.finish_template_parts(value, is_computed, start, part_end);
                 return if started_with_backtick { .TemplateHead } else { .TemplateMiddle };
             }
             .Some('\\') => {
-                parts.push_bytes(s.value(s.slice(start, part_end)));
+                s.append(s.slice(start, part_end));
                 is_computed = true;
                 let flags = EscapeFlags.String | (if should_emit_invalid_escape_error { EscapeFlags.ReportErrors } else { 0 });
                 let escaped = s.scan_escape_sequence(flags);
-                parts.push_bytes(s.value(escaped));
+                s.append(escaped);
                 start = s.state.pos;
             }
             // Speculated ECMAScript 6 Spec 11.8.6.1:
             // <CR><LF> and <CR> LineTerminatorSequences are normalized to <LF> for Template Values
             .Some('\r') => {
-                parts.push_bytes(s.value(s.slice(start, part_end)));
+                s.append(s.slice(start, part_end));
                 is_computed = true;
                 s.state.pos += 1;
                 if s.char() is .Some('\n') { s.state.pos += 1; }
-                parts.push('\n');
+                s.pool.push('\n');
                 start = s.state.pos;
             }
             _ => { s.state.pos += 1; }
@@ -1944,21 +1982,21 @@ priv fn Scanner.scan_template_and_set_token_value(mut s: Scanner, should_emit_in
     }
 }
 
-priv fn Scanner.finish_template_parts(mut s: Scanner, mut parts: Vec<u8>, is_computed: bool, start: u32, end: u32) {
+priv fn Scanner.finish_template_parts(mut s: Scanner, value: u64, is_computed: bool, start: u32, end: u32) {
     let last = s.slice(start, end);
     if !is_computed {
         s.state.token_value = last;
         return;
     }
-    parts.push_bytes(s.value(last));
-    s.state.token_value = s.keep(parts);
+    s.append(last);
+    s.state.token_value = s.kept_since(value);
 }
 
 /// Go `stringutil.EncodeJSStringRune(ch)`, or `string(ch)` for a value that is never a surrogate.
 pub fn Scanner.keep_rune(mut s: Scanner, ch: u32) -> core.Text {
-    let out: Vec<u8> = [];
-    stringutil.push_js_string_rune(mut out, ch);
-    s.keep(out)
+    let start = s.pool.len();
+    if ch < stringutil.RUNE_SELF { s.pool.push(ch.to_u8()); } else { stringutil.push_js_string_rune(mut s.pool, ch); }
+    s.kept_since(start)
 }
 
 pub fn Scanner.scan_escape_sequence(mut s: Scanner, flags: u32) -> core.Text {
@@ -2161,13 +2199,19 @@ priv fn Scanner.scan_unicode_escape(mut s: Scanner, should_emit_invalid_escape_e
     let start = s.state.pos;
     let extended = s.char() is .Some('{');
 
-    let hex_digits = if extended {
+    let hex_digits = core.Text.EMPTY;
+    if extended {
         s.state.pos += 1;
-        s.scan_hex_digits(1, true, false)
+        hex_digits = s.scan_hex_digits(1, true, false);
     } else {
         s.state.token_flags |= ast.TokenFlags.UnicodeEscape;
-        s.scan_hex_digits(4, false, false)
-    };
+        let value: u32 = 0;
+        while s.state.pos < start + 4 && s.char() is .Some(ch) && stringutil.is_hex_digit(ch.to_u32()) {
+            value = value << 4 | (if ch <= '9' { ch - '0' } else { (ch | 0x20) - 'a' + 10 }).to_u32();
+            s.state.pos += 1;
+        }
+        if s.state.pos == start + 4 { return .Some(value); }
+    }
     if hex_digits.is_empty() {
         s.state.token_flags |= ast.TokenFlags.ContainsInvalidEscape;
         if should_emit_invalid_escape_error {
@@ -2318,7 +2362,9 @@ priv fn Scanner.scan_number(mut s: Scanner) -> ast.Kind {
             end = s.state.pos;
         }
     }
-    if (s.state.token_flags & ast.TokenFlags.ContainsSeparator != 0) {
+    if (s.state.token_flags & ast.TokenFlags.ContainsSeparator != 0) && fractional_part.is_empty() && exponent_part.is_empty() {
+        s.state.token_value = fixed_part;
+    } else if (s.state.token_flags & ast.TokenFlags.ContainsSeparator != 0) {
         let value: Vec<u8> = [];
         value.push_bytes(s.value(fixed_part));
         if !fractional_part.is_empty() {
@@ -2390,13 +2436,11 @@ priv fn Scanner.scan_number(mut s: Scanner) -> ast.Kind {
 
 /// Go `jsnum.FromString(v).String()`, reusing `v` when it is already canonical.
 priv fn Scanner.canonical_number(mut s: Scanner, v: core.Text) -> core.Text {
-    // An integer with at most 15 digits is safe, and its spelling is canonical when it has no leading zero.
     let bytes = s.value(v);
-    let starts_well = bytes.len() == 1 || bytes.len() <= 15 && bytes.len() > 0 && bytes[0] != '0';
-    if starts_well && bytes.all({ b => b >= '0' && b <= '9' }) { return v; }
-    let text = jsnum.to_string(jsnum.from_string(bytes));
-    if bytes.eq(text) { return v; }
-    s.keep(text)
+    if jsnum.is_canonical(bytes) { return v; }
+    let text = jsnum.canonical(bytes);
+    if bytes.eq(text.bytes()) { return v; }
+    s.keep(text.bytes())
 }
 
 priv fn octal(v: i64) -> str {
@@ -2408,7 +2452,7 @@ priv fn Scanner.scan_number_fragment(mut s: Scanner) -> core.Text {
     let start = s.state.pos;
     let allow_separator = false;
     let is_previous_token_separator = false;
-    let result: Vec<u8> = [];
+    let result = s.pool.len();
     loop {
         let before = s.state.pos;
         s.scan_ascii_while({ b => b >= '0' && b <= '9' });
@@ -2422,7 +2466,7 @@ priv fn Scanner.scan_number_fragment(mut s: Scanner) -> core.Text {
             if allow_separator {
                 allow_separator = false;
                 is_previous_token_separator = true;
-                result.push_bytes(s.value(s.slice(start, s.state.pos)));
+                s.append(s.slice(start, s.state.pos));
             } else {
                 s.state.token_flags |= ast.TokenFlags.ContainsInvalidSeparator;
                 if is_previous_token_separator {
@@ -2456,9 +2500,9 @@ priv fn Scanner.scan_number_fragment(mut s: Scanner) -> core.Text {
             [],
         );
     }
-    if result.len() == 0 { return s.slice(start, s.state.pos); }
-    result.push_bytes(s.value(s.slice(start, s.state.pos)));
-    s.keep(result)
+    if s.pool.len() == result { return s.slice(start, s.state.pos); }
+    s.append(s.slice(start, s.state.pos));
+    s.kept_since(result)
 }
 
 priv fn Scanner.scan_digits(mut s: Scanner) -> (core.Text, bool) {
@@ -2534,23 +2578,25 @@ priv fn Scanner.canonical_hex_number(mut s: Scanner, start: u32, digits: core.Te
     let raw = s.slice(start, s.state.pos);
     let bytes = s.value(raw);
     if bytes[1] == 'x' && !bytes.any({ b => b == '_' || b >= 'A' && b <= 'Z' }) { return raw; }
-    let value: Vec<u8> = b"0x";
-    for b in s.value(digits) {
-        if b != '_' { value.push(b | 0x20); }
+    let start = s.pool.len();
+    s.pool.push_bytes("0x");
+    let from = (digits.at - s.base).to_u64();
+    for i in from..from + digits.count.to_u64() {
+        if s.bytes[i] != '_' { s.pool.push(s.bytes[i] | 0x20); }
     }
-    s.keep(value)
+    s.kept_since(start)
 }
 
 priv fn Scanner.scan_binary_or_octal_digits(mut s: Scanner, base: u8, prefix: str) -> (core.Text, bool) {
-    let sb: Vec<u8> = [];
-    sb.push_bytes(prefix);
+    let value = s.pool.len();
+    s.pool.push_bytes(prefix);
     let has_digits = false;
     let allow_separator = false;
     let is_previous_token_separator = false;
     loop {
         let ch = s.char();
         if ch is .Some(ch) && ch >= '0' && ch - '0' < base {
-            sb.push(ch);
+            s.pool.push(ch);
             has_digits = true;
             allow_separator = true;
             is_previous_token_separator = false;
@@ -2587,7 +2633,7 @@ priv fn Scanner.scan_binary_or_octal_digits(mut s: Scanner, base: u8, prefix: st
             [],
         );
     }
-    (s.keep(sb), has_digits)
+    (s.kept_since(value), has_digits)
 }
 
 priv fn Scanner.scan_big_int_suffix(mut s: Scanner) -> ast.Kind {

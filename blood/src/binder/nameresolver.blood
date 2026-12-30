@@ -137,32 +137,72 @@ pub fn resolve<P, R: NameResolver<P>>(
     result
 }
 
-/// The kinds for which one step of the loop only goes to the parent. Most nodes above a name are of such a kind.
-priv const PASSES_THROUGH: [bool; 352] = ast.kind_table(false, passes_through);
+// What one step of the loop in `Resolve` has to do at a node of a kind. Most nodes above a name have none of these, so the loop goes on to
+// the parent after one look at this table.
+priv const HAS_LOCALS: u8 = 1;
+priv const HAS_CASE: u8 = 1 << 1; // in Go's `switch`
+priv const MAY_DEFER: u8 = 1 << 2; // for `get_is_deferred_context`
+priv const IS_SELF_REFERENCE: u8 = 1 << 3; // for `is_self_reference_location`
+priv const IS_ASSERTION: u8 = 1 << 4;
+priv const IS_MODULE_OR_ENUM: u8 = 1 << 5;
+priv const IS_NONE: u8 = 1 << 6; // the parent of a root
+priv const IS_SOURCE_FILE: u8 = 1 << 7;
+priv const IS_SPECIAL: u8 = IS_ASSERTION | IS_MODULE_OR_ENUM | IS_NONE | IS_SOURCE_FILE;
 
-priv fn passes_through(kind: ast.Kind) -> bool {
-    if ast.has_locals_kind(kind) || ast.is_function_like_kind(kind) { return false; }
-    !(kind is .Unknown // no parent
-            | .AsExpression
-            | .TypeAssertionExpression
-            | .ModuleDeclaration
-            | .EnumDeclaration
-            | .SourceFile
-            | .PropertyDeclaration
-            | .ClassDeclaration
-            | .ClassExpression
-            | .InterfaceDeclaration
-            | .ExpressionWithTypeArguments
-            | .ComputedPropertyName
-            | .Decorator
-            | .Parameter
-            | .BindingElement
-            | .InferType
-            | .ExportSpecifier
-            | .TypeQuery
-            | .TypeAliasDeclaration
-            | .JSTypeAliasDeclaration)
+priv const STEPS: [u8; 352] = ast.kind_table(0u8, steps_of);
+
+priv fn steps_of(kind: ast.Kind) -> u8 {
+    let steps: u8 = 0;
+    if ast.has_locals_kind(kind) { steps |= HAS_LOCALS; }
+    if ast.is_function_like_kind(kind) || kind is .TypeQuery | .PropertyDeclaration { steps |= MAY_DEFER; }
+    if kind is .SourceFile
+        | .ModuleDeclaration
+        | .EnumDeclaration
+        | .PropertyDeclaration
+        | .ClassDeclaration
+        | .ClassExpression
+        | .InterfaceDeclaration
+        | .ExpressionWithTypeArguments
+        | .ComputedPropertyName
+        | .MethodDeclaration
+        | .Constructor
+        | .GetAccessor
+        | .SetAccessor
+        | .FunctionDeclaration
+        | .FunctionExpression
+        | .Decorator
+        | .Parameter
+        | .BindingElement
+        | .InferType
+        | .ExportSpecifier
+    {
+        steps |= HAS_CASE;
+    }
+    if kind is .Parameter
+        | .FunctionDeclaration
+        | .ClassDeclaration
+        | .InterfaceDeclaration
+        | .EnumDeclaration
+        | .TypeAliasDeclaration
+        | .JSTypeAliasDeclaration
+        | .ModuleDeclaration
+    {
+        steps |= IS_SELF_REFERENCE;
+    }
+    if kind is .AsExpression | .TypeAssertionExpression { steps |= IS_ASSERTION; }
+    if kind is .ModuleDeclaration | .EnumDeclaration { steps |= IS_MODULE_OR_ENUM; }
+    if kind == .Unknown { steps |= IS_NONE; }
+    if kind == .SourceFile { steps |= IS_SOURCE_FILE; }
+    steps
 }
+
+priv const DEFAULT: ast.Name = ast.Name { id: ast.NameId.DEFAULT, hash: ast.hash_name("default") };
+priv const CONST_HASH: u32 = ast.hash_name("const");
+priv const ARGUMENTS_HASH: u32 = ast.hash_name("arguments");
+
+/// Whether `name` spells `word`. Almost no name does, and the hash tells it without a look at the text.
+@inline(always)
+priv fn is_word<S: ast.TreeStore>(a: ast.Ast<S>, name: ast.Name, word: str, hash: u32) -> bool { name.hash == hash && a.text_is(name.id, word) }
 
 /// The loop of Go's `Resolve`. Returns false where Go returns nil from inside it.
 priv fn walk_up<P, R: NameResolver<P>>(
@@ -175,50 +215,70 @@ priv fn walk_up<P, R: NameResolver<P>>(
     name_not_found_message: Option<diagnostics.Message>,
 ) -> bool {
     let location = original_location;
-    let name_is_const = r.at(p).text_is(name.id, "const");
+    let name_is_const = is_word(r.at(p), name, "const", CONST_HASH);
     loop {
-        let kind = r.at(p).kind(location);
-        while PASSES_THROUGH[kind.to_u32()] {
-            w.last_location = location;
-            location = r.at(p).up(location);
-            kind = r.at(p).kind(location);
-        }
-        if location == ast.NodeId.NONE { return true; }
-        // `const` in an `as const` has no symbol, but issues no error because there is no *actual* lookup of the type
-        // (it refers to the constant type of the expression instead)
-        if name_is_const && r.at(p).is_const_assertion(location) { return false; }
-        if kind is .ModuleDeclaration | .EnumDeclaration
-            && w.last_location != ast.NodeId.NONE
-            && r.at(p).name(location) == .Some(w.last_location)
-        {
-            // If lastLocation is the name of a namespace or enum, skip the parent since it will have is own locals that could
-            // conflict.
-            w.last_location = location;
-            location = r.at(p).up(location);
-            kind = r.at(p).kind(location);
-        }
-        let is_module_attributes = kind == .ModuleDeclaration
-            && w.last_location != ast.NodeId.NONE
-            && r.at(p).module_declaration_attributes(location) == .Some(w.last_location);
-        let locals = r.at(p).locals(location);
-        // Locals of a source file are not in scope (because they get merged into the global symbol table)
-        if locals != ast.TableId.NONE && !r.at(p).is_global_source_file(location) {
-            let result = r.lookup(p, locals, name, meaning);
-            if result != ast.SymbolId.NONE
-                && !is_module_attributes
-                && is_visible_local(mut r, p, result, location, w.last_location, meaning)
-            {
-                w.result = result;
+        let climbed = r.at(p).climb(location, STEPS);
+        location = climbed.node;
+        let kind = climbed.kind;
+        if climbed.below != ast.NodeId.NONE { w.last_location = climbed.below; }
+        let steps = STEPS[kind.to_u32()];
+        let is_module_attributes = false;
+        if steps & IS_SPECIAL != 0 {
+            if steps == IS_NONE { return true; }
+            // `const` in an `as const` has no symbol, but issues no error because there is no *actual* lookup of the type
+            // (it refers to the constant type of the expression instead)
+            if steps == IS_ASSERTION && name_is_const && r.at(p).is_const_assertion(location) { return false; }
+            if steps & IS_MODULE_OR_ENUM != 0 && w.last_location != ast.NodeId.NONE {
+                let a = r.at(p);
+                if a.name(location) == .Some(w.last_location) {
+                    // If lastLocation is the name of a namespace or enum, skip the parent since it will have is own locals that could
+                    // conflict.
+                    w.last_location = location;
+                    location = a.up(location);
+                    kind = a.kind(location);
+                    steps = STEPS[kind.to_u32()];
+                }
+                is_module_attributes = kind == .ModuleDeclaration && a.module_declaration_attributes(location) == .Some(w.last_location);
+            }
+            if kind == .SourceFile && !r.at(p).is_external_or_common_js_module(location) {
+                // Locals of a source file are not in scope (because they get merged into the global symbol table), and it has no exports.
+                w.last_location = location;
                 return true;
             }
         }
-        w.within_deferred_context = w.within_deferred_context || get_is_deferred_context(r.at(p), location, w.last_location);
-        match resolve_in_container(mut r, p, mut w, original_location, location, kind, name, meaning, name_not_found_message, is_module_attributes) {
-            .Found => return true,
-            .Stop => return false,
-            .Next(l) => { location = l; }
+        if steps & HAS_LOCALS != 0 {
+            let locals = r.at(p).locals_of(location, kind);
+            if locals != ast.TableId.NONE {
+                let result = r.lookup(p, locals, name, meaning);
+                if result != ast.SymbolId.NONE
+                    && !is_module_attributes
+                    && is_visible_local(mut r, p, result, location, w.last_location, meaning)
+                {
+                    w.result = result;
+                    return true;
+                }
+            }
         }
-        if is_self_reference_location(r.at(p), location, w.last_location) { w.last_self_reference_location = location; }
+        if steps & MAY_DEFER != 0 && !w.within_deferred_context {
+            w.within_deferred_context = get_is_deferred_context(r.at(p), location, kind, w.last_location);
+        }
+        if steps & HAS_CASE != 0 {
+            match resolve_in_container(mut r, p, mut w, original_location, location, kind, name, meaning, name_not_found_message, is_module_attributes) {
+                .Found => return true,
+                .Stop => return false,
+                .Next(l) => {
+                    // Only some decorators and export specifiers go on from another node.
+                    if l != location {
+                        kind = r.at(p).kind(l);
+                        steps = STEPS[kind.to_u32()];
+                    }
+                    location = l;
+                }
+            }
+        }
+        if steps & IS_SELF_REFERENCE != 0 && is_self_reference_location(r.at(p), location, kind, w.last_location) {
+            w.last_self_reference_location = location;
+        }
         w.last_location = location;
         // !!! In Strada, JSDocTemplateTag/JSDocParameterTag/JSDocReturnTag locations skip to
         // getEffectiveContainerForJSDocTemplateTag/getHostSignatureFromJSDoc instead of location.parent.
@@ -266,7 +326,7 @@ priv fn is_visible_local<P, R: NameResolver<P>>(
                 || last_is_synthesized
                 || last_is_type
                     && a.value_declaration(result) is .Some(declaration)
-                    && a.find_ancestor(declaration, { n => a.kind(n) == .Parameter }).is_some();
+                    && a.find_ancestor(declaration, { _, kind => kind == .Parameter }).is_some();
             // Expressions inside parameters use the outer scope for declarations in the function body.
             if use_outer_variable_scope_in_parameter(mut r, p, result, location, last_location) {
                 use_result = false;
@@ -306,7 +366,7 @@ priv fn resolve_in_container<P, R: NameResolver<P>>(
     let location = start;
     match kind {
         .SourceFile | .ModuleDeclaration => {
-            if is_module_attributes || kind == .SourceFile && !r.at(p).is_external_or_common_js_module(location) { return .Next(location); }
+            if is_module_attributes { return .Next(location); }
             let module_symbol = r.get_symbol_of_declaration(p, location);
             if module_symbol == ast.SymbolId.NONE { return .Next(location); }
             let a = r.at(p);
@@ -314,7 +374,7 @@ priv fn resolve_in_container<P, R: NameResolver<P>>(
             if kind == .SourceFile || a.flags(location) & ast.NodeFlags.Ambient != 0 && !a.is_global_scope_augmentation(location) {
                 // It's an external module. First see if the module has an export default and if the local
                 // name of that export default matches.
-                let result = a.table_get(module_exports, a.name_at(ast.NameId.DEFAULT));
+                let result = a.table_get(module_exports, DEFAULT);
                 if result != ast.SymbolId.NONE {
                     let local_symbol = get_local_symbol_for_export_default(a, result);
                     if local_symbol != ast.SymbolId.NONE
@@ -343,8 +403,9 @@ priv fn resolve_in_container<P, R: NameResolver<P>>(
                 {
                     return .Next(location);
                 }
+                if module_export == ast.SymbolId.NONE { return .Next(location); } // `lookup` would search the same table
             }
-            if a.same_text(name.id, ast.NameId.DEFAULT) { return .Next(location); }
+            if name.hash == DEFAULT.hash && a.same_text(name.id, DEFAULT.id) { return .Next(location); }
             let is_common_js = kind == .SourceFile && a.file(location).common_js_module_indicator.is_some();
             let result = r.lookup(p, module_exports, name, meaning & ast.SymbolFlags.ModuleMember);
             if result != ast.SymbolId.NONE && !(is_common_js && r.at(p).symbol_flags(result) & ast.SymbolFlags.Type == 0) {
@@ -455,7 +516,7 @@ priv fn resolve_in_container<P, R: NameResolver<P>>(
         }
         .MethodDeclaration | .Constructor | .GetAccessor | .SetAccessor | .FunctionDeclaration | .FunctionExpression => {
             let a = r.at(p);
-            if meaning & ast.SymbolFlags.Variable != 0 && a.text_is(name.id, "arguments") {
+            if meaning & ast.SymbolFlags.Variable != 0 && is_word(a, name, "arguments", ARGUMENTS_HASH) {
                 w.result = r.arguments_symbol(p);
                 return .Found;
             }
@@ -541,8 +602,10 @@ priv fn resolve_in_container<P, R: NameResolver<P>>(
     .Next(location)
 }
 
-/// Looks for `name` among the members of a class or interface, for the type parameters that are there.
+/// Looks for `name` among the members of a class or interface, for the type parameters that are there. They are the only members that are
+/// types, so a look for a value needs no search, which Go makes.
 priv fn lookup_type_parameter<P, R: NameResolver<P>>(mut r: R, p: P, container: ast.NodeId, name: ast.Name, meaning: u32) -> ast.SymbolId {
+    if meaning & ast.SymbolFlags.TypeParameter == 0 { return ast.SymbolId.NONE; }
     let symbol = r.get_symbol_of_declaration(p, container);
     let members = r.at(p).symbol_members(symbol);
     r.lookup(p, members, name, meaning & ast.SymbolFlags.Type)
@@ -579,27 +642,27 @@ priv fn use_outer_variable_scope_in_parameter<P, R: NameResolver<P>>(
     if declaration_requires_scope_change == .Unknown {
         let options = r.compiler_options(p);
         let changes = false;
-        for ix in a.view_nodes(a.parameters(location)) { changes = changes || requires_scope_change(a, options, ast.NodeId { ix }); }
+        for ix in a.view_nodes(a.parameters(location)) { changes = changes || options.requires_scope_change(a, ast.NodeId { ix }); }
         declaration_requires_scope_change = if changes { .True } else { .False };
         r.set_requires_scope_change_cache(location, declaration_requires_scope_change);
     }
     declaration_requires_scope_change != .True
 }
 
-priv fn requires_scope_change<S: ast.TreeStore>(a: ast.Ast<S>, options: NameResolverOptions, node: ast.NodeId) -> bool {
-    requires_scope_change_worker(a, options, a.parameter_declaration_name(node))
-        || a.parameter_declaration_initializer(node) is .Some(initializer) && requires_scope_change_worker(a, options, initializer)
+priv fn NameResolverOptions.requires_scope_change<S: ast.TreeStore>(options: NameResolverOptions, a: ast.Ast<S>, node: ast.NodeId) -> bool {
+    options.requires_scope_change_worker(a, a.parameter_declaration_name(node))
+        || a.parameter_declaration_initializer(node) is .Some(initializer) && options.requires_scope_change_worker(a, initializer)
 }
 
-priv fn requires_scope_change_worker<S: ast.TreeStore>(a: ast.Ast<S>, options: NameResolverOptions, node: ast.NodeId) -> bool {
+priv fn NameResolverOptions.requires_scope_change_worker<S: ast.TreeStore>(options: NameResolverOptions, a: ast.Ast<S>, node: ast.NodeId) -> bool {
     match a.kind(node) {
         .ArrowFunction | .FunctionExpression | .FunctionDeclaration | .Constructor => false,
         .MethodDeclaration | .GetAccessor | .SetAccessor | .PropertyAssignment => {
-            requires_scope_change_worker(a, options, core.unwrap(a.name(node)))
+            options.requires_scope_change_worker(a, core.unwrap(a.name(node)))
         }
         .PropertyDeclaration => {
             if a.has_static_modifier(node) { return !options.emit_standard_class_fields; }
-            requires_scope_change_worker(a, options, a.property_declaration_name(node))
+            options.requires_scope_change_worker(a, a.property_declaration_name(node))
         }
         _ => {
             if a.is_nullish_coalesce(node) || a.is_optional_chain(node) { return options.emit_script_target < core.ScriptTarget.ES2020; }
@@ -607,9 +670,8 @@ priv fn requires_scope_change_worker<S: ast.TreeStore>(a: ast.Ast<S>, options: N
                 return options.emit_script_target < core.ScriptTarget.ES2017;
             }
             if a.is_type_node(node) { return false; }
-            // Blood cannot yet compile a function that calls itself from a callback that captures an `Ast` of views.
-            for child in a.children_of(node) { if requires_scope_change_worker(a, options, child) { return true; } }
-            false
+            // A free function that calls itself in a callback does not compile in Blood 0.0.23. A method does.
+            a.for_each_child(node, { child => options.requires_scope_change_worker(a, child) })
         }
     }
 }
@@ -627,12 +689,13 @@ priv fn is_export_default_symbol<S: ast.TreeStore>(a: ast.Ast<S>, symbol: ast.Sy
     a.first(a.declarations(symbol)) is .Some(declaration) && a.has_syntactic_modifier(declaration, ast.ModifierFlags.Default)
 }
 
-priv fn get_is_deferred_context<S: ast.TreeStore>(a: ast.Ast<S>, location: ast.NodeId, last_location: ast.NodeId) -> bool {
-    if !(a.kind(location) is .ArrowFunction | .FunctionExpression) {
+/// `kind` is the kind of `location`.
+priv fn get_is_deferred_context<S: ast.TreeStore>(a: ast.Ast<S>, location: ast.NodeId, kind: ast.Kind, last_location: ast.NodeId) -> bool {
+    if !(kind is .ArrowFunction | .FunctionExpression) {
         // initializers in instance property declaration of class like entities are executed in constructor and thus deferred
         // A name is evaluated within the enclosing scope - so it shouldn't count as deferred
-        return a.is_type_query_node(location)
-            || (a.is_function_like_declaration(location) || a.kind(location) == .PropertyDeclaration && !a.is_static(location))
+        return kind == .TypeQuery
+            || (ast.is_function_like_declaration_kind(kind) || kind == .PropertyDeclaration && !a.is_static(location))
                 && (last_location == ast.NodeId.NONE || a.name(location) != .Some(last_location));
     }
     if last_location != ast.NodeId.NONE && a.name(location) == .Some(last_location) { return false; }
@@ -649,8 +712,10 @@ priv fn is_type_parameter_symbol_declared_in_container<S: ast.TreeStore>(a: ast.
     false
 }
 
-priv fn is_self_reference_location<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId, last_location: ast.NodeId) -> bool {
-    match a.kind(node) {
+/// `kind` is the kind of `node`.
+@inline(always)
+priv fn is_self_reference_location<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId, kind: ast.Kind, last_location: ast.NodeId) -> bool {
+    match kind {
         .Parameter => last_location != ast.NodeId.NONE && last_location == a.parameter_declaration_name(node),
         .FunctionDeclaration
         | .ClassDeclaration

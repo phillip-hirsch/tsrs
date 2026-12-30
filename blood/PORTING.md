@@ -10,8 +10,7 @@ diagnostics. This file covers what is different in Blood.
 [`PLAN.md`](PLAN.md) splits the stages into parts, one pull request each, and has the state of each part.
 
 1. Scanner and parser, with the core and AST code they need. **Done.**
-2. Binder, module resolution, checker. The Rust checker threads need stacks of 512 MB, which `std.sys.Thread` can give
-   since Blood 0.0.23 (`stack_bytes`).
+2. Binder (**done**), module resolution, checker.
 3. JavaScript and declaration output, command line, incremental builds.
 4. Language server, API, lint.
 5. Remove the Rust code, once the Blood version passes the same tests.
@@ -27,9 +26,15 @@ blood test
 blood build --release --lto full -o ../target/tsrs-blood
 ```
 
-`node tools/oracle/ast/blood.mjs` (from the repository root) is the acceptance test. It parses every conformance and
-library file with the pinned Go parser and with this one, and fails if a tree, a diagnostic or a file field differs.
-To fuzz, point `ORACLE_GO` and `ORACLE_RS` at the two binaries it builds in `target/blood-oracle/bin` and run
+The acceptance tests run every conformance and library file through the pinned Go code and through this one. Run them from the
+repository root:
+
+- `node tools/oracle/ast/blood.mjs` compares the trees, diagnostics and file fields of the parser.
+- `node tools/oracle/binder/blood.mjs` compares the symbols, tables, flow nodes and diagnostics of the binder, the JSDoc that a
+  checker asks for, and the answers of the name and reference resolvers. It uses one thread, and then four that read each other's files.
+  Only `get_element_access_expression_name` is left out: it is a hook that the checker fills in.
+
+To fuzz, point `ORACLE_GO` and `ORACLE_RS` at the two binaries that a script builds in `target/blood-oracle/bin` and run
 `node tools/fuzz/parser.mjs`. Rerun a finding a few times: Go picks spelling suggestions in random order, so it
 can differ from itself.
 
@@ -39,27 +44,30 @@ can differ from itself.
 ## Layout
 
 One namespace per Go package, one file per Go file where the size allows it: `core`, `stringutil`, `jsnum`,
-`tspath`, `diagnostics`, `ast`, `scanner`, `parser`. `oracle` is the program that prints trees for the comparison.
+`tspath`, `diagnostics`, `ast`, `scanner`, `parser`, `binder`. The programs `oracle` and `binder_oracle` print what the
+comparisons need. `binder_oracle` also measures: it takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit` or `climb`),
+rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the same work in Rust.
 
 ## Tree
 
-- `ast.Ast` holds the trees of the files one parser read. Nodes and lists are runs of words in the flat vector
-  `Ast.words`, and `NodeId`, `ListId` and `Nodes` are indexes into it (`Texts` into `Ast.texts`). Index 0 is Go's nil.
-  Go's `*Node` that can be nil is `Option<NodeId>`.
-- A node is a header of four words (kind and length, flags, position, parent) with its `u32` slots right after it. `Ast.end`
-  adds the length to the position; a node whose length does not fit in its bits has its end in `Ast.lists`. The generator
-  decides the slot order and writes one accessor per field: `a.binary_expression_left(n)`.
-- A list has a header of four words too (count and list bits, position, end, parent) with its nodes right after it, and
-  after them the modifier flags if it is a modifier list. The stored parent of a node in a list is the list, and the
-  stored parent of the list is the node that has it. Read it with `Ast.parent`, which skips the list.
+- `ast.Ast` holds the trees of the files one parser read. Nodes, lists, symbols and flow nodes are runs of words in one flat
+  vector, and `NodeId`, `ListId` and the others are indexes into it plus the base of the `Ast` ("Threads and checkers"). Index 0 is
+  Go's nil. Go's `*Node` that can be nil is `Option<NodeId>`.
+- A node is a header of four words (kind and length, flags, position, parent) with its `u32` slots right after it, and then the
+  fields that the binder writes. `Ast.end` adds the length to the position; a node whose length does not fit in its bits has its end
+  in `Ast.lists`. The generator decides the slot order and writes one accessor per field: `a.binary_expression_left(n)`.
+- A list has a header of three words (count and list bits, position, end) with its nodes right after it, and after them the
+  modifier flags if it is a modifier list. It has no parent: a node in a list stores the node that has the list.
+- Functions that only read a tree are methods of `Ast<S>` with `S: TreeStore`, so the parser, the binder and the checker share
+  them. `Ast` alone is an `Ast<Trees>`, the only one that can be changed.
 - `ast.SourceFile` is the tree plus `FileInfo`, the fields of Go's `SourceFile`. Its slices (imports, diagnostics, pragmas)
   are runs in `Ast.lists`, because most files have none.
 - JSDoc of a TypeScript file is parsed when `Parser.jsdoc_of` first asks for it, except that a comment with `@see`
   or a `@link` tag is parsed with the file, as in Go. The parser copies a file when `jsdoc_of` turns to it from another one,
-  so ask file by file.
+  so ask file by file. A checker asks `Parser.jsdoc_of_shared` instead ("Threads and checkers").
 - A text is raw bytes, as in Go. `core.Text` points into the source, or into a pool when the scanner computed it.
   A lone surrogate is kept as its three-byte form.
-- An `Ast` holds at most 2 GB of source, 2 GB of computed text and 2^32 words of nodes and lists (16 GB). At a limit an
+- An `Ast` holds at most 2 GB of source, 2 GB of computed text and the words of its id range, which is at most 2^32 words (16 GB) for the whole program. At a limit an
   `assert` stops the program: a `Text` or a `NodeId` past it would name something else. Memory comes back only when the
   `Ast` is dropped, so a program that parses new versions of its files must start a new parser from time to time.
 
@@ -69,17 +77,24 @@ One namespace per Go package, one file per Go file where the size allows it: `co
   after each scan, which keeps Go's order.
 - The parser passes itself as `mut` to function values, as Go does. Blood 0.0.23 rejects that for a struct with a `[u8]`
   field, whose bytes the function could write. It also rejects a read-only `view [u8]` field, which is a bug
-  (anomalyco/blood issue 244). So the scanner owns its copy of the source.
+  (anomalyco/blood issue 244). So the scanner owns the source. `parse_owned_source_file` takes the bytes of a file without a copy
+  if they have room for `scanner.PADDING`; `parse_source_file` copies.
+- The scanner builds a computed value (a string with escapes, a number) at the end of its pool. When a statement starts and the pool
+  has more than 64 kB, the parser empties it, because the tree has its own copy. It must not do so while a saved scanner state may come back:
+  code that saves a state and then parses something that can have a statement in it adds 1 to `held_states` until it is done.
 - Go makes a node and then calls `finishNode`. For the most frequent kinds the parser calls `new_finished_x` instead, which
   takes the range and the flags too. `FINISHED` in the generator lists these kinds. Those for tokens, identifiers and
   literals are written by hand in `ast.blood`.
-- A new node or list becomes the parent of its children at once. In Go `finishNode` sets the parents, and a node or list that
-  the factory makes around nodes of a finished tree leaves their parents alone. The parsed trees end up with the same parents.
-  The transformers of stage 3 reuse nodes of the source tree, so they need constructors without this.
+- A new node becomes the parent of its children at once, also of those in its lists. In Go `finishNode` sets the parents, and a node
+  that the factory makes around nodes of a finished tree leaves their parents alone. The parsed trees end up with the same parents.
+  The node builder of the checker and the transformers of stage 3 reuse nodes of the source tree, so they call
+  `own.set_adopts(false)` on the `Ast` they build in.
 - Where Go tests the token with a `switch` or a chain of calls on a hot path, the parser may first look it up in a table by kind
   (`ast.kind_table`). Such a table holds only tokens for which Go's answer needs no context and no look-ahead. The port of Go's
   function answers for the others. Blood takes no constant as the length of an array, so after an update adds a kind, replace
   the number in the types of these tables by hand. The compiler shows each place.
+- Go walks long chains of nodes again and again: `a?.b?.c` of length n took n² steps in `containsNarrowableReference` and
+  `isNarrowableReference`. The binder marks the links it has already decided (`chain_mark`, `reference_mark`). The answers are Go's.
 - The stack of a thread does not grow as Go's does. So on the way through nested code, the parser keeps rare branches and saved
   states out of the frames that nest: in functions marked `@inline(never)`, or in a vector such as `arrow_tries`.
 - A view of one field can't be passed to a method of the whole parser. It can be passed to a method of another field:
@@ -87,3 +102,101 @@ One namespace per Go package, one file per Go file where the size allows it: `co
 - Parameters can't be reassigned, so a function that changes one starts with `let pos = pos;`. `blood-lint.json`
   allows `shadowed_param` for this. It allows `bool_param_flag` because Go's signatures have such parameters, and
   `large_copy_struct` because the parser saves its state by copying it.
+
+## Symbols and flow nodes
+
+- A `SymbolId` names eight words in the `Ast` that made the symbol. The fields that few symbols have (members, exports, export symbol) are in
+  three more words that a symbol gets when it needs them. A flow node takes three words.
+- A `TableId` names a symbol table: entries of hash and symbol in the order of insertion, and an index by hash when it has
+  room for more than eight. Iteration follows insertion, as Go's `SymbolTable` of the pinned commit does.
+- A `NameId` names two words with the place of a text. The names that Go starts with `\xFE` are in the first words of every `Ast` with the
+  same ids, so `ast.NameId.DEFAULT` can be compared as a number. Two other ids may name the same text: compare them with `same_text`,
+  or look up `Ast.name_at(id)`, which has the hash.
+- If a table has a symbol under another name than its own, a small symbol with `SymbolFlags.NameProxy` stands in the entry. The functions
+  of `symbol.blood` hide it.
+
+## Threads and checkers
+
+### Decision
+
+All nodes, symbols, flow nodes and texts of a program are named by one kind of absolute 32-bit id. One `Ast` is the unit that one thread
+fills and that all threads read later.
+
+1. `IdSpace.take(words)` gives each `Ast` an aligned range of ids whose size is a power of two. A range costs no memory. All ranges of a
+   program share 2^32 ids. The range of an `Ast` cannot grow later. `binder_oracle.main` gives each parser thread 2^28 ids and each reader 2^22.
+   No range has the first 2^20 ids, because id 0 and the internal names mean the same in every `Ast`.
+2. A parser thread parses into its `Ast` and then binds it with one `Binder`. No other thread sees it meanwhile.
+3. `Forest.new(trees)` takes all of them. From then on nobody can change them: `Forest` has no function that does, and a thread gets it through
+   `std.sync.Shared`, which only lends it for reading. There is no lock and no copy.
+4. Each checker thread calls `forest.open()` once. The `ForestReader` has a table with the words of each block of 2^20 ids, so a read is one
+   look at the table and one at the words.
+5. A checker has its own `Ast` for the nodes, symbols and names that it makes. `own.with_forest(reader)` reads both: an id tells where it
+   belongs. So a new node can have a child from a file, and a merged symbol can point to declarations of several files.
+
+The rules that follow for the checker:
+
+- `Checker` is one struct and its functions are methods with `mut c: Checker`. The program is a second parameter, `p: ForestReader`, and not a
+  field, because Blood does not let a function change `c` while it reads through a view in `c`. `c.at(p)` makes the reader for one expression.
+- A callback that needs the checker gets it as an argument: `{ mut c, node => ... }`. Collect the children of a node first if the callback changes
+  `c`, as `checker_tests.blood` does. That test is a small checker with all of this in it.
+- A checker changes only its own `Ast`, so it copies a symbol or a table of a file before it changes it, as Go's `cloneSymbol` does. `table_set_shared`
+  puts a symbol of any `Ast` into a table of the checker. `table_set` and `table_get_or_reserve` read names in one `Ast` only: they are for the binder.
+- Go up with `climb` when only the kind decides where to stop, and otherwise with `find_ancestor`, whose callback gets the kind. Both look at
+  the table of blocks once and not at each step.
+- What a checker knows about a node or symbol is in a `core.LinkStore<V>`, found by the id. `core.IdMap` holds one number per id.
+  Types belong to one checker, as in Go, so put them in vectors of the checker and name them by index. Do not use a `FlowId` as a key: the
+  map keeps ids apart that differ by 4 or more, and a flow node has three words.
+- `Parser.jsdoc_of_shared` parses the JSDoc of a node into the checker's own `Ast` the first time the checker asks. Each checker that asks parses it
+  again. The range of the checker needs room for those comments, and its `Ast` keeps a copy of the text of each such file.
+- The resolvers are generic functions over a trait. A method of the trait is a hook of Go's struct, and one that Go may leave nil has a
+  default.
+- `Ast.subtree_facts` and the deep clone work on an `Ast` that can be changed. A checker that clones a node of a file needs a variant that reads
+  `Ast<Both>` and writes `own`. It is not written yet.
+
+### Numbers
+
+@@NUMBERS@@
+
+### Measured and rejected
+
+- Ids relative to a file with a file number beside them: two words per reference, or a search for the file at each read.
+- 64-bit ids: every slot and every stored reference doubles.
+- Moving the ids of each `Ast` in a pass after parsing, or copying all trees into one vector: another pass over all words, and twice the memory for a moment.
+- One sparse vector of 16 GB that all parsers fill: it reads fastest, but Blood has no safe way to write to parts of it from several threads.
+- A search over the ranges for each read instead of the table of blocks: 17 instructions instead of 9.
+- A list as the stored parent of its nodes: each step up needed a second read and a test. `climb` took 24 ms instead of 10.
+- Generated copies of the utilities for shared trees, or a trait with a default method per accessor: more code and not faster than `Ast<S>`.
+- Links in a plain table of pages (28.5 bytes per link), a hash map (18 bytes, 3.7 ns per read) or a number in every node (4 bytes per node
+  for each checker, and it needs memory that checkers can write).
+- A `view` of the program inside `Checker`, or a `Shared` handle in it: Blood refuses the first, and the second needs a closure at every read.
+
+## Files and threads, for the module loader
+
+- A thread entry can use only services that threads may share, such as `std.sys.Fs` and `std.sys.Threads`. Write `needs { std.sys.Fs }` on the entry function
+  and on the function that starts the thread. `provide` works only in `main` and in tests.
+- Start a thread with `std.sys.Thread.spawn(job, .{ stack_bytes: .Some(512 << 20) }, entry)`. The stack takes memory only where the thread touches it.
+  Its argument and result must be `std.Portable`. `binder_oracle.main` has the whole pattern, with `std.sync.Shared` and a counter for the next file.
+- Read each file on the thread that parses it, as `read_text` in `binder_oracle.main` does: open it, ask the open file for its size, make a buffer with room for
+  `scanner.PADDING`, read, and pass the bytes on to `parse_owned_source_file`. Asking for the size by path walks the path once more, which
+  costs about 15,000 instructions per file. `Fs.read` leaves no room for the padding, so the vector doubles.
+- Call `Ast.reserve` once per thread before the first file, for more source than you expect (`UNKNOWN_SOURCE` is 16 MB, which reserves 512 MB of addresses).
+  Memory that is never touched costs neither time nor memory. An `Ast` that has to grow copies its words and has both copies in memory for a moment.
+
+## Speed
+
+- Compare with `blood build binder_oracle.main --release --lto full` and `cargo build --release --example binder_oracle -p tsrs_binder`.
+- For PGO build with `--pgo generate=DIR`, run it, merge with `xcrun llvm-profdata merge`, and build with `--pgo use=FILE`. Blood 0.0.23 writes the
+  format of Apple's `llvm-profdata`; the Rust toolchain needs that of LLVM 23.
+- A small function that is called for each node pays for its frame and its checks. What helped: `@inline(always)` on accessors, `@cold` on the rare
+  branch, one slice for several words of a node, and `@overflow(wrap)` where a bounds check follows anyway.
+- A `match` on the kind before other branches helps the processor to predict those. The generated `for_each_child` has one arm for the kinds with the
+  same children, and a walk over a shared tree takes 35% less time with it than with a loop over a table of slots.
+- A program that parses many times in one process gets used memory back from the allocator, which then has to clear all that `Ast.reserve` asks for. The repeated rounds
+  of `binder_oracle` pay for that and a normal run does not, so compare whole runs with one round too.
+
+## Limits of Blood 0.0.23
+
+- A free function that calls itself inside a callback that captures a struct of views does not link (`unsupported link: bad_callback`). As a method it works.
+- A slice of a loop variable (`t[0..n]`) is refused with `LenderKilled`. Take the slice in a helper that gets the owner.
+- `[]` is not accepted as a slice. A parameter can't be both a view of a field and `mut` of its struct: use a loop over indexes.
+- A function that takes a callback and is inlined must wrap it to pass it on: `{ child => f(child) }`.

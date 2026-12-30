@@ -9,8 +9,11 @@
 // and flow nodes are numbered in the order the dump first refers to them, and each has a line of its own after the nodes. Tables are
 // in insertion order. Then come the bind diagnostics, the global exports, the symbol count and the pattern ambient modules.
 //
+// The JSDoc comments of a node follow its line, with a line per node of them. The Blood binder oracle parses them as a checker does, into
+// a tree of its own.
+//
 // The line of an identifier also has what the name resolver finds from there for each of three meanings, with every call of one
-// of its hooks, and what the reference resolver answers.
+// of its hooks, and what the reference resolver answers. A node with a symbol has the answer for a member.
 //
 // The names of private identifiers and of pattern modules hold an id that differs between the binders. The dump has the number of the id
 // among those in the dump. The prefix byte of internal names is printed as "@@" (Go and Blood use 0xFE, Rust 0x7F).
@@ -35,6 +38,7 @@ import (
 )
 
 type dumper struct {
+	file    *ast.SourceFile
 	sb      strings.Builder
 	flows   []*ast.FlowNode
 	flowIds map[*ast.FlowNode]int
@@ -50,7 +54,7 @@ type dumper struct {
 var options = &core.CompilerOptions{Target: core.ScriptTargetES2015, IsolatedModules: core.TSTrue}
 
 func newDumper(file *ast.SourceFile) *dumper {
-	d := &dumper{flowIds: map[*ast.FlowNode]int{}, symIds: map[*ast.Symbol]int{}, nameIds: map[string]int{}}
+	d := &dumper{file: file, flowIds: map[*ast.FlowNode]int{}, symIds: map[*ast.Symbol]int{}, nameIds: map[string]int{}}
 	require := ast.NewSymbol()
 	require.SetName("require")
 	require.SetFlags(ast.SymbolFlagsProperty)
@@ -236,6 +240,8 @@ func (d *dumper) visit(n *ast.Node) bool {
 	if data := n.DeclarationData(); data != nil && data.Symbol != nil {
 		d.sb.WriteString(" S=")
 		d.symbolRef(data.Symbol)
+		d.sb.WriteString(" m=")
+		d.nodeRef(d.references.GetReferencedMemberValueDeclaration(n))
 	}
 	if data := n.ExportableData(); data != nil && data.LocalSymbol != nil {
 		d.sb.WriteString(" LS=")
@@ -270,7 +276,19 @@ func (d *dumper) visit(n *ast.Node) bool {
 		d.resolve(n)
 	}
 	d.sb.WriteByte('\n')
+	for _, comment := range n.JSDoc(d.file) {
+		d.jsdoc(comment)
+	}
 	return n.ForEachChild(d.visit)
+}
+
+func (d *dumper) jsdoc(n *ast.Node) bool {
+	fmt.Fprintf(&d.sb, "J %d %d %d %x ", int(n.Kind), n.Pos(), n.End(), uint32(n.Flags))
+	if n.Kind == ast.KindIdentifier {
+		d.escape(n.Text())
+	}
+	d.sb.WriteByte('\n')
+	return n.ForEachChild(d.jsdoc)
 }
 
 func (d *dumper) symbol(id int, s *ast.Symbol) {

@@ -7,66 +7,170 @@ priv const NEGATIVE_BIT: u64 = 0x8000_0000_0000_0000;
 
 priv fn nan() -> f64 { std.f64.from_bits(NAN_BITS) }
 
+/// How JavaScript writes a number. The longest are like -1.2345678901234568e-300.
+@derive(Copy)
+pub struct Spelling { buffer: [u8; 32], count: u64 }
+
+pub fn Spelling.bytes(s: Spelling) -> [u8] { s.buffer[..s.count] }
+
+priv fn Spelling.push(mut s: Spelling, b: u8) {
+    s.buffer[s.count] = b;
+    s.count += 1;
+}
+
+priv fn Spelling.push_all(mut s: Spelling, bytes: [u8]) { for b in bytes { s.push(b); } }
+
+priv fn Spelling.push_zeros(mut s: Spelling, count: i64) { for _ in 0..count { s.push('0'); } }
+
+priv fn Spelling.push_integer(mut s: Spelling, n: u64) {
+    if n >= 10 { s.push_integer(n / 10); }
+    s.push((n % 10).to_u8() + '0');
+}
+
+priv fn spelling(text: str) -> Spelling {
+    let s = Spelling { buffer: [0; 32], count: 0 };
+    s.push_all(text);
+    s
+}
+
 /// https://tc39.es/ecma262/2024/multipage/ecmascript-data-types-and-values.html#sec-numeric-types-number-tostring
-pub fn to_string(x: f64) -> str {
+fn spell(x: f64) -> Spelling {
     let bits = x.to_bits();
     let sign = if bits & NEGATIVE_BIT != 0 && x != 0.0 { "-" } else { "" };
     let magnitude = bits & ~NEGATIVE_BIT;
-    if magnitude > INFINITY_BITS { return "NaN"; }
-    if magnitude == INFINITY_BITS { return "${sign}Infinity"; }
-    if x == 0.0 { return "0"; }
-
+    if magnitude > INFINITY_BITS { return spelling("NaN"); }
+    let s = spelling(sign);
+    if magnitude == INFINITY_BITS {
+        s.push_all("Infinity");
+        return s;
+    }
+    let absolute = std.f64.from_bits(magnitude);
+    if absolute < 9007199254740992.0 && absolute.to_u64().to_f64() == absolute {
+        s.push_integer(absolute.to_u64());
+        return s;
+    }
     // std prints the shortest digits that read back as `x`, but lays them out its own way.
     let printed = "";
-    std.text.push_f64_shortest_compact(mut printed, std.f64.from_bits(magnitude));
-    let digits: Vec<u8> = [];
-    let point: i64 = 0; // where the decimal point goes, counted from the first digit
+    std.text.push_f64_shortest_compact(mut printed, absolute);
+    let digits = core.unwrap(Decimal.parse(printed));
+    s.push_decimal(digits);
+    s
+}
+
+/// Up to 17 significant digits, without zeros at either end, and where the decimal point goes, counted from the first digit.
+@derive(Copy)
+priv struct Decimal { digits: [u8; 17], count: u64, point: i64 }
+
+/// `.None` if there are more digits, or an exponent with more than three.
+priv fn Decimal.parse(text: [u8]) -> Option<Decimal> {
+    let d = Decimal { digits: [0; 17], count: 0, point: 0 };
     let seen_point = false;
-    let source: [u8] = printed;
+    let zeros: u64 = 0; // since the last other digit
     let i: u64 = 0;
-    while i < source.len() && source[i] != 'e' {
-        let b = source[i];
+    while i < text.len() && text[i] | 0x20 != 'e' {
+        let b = text[i];
         i += 1;
-        if b == '.' {
+        if b == '.' && !seen_point {
             seen_point = true;
             continue;
         }
-        if b == '0' && digits.len() == 0 {
-            if seen_point { point -= 1; }
+        if b < '0' || b > '9' { return .None; }
+        if b == '0' {
+            if d.count > 0 { zeros += 1; }
+            if d.count > 0 && !seen_point { d.point += 1; }
+            if d.count == 0 && seen_point { d.point -= 1; }
             continue;
         }
-        digits.push(b);
-        if !seen_point { point += 1; }
+        if d.count + zeros >= 17 { return .None; }
+        d.count += zeros; // the array starts with zeros
+        zeros = 0;
+        d.digits[d.count] = b;
+        d.count += 1;
+        if !seen_point { d.point += 1; }
     }
-    if i < source.len() {
+    if i < text.len() {
         i += 1;
-        let negative = source[i] == '-';
-        if negative || source[i] == '+' { i += 1; }
+        let negative = i < text.len() && text[i] == '-';
+        if negative || i < text.len() && text[i] == '+' { i += 1; }
+        if i == text.len() || text.len() - i > 3 { return .None; }
         let e: i64 = 0;
-        while i < source.len() {
-            e = e * 10 + (source[i] - '0').to_i64();
+        while i < text.len() {
+            if text[i] < '0' || text[i] > '9' { return .None; }
+            e = e * 10 + (text[i] - '0').to_i64();
             i += 1;
         }
-        point += if negative { -e } else { e };
+        d.point += if negative { -e } else { e };
     }
-    while digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1); }
+    .Some(d)
+}
 
-    let text = core.display(digits);
-    let count = digits.len().to_i64();
-    if count <= point && point <= 21 {
-        return "$sign$text${std.text.repeat("0", (point - count).to_u64())}";
+priv fn Spelling.push_decimal(mut s: Spelling, d: Decimal) {
+    let count = d.count.to_i64();
+    if count <= d.point && d.point <= 21 {
+        s.push_digits(d, 0, d.count);
+        s.push_zeros(d.point - count);
+    } else if 0 < d.point && d.point <= 21 {
+        s.push_digits(d, 0, d.point.to_u64());
+        s.push('.');
+        s.push_digits(d, d.point.to_u64(), d.count);
+    } else if -6 < d.point && d.point <= 0 {
+        s.push_all("0.");
+        s.push_zeros(0 - d.point);
+        s.push_digits(d, 0, d.count);
+    } else {
+        s.push_digits(d, 0, 1);
+        if count > 1 {
+            s.push('.');
+            s.push_digits(d, 1, d.count);
+        }
+        let e = d.point - 1;
+        s.push_all(if e < 0 { "e-" } else { "e+" });
+        s.push_integer((if e < 0 { 0 - e } else { e }).to_u64());
     }
-    if 0 < point && point <= 21 {
-        let at = point.to_u64();
-        return "$sign${text[..at]}.${text[at..]}";
+}
+
+priv fn Spelling.push_digits(mut s: Spelling, d: Decimal, start: u64, end: u64) {
+    for i in start..end { s.push(if d.digits[i] == 0 { '0' } else { d.digits[i] }); }
+}
+
+/// Whether `text` is surely its own canonical spelling: at most 15 digits, no needless zero at either end, no exponent. Nearly all literals are.
+pub fn is_canonical(text: [u8]) -> bool {
+    if text.len() == 0 || text.len() > 15 { return false; }
+    if text.len() == 1 { return text[0] >= '0' && text[0] <= '9'; }
+    // `0.05` is canonical too, but `0.0000005` is not.
+    if text[0] == '.' || text[0] == '0' && (text[1] != '.' || text.len() == 2 || text[2] == '0') { return false; }
+    let points: u64 = 0;
+    for b in text {
+        if b == '.' { points += 1; } else if b < '0' || b > '9' { return false; }
     }
-    if -6 < point && point <= 0 {
-        return "${sign}0.${std.text.repeat("0", (0 - point).to_u64())}$text";
+    let last = text[text.len() - 1];
+    points == 0 || points == 1 && last != '.' && last != '0'
+}
+
+/// Go `jsnum.FromString(text).String()` for the numeric literal `text`, without a sign or separators.
+pub fn canonical(text: [u8]) -> Spelling {
+    // Up to 13 hexadecimal digits are a safe integer.
+    if text.len() > 2 && text.len() <= 15 && text[0] == '0' && text[1] | 0x20 == 'x' {
+        let value: u64 = 0;
+        for b in text[2..] {
+            let .Some(digit) = digit_value(b) else { return spelling("NaN") };
+            value = value << 4 | digit.to_u64();
+        }
+        let s = spelling("");
+        s.push_integer(value);
+        return s;
     }
-    let e = point - 1;
-    let exponent = if e < 0 { "e-${0 - e}" } else { "e+$e" };
-    if count == 1 { return "$sign$text$exponent"; }
-    "$sign${text[..1]}.${text[1..]}$exponent"
+    // A decimal with at most 15 digits is the shortest one that reads as its number: two such decimals are never the same number, as long
+    // as the number is not close to the smallest or the largest.
+    if Decimal.parse(text) is .Some(d) {
+        if d.count == 0 { return spelling("0"); }
+        if d.count <= 15 && -290 < d.point && d.point < 290 {
+            let s = spelling("");
+            s.push_decimal(d);
+            return s;
+        }
+    }
+    spell(from_string(text))
 }
 
 /// https://tc39.es/ecma262/2024/multipage/abstract-operations.html#sec-stringtonumber

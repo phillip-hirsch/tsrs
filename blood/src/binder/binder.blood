@@ -98,12 +98,17 @@ pub struct Binder {
     has_explicit_return: bool
     has_flow_effects: bool
     in_assignment_pattern: bool
-    seen_parse_error: bool
+    parse_errors: u32 // how many nodes with a parse error in them it has seen
     seen_common_js_module_indicator: bool
     symbol_count: u32
     not_const_enum_only_modules: Map<u32, bool> // by symbol
     expando_assignments: Vec<ExpandoAssignmentInfo>
     labels: Vec<Label>
+    // The marks of `contains_narrowable_reference` and `is_narrowable_reference`, with their results.
+    chain_mark: ast.NodeId
+    chain_mark_contains: bool
+    reference_mark: ast.NodeId
+    reference_mark_is_narrowable: bool
     file_scanner: scanner.FileScanner
 }
 
@@ -136,12 +141,16 @@ pub fn Binder.new() -> Binder {
         has_explicit_return: false,
         has_flow_effects: false,
         in_assignment_pattern: false,
-        seen_parse_error: false,
+        parse_errors: 0,
         seen_common_js_module_indicator: false,
         symbol_count: 0,
         not_const_enum_only_modules: [],
         expando_assignments: [],
         labels: [EMPTY_LABEL],
+        chain_mark: ast.NodeId.NONE,
+        chain_mark_contains: false,
+        reference_mark: ast.NodeId.NONE,
+        reference_mark_is_narrowable: false,
         file_scanner: scanner.FileScanner.new(),
     }
 }
@@ -175,9 +184,11 @@ priv fn Binder.bind_file(mut b: Binder, root: ast.NodeId) {
     b.emit_flags = ast.NodeFlags.None;
     b.seen_this_keyword = false;
     b.has_flow_effects = false;
-    b.seen_parse_error = false;
+    b.parse_errors = 0;
     b.seen_common_js_module_indicator = false;
     b.symbol_count = 0;
+    b.chain_mark = ast.NodeId.NONE;
+    b.reference_mark = ast.NodeId.NONE;
     b.global_exports = ast.TableId.NONE;
     if b.not_const_enum_only_modules.len() != 0 { b.not_const_enum_only_modules.clear(); }
     b.expando_assignments.truncate(0);
@@ -221,12 +232,10 @@ priv fn Binder.declare_symbol_ex(
     is_replaceable_by_method: bool,
     is_computed_name: bool,
 ) -> ast.SymbolId {
-    let is_default_export = b.ast.has_syntactic_modifier(node, ast.ModifierFlags.Default)
-        || b.ast.is_export_specifier(node) && b.ast.module_export_name_is_default(b.ast.export_specifier_name(node));
     // The exported symbol for an export default function/class node is always named "default"
     let name = if is_computed_name {
         b.ast.name_at(ast.NameId.COMPUTED)
-    } else if is_default_export && parent != ast.SymbolId.NONE {
+    } else if parent != ast.SymbolId.NONE && b.is_default_export(node) {
         b.ast.name_at(ast.NameId.DEFAULT)
     } else {
         b.get_declaration_name(node)
@@ -259,13 +268,14 @@ priv fn Binder.declare_symbol_ex(
         // Otherwise, we'll be merging into a compatible existing symbol (for example when
         // you have multiple 'vars' with the same name in the same container).  In this case
         // just add this node into the declarations list of the symbol.
-        symbol = b.ast.table_get(symbol_table, name);
-        let flags = b.ast.symbol_flags(symbol);
+        symbol = b.ast.table_get_or_reserve(symbol_table, name);
         if symbol == ast.SymbolId.NONE {
             symbol = b.new_declared_symbol(initial_flags | includes, name.id, node, parent);
-            b.ast.table_add_own(symbol_table, name.hash, symbol);
+            b.ast.fill_entry(symbol_table, symbol);
             return symbol;
-        } else if is_replaceable_by_method && flags & ast.SymbolFlags.ReplaceableByMethod == 0 {
+        }
+        let flags = b.ast.symbol_flags(symbol);
+        if is_replaceable_by_method && flags & ast.SymbolFlags.ReplaceableByMethod == 0 {
             // A symbol already exists, so don't add this as a declaration.
             return symbol;
         } else if flags & excludes != 0 {
@@ -278,7 +288,7 @@ priv fn Binder.declare_symbol_ex(
                 || includes & ast.SymbolFlags.Assignment != 0 && flags & ast.SymbolFlags.Variable != 0)
             {
                 // Assignment declarations are allowed to merge with variables, no matter what other flags they have.
-                b.report_conflict(symbol, node, includes, is_default_export);
+                b.report_conflict(symbol, node, includes);
                 // When get or set accessor conflicts with a non-accessor or an accessor of a different kind, we mark
                 // the symbol as a full accessor such that all subsequent declarations are considered conflicting. This
                 // for example ensures that a get accessor followed by a non-accessor followed by a set accessor with the
@@ -297,9 +307,14 @@ priv fn Binder.declare_symbol_ex(
     symbol
 }
 
+priv fn Binder.is_default_export(b: Binder, node: ast.NodeId) -> bool {
+    b.ast.has_syntactic_modifier(node, ast.ModifierFlags.Default)
+        || b.ast.is_export_specifier(node) && b.ast.module_export_name_is_default(b.ast.export_specifier_name(node))
+}
+
 /// The part of Go's `declareSymbolEx` that reports errors every position with duplicate declaration.
 @cold
-priv fn Binder.report_conflict(mut b: Binder, symbol: ast.SymbolId, node: ast.NodeId, includes: u32, is_default_export: bool) {
+priv fn Binder.report_conflict(mut b: Binder, symbol: ast.SymbolId, node: ast.NodeId, includes: u32) {
     // Report errors on previous encountered declarations
     let flags = b.ast.symbol_flags(symbol);
     let message = if flags & ast.SymbolFlags.BlockScopedVariable != 0 {
@@ -323,7 +338,7 @@ priv fn Binder.report_conflict(mut b: Binder, symbol: ast.SymbolId, node: ast.No
     // 1. multiple export default of class declaration or function declaration by checking NodeFlags.Default
     // 2. multiple export default of export assignment. This one doesn't have NodeFlags.Default on (as export default doesn't considered as modifiers)
     if !declarations.is_empty()
-        && (is_default_export || b.ast.is_export_assignment(node) && !b.ast.export_assignment_is_export_equals(node))
+        && (b.is_default_export(node) || b.ast.is_export_assignment(node) && !b.ast.export_assignment_is_export_equals(node))
     {
         message = diagnostics.A_MODULE_CANNOT_HAVE_MULTIPLE_DEFAULT_EXPORTS;
         message_needs_name = false;
@@ -332,7 +347,7 @@ priv fn Binder.report_conflict(mut b: Binder, symbol: ast.SymbolId, node: ast.No
     let declaration_name = b.ast.get_name_of_declaration(node) ?? node;
     let args: Vec<str> = [];
     if message_needs_name { args.push(b.get_display_name(node)); }
-    let diag = b.create_diagnostic_for_node(declaration_name, message, args);
+    let diag = b.create_diagnostic_for_node(declaration_name, message, move args);
     if b.ast.is_type_alias_declaration(node)
         && b.ast.node_is_missing(core.unwrap(b.ast.type_node(node)))
         && b.ast.has_syntactic_modifier(node, ast.ModifierFlags.Export)
@@ -346,7 +361,7 @@ priv fn Binder.report_conflict(mut b: Binder, symbol: ast.SymbolId, node: ast.No
         let decl = b.ast.get_name_of_declaration(declarations[i]) ?? declarations[i];
         let args: Vec<str> = [];
         if message_needs_name { args.push(b.get_display_name(declarations[i])); }
-        let d = b.create_diagnostic_for_node(decl, message, args);
+        let d = b.create_diagnostic_for_node(decl, message, move args);
         if multiple_default_exports {
             let here = if i == 0 { diagnostics.ANOTHER_EXPORT_DEFAULT_IS_HERE } else { diagnostics.X_AND_HERE };
             d.related_information.push(b.create_diagnostic_for_node(declaration_name, here, []));
@@ -426,7 +441,15 @@ priv fn Binder.get_ambient_module_name(mut b: Binder, node: ast.NodeId, name: as
 }
 
 priv fn Binder.get_display_name(mut b: Binder, node: ast.NodeId) -> str {
-    if b.ast.name(node) is .Some(name_node) { return core.display(scanner.declaration_name_to_string(b.ast, name_node)); }
+    if b.ast.name(node) is .Some(name_node) {
+        let from_jsdoc = ast.NodeFlags.JSDoc | ast.NodeFlags.Reparsed | ast.NodeFlags.ReparserTransformedLiteral;
+        if b.ast.node_is_missing(name_node) || b.ast.flags(name_node) & from_jsdoc != 0 {
+            return core.display(scanner.declaration_name_to_string(b.ast, name_node));
+        }
+        // The same without a copy of the text.
+        let text = b.ast.source(b.ast.file(b.root));
+        return core.display(text[scanner.skip_trivia(text, b.ast.pos(name_node)).to_u64()..b.ast.end(name_node).to_u64()]);
+    }
     let name = b.get_declaration_name(node);
     if name.id != ast.NameId.MISSING { return core.display(b.ast.bytes(name.id)); }
     "(Missing)"
@@ -578,23 +601,6 @@ priv fn Binder.create_reduce_label(mut b: Binder, target: ast.FlowId, antecedent
     b.ast.new_flow_reduce_label(ast.FlowReduceLabelData { target, antecedents }, antecedent)
 }
 
-priv fn Binder.create_flow_condition(mut b: Binder, flags: u32, antecedent: ast.FlowId, expression: Option<ast.NodeId>) -> ast.FlowId {
-    if b.ast.flow_flags(antecedent) & ast.FlowFlags.Unreachable != 0 { return antecedent; }
-    let .Some(expression) = expression else {
-        return if flags & ast.FlowFlags.TrueCondition != 0 { antecedent } else { b.unreachable_flow };
-    };
-    let kind = b.ast.kind(expression);
-    if (kind == .TrueKeyword && flags & ast.FlowFlags.FalseCondition != 0 || kind == .FalseKeyword && flags & ast.FlowFlags.TrueCondition != 0)
-        && !b.ast.is_expression_of_optional_chain_root(expression)
-        && !b.ast.is_nullish_coalesce(b.ast.up(expression))
-    {
-        return b.unreachable_flow;
-    }
-    if !is_narrowing_expression(b.ast, expression) { return antecedent; }
-    b.ast.set_flow_node_referenced(antecedent);
-    b.ast.new_flow_node(flags, expression.ix, antecedent)
-}
-
 priv fn Binder.create_flow_mutation(mut b: Binder, flags: u32, antecedent: ast.FlowId, node: ast.NodeId) -> ast.FlowId {
     b.ast.set_flow_node_referenced(antecedent);
     b.has_flow_effects = true;
@@ -685,12 +691,15 @@ priv fn Binder.bind_opt(mut b: Binder, node: Option<ast.NodeId>) { if node is .S
 /// What the binder does with a node of each kind. Most kinds need nothing but their children.
 priv const PLANS: [u32; 352] = ast.kind_table(0, plan_of);
 // The other bits are the container flags.
+priv const VISITS: u32 = HAS_FLOW | IS_STATEMENT | IS_CHAIN | KEEPS_PATTERN; // `bind_children` does more than bind the children
 priv const BINDS: u32 = 1 << 24; // `bind_worker` has a case for the kind
 priv const HAS_FLOW: u32 = 1 << 25; // `bind_flow` has a case for the kind
 priv const IS_STATEMENT: u32 = 1 << 26;
 priv const IS_CHAIN: u32 = 1 << 27; // `bind_flow` has a case for the kind, but only for optional chains
 priv const KEEPS_PATTERN: u32 = 1 << 28; // the children can be part of an assignment pattern
 priv const DEPENDS_ON_NODE: u32 = 1 << 29; // the kind does not decide the container flags alone
+priv const OWNS_BLOCK: u32 = 1 << 30; // a block with this parent is no scope of its own
+priv const BINDS_IN_JS: u32 = 1 << 31; // `bind_worker` has a case for the kind, but only in a JavaScript file
 priv const PLAN_BITS: u32 = 0xFF00_0000;
 
 priv fn plan_of(kind: ast.Kind) -> u32 {
@@ -736,7 +745,6 @@ priv fn plan_of(kind: ast.Kind) -> u32 {
         | .ClassExpression
         | .ClassDeclaration
         | .InterfaceDeclaration
-        | .CallExpression
         | .TypeAliasDeclaration
         | .JSTypeAliasDeclaration
         | .EnumDeclaration
@@ -788,6 +796,8 @@ priv fn plan_of(kind: ast.Kind) -> u32 {
     }
     if kind is .PropertyAccessExpression | .ElementAccessExpression | .NonNullExpression { plan |= IS_CHAIN; }
     if kind is .ObjectLiteralExpression | .ArrayLiteralExpression | .PropertyAssignment | .SpreadElement { plan |= KEEPS_PATTERN; }
+    if kind == .CallExpression { plan |= BINDS_IN_JS; }
+    if ast.is_function_like_kind(kind) || kind == .ClassStaticBlockDeclaration { plan |= OWNS_BLOCK; }
     plan
 }
 
@@ -821,7 +831,7 @@ priv fn Binder.bind(mut b: Binder, node: ast.NodeId) {
     b.bind_inline(node);
 }
 
-/// The part of Go's `bind` for terminal nodes other than identifiers.
+/// The part of Go's `bind` for the few terminal nodes that need more than nothing and are no identifiers.
 @inline(never)
 priv fn Binder.bind_token(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
     if kind is .ThisKeyword | .SuperKeyword {
@@ -843,21 +853,22 @@ priv fn Binder.bind_special_identifier(mut b: Binder, node: ast.NodeId) {
 @cold
 priv fn Binder.mark_parse_error(mut b: Binder, node: ast.NodeId) {
     b.ast.add_flags(node, ast.NodeFlags.ThisNodeOrAnySubNodesHasError);
-    b.seen_parse_error = true;
+    b.parse_errors += 1;
 }
 
 /// The part of Go's `bind` for nodes that can have children.
 @inline(never)
 priv fn Binder.bind_node(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
     let plan = PLANS[kind.to_u32()];
-    if plan & BINDS != 0 { b.bind_worker(node, kind); }
-    let save_seen_parse_error = b.seen_parse_error;
-    b.seen_parse_error = false;
-    let container_flags = container_flags_in(b.ast, node, plan);
+    let parse_errors_before = b.parse_errors;
+    let flags = b.ast.flags(node);
+    if flags & ast.NodeFlags.ThisNodeHasError != 0 { b.parse_errors += 1; }
+    if plan & (BINDS | BINDS_IN_JS) != 0 && (plan & BINDS != 0 || flags & ast.NodeFlags.JavaScriptFile != 0) { b.bind_worker(node, kind); }
+    let container_flags = container_flags_in(b.ast, node, kind, plan);
     if container_flags == ContainerFlags.None {
         b.bind_children(node, kind);
     } else if container_flags == ContainerFlags.IsBlockScopedContainer | ContainerFlags.HasLocals {
-        // What `bind_container` does with a block, without its frame, because blocks can be nested deeply.
+        // What `bind_container` does with a loop, a catch clause or a case block, without its frame.
         let saved_block_scope_container = b.block_scope_container;
         b.block_scope_container = node;
         b.add_to_container_chain(node);
@@ -866,11 +877,27 @@ priv fn Binder.bind_node(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
     } else {
         b.bind_container(node, kind, container_flags);
     }
-    if b.seen_parse_error || b.ast.flags(node) & ast.NodeFlags.ThisNodeHasError != 0 {
-        b.mark_parse_error(node);
-    } else {
-        b.seen_parse_error = save_seen_parse_error;
+    if b.parse_errors != parse_errors_before { b.mark_parse_error(node); }
+}
+
+/// All of Go's `bind` for a block, in one small frame, because blocks can be nested deeply.
+@inline(never)
+priv fn Binder.bind_block(mut b: Binder, node: ast.NodeId) {
+    let parse_errors_before = b.parse_errors;
+    if b.ast.flags(node) & ast.NodeFlags.ThisNodeHasError != 0 { b.parse_errors += 1; }
+    let saved_block_scope_container = b.block_scope_container;
+    // The body of a function is no scope of its own.
+    if PLANS[b.ast.kind(b.ast.up(node)).to_u32()] & OWNS_BLOCK == 0 {
+        b.block_scope_container = node;
+        b.add_to_container_chain(node);
     }
+    let save_in_assignment_pattern = b.in_assignment_pattern;
+    b.in_assignment_pattern = false;
+    let statements = b.ast.block_statements(node);
+    if b.current_flow == b.unreachable_flow { b.bind_each(b.ast.nodes_of(statements)); } else { b.bind_statements_functions_first(statements); }
+    b.in_assignment_pattern = save_in_assignment_pattern;
+    b.block_scope_container = saved_block_scope_container;
+    if b.parse_errors != parse_errors_before { b.mark_parse_error(node); }
 }
 
 /// The part of Go's `bind` that binds the node itself.
@@ -882,9 +909,11 @@ priv fn Binder.bind_worker(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
         }
         .MetaProperty => b.ast.set_node_flow(node, b.current_flow),
         .PropertyAccessExpression | .ElementAccessExpression => {
-            if b.current_flow != ast.FlowId.NONE && is_narrowable_reference(b.ast, node) { b.ast.set_node_flow_of(node, kind, b.current_flow); }
+            if b.current_flow != ast.FlowId.NONE && b.is_narrowable_reference(node) { b.ast.set_node_flow_of(node, kind, b.current_flow); }
         }
         .BinaryExpression => {
+            // Go looks at both of the following for all operators, but only assignments have something to do.
+            if !ast.is_assignment_operator(b.ast.kind(b.ast.binary_expression_operator_token(node))) { return; }
             match b.ast.get_assignment_declaration_kind(node) {
                 .ModuleExports => b.bind_module_exports_assignment(node),
                 .ExportsProperty => b.bind_exports_or_object_define_property(node),
@@ -933,8 +962,7 @@ priv fn Binder.bind_worker(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
             b.bind_block_scoped_declaration(node, ast.SymbolFlags.Interface, ast.SymbolFlags.InterfaceExcludes)
         }
         .CallExpression => {
-            // Go asks for the kind of the assignment first, which is `.None` outside of JavaScript.
-            if !b.ast.is_in_js_file(node) { return; }
+            // Only in JavaScript. Elsewhere the kind of the assignment is `.None`.
             match b.ast.get_assignment_declaration_kind(node) {
                 .ObjectDefinePropertyValue => b.bind_expando_property_assignment(node),
                 .ObjectDefinePropertyExports => b.bind_exports_or_object_define_property(node),
@@ -1307,7 +1335,7 @@ priv fn Binder.bind_common_js_type_exports(mut b: Binder, module_symbol: ast.Sym
 priv fn Binder.bind_deferred_expando_assignment(mut b: Binder, node: ast.NodeId) {
     let parent = get_parent_of_property_assignment(b.ast, node);
     let symbol = b.lookup_entity(parent, b.block_scope_container);
-    if symbol == ast.SymbolId.NONE { symbol = b.lookup_entity(parent, b.container); }
+    if symbol == ast.SymbolId.NONE && b.container != b.block_scope_container { symbol = b.lookup_entity(parent, b.container); }
     symbol = get_initializer_symbol(b.ast, symbol);
     if symbol == ast.SymbolId.NONE { return; }
     if b.ast.has_dynamic_name(node) {
@@ -1458,7 +1486,7 @@ priv fn Binder.bind_function_declaration(mut b: Binder, node: ast.NodeId) {
 }
 
 priv fn get_infer_type_container<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> Option<ast.NodeId> {
-    let extends_type = a.find_ancestor(node, { n =>
+    let extends_type = a.find_ancestor(node, { n, _ =>
         let parent = a.up(n);
         a.is_conditional_type_node(parent) && a.conditional_type_node_extends_type(parent) == n
     });
@@ -1591,7 +1619,7 @@ priv fn Binder.check_strict_mode_function_name(mut b: Binder, node: ast.NodeId) 
 priv fn Binder.check_strict_mode_binary_expression(mut b: Binder, node: ast.NodeId) {
     // ECMA 262 (Annex C) The identifier eval or arguments may not appear as the LeftHandSideExpression of an
     // Assignment operator(11.13) or of a PostfixExpression(11.3)
-    if !ast.is_assignment_operator(b.ast.kind(b.ast.binary_expression_operator_token(node))) { return; }
+    // The caller has asked whether the operator is one.
     b.check_strict_mode_eval_or_arguments(node, .Some(b.ast.binary_expression_left(node)));
 }
 
@@ -1846,18 +1874,22 @@ priv fn Binder.bind_children(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
         if b.ast.is_potentially_executable_node(node) { b.ast.add_flags(node, ast.NodeFlags.Unreachable); }
         b.bind_each_child(node);
     } else {
-        if plan & IS_STATEMENT != 0 { b.ast.set_node_flow_of(node, kind, b.current_flow); }
-        if kind == .Block {
-            // Without the frame of `bind_flow`, because blocks can be nested deeply.
-            b.bind_each_statement_functions_first(b.ast.block_statements(node));
-        } else if plan & HAS_FLOW != 0 {
-            b.bind_flow(node, kind, save_in_assignment_pattern);
-        } else if plan & IS_CHAIN != 0 && b.ast.is_optional_chain(node) {
-            b.bind_optional_chain_flow(node);
-        } else {
-            if plan & KEEPS_PATTERN != 0 { b.in_assignment_pattern = save_in_assignment_pattern; }
-            b.bind_each_child_inline(node, kind);
+        let is_done = false;
+        if plan & VISITS != 0 {
+            if plan & IS_STATEMENT != 0 { b.ast.set_node_flow_of(node, kind, b.current_flow); }
+            is_done = plan & HAS_FLOW != 0;
+            if kind == .ExpressionStatement {
+                b.bind_expression_statement(node);
+            } else if is_done {
+                b.bind_flow(node, kind, save_in_assignment_pattern);
+            } else if plan & IS_CHAIN != 0 && b.ast.is_optional_chain(node) {
+                b.bind_optional_chain_flow(node);
+                is_done = true;
+            } else if plan & KEEPS_PATTERN != 0 {
+                b.in_assignment_pattern = save_in_assignment_pattern;
+            }
         }
+        if !is_done { b.bind_each_child_inline(node, kind); }
     }
     b.in_assignment_pattern = save_in_assignment_pattern;
 }
@@ -1879,7 +1911,6 @@ priv fn Binder.bind_flow(mut b: Binder, node: ast.NodeId, kind: ast.Kind, save_i
         .SwitchStatement => b.bind_switch_statement(node),
         .CaseBlock => b.bind_case_block(node),
         .CaseClause | .DefaultClause => b.bind_case_or_default_clause(node),
-        .ExpressionStatement => b.bind_expression_statement(node),
         .LabeledStatement => b.bind_labeled_statement(node),
         .PrefixUnaryExpression => b.bind_prefix_unary_expression_flow(node),
         .PostfixUnaryExpression => b.bind_postfix_unary_expression_flow(node),
@@ -1915,13 +1946,20 @@ priv fn Binder.bind_each_child(mut b: Binder, node: ast.NodeId) { b.bind_each_ch
 
 /// Most nodes are the child of another one, and most of those are identifiers and other tokens. This keeps the calls for them few.
 @inline(always)
+@overflow(wrap)
 priv fn Binder.bind_each_child_inline(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
     let children = ast.ChildSlots.of(b.ast, node, kind);
     while children.next() is .Some(c) {
+        let value = b.ast.child_value(node, c);
+        if value == 0 { continue; }
         if c % 4 == 0 {
-            if b.ast.child_at(node, c) is .Some(child) { b.bind_inline(child); }
-        } else {
-            b.bind_each_inline(b.ast.child_run(node, c));
+            b.bind_inline(ast.NodeId { ix: value });
+            continue;
+        }
+        let (place, end) = b.ast.child_places(node, c, value);
+        while place < end {
+            b.bind_inline(b.ast.node_in(place));
+            place += 1;
         }
     }
 }
@@ -1933,38 +1971,48 @@ priv fn Binder.bind_each(mut b: Binder, nodes: ast.Nodes) { b.bind_each_inline(n
 priv fn Binder.bind_each_inline(mut b: Binder, nodes: ast.Nodes) { for i in 0..nodes.count { b.bind_inline(b.ast.at(nodes, i)); } }
 
 @inline(always)
-priv fn Binder.bind_inline(mut b: Binder, node: ast.NodeId) {
-    let kind = b.ast.kind(node);
-    if kind == .Identifier {
+priv fn Binder.bind_inline(mut b: Binder, node: ast.NodeId) { b.bind_of_kind(node, b.ast.kind_number(node)); }
+
+/// `bind` for a node whose kind has this number.
+@inline(always)
+priv fn Binder.bind_of_kind(mut b: Binder, node: ast.NodeId, number: u32) {
+    if number == ast.Kind.Identifier.to_u32() {
         if b.ast.set_identifier_flow(node, b.current_flow) { b.bind_special_identifier(node); }
-    } else if kind <= ast.Kind.LAST_TOKEN {
-        b.bind_token(node, kind);
-    } else {
-        b.bind_node(node, kind);
+        return;
     }
+    let kind = ast.Kind.from_u32(number);
+    if kind == .Block { return b.bind_block(node); }
+    if kind > ast.Kind.LAST_TOKEN { return b.bind_node(node, kind); }
+    if kind is .ThisKeyword | .SuperKeyword | .PrivateIdentifier || b.ast.flags(node) & ast.NodeFlags.ThisNodeHasError != 0 { b.bind_token(node, kind); }
 }
 
 priv fn Binder.bind_node_list(mut b: Binder, node_list: Option<ast.ListId>) { b.bind_each(b.ast.nodes_of_opt(node_list)); }
 
 @inline(never)
-priv fn Binder.bind_each_statement_functions_first(mut b: Binder, statements: ast.ListId) {
-    let nodes = b.ast.nodes_of(statements);
-    let functions = b.bind_statements(nodes, true);
-    if functions != nodes.count { let _ = b.bind_statements(nodes, false); }
+priv fn Binder.bind_each_statement_functions_first(mut b: Binder, statements: ast.ListId) { b.bind_statements_functions_first(statements); }
+
+@inline(always)
+priv fn Binder.bind_statements_functions_first(mut b: Binder, statements: ast.ListId) {
+    let (start, end) = b.ast.list_places(statements);
+    let functions = b.bind_statements(start, end, true);
+    if functions != end - start { let _ = b.bind_statements(start, end, false); }
 }
 
-/// Binds the function declarations in `nodes` or the other statements, and returns how many there were. Statements can be
+/// Binds the function declarations from `start` to `end` or the other statements, and returns how many there were. Statements can be
 /// nested deeply, so this keeps its frame small.
 @inline(always)
 @overflow(wrap)
-priv fn Binder.bind_statements(mut b: Binder, nodes: ast.Nodes, declarations: bool) -> u32 {
-    let count: u32 = 0;
-    for i in 0..nodes.count {
-        let node = b.ast.at(nodes, i);
-        let kind = b.ast.kind(node);
-        if (kind == .FunctionDeclaration) != declarations { continue; }
+priv fn Binder.bind_statements(mut b: Binder, start: u64, end: u64, declarations: bool) -> u64 {
+    let count: u64 = 0;
+    let place = start;
+    while place < end {
+        let node = b.ast.node_in(place);
+        place += 1;
+        let number = b.ast.kind_number(node);
+        if (number == ast.Kind.FunctionDeclaration.to_u32()) != declarations { continue; }
         count += 1;
-        if kind <= ast.Kind.LAST_TOKEN { b.bind(node); } else { b.bind_node(node, kind); }
+        let kind = if declarations { ast.Kind.FunctionDeclaration } else { ast.Kind.from_u32(number) };
+        if kind <= ast.Kind.LAST_TOKEN || kind == .Block { b.bind(node); } else { b.bind_node(node, kind); }
     }
     count
 }
@@ -2003,12 +2051,28 @@ priv fn Binder.bind_condition(mut b: Binder, node: Option<ast.NodeId>, true_targ
     b.add_conditions(node, true_target, false_target);
 }
 
-/// Adds `node` as a true and a false condition to the two labels.
+/// Adds `node` as a true and a false condition to the two labels. These are Go's two calls of `createFlowCondition` with
+/// `addAntecedent`, which ask the same about the node.
 priv fn Binder.add_conditions(mut b: Binder, node: Option<ast.NodeId>, true_target: LabelId, false_target: LabelId) {
-    let when_true = b.create_flow_condition(ast.FlowFlags.TrueCondition, b.current_flow, node);
-    b.add_antecedent(true_target, when_true);
-    let when_false = b.create_flow_condition(ast.FlowFlags.FalseCondition, b.current_flow, node);
-    b.add_antecedent(false_target, when_false);
+    let antecedent = b.current_flow;
+    if b.ast.flow_flags(antecedent) & ast.FlowFlags.Unreachable != 0 { return; }
+    let .Some(expression) = node else { return b.add_antecedent(true_target, antecedent) };
+    let kind = b.ast.kind(expression);
+    if b.is_narrowing_expression(expression) {
+        b.add_condition(ast.FlowFlags.TrueCondition, antecedent, expression, true_target);
+        b.add_condition(ast.FlowFlags.FalseCondition, antecedent, expression, false_target);
+        return;
+    }
+    let is_decided = kind is .TrueKeyword | .FalseKeyword
+        && !b.ast.is_expression_of_optional_chain_root(expression)
+        && !b.ast.is_nullish_coalesce(b.ast.up(expression));
+    if !is_decided || kind == .TrueKeyword { b.add_antecedent(true_target, antecedent); }
+    if !is_decided || kind == .FalseKeyword { b.add_antecedent(false_target, antecedent); }
+}
+
+priv fn Binder.add_condition(mut b: Binder, flags: u32, antecedent: ast.FlowId, expression: ast.NodeId, target: LabelId) {
+    b.ast.set_flow_node_referenced(antecedent);
+    b.add_antecedent(target, b.ast.new_flow_node(flags, expression.ix, antecedent));
 }
 
 priv fn Binder.bind_iterative_statement(mut b: Binder, node: ast.NodeId, break_target: LabelId, continue_target: LabelId) {
@@ -2051,7 +2115,8 @@ priv fn Binder.bind_assignment_target_flow(mut b: Binder, node: ast.NodeId) {
             }
         }
         _ => {
-            if is_narrowable_reference(b.ast, node) {
+            // `bind_worker` has asked the same about an access, and gave it a flow node if so.
+            if b.ast.is_access_expression(node) && b.ast.node_flow(node) != ast.FlowId.NONE || b.is_narrowable_reference(node) {
                 b.current_flow = b.create_flow_mutation(ast.FlowFlags.Assignment, b.current_flow, node);
             }
         }
@@ -2341,7 +2406,7 @@ priv fn Binder.bind_case_block(mut b: Binder, node: ast.NodeId) {
     let switch_statement = b.ast.up(node);
     let clauses = b.ast.nodes_of(b.ast.case_block_clauses(node));
     let expression = b.ast.switch_statement_expression(switch_statement);
-    let is_narrowing_switch = b.ast.kind(expression) == .TrueKeyword || is_narrowing_expression(b.ast, expression);
+    let is_narrowing_switch = b.ast.kind(expression) == .TrueKeyword || b.is_narrowing_expression(expression);
     let fallthrough_flow = b.unreachable_flow;
     let i: u32 = 0;
     while i < clauses.count {
@@ -2385,8 +2450,9 @@ priv fn Binder.bind_case_or_default_clause(mut b: Binder, node: ast.NodeId) {
 @inline(never)
 priv fn Binder.bind_expression_statement(mut b: Binder, node: ast.NodeId) {
     let expression = b.ast.expression_statement_expression(node);
-    b.bind(expression);
-    b.maybe_bind_expression_flow_if_call(expression);
+    let number = b.ast.kind_number(expression);
+    b.bind_of_kind(expression, number);
+    if number == ast.Kind.CallExpression.to_u32() { b.maybe_bind_expression_flow_if_call(expression); }
 }
 
 priv fn Binder.maybe_bind_expression_flow_if_call(mut b: Binder, node: ast.NodeId) {
@@ -2496,7 +2562,7 @@ priv fn Binder.bind_binary_expression_flow(mut b: Binder, node: ast.NodeId) {
     b.bind_assignment_target_flow(left);
     if operator == .EqualsToken
         && b.ast.is_element_access_expression(left)
-        && is_narrowable_operand(b.ast, b.ast.element_access_expression_expression(left))
+        && b.is_narrowable_operand(b.ast.element_access_expression_expression(left))
     {
         b.current_flow = b.create_flow_mutation(ast.FlowFlags.ArrayMutation, b.current_flow, node);
     }
@@ -2663,7 +2729,7 @@ priv fn Binder.bind_call_expression_flow(mut b: Binder, node: ast.NodeId) {
     let name = b.ast.property_access_expression_name(expression);
     if b.ast.is_identifier(name)
         && b.ast.is_push_or_unshift_identifier(name)
-        && is_narrowable_operand(b.ast, b.ast.property_access_expression_expression(expression))
+        && b.is_narrowable_operand(b.ast.property_access_expression_expression(expression))
     {
         b.current_flow = b.create_flow_mutation(ast.FlowFlags.ArrayMutation, b.current_flow, node);
     }
@@ -2772,21 +2838,22 @@ priv fn container_flags_of(kind: ast.Kind) -> u32 {
     }
 }
 
-pub fn get_container_flags<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> u32 { container_flags_in(a, node, PLANS[a.kind(node).to_u32()]) }
+pub fn get_container_flags<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> u32 {
+    let kind = a.kind(node);
+    container_flags_in(a, node, kind, PLANS[kind.to_u32()])
+}
 
 @inline(always)
-priv fn container_flags_in<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId, plan: u32) -> u32 {
+priv fn container_flags_in<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId, kind: ast.Kind, plan: u32) -> u32 {
     let flags = plan & ~PLAN_BITS;
-    if plan & DEPENDS_ON_NODE == 0 { flags } else { get_container_flags_of_node(a, node, flags) }
+    if plan & DEPENDS_ON_NODE == 0 { return flags; }
+    if kind == .Block { return if PLANS[a.kind(a.up(node)).to_u32()] & OWNS_BLOCK != 0 { ContainerFlags.None } else { flags }; }
+    get_container_flags_of_node(a, node, flags)
 }
 
 @inline(never)
 priv fn get_container_flags_of_node<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId, flags: u32) -> u32 {
     match a.kind(node) {
-        .Block => {
-            let parent = a.up(node);
-            if a.is_function_like(parent) || a.is_class_static_block_declaration(parent) { ContainerFlags.None } else { flags }
-        }
         .PropertyDeclaration => if a.initializer(node).is_some() { flags } else { ContainerFlags.None },
         _ => {
             if a.is_object_literal_or_class_expression_method_or_accessor(node) {
@@ -2798,98 +2865,152 @@ priv fn get_container_flags_of_node<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.N
     }
 }
 
-priv fn is_narrowing_expression<S: ast.TreeStore>(a: ast.Ast<S>, expr: ast.NodeId) -> bool {
-    match a.kind(expr) {
+priv fn Binder.is_narrowing_expression(mut b: Binder, expr: ast.NodeId) -> bool {
+    match b.ast.kind(expr) {
         .Identifier | .ThisKeyword => true,
-        .PropertyAccessExpression | .ElementAccessExpression => contains_narrowable_reference(a, expr),
-        .CallExpression => has_narrowable_argument(a, expr),
-        .ParenthesizedExpression | .NonNullExpression | .TypeOfExpression => is_narrowing_expression(a, core.unwrap(a.expression(expr))),
-        .BinaryExpression => is_narrowing_binary_expression(a, expr),
+        .PropertyAccessExpression | .ElementAccessExpression => b.contains_narrowable_reference(expr),
+        .CallExpression => b.has_narrowable_argument(expr),
+        .ParenthesizedExpression | .NonNullExpression | .TypeOfExpression => b.is_narrowing_expression(core.unwrap(b.ast.expression(expr))),
+        .BinaryExpression => b.is_narrowing_binary_expression(expr),
         .PrefixUnaryExpression => {
-            a.prefix_unary_expression_operator(expr) == .ExclamationToken && is_narrowing_expression(a, a.prefix_unary_expression_operand(expr))
+            b.ast.prefix_unary_expression_operator(expr) == .ExclamationToken && b.is_narrowing_expression(b.ast.prefix_unary_expression_operand(expr))
         }
         _ => false,
     }
 }
 
-priv fn contains_narrowable_reference<S: ast.TreeStore>(a: ast.Ast<S>, expr: ast.NodeId) -> bool {
-    is_narrowable_reference(a, expr) || a.is_optional_chain(expr) && contains_narrowable_reference(a, core.unwrap(a.expression(expr)))
+/// A walk with more steps than this leaves a mark, so that the next one can stop there. Each link of a chain asks about the links
+/// below it, which takes quadratic time in Go.
+priv const LONG_CHAIN: u32 = 16;
+
+/// Go's function without its recursion: a link of an optional chain has a narrowable reference if the link below it has one.
+priv fn Binder.contains_narrowable_reference(mut b: Binder, start: ast.NodeId) -> bool {
+    let node = start;
+    let steps: u32 = 0;
+    while node != b.chain_mark && b.ast.is_optional_chain(node) {
+        if b.ast.is_element_access_expression(node)
+            && b.ast.is_string_or_numeric_literal_like(b.ast.element_access_expression_argument_expression(node))
+        {
+            return true;
+        }
+        node = core.unwrap(b.ast.expression(node));
+        steps += 1;
+    }
+    let result = if node == b.chain_mark { b.chain_mark_contains } else { b.is_narrowable_reference(node) };
+    // The binder asks about the innermost link first.
+    if steps > LONG_CHAIN {
+        b.chain_mark = start;
+        b.chain_mark_contains = result;
+    }
+    result
 }
 
-priv fn is_narrowable_reference<S: ast.TreeStore>(a: ast.Ast<S>, start: ast.NodeId) -> bool {
+priv fn Binder.is_narrowable_reference(mut b: Binder, start: ast.NodeId) -> bool {
     let node = start;
-    loop {
-        match a.kind(node) {
-            .Identifier | .ThisKeyword | .SuperKeyword | .MetaProperty => { return true; }
-            .PropertyAccessExpression => { node = a.property_access_expression_expression(node); }
-            .ParenthesizedExpression | .NonNullExpression => { node = core.unwrap(a.expression(node)); }
-            .ElementAccessExpression => {
-                let argument = a.element_access_expression_argument_expression(node);
-                if a.is_string_or_numeric_literal_like(argument) { return true; }
-                if !a.is_entity_name_expression(argument) { return false; }
-                node = a.element_access_expression_expression(node);
+    for _ in 0..LONG_CHAIN {
+        let next = deciding_reference(b.ast, node);
+        if next == node { return true; }
+        if next == ast.NodeId.NONE { return false; }
+        node = next;
+    }
+    b.is_long_reference_narrowable(start, node)
+}
+
+/// The rest of `is_narrowable_reference`, after the steps from `start` to `reached`. The binder asks about the outermost link first,
+/// so the mark of the last walk is on the way.
+@cold
+priv fn Binder.is_long_reference_narrowable(mut b: Binder, start: ast.NodeId, reached: ast.NodeId) -> bool {
+    let node = start;
+    while node != reached && node != b.reference_mark { node = deciding_reference(b.ast, node); }
+    if node != b.reference_mark {
+        loop {
+            let next = deciding_reference(b.ast, node);
+            if next == node || next == ast.NodeId.NONE {
+                b.reference_mark_is_narrowable = next == node;
+                break;
             }
-            .BinaryExpression => {
-                let operator = a.kind(a.binary_expression_operator_token(node));
-                if operator != .CommaToken {
-                    return ast.is_assignment_operator(operator) && a.is_left_hand_side_expression(a.binary_expression_left(node));
-                }
-                node = a.binary_expression_right(node);
-            }
-            _ => { return false; }
+            node = next;
         }
+    }
+    b.reference_mark = reached;
+    b.reference_mark_is_narrowable
+}
+
+/// The node inside `node` that is a narrowable reference exactly if `node` is one. It is `node` itself if that is one for sure, and
+/// none if it is not.
+priv fn deciding_reference<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> ast.NodeId {
+    match a.kind(node) {
+        .Identifier | .ThisKeyword | .SuperKeyword | .MetaProperty => node,
+        .PropertyAccessExpression => a.property_access_expression_expression(node),
+        .ParenthesizedExpression | .NonNullExpression => core.unwrap(a.expression(node)),
+        .ElementAccessExpression => {
+            let argument = a.element_access_expression_argument_expression(node);
+            if a.is_string_or_numeric_literal_like(argument) { return node; }
+            if a.is_entity_name_expression(argument) { a.element_access_expression_expression(node) } else { ast.NodeId.NONE }
+        }
+        .BinaryExpression => {
+            let operator = a.kind(a.binary_expression_operator_token(node));
+            if operator == .CommaToken { return a.binary_expression_right(node); }
+            if ast.is_assignment_operator(operator) && a.is_left_hand_side_expression(a.binary_expression_left(node)) {
+                node
+            } else {
+                ast.NodeId.NONE
+            }
+        }
+        _ => ast.NodeId.NONE,
     }
 }
 
-priv fn has_narrowable_argument<S: ast.TreeStore>(a: ast.Ast<S>, expr: ast.NodeId) -> bool {
-    for ix in a.view_nodes(a.arguments(expr)) { if contains_narrowable_reference(a, ast.NodeId { ix }) { return true; } }
-    let expression = a.call_expression_expression(expr);
-    a.is_property_access_expression(expression) && contains_narrowable_reference(a, a.property_access_expression_expression(expression))
+priv fn Binder.has_narrowable_argument(mut b: Binder, expr: ast.NodeId) -> bool {
+    let arguments = b.ast.arguments(expr);
+    for i in 0..arguments.count { if b.contains_narrowable_reference(b.ast.at(arguments, i)) { return true; } }
+    let expression = b.ast.call_expression_expression(expr);
+    b.ast.is_property_access_expression(expression) && b.contains_narrowable_reference(b.ast.property_access_expression_expression(expression))
 }
 
-priv fn is_narrowing_binary_expression<S: ast.TreeStore>(a: ast.Ast<S>, expr: ast.NodeId) -> bool {
-    match a.kind(a.binary_expression_operator_token(expr)) {
+priv fn Binder.is_narrowing_binary_expression(mut b: Binder, expr: ast.NodeId) -> bool {
+    match b.ast.kind(b.ast.binary_expression_operator_token(expr)) {
         .EqualsToken | .BarBarEqualsToken | .AmpersandAmpersandEqualsToken | .QuestionQuestionEqualsToken => {
-            contains_narrowable_reference(a, a.binary_expression_left(expr))
+            b.contains_narrowable_reference(b.ast.binary_expression_left(expr))
         }
         .EqualsEqualsToken | .ExclamationEqualsToken | .EqualsEqualsEqualsToken | .ExclamationEqualsEqualsToken => {
-            let left = a.skip_parentheses(a.binary_expression_left(expr));
-            let right = a.skip_parentheses(a.binary_expression_right(expr));
-            is_narrowable_operand(a, left)
-                || is_narrowable_operand(a, right)
-                || is_narrowing_type_of_operands(a, right, left)
-                || is_narrowing_type_of_operands(a, left, right)
-                || a.is_boolean_literal(right) && is_narrowing_expression(a, left)
-                || a.is_boolean_literal(left) && is_narrowing_expression(a, right)
+            let left = b.ast.skip_parentheses(b.ast.binary_expression_left(expr));
+            let right = b.ast.skip_parentheses(b.ast.binary_expression_right(expr));
+            b.is_narrowable_operand(left)
+                || b.is_narrowable_operand(right)
+                || b.is_narrowing_type_of_operands(right, left)
+                || b.is_narrowing_type_of_operands(left, right)
+                || b.ast.is_boolean_literal(right) && b.is_narrowing_expression(left)
+                || b.ast.is_boolean_literal(left) && b.is_narrowing_expression(right)
         }
-        .InstanceOfKeyword => is_narrowable_operand(a, a.binary_expression_left(expr)),
-        .InKeyword | .CommaToken => is_narrowing_expression(a, a.binary_expression_right(expr)),
+        .InstanceOfKeyword => b.is_narrowable_operand(b.ast.binary_expression_left(expr)),
+        .InKeyword | .CommaToken => b.is_narrowing_expression(b.ast.binary_expression_right(expr)),
         _ => false,
     }
 }
 
-priv fn is_narrowable_operand<S: ast.TreeStore>(a: ast.Ast<S>, start: ast.NodeId) -> bool {
+priv fn Binder.is_narrowable_operand(mut b: Binder, start: ast.NodeId) -> bool {
     let expr = start;
     loop {
-        match a.kind(expr) {
-            .ParenthesizedExpression => { expr = core.unwrap(a.expression(expr)); }
-            .BinaryExpression => match a.kind(a.binary_expression_operator_token(expr)) {
-                .EqualsToken => { expr = a.binary_expression_left(expr); }
-                .CommaToken => { expr = a.binary_expression_right(expr); }
-                _ => { return contains_narrowable_reference(a, expr); }
+        match b.ast.kind(expr) {
+            .ParenthesizedExpression => { expr = core.unwrap(b.ast.expression(expr)); }
+            .BinaryExpression => match b.ast.kind(b.ast.binary_expression_operator_token(expr)) {
+                .EqualsToken => { expr = b.ast.binary_expression_left(expr); }
+                .CommaToken => { expr = b.ast.binary_expression_right(expr); }
+                _ => { return b.contains_narrowable_reference(expr); }
             },
-            _ => { return contains_narrowable_reference(a, expr); }
+            _ => { return b.contains_narrowable_reference(expr); }
         }
     }
 }
 
-priv fn is_narrowing_type_of_operands<S: ast.TreeStore>(a: ast.Ast<S>, expr1: ast.NodeId, expr2: ast.NodeId) -> bool {
-    a.is_type_of_expression(expr1) && a.is_string_literal_like(expr2) && is_narrowable_operand(a, core.unwrap(a.expression(expr1)))
+priv fn Binder.is_narrowing_type_of_operands(mut b: Binder, expr1: ast.NodeId, expr2: ast.NodeId) -> bool {
+    b.ast.is_type_of_expression(expr1) && b.ast.is_string_literal_like(expr2) && b.is_narrowable_operand(core.unwrap(b.ast.expression(expr1)))
 }
 
 @cold
 priv fn Binder.error_on_node(mut b: Binder, node: ast.NodeId, message: diagnostics.Message, args: [str]) {
-    b.add_diagnostic(b.create_diagnostic_for_node(node, message, args));
+    b.add_diagnostic(b.create_diagnostic_for_node(node, message, args.to_vec()));
 }
 
 @cold
@@ -2899,8 +3020,9 @@ priv fn Binder.error_on_first_token(mut b: Binder, node: ast.NodeId, message: di
 }
 
 /// The node is in the current file, since the binder got to it from there.
-priv fn Binder.create_diagnostic_for_node(mut b: Binder, node: ast.NodeId, message: diagnostics.Message, args: [str]) -> ast.Diagnostic {
-    ast.new_diagnostic(b.file_scanner.get_error_range_for_node(b.ast, b.ast.file(b.root), node), message, args)
+priv fn Binder.create_diagnostic_for_node(mut b: Binder, node: ast.NodeId, message: diagnostics.Message, move args: Vec<str>) -> ast.Diagnostic {
+    let loc = b.file_scanner.get_error_range_for_node(b.ast, b.ast.file(b.root), node);
+    ast.Diagnostic { loc, message, args, related_information: [] }
 }
 
 priv fn Binder.add_diagnostic(mut b: Binder, move diagnostic: ast.Diagnostic) { b.ast.store.lists.bind_diagnostics.push(diagnostic); }

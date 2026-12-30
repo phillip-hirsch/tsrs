@@ -345,16 +345,17 @@ function genFactory(out, n) {
     // A new node becomes the parent of its children here, where their slots are known.
     const children = members.filter((m) => m.isChild() && isStored(m)).map((m) => l.byName.get(m.name)).filter((f) => f.child);
     const adopts = children.filter((f) => f.storage === "nodes").map((f) => `    a.adopt_nodes(n, ${values.get(f)});`);
-    const single = children.filter((f) => f.storage !== "nodes").map((f) => writeSlots(f, values.get(f))[0]);
+    const slotsOf = (storage) => children.filter((f) => f.storage === storage).map((f) => writeSlots(f, values.get(f))[0]).join(", ");
+    const adopted = `[${slotsOf("node")}], [${slotsOf("list")}]`;
     const pushes = l.fields.flatMap((f) => (values.has(f) ? writeSlots(f, values.get(f)) : Array(STORAGE[f.storage].slots).fill("0")));
     for (const name of kind ? [n.name] : [n.syntaxKindName, ...n.kindAliases]) {
         const fnName = `new_${snake(name === n.syntaxKindName ? n.name : name)}`;
-        const create = `a.push_node(${kind ?? `.${name}`}, [${pushes.join(", ")}], [${single.join(", ")}])`;
+        const create = `a.push_node(${kind ?? `.${name}`}, [${pushes.join(", ")}], ${adopted})`;
         const body = [...before, `    let n = ${create};`];
         body.push(...adopts, ...after, "    n");
         if (FINISHED.has(n.name)) {
             const own = members.filter(isNodeFlags).map((m) => ` | ${ident(m.goParamName())}${m.bitmask ? ` & ${m.bitmask.replace("NodeFlags", "NodeFlags.")}` : ""}`);
-            const finished = `a.push_finished(.${name}, [${pushes.join(", ")}], [${single.join(", ")}], loc, node_flags${own.join("")})`;
+            const finished = `a.push_finished(.${name}, [${pushes.join(", ")}], ${adopted}, loc, node_flags${own.join("")})`;
             const head = `${fnName.replace("new_", "new_finished_")}(mut a: Ast${params.map((p) => `, ${p}`).join("")}, loc: core.TextRange, node_flags: u32) -> NodeId`;
             fn(out, head.slice(0, head.indexOf("(")), [INLINE, ...oneLine(`pub fn Ast.${head}`, finished)]);
         }
@@ -413,6 +414,7 @@ function genNodes() {
     out.push(...table("CHILD_START", "u16", perKind((n) => range(n)[0])), ...table("CHILD_END", "u16", perKind((n) => range(n)[1])));
     out.push("/// `slot * 4 + what`, where `what` is 0 for a node, 1 for a list and 2 for a run of nodes.");
     out.push(...table("CHILD_SLOTS", "u8", childs));
+    genForEachChild(kindNames.map((k) => (byKind.has(k) ? childs.slice(...range(byKind.get(k))) : [])));
 
     const offsetTable = (value) => perKind((n) => (n ? value(n) ?? NO_SLOT : NO_SLOT));
     out.push(`/// The slot of the \`name\` and \`modifiers\` fields, ${NO_SLOT} in a kind without one.`);
@@ -448,6 +450,26 @@ function genNodes() {
     const is = ["namespace ast;", ""];
     for (const n of nodes) genPredicates(is, n);
     write("ast/predicates.blood", is);
+}
+
+/// `children` has the part of `CHILD_SLOTS` of each kind. Kinds with the same children share an arm.
+function genForEachChild(children) {
+    const kinds = new Map();
+    const twice = [];
+    kindNames.forEach((k, i) => {
+        if (byKind.get(k)?.name === "JSDocParameterOrPropertyTag") return twice.push(k);
+        if (children[i].length) kinds.set(String(children[i]), [...(kinds.get(String(children[i])) ?? []), k]);
+    });
+    const visit = [(at) => `f(NodeId { ix: words[${at}] })`, (at) => `a.visit_list(words[${at}], f)`, (at) => `a.visit_run(words[${at}], words[${at + 1}], f)`];
+    const arm = (names, result) => `        ${names.map((k) => `.${k}`).join("\n        | ")} => ${result}`;
+    const out = ["namespace ast;", "", "/// Go `Node.ForEachChild`: calls `f` on each child until it returns true, and says whether it did. After the jump to the code for a kind the", "/// processor predicts the branches there well, so this is faster than a loop over `CHILD_SLOTS`."];
+    out.push("pub fn Ast.for_each_child<S: TreeStore>(a: Ast<S>, n: NodeId, f: NodeId -> bool) -> bool {", "    let words = a.words_from(n.ix);", "    match a.kind(n) {");
+    for (const [key, names] of kinds) {
+        const calls = key.split(",").map((c) => `words[${HEADER_WORDS + (c >> 2)}] != 0 && ${visit[c % 4](HEADER_WORDS + (c >> 2))}`);
+        out.push(arm(names, calls.join("\n            || ")));
+    }
+    out.push(arm(twice, "a.visit_child_slots(n, f)"), "        _ => false", "    }", "}");
+    write("ast/children.blood", out);
 }
 
 // ── The oracle's field dump ───────────────────────────────────────────────────

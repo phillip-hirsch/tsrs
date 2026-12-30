@@ -258,7 +258,10 @@ pub fn Ast.table_len<S: TreeStore>(a: Ast<S>, t: TableId) -> u32 { a.word(t.ix, 
 
 /// The symbol of entry `i`.
 pub fn Ast.table_symbol<S: TreeStore>(a: Ast<S>, t: TableId, i: u32) -> SymbolId {
-    let s = a.table_entry(t, i);
+    a.symbol_of_entry(a.table_entry(t, i))
+}
+
+priv fn Ast.symbol_of_entry<S: TreeStore>(a: Ast<S>, s: SymbolId) -> SymbolId {
     if a.symbol_flags(s) == SymbolFlags.NameProxy { a.symbol_parent(s) } else { s }
 }
 
@@ -272,59 +275,187 @@ priv fn Ast.table_entry<S: TreeStore>(a: Ast<S>, t: TableId, i: u32) -> SymbolId
 
 priv fn Ast.entries_at(a: Ast, t: TableId) -> u64 { a.word_at(a.word(t.ix, TABLE_ENTRIES)) }
 
-/// Go `SymbolMap.Find`: the position of the entry for `name`, or `NOT_FOUND`.
-priv fn Ast.find_entry<S: TreeStore>(a: Ast<S>, t: TableId, name: Name) -> u32 {
-    let table = a.view_words(t.ix, TABLE_WORDS);
-    if table[TABLE_CAPACITY] > LINEAR_MAX { return a.find_in_index(table, name); }
-    let entries = a.view_words(table[TABLE_ENTRIES], table[TABLE_COUNT].to_u64() * ENTRY_WORDS);
-    let i: u64 = 0;
-    while i + 1 < entries.len() {
-        if entries[i] == name.hash && a.same_text(a.symbol_name(SymbolId { ix: entries[i + 1] }), name.id) { return (i / ENTRY_WORDS).to_u32(); }
-        i += ENTRY_WORDS;
-    }
-    NOT_FOUND
+/// Where a search ended.
+@derive(Copy)
+priv struct Entry {
+    at: u32 // its position, or `NOT_FOUND`
+    symbol: SymbolId
 }
 
 priv const NOT_FOUND: u32 = 0xFFFF_FFFF;
+priv const Entry.NONE: Entry = Entry { at: NOT_FOUND, symbol: SymbolId.NONE };
 
-priv fn Ast.find_in_index<S: TreeStore>(a: Ast<S>, table: [u32], name: Name) -> u32 {
-    let entries = a.view_words(table[TABLE_ENTRIES], table[TABLE_COUNT].to_u64() * ENTRY_WORDS);
-    let index = a.view_words(table[TABLE_INDEX], table[TABLE_CAPACITY].to_u64() * 2);
+/// Go `SymbolMap.Find`. The checker spends much of its time here, so this searches for the tree of the table only once: the entries and the
+/// index are in the same tree, after the table.
+@overflow(wrap)
+priv fn Ast.find_entry<S: TreeStore>(a: Ast<S>, t: TableId, name: Name) -> Entry {
+    let table = a.words_from(t.ix);
+    if table[TABLE_CAPACITY] > LINEAR_MAX { return a.find_in_index(t, table, name); }
+    let start = (table[TABLE_ENTRIES] - t.ix).to_u64();
+    let entries = table[start..start + table[TABLE_COUNT].to_u64() * ENTRY_WORDS];
+    let i: u64 = 0;
+    while i + 1 < entries.len() {
+        if entries[i] == name.hash {
+            let symbol = SymbolId { ix: entries[i + 1] };
+            if a.same_text(a.symbol_name(symbol), name.id) { return Entry { at: (i / ENTRY_WORDS).to_u32(), symbol }; }
+        }
+        i += ENTRY_WORDS;
+    }
+    Entry.NONE
+}
+
+@overflow(wrap)
+priv fn Ast.find_in_index<S: TreeStore>(a: Ast<S>, t: TableId, table: [u32], name: Name) -> Entry {
+    let start = (table[TABLE_ENTRIES] - t.ix).to_u64();
+    let entries = table[start..start + table[TABLE_COUNT].to_u64() * ENTRY_WORDS];
+    let index_start = (table[TABLE_INDEX] - t.ix).to_u64();
+    let index = table[index_start..index_start + table[TABLE_CAPACITY].to_u64() * 2];
     let mask = table[TABLE_CAPACITY] * 2 - 1;
     let slot = name.hash & mask;
     loop {
         let i = index[slot.to_u64()];
-        if i == 0 { return NOT_FOUND; }
+        if i == 0 { return Entry.NONE; }
         let entry = (i - 1).to_u64() * ENTRY_WORDS;
-        if entries[entry] == name.hash && a.same_text(a.symbol_name(SymbolId { ix: entries[entry + 1] }), name.id) { return i - 1; }
+        if entries[entry] == name.hash {
+            let symbol = SymbolId { ix: entries[entry + 1] };
+            if a.same_text(a.symbol_name(symbol), name.id) { return Entry { at: i - 1, symbol }; }
+        }
         slot = slot + 1 & mask;
     }
 }
 
-/// Go `SymbolMap.Get`.
+/// Go `SymbolMap.Get`. Most searches find nothing, so this looks for the hash without a stack frame, and leaves the text to another function.
+@inline(never)
+@overflow(wrap)
 pub fn Ast.table_get<S: TreeStore>(a: Ast<S>, t: TableId, name: Name) -> SymbolId {
-    let i = a.find_entry(t, name);
-    if i == NOT_FOUND { return SymbolId.NONE; }
-    a.table_symbol(t, i)
+    let table = a.words_from(t.ix);
+    let start = (table[TABLE_ENTRIES] - t.ix).to_u64();
+    let entries = table[start..start + table[TABLE_COUNT].to_u64() * ENTRY_WORDS];
+    let capacity = table[TABLE_CAPACITY];
+    if capacity <= LINEAR_MAX {
+        let i: u64 = 0;
+        while i + 1 < entries.len() {
+            if entries[i] == name.hash { return a.table_get_checked(t, name, SymbolId { ix: entries[i + 1] }); }
+            i += ENTRY_WORDS;
+        }
+        return SymbolId.NONE;
+    }
+    let index_start = (table[TABLE_INDEX] - t.ix).to_u64();
+    let index = table[index_start..index_start + capacity.to_u64() * 2];
+    let mask = capacity * 2 - 1;
+    let slot = name.hash & mask;
+    loop {
+        let i = index[slot.to_u64()];
+        if i == 0 { return SymbolId.NONE; }
+        let entry = (i - 1).to_u64() * ENTRY_WORDS;
+        if entries[entry] == name.hash { return a.table_get_checked(t, name, SymbolId { ix: entries[entry + 1] }); }
+        slot = slot + 1 & mask;
+    }
+}
+
+/// The rest of `table_get` for the first symbol whose name has the hash of `name`. Almost always it has the same text.
+@inline(never)
+priv fn Ast.table_get_checked<S: TreeStore>(a: Ast<S>, t: TableId, name: Name, first: SymbolId) -> SymbolId {
+    let words = a.words_from(first.ix);
+    if !a.same_text(NameId { ix: words[SYMBOL_NAME] }, name.id) { return a.symbol_of_entry(a.find_entry(t, name).symbol); }
+    if words[SYMBOL_FLAGS] == SymbolFlags.NameProxy { SymbolId { ix: words[SYMBOL_PARENT] } } else { first }
+}
+
+/// `table_get` for a caller that makes the symbol if there is none: then this adds an entry, whose symbol `fill_entry` sets. It searches
+/// once for both.
+@overflow(wrap)
+pub fn Ast.table_get_or_reserve(mut a: Ast, t: TableId, name: Name) -> SymbolId {
+    let at = a.word_at(t.ix);
+    let table = a.store.words.slice_mut(at, at + TABLE_WORDS);
+    let count = table[TABLE_COUNT];
+    let capacity = table[TABLE_CAPACITY];
+    let entries_id = table[TABLE_ENTRIES];
+    if count == capacity || capacity > LINEAR_MAX { return a.table_get_or_reserve_in_index(t, name); }
+    table[TABLE_COUNT] = count + 1;
+    let start = a.word_at(entries_id);
+    let last = count.to_u64() * ENTRY_WORDS;
+    let entries = a.store.words.slice_mut(start, start + last + ENTRY_WORDS);
+    // The new entry ends the search.
+    entries[last] = name.hash;
+    let i: u64 = 0;
+    while i < last && entries[i] != name.hash { i += ENTRY_WORDS; }
+    if i == last { return SymbolId.NONE; }
+    let first = entries[i + 1];
+    entries[last] = 0;
+    a.store.words[at + TABLE_COUNT] = count;
+    a.found_or_reserve(t, name, SymbolId { ix: first })
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn Ast.table_get_or_reserve_in_index(mut a: Ast, t: TableId, name: Name) -> SymbolId {
+    let at = a.word_at(t.ix);
+    let table = a.store.words.slice_mut(at, at + TABLE_WORDS);
+    let count = table[TABLE_COUNT];
+    let capacity = table[TABLE_CAPACITY];
+    if count == capacity {
+        let symbol = a.table_get(t, name);
+        if symbol == SymbolId.NONE { a.table_add(t, name.hash, symbol); }
+        return symbol;
+    }
+    let (entries_id, index_id) = (table[TABLE_ENTRIES], table[TABLE_INDEX]);
+    let entries = a.word_at(entries_id);
+    let index = a.word_at(index_id);
+    let mask = capacity * 2 - 1;
+    let slot = name.hash & mask;
+    loop {
+        let i = a.store.words[index + slot.to_u64()];
+        if i == 0 { break; }
+        let entry = entries + (i - 1).to_u64() * ENTRY_WORDS;
+        if a.store.words[entry] == name.hash { return a.found_or_reserve(t, name, SymbolId { ix: a.store.words[entry + 1] }); }
+        slot = slot + 1 & mask;
+    }
+    a.store.words[index + slot.to_u64()] = count + 1;
+    a.store.words[entries + count.to_u64() * ENTRY_WORDS] = name.hash;
+    a.store.words[at + TABLE_COUNT] = count + 1;
+    SymbolId.NONE
+}
+
+@inline(never)
+priv fn Ast.found_or_reserve(mut a: Ast, t: TableId, name: Name, first: SymbolId) -> SymbolId {
+    let symbol = a.table_get_checked(t, name, first);
+    if symbol == SymbolId.NONE { a.table_add(t, name.hash, symbol); }
+    symbol
+}
+
+/// Sets the symbol of the entry that `table_get_or_reserve` just added. The symbol has the name of the entry.
+@overflow(wrap)
+pub fn Ast.fill_entry(mut a: Ast, t: TableId, symbol: SymbolId) {
+    let at = a.word_at(t.ix);
+    let entry = a.word_at(a.store.words[at + TABLE_ENTRIES]) + (a.store.words[at + TABLE_COUNT] - 1).to_u64() * ENTRY_WORDS;
+    a.store.words[entry + 1] = symbol.ix;
 }
 
 /// Go `SymbolMap.Set`: replaces the symbol of an existing name in place, or adds the name at the end.
 pub fn Ast.table_set(mut a: Ast, t: TableId, name: Name, symbol: SymbolId) {
-    let i = a.find_entry(t, name);
-    if i == NOT_FOUND { return a.table_add(t, name, symbol); }
-    let entry = a.make_entry(name.id, symbol);
-    let at = a.entries_at(t) + i.to_u64() * ENTRY_WORDS + 1;
+    let found = a.find_entry(t, name).at;
+    let is_own_name = a.same_text(name.id, a.symbol_name(symbol));
+    a.put_entry(t, found, name, symbol, is_own_name);
+}
+
+/// `table_set` for a table that a checker made. The name, the symbol and what is in the table already may be from `files`.
+pub fn Ast.table_set_shared(mut a: Ast, files: ForestReader, t: TableId, name: Name, symbol: SymbolId) {
+    let both = a.with_forest(files);
+    let found = both.find_entry(t, name).at;
+    let is_own_name = both.same_text(name.id, both.symbol_name(symbol));
+    a.put_entry(t, found, name, symbol, is_own_name);
+}
+
+/// Writes `symbol` to entry `found`, or to a new one if that is `NOT_FOUND`. It reads nothing but the table.
+priv fn Ast.put_entry(mut a: Ast, t: TableId, found: u32, name: Name, symbol: SymbolId, is_own_name: bool) {
+    let entry = if is_own_name { symbol } else { a.new_proxy(name.id, symbol) };
+    if found == NOT_FOUND { return a.table_add(t, name.hash, entry); }
+    let at = a.entries_at(t) + found.to_u64() * ENTRY_WORDS + 1;
     a.store.words[at] = entry.ix;
 }
 
-/// `table_set` for a name that the table does not have.
-pub fn Ast.table_add(mut a: Ast, t: TableId, name: Name, symbol: SymbolId) {
-    let entry = a.make_entry(name.id, symbol);
-    a.table_add_own(t, name.hash, entry);
-}
-
-/// `table_add` for a symbol under its own name.
-pub fn Ast.table_add_own(mut a: Ast, t: TableId, hash: u32, symbol: SymbolId) {
+/// Adds an entry for a name that the table does not have.
+priv fn Ast.table_add(mut a: Ast, t: TableId, hash: u32, symbol: SymbolId) {
     assert(t != TableId.NONE);
     let at = a.word_at(t.ix);
     if a.store.words[at + TABLE_COUNT] == a.store.words[at + TABLE_CAPACITY] { a.grow_table(t); }
@@ -340,8 +471,7 @@ pub fn Ast.table_add_own(mut a: Ast, t: TableId, hash: u32, symbol: SymbolId) {
     if has_index { a.insert_index(t, hash, count); }
 }
 
-priv fn Ast.make_entry(mut a: Ast, name: NameId, symbol: SymbolId) -> SymbolId {
-    if a.same_text(name, a.symbol_name(symbol)) { return symbol; }
+priv fn Ast.new_proxy(mut a: Ast, name: NameId, symbol: SymbolId) -> SymbolId {
     let proxy = a.new_symbol(SymbolFlags.NameProxy, name);
     a.set_symbol_parent(proxy, symbol);
     proxy
@@ -381,22 +511,6 @@ priv fn Ast.insert_index(mut a: Ast, t: TableId, hash: u32, i: u32) {
     a.store.words[index + slot.to_u64()] = i + 1;
 }
 
-/// Go `SymbolMap.Delete`.
-pub fn Ast.table_delete(mut a: Ast, t: TableId, name: Name) {
-    let d = a.find_entry(t, name);
-    if d == NOT_FOUND { return; }
-    let count = a.table_len(t);
-    let entries = a.entries_at(t);
-    a.copy_words(entries + (d + 1).to_u64() * ENTRY_WORDS, entries + d.to_u64() * ENTRY_WORDS, (count - d - 1).to_u64() * ENTRY_WORDS);
-    let at = a.word_at(t.ix);
-    a.store.words[at + TABLE_COUNT] = count - 1;
-    let capacity = a.store.words[at + TABLE_CAPACITY];
-    if capacity <= LINEAR_MAX { return; }
-    let index = a.word_at(a.store.words[at + TABLE_INDEX]);
-    for i in index..index + capacity.to_u64() * 2 { a.store.words[i] = 0; }
-    a.fill_index(t);
-}
-
 /// Go `GetMembers`: the members table of the symbol, which gets one if it has none.
 pub fn Ast.get_members(mut a: Ast, s: SymbolId) -> TableId { a.get_extra_table(s, EXTRA_MEMBERS) }
 
@@ -424,6 +538,14 @@ pub fn Ast.set_local_symbol(mut a: Ast, n: NodeId, s: SymbolId) { a.set_binder_s
 
 /// Go `Node.Locals`.
 pub fn Ast.locals<S: TreeStore>(a: Ast<S>, n: NodeId) -> TableId { TableId { ix: a.binder_slot(n, LOCALS_SLOT) } }
+
+/// `locals` for a node of the kind `kind`.
+@inline(always)
+pub fn Ast.locals_of<S: TreeStore>(a: Ast<S>, n: NodeId, kind: Kind) -> TableId {
+    let offset = LOCALS_SLOT[kind.to_u32()].to_u64();
+    if offset == 0 { return TableId.NONE; }
+    TableId { ix: a.word(n.ix, offset) }
+}
 
 /// Go `GetLocals`: the locals table of the container, which gets one if it has none.
 pub fn Ast.get_locals(mut a: Ast, container: NodeId) -> TableId {

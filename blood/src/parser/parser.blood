@@ -116,8 +116,11 @@ pub struct Parser {
     pub identifier_count: u64
     pub not_parenthesized_arrow: Set<u32>
     arrow_tries: Vec<ParserState>
+    // How many saved states there are that the parser may go back to after it parsed a statement.
+    held_states: u32
     pub jsdoc_infos: Vec<JSDocInfo>
     jsdoc_file: Option<ast.NodeId> // the root of the file that `jsdoc_of` made the parser ready for
+    shared_texts: Map<u32, core.Text> // the texts that `jsdoc_of_shared` copied, by the root of their file
     possible_await_spans: Vec<u32>
     pub reparse_list: Vec<ast.NodeId>
     pub reparsed_clones: Vec<ast.NodeId>
@@ -159,8 +162,10 @@ pub fn Parser.new_in(range: ast.IdRange) -> Parser {
         identifier_count: 0,
         not_parenthesized_arrow: [],
         arrow_tries: [],
+        held_states: 0,
         jsdoc_infos: [],
         jsdoc_file: .None,
+        shared_texts: [],
         possible_await_spans: [],
         reparse_list: [],
         reparsed_clones: [],
@@ -170,15 +175,15 @@ pub fn Parser.new_in(range: ast.IdRange) -> Parser {
     }
 }
 
-/// Go `initializeState`, for a parser that may have parsed another file. `file_text` is `source_text` in the tree.
-pub fn Parser.initialize_state(mut p: Parser, opts: ast.SourceFileParseOptions, source_text: [u8], file_text: core.Text, script_kind: core.ScriptKind) {
+/// Go `initializeState`, for a parser that may have parsed another file. The scanner has the text of the file, which is `file_text` in
+/// the tree.
+pub fn Parser.initialize_state(mut p: Parser, opts: ast.SourceFileParseOptions, file_text: core.Text, script_kind: core.ScriptKind) {
     p.opts = opts;
     p.file_text = file_text;
     p.nodes_before = p.ast.store.node_count;
     p.texts_before = p.ast.store.text_count;
     p.script_kind = script_kind;
     p.language_variant = get_language_variant(script_kind);
-    p.scanner.reset(source_text);
     p.scanner.set_base(file_text.at);
     p.scanner.set_on_error(true);
     p.scanner.set_language_variant(p.language_variant);
@@ -200,6 +205,7 @@ pub fn Parser.initialize_state(mut p: Parser, opts: ast.SourceFileParseOptions, 
     p.identifier_count = 0;
     p.not_parenthesized_arrow.clear();
     p.arrow_tries.clear();
+    p.held_states = 0;
     p.jsdoc_infos.clear();
     p.jsdoc_file = .None;
     p.possible_await_spans.clear();
@@ -219,8 +225,7 @@ pub fn Parser.token_value(mut p: Parser) -> core.Text {
 
 @inline(never)
 priv fn Parser.keep_token_value(mut p: Parser, value: core.Text) -> core.Text {
-    let bytes = p.scanner.value(value).to_vec();
-    p.ast.intern(bytes)
+    p.ast.intern(p.scanner.value(value))
 }
 
 /// A text of the tree as a diagnostic argument.
@@ -318,7 +323,9 @@ pub fn Parser.rewind_keeping_nodes(mut p: Parser, state: ParserState) {
 
 pub fn Parser.look_ahead(mut p: Parser, callback: (mut Parser) -> bool) -> bool {
     let state = p.mark();
+    p.held_states += 1; // A binding pattern can have a function in it.
     let result = callback(mut p);
+    p.held_states -= 1;
     p.rewind(state);
     result
 }
@@ -326,7 +333,10 @@ pub fn Parser.look_ahead(mut p: Parser, callback: (mut Parser) -> bool) -> bool 
 /// Remembers where `parse_possible_parenthesized_arrow_function_expression` starts. The state is in a vector of the
 /// parser and not on the stack, because the body of an arrow function may be the next arrow function.
 @inline(never)
-fn Parser.start_arrow_try(mut p: Parser) { p.arrow_tries.push(p.mark()); }
+fn Parser.start_arrow_try(mut p: Parser) {
+    p.arrow_tries.push(p.mark());
+    p.held_states += 1;
+}
 
 /// If the last try failed, goes back to its start and remembers that no arrow function starts there.
 @inline(never)
@@ -334,6 +344,7 @@ fn Parser.end_arrow_try(mut p: Parser, found: bool) {
     let last = p.arrow_tries.len() - 1;
     let state = p.arrow_tries[last];
     p.arrow_tries.truncate(last);
+    p.held_states -= 1;
     if found { return; }
     p.not_parenthesized_arrow.insert(state.scanner_state.token_start);
     p.rewind(state);
