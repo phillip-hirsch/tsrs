@@ -65,8 +65,8 @@ rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the 
 - `ast.SourceFile` is the tree plus `FileInfo`, the fields of Go's `SourceFile`. Its slices (imports, diagnostics, pragmas)
   are runs in `Ast.lists`, because most files have none.
 - JSDoc of a TypeScript file is parsed when `Parser.jsdoc_of` first asks for it, except that a comment with `@see`
-  or a `@link` tag is parsed with the file, as in Go. The parser copies a file when `jsdoc_of` turns to it from another one,
-  so ask file by file. A checker asks `Parser.jsdoc_of_shared` instead ("Threads and checkers").
+  or a `@link` tag is parsed with the file, as in Go. Ask file by file, because turning
+  to another file takes some work. A checker asks `Parser.jsdoc_of_shared` instead ("Threads and checkers").
 - A text is raw bytes, as in Go. `core.Text` points into the source, or into a pool when the scanner computed it.
   A lone surrogate is kept as its three-byte form.
 - An `Ast` holds at most 2 GB of source, 2 GB of computed text and the words of its id range, which is at most 2^32 words (16 GB) for the whole program. At a limit an
@@ -79,8 +79,8 @@ rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the 
   after each scan, which keeps Go's order.
 - The parser passes itself as `mut` to function values, as Go does. Blood 0.0.28 rejects that for a struct with a `[u8]`
   field, whose bytes the function could write. It also rejects a read-only `view [u8]` field, which is a bug
-  (anomalyco/blood issue 244). So the scanner owns the source. `parse_owned_source_file` takes the bytes of a file without a copy
-  if they have room for `scanner.PADDING`; `parse_source_file` copies.
+  (anomalyco/blood issue 244). So the scanner has no text: each of its functions that reads one gets it as the argument `src`.
+  The parser passes `p.ast.padded_source(p.file_text)`, the text in the tree and `core.PADDING` after it. A text is in memory once.
 - The scanner builds a computed value (a string with escapes, a number) at the end of its pool. When a statement starts and the pool
   has more than 64 kB, the parser empties it, because the tree has its own copy. It must not do so while a saved scanner state may come back:
   code that saves a state and then parses something that can have a statement in it adds 1 to `held_states` until it is done.
@@ -88,7 +88,9 @@ rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the 
   takes the range and the flags too. `FINISHED` in the generator lists these kinds. Those for tokens, identifiers and
   literals are written by hand in `ast.blood`.
 - A new node becomes the parent of its children at once, also of those in its lists. In Go `finishNode` sets the parents, and a node
-  that the factory makes around nodes of a finished tree leaves their parents alone. The parsed trees end up with the same parents.
+  that the factory makes around nodes of a finished tree leaves their parents alone. The parsed trees end up with the same parents. There is
+  one exception: in a JavaScript file, Go leaves the name of a decorator that follows `/** @overload */` without a parent, and code that goes up from
+  it crashes. Here it has its parent.
   The node builder of the checker and the transformers of stage 3 reuse nodes of the source tree, so they call
   `own.set_adopts(false)` on the `Ast` they build in.
 - Where Go tests the token with a `switch` or a chain of calls on a hot path, the parser may first look it up in a table by kind
@@ -239,9 +241,9 @@ A few kinds take more instructions than Rust with PGO, at most 1.12 times, in le
   and on the function that starts the thread. `provide` works only in `main` and in tests.
 - Start a thread with `std.sys.Thread.spawn(job, .{ stack_bytes: .Some(512 << 20) }, entry)`. The stack takes memory only where the thread touches it.
   Its argument and result must be `std.Portable`. `binder_oracle.main` has the whole pattern, with `std.sync.Shared` and a counter for the next file.
-- Read each file on the thread that parses it, as `read_text` in `binder_oracle.main` does: open it, ask the open file for its size, make a buffer with room for
-  `scanner.PADDING`, read, and pass the bytes on to `parse_owned_source_file`. Asking for the size by path walks the path once more, which
-  costs about 15,000 instructions per file. `Fs.read` leaves no room for the padding, so the vector doubles.
+- Read each file on the thread that parses it, as `read_source` in `binder_oracle.main` does: open it, ask the open file for its size, read onto the
+  end of the vector that `Ast.take_source` gives, put it back with `Ast.put_source`, and call `parse_added_source_file`. So no text is copied.
+  Asking for the size by path walks the path once more, which costs about 15,000 instructions per file.
 - Call `Ast.reserve` once per thread before the first file, for more source than you expect (`UNKNOWN_SOURCE` is 16 MB, which reserves 512 MB of addresses).
   Memory that is never touched costs neither time nor memory. An `Ast` that has to grow copies its words and has both copies in memory for a moment.
 
@@ -257,8 +259,7 @@ A few kinds take more instructions than Rust with PGO, at most 1.12 times, in le
 - A program that parses many times in one process gets used memory back from the allocator, which then has to clear all that `Ast.reserve` asks for. The repeated rounds
   of `binder_oracle` pay for that and a normal run does not, so compare whole runs with one round too. A language server that parses one file again must
   reserve for that file only.
-- `load` with one round is what a user gets: each thread reads its files, and the scanner takes over the text that was read, so that the only
-  copy is the one of the tree. All other modes read the files first and keep them,
+- `load` with one round is what a user gets: each thread reads its files into its tree. All other modes read the files first and keep them,
   so the text is in memory twice.
 
 ## Limits of Blood 0.0.28

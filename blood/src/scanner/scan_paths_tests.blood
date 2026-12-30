@@ -15,14 +15,14 @@ struct Pair {
     slow: Scanner
 }
 
-fn pair() -> Pair { Pair { fast: Scanner.new(""), slow: Scanner.new("") } }
+fn pair() -> Pair { Pair { fast: Scanner.new(), slow: Scanner.new() } }
 
 /// The state of `s` after the next token that is not trivia. `s` keeps trivia, so this drops it the way Go does.
-fn scan_past_trivia(mut s: Scanner, asterisks: bool) -> ScannerState {
+fn scan_past_trivia(mut s: Scanner, src: [u8], asterisks: bool) -> ScannerState {
     let start = s.token_end();
     let flags: u32 = 0;
     loop {
-        let token = s.scan();
+        let token = s.scan(src);
         flags |= s.token_flags();
         if asterisks && token == .AsteriskToken
             && flags & (ast.TokenFlags.PrecedingLineBreak | ast.TokenFlags.PrecedingJSDocLeadingAsterisks) == ast.TokenFlags.PrecedingLineBreak
@@ -44,18 +44,20 @@ fn scan_past_trivia(mut s: Scanner, asterisks: bool) -> ScannerState {
 /// The two scanners must agree on every token of `text`. The slow one gets only the part before the cut.
 fn compare(mut p: Pair, text: [u8], setup: Setup) {
     let end = text.len() - setup.cut;
-    p.fast.reset(text);
-    p.slow.reset(text[..end]);
+    p.fast.reset(core.Text { at: setup.base, count: text.len().to_u32() });
+    p.slow.reset(core.Text { at: setup.base, count: end.to_u32() });
+    let src = text.to_vec();
+    src.push_bytes(core.PADDING);
+    let cut_src = text[..end].to_vec();
+    cut_src.push_bytes(core.PADDING);
     p.slow.skip_trivia = false;
     p.fast.set_on_error(true);
     p.slow.set_on_error(true);
-    p.fast.set_base(setup.base);
-    p.slow.set_base(setup.base);
     if setup.cut != 0 { p.fast.set_text_end(end.to_u32()); }
     if setup.asterisks { p.fast.set_skip_jsdoc_leading_asterisks(true); }
     loop {
-        let token = p.fast.scan();
-        let expected = scan_past_trivia(mut p.slow, setup.asterisks);
+        let token = p.fast.scan(src);
+        let expected = scan_past_trivia(mut p.slow, cut_src, setup.asterisks);
         if token != expected.token || !same_state(p.fast.state, expected) || !same_errors(p.fast.errors, p.slow.errors) {
             dbg(text.to_vec());
             dbg(setup.cut);
@@ -65,7 +67,7 @@ fn compare(mut p: Pair, text: [u8], setup: Setup) {
         if token == .EndOfFile { break; }
     }
     // The end of the text stays the end.
-    assert p.fast.scan() == .EndOfFile && p.fast.token_flags() == 0 && p.fast.token_start() == end.to_u32();
+    assert p.fast.scan(src) == .EndOfFile && p.fast.token_flags() == 0 && p.fast.token_start() == end.to_u32();
 }
 
 fn same_state(a: ScannerState, b: ScannerState) -> bool {
@@ -164,9 +166,10 @@ fn check_word(mut p: Pair, text: [u8]) {
     for before in ["", " ", "\n  "] {
         let s = join([before, text, ";"]);
         compare_all_ways(mut p, s);
+        let (_, src) = scanner_of(s);
         // `p.fast` stands at the end; scan the word again to see its kind.
-        p.fast.reset(s);
-        assert p.fast.scan() == keyword_of(text);
+        p.fast.reset(core.Text { at: 0, count: s.len().to_u32() });
+        assert p.fast.scan(src) == keyword_of(text);
     }
 }
 
@@ -242,14 +245,15 @@ test "strings, comments and white space of every length" {
 }
 
 fn check_trivia(mut p: Pair, text: [u8]) {
-    p.fast.reset(text);
-    p.slow.reset(text);
+    let (_, src) = scanner_of(text);
+    p.fast.reset(core.Text { at: 0, count: text.len().to_u32() });
+    p.slow.reset(core.Text { at: 0, count: text.len().to_u32() });
     p.slow.skip_trivia = false;
-    let _ = p.fast.scan();
+    let _ = p.fast.scan(src);
     assert skip_trivia(text, 0) == p.fast.token_start();
     let found: Vec<ast.CommentRange> = [];
     loop {
-        let kind = p.slow.scan();
+        let kind = p.slow.scan(src);
         let is_comment = kind is .SingleLineCommentTrivia | .MultiLineCommentTrivia;
         if p.slow.has_preceding_line_break() && !is_comment && found.len() > 0 { found[found.len() - 1].has_trailing_new_line = true; }
         if is_comment {
@@ -285,22 +289,22 @@ test "a comment ends at its own end" {
         for rest in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}", ""] {
             for middle in ["", "\u{E9}", "\u{A0}", "*/", "\u{202A}", "'\0"] {
                 let comment = join(["//", run('/', count), middle, run('x', count / 3)]);
-                let s = Scanner.new(join([comment, rest, "a"]));
-                let token = s.scan();
+                let (s, src) = scanner_of(join([comment, rest, "a"]));
+                let token = s.scan(src);
                 assert token == (if rest == "" { ast.Kind.EndOfFile } else { .Identifier });
                 assert s.has_preceding_line_break() == (rest != "");
                 assert rest == "" || s.token_start().to_u64() == comment.len() + rest.len();
-                assert skip_trivia(s.text(), 0) == s.token_start();
-                assert get_leading_comment_ranges(s.text(), 0)[0].end.to_u64() == comment.len() + (if rest == "" { 1 } else { 0 });
+                assert skip_trivia(s.text(src), 0) == s.token_start();
+                assert get_leading_comment_ranges(s.text(src), 0)[0].end.to_u64() == comment.len() + (if rest == "" { 1 } else { 0 });
             }
         }
         for middle in ["", "\u{E9}", "\n", "\r", "\u{2028}", "*", "/", "/*", "\n*", "\0"] {
             let comment = join(["/*", run('*', count % 5), run('x', count), middle, run(' ', count), "*/"]);
-            let s = Scanner.new(join([comment, "a*/"]));
-            assert s.scan() == .Identifier && s.token_start().to_u64() == comment.len();
+            let (s, src) = scanner_of(join([comment, "a*/"]));
+            assert s.scan(src) == .Identifier && s.token_start().to_u64() == comment.len();
             assert s.has_preceding_line_break() == (middle is "\n" | "\r" | "\u{2028}" | "\n*");
-            assert skip_trivia(s.text(), 0) == s.token_start();
-            assert get_leading_comment_ranges(s.text(), 0)[0].end == s.token_start();
+            assert skip_trivia(s.text(src), 0) == s.token_start();
+            assert get_leading_comment_ranges(s.text(src), 0)[0].end == s.token_start();
         }
     }
 }
