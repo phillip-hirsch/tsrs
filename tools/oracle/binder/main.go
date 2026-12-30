@@ -12,8 +12,9 @@
 // The JSDoc comments of a node follow its line, with a line per node of them. The Blood binder oracle parses them as a checker does, into
 // a tree of its own.
 //
-// The line of an identifier also has what the name resolver finds from there for each of three meanings, with every call of one
-// of its hooks, and what the reference resolver answers. A node with a symbol has the answer for a member.
+// The line of an identifier also has what the name resolver finds from there for each of three meanings, with every call of the
+// hooks that `names` sets, and what the reference resolver answers without hooks. A node with a symbol has the answer for a member. All of it
+// stays in one file, so the branches for a symbol of another file are not reached.
 //
 // The names of private identifiers and of pattern modules hold an id that differs between the binders. The dump has the number of the id
 // among those in the dump. The prefix byte of internal names is printed as "@@" (Go and Blood use 0xFE, Rust 0x7F).
@@ -129,6 +130,7 @@ func (d *dumper) escape(s string) {
 	}
 }
 
+// nameId prints the number of an id. A pattern module and a private name may have the same id, so the callers put the kind before it.
 func (d *dumper) nameId(id string) {
 	n, ok := d.nameIds[id]
 	if !ok {
@@ -148,7 +150,7 @@ func (d *dumper) name(s string) {
 	if strings.HasPrefix(rest, "#") {
 		id, name, _ := strings.Cut(rest[1:], "@")
 		d.sb.WriteString("#")
-		d.nameId(id)
+		d.nameId("#" + id)
 		d.sb.WriteString("@")
 		d.escape(name)
 		return
@@ -156,7 +158,7 @@ func (d *dumper) name(s string) {
 	if i := strings.LastIndex(rest, "\"pattern@"); strings.HasPrefix(rest, "\"") && i >= 0 {
 		i += len("\"pattern@")
 		d.escape(rest[:i])
-		d.nameId(rest[i:])
+		d.nameId("p" + rest[i:])
 		return
 	}
 	d.escape(rest)

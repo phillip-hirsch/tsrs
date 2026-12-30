@@ -32,7 +32,9 @@ repository root:
 - `node tools/oracle/ast/blood.mjs` compares the trees, diagnostics and file fields of the parser.
 - `node tools/oracle/binder/blood.mjs` compares the symbols, tables, flow nodes and diagnostics of the binder, the JSDoc that a
   checker asks for, and the answers of the name and reference resolvers. It uses one thread, and then four that read each other's files.
-  Only `get_element_access_expression_name` is left out: it is a hook that the checker fills in.
+  Each identifier is resolved inside its own file. So no comparison reaches what the resolvers do across files: the error for an enum member of
+  another file under `isolatedModules` (TS1281), the export of a UMD module of another file, and the hooks that only a checker fills in, such as
+  `get_element_access_expression_name`, the one for merged symbols and the cache for scope changes. Compare those with the checker.
 
 To fuzz, point `ORACLE_GO` and `ORACLE_RS` at the two binaries that a script builds in `target/blood-oracle/bin` and run
 `node tools/fuzz/parser.mjs`. Rerun a finding a few times: Go picks spelling suggestions in random order, so it
@@ -45,7 +47,8 @@ can differ from itself.
 
 One namespace per Go package, one file per Go file where the size allows it: `core`, `stringutil`, `jsnum`,
 `tspath`, `diagnostics`, `ast`, `scanner`, `parser`, `binder`. The programs `oracle` and `binder_oracle` print what the
-comparisons need. `binder_oracle` also measures: it takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit` or `climb`),
+comparisons need. `binder_oracle` also measures: it takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit`, `climb` or
+`containers`),
 rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the same work in Rust.
 
 ## Tree
@@ -142,7 +145,10 @@ The rules that follow for the checker:
 - A checker changes only its own `Ast`, so it copies a symbol or a table of a file before it changes it, as Go's `cloneSymbol` does. `table_set_shared`
   puts a symbol of any `Ast` into a table of the checker. `table_set` and `table_get_or_reserve` read names in one `Ast` only: they are for the binder.
 - Go up with `climb` when only the kind decides where to stop, and otherwise with `find_ancestor`, whose callback gets the kind. Both look at
-  the table of blocks once and not at each step.
+  the table of blocks once and not at each step. `get_source_file_of_node` does not go up at all: an `Ast` keeps the ids of its roots in order, with
+  the first one after each run of 256 words.
+- `new_modifier_list` and `modifiers_to_flags` read the kinds of the nodes. For nodes of a file, get the flags from the reader of both and make
+  the list with `new_modifier_list_of`.
 - What a checker knows about a node or symbol is in a `core.LinkStore<V>`, found by the id. `core.IdMap` holds one number per id.
   Types belong to one checker, as in Go, so put them in vectors of the checker and name them by index. Do not use a `FlowId` as a key: the
   map keeps ids apart that differ by 4 or more, and a flow node has three words.

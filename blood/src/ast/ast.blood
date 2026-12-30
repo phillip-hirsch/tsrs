@@ -72,7 +72,7 @@ fn Ast.holder<S: TreeStore>(a: Ast<S>, ix: u32) -> view Trees { a.store.holder(i
 /// Where id `ix` is in `words`.
 @inline(always)
 @overflow(wrap)
-priv fn Trees.word_at(t: Trees, ix: u32) -> u64 { (ix & t.mask).to_u64() }
+fn Trees.word_at(t: Trees, ix: u32) -> u64 { (ix & t.mask).to_u64() }
 
 @inline(always)
 @overflow(wrap)
@@ -165,6 +165,8 @@ pub struct Trees {
     pub facts: Vec<u32> // of the nodes from `facts_start` on, once `subtree_facts` was called
     pub facts_start: u64
     pub files: Vec<FileInfo>
+    roots: Vec<u32> // of `files`
+    first_files: Vec<u32> // see `Ast.add_file`
 }
 
 /// The words of node, list, symbol and table 0, which stand for none. They stay zero except for the parent of node 0.
@@ -189,6 +191,8 @@ pub fn Ast.new_in(range: IdRange) -> Ast {
         facts: [],
         facts_start: 0,
         files: [],
+        roots: [],
+        first_files: [],
     } };
     a.add_internal_names();
     a.store.start = a.store.used;
@@ -435,13 +439,8 @@ pub struct Climbed {
     pub below: NodeId // the node before it on the way, or none if `node` is the first
 }
 
-/// The part of an id that `Ast.climb` can change without another search. An `Ast` has whole blocks of so many ids.
+/// The part of an id that a walk can change without another search for the words. An `Ast` has whole blocks of so many ids.
 priv const NEARBY: u32 = (1 << 20) - 1;
-
-/// How far `ix` is after `first`. It wraps for one before it.
-@inline(always)
-@overflow(wrap)
-priv fn distance(first: u32, ix: u32) -> u64 { (ix - first).to_u64() }
 
 /// Go `FindAncestor`: the first one of `start` and its ancestors that `callback` returns true for. The callback gets the kind too,
 /// because almost every one asks for it and it is next to the parent. If only the kind decides, `climb` is faster.
@@ -449,13 +448,13 @@ priv fn distance(first: u32, ix: u32) -> u64 { (ix - first).to_u64() }
 pub fn Ast.find_ancestor<S: TreeStore>(a: Ast<S>, start: NodeId, callback: (NodeId, Kind) -> bool) -> Option<NodeId> {
     let at = start.ix;
     while at != 0 {
-        let first = at & ~NEARBY; // as in `climb`
-        let words = a.words_from(first);
-        while at != 0 {
-            let i = distance(first, at);
-            if i + PARENT >= words.len() { break; }
-            if callback(NodeId { ix: at }, Kind.from_u32(words[i] & KIND_MASK)) { return .Some(NodeId { ix: at }); }
-            at = words[i + PARENT];
+        let block = at & ~NEARBY; // as in `climb`
+        let words = a.words_from(block);
+        while at != 0 && at & ~NEARBY == block {
+            let i = (at & NEARBY).to_u64();
+            let header = words[i..i + HEADER];
+            if callback(NodeId { ix: at }, Kind.from_u32(header[KIND] & KIND_MASK)) { return .Some(NodeId { ix: at }); }
+            at = header[PARENT];
         }
     }
     .None
@@ -464,24 +463,23 @@ pub fn Ast.find_ancestor<S: TreeStore>(a: Ast<S>, start: NodeId, callback: (Node
 /// The first one of `start` and its ancestors that `stops` has a number other than 0 for. It is `NodeId.NONE` of the kind `Unknown`, which
 /// must stop it, when there is no more parent.
 @inline(always)
-@overflow(wrap)
-pub fn Ast.climb<S: TreeStore>(a: Ast<S>, start: NodeId, stops: [u8; 352]) -> Climbed {
+pub fn Ast.climb<S: TreeStore>(a: Ast<S>, start: NodeId, stops: [u8; 512]) -> Climbed {
+    assert(stops[0] != 0); // or it never ends
     let at = start.ix;
     let below: u32 = 0;
-    while at != 0 {
+    loop {
         // The ancestors of a node are mostly a little after it in the same tree, so one search serves for all of them.
-        let first = at & ~NEARBY;
-        let words = a.words_from(first);
-        loop {
-            let i = distance(first, at);
-            if i + PARENT >= words.len() { break; }
-            let kind = words[i] & KIND_MASK;
+        let block = at & ~NEARBY;
+        let words = a.words_from(block);
+        while at & ~NEARBY == block {
+            let i = (at & NEARBY).to_u64();
+            let header = words[i..i + HEADER];
+            let kind = header[KIND] & KIND_MASK;
             if stops[kind] != 0 { return Climbed { node: NodeId { ix: at }, kind: Kind.from_u32(kind), below: NodeId { ix: below } }; }
             below = at;
-            at = words[i + PARENT];
+            at = header[PARENT];
         }
     }
-    Climbed { node: NodeId.NONE, kind: .Unknown, below: NodeId { ix: below } }
 }
 
 pub fn Ast.loc<S: TreeStore>(a: Ast<S>, n: NodeId) -> core.TextRange {
@@ -618,10 +616,14 @@ pub fn Ast.new_list(mut a: Ast, loc: core.TextRange, nodes: [NodeId]) -> ListId 
     l
 }
 
-/// Go `NodeFactory.NewModifierList`.
+/// Go `NodeFactory.NewModifierList`. `a` has the nodes itself.
 pub fn Ast.new_modifier_list(mut a: Ast, loc: core.TextRange, nodes: [NodeId]) -> ListId {
+    a.new_modifier_list_of(loc, nodes, a.modifiers_to_flags(nodes))
+}
+
+/// `new_modifier_list` for nodes that may belong to another `Ast`. `flags` is what `modifiers_to_flags` of a reader of both returns for them.
+pub fn Ast.new_modifier_list_of(mut a: Ast, loc: core.TextRange, nodes: [NodeId], flags: u32) -> ListId {
     let l = a.new_list(loc, nodes);
-    let flags = a.modifiers_to_flags(a.nodes_of(l));
     a.store.words[a.word_at(l.ix) + LIST_COUNT] |= MODIFIER_LIST;
     let w = a.take(1);
     w[0] = flags;
@@ -705,7 +707,7 @@ pub struct ChildSlots { packed: u64 }
 
 priv const CHILD_BITS: u32 = 7;
 
-priv const PACKED_CHILD_SLOTS: [u64; 352] = kind_table(0, { kind => pack_child_slots(CHILD_START[kind.to_u32()].to_u32(), CHILD_END[kind.to_u32()].to_u32()) });
+priv const PACKED_CHILD_SLOTS: [u64; 512] = kind_table(0, { kind => pack_child_slots(CHILD_START[kind.to_u32()].to_u32(), CHILD_END[kind.to_u32()].to_u32()) });
 
 priv fn pack_child_slots(start: u32, end: u32) -> u64 {
     let packed: u64 = 0;
@@ -807,6 +809,7 @@ pub fn Ast.adopt(mut a: Ast, n: NodeId, children: [u32]) {
 }
 
 pub fn Ast.adopt_nodes(mut a: Ast, n: NodeId, children: Nodes) {
+    if a.store.adopt_mask == 0 { return; } // the run may be in another `Ast`
     for j in children.start..children.start + children.count { a.adopt(n, [a.word(j, 0)]); }
 }
 

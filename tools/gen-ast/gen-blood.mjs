@@ -89,9 +89,9 @@ function genKinds() {
     out.push("pub fn Kind.to_u32(k: Kind) -> u32 {", "    match k {", ...kindNames.map((n, i) => `        .${n} => ${i},`), "    }", "}", "");
     out.push("/// The kind with discriminant `v`, the inverse of `to_u32`. It compiles to one comparison.");
     out.push("pub fn Kind.from_u32(v: u32) -> Kind {", "    match v {", ...kindNames.map((n, i) => `        ${i} => .${n},`), "        _ => core.unreachable()", "    }", "}", "");
-    out.push("/// What `f` returns for each kind, for a constant. A lookup has no branch, where a `match` over kinds that are far apart is", "/// an indirect jump that the processor often predicts wrong.");
-    out.push(`pub fn kind_table<T: std.Copy>(first: T, f: Kind -> T) -> [T; ${kindNames.length}] {`);
-    out.push(`    let t: [T; ${kindNames.length}] = [first; ${kindNames.length}];`, `    for i in 0..${kindNames.length} { t[i] = f(Kind.from_u32(i.to_u32())); }`, "    t", "}", "");
+    out.push("/// What `f` returns for each kind, for a constant. A lookup has no branch, where a `match` over kinds that are far apart is", "/// an indirect jump that the processor often predicts wrong. It has a place for each number that fits in the bits of a kind in a node, so", "/// that a lookup with those bits needs no check.");
+    out.push(`pub fn kind_table<T: std.Copy>(first: T, f: Kind -> T) -> [T; 512] {`);
+    out.push("    let t: [T; 512] = [first; 512];", `    for i in 0..${kindNames.length} { t[i] = f(Kind.from_u32(i.to_u32())); }`, "    t", "}", "");
     out.push("/// The name without its enum, as Go's `Kind.String` prints it.");
     out.push("pub fn Kind.name(k: Kind) -> str { KIND_NAMES[k.to_u32()].clone() }", "");
     out.push(...table("KIND_NAMES", "str", kindNames.map((n) => `"${n}"`)));
@@ -108,7 +108,7 @@ function genKinds() {
         }
         const table = fn.toUpperCase();
         out.push(`pub fn ${fn}(k: Kind) -> bool { ${table}[k.to_u32()] }`, "");
-        out.push(`priv const ${table}: [bool; ${kindNames.length}] = kind_table(false, ${fn}_slow);`, "");
+        out.push(`priv const ${table}: [bool; 512] = kind_table(false, ${fn}_slow);`, "");
         out.push(...oneLine(`priv fn ${fn}_slow(k: Kind) -> bool`, body), "");
     }
     write("ast/kind.blood", out);

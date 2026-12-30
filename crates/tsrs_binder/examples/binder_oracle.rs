@@ -2,9 +2,10 @@
 //
 //   binder_oracle dump FILE [FLAGS]    print the binder dump of FILE
 //   binder_oracle hash < list          print "hash path" for every "path[\tFLAGS]" line of stdin
-//   binder_oracle parse|both|load|bind|visit|climb|resolve [ROUNDS] [THREADS] < list
+//   binder_oracle parse|both|load|bind|visit|climb|containers|resolve [ROUNDS] [THREADS] < list
 //                                      time parsing the files, parsing and binding them, reading them too, only binding
-//                                      them, or resolving every identifier of the bound files
+//                                      them, visiting all nodes, the ancestors of all identifiers too, asking for the
+//                                      file and the containers of all identifiers, or resolving all identifiers
 
 // Same allocator as the tsrs binary, so the timings measure what tsrs does.
 #[global_allocator]
@@ -145,7 +146,7 @@ impl Dumper {
         self.sb.push_str("@@");
         if let Some((id, name)) = rest.strip_prefix('#').and_then(|rest| rest.split_once('@')) {
             self.sb.push('#');
-            self.name_id(id);
+            self.name_id(&format!("#{id}"));
             self.sb.push('@');
             return self.escape(name);
         }
@@ -154,7 +155,7 @@ impl Dumper {
         {
             let (name, id) = rest.split_at(i + "\"pattern@".len());
             self.escape(name);
-            return self.name_id(id);
+            return self.name_id(&format!("p{id}"));
         }
         self.escape(rest);
     }
@@ -436,7 +437,8 @@ fn main() {
         "hash" => {
             std::thread::Builder::new().stack_size(512 << 20).spawn(hash).unwrap().join().unwrap();
         }
-        mode @ ("parse" | "both" | "load" | "bind" | "visit" | "climb" | "resolve") => {
+        mode @ ("parse" | "both" | "load" | "bind" | "visit" | "climb" | "containers"
+        | "resolve") => {
             let number = |i: usize| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1);
             bench(mode, number(2), number(3));
         }
@@ -500,6 +502,15 @@ fn count_ancestors(n: P<Node>) -> usize {
     count
 }
 
+/// The file and the containers of `n`, the walks to an ancestor that Go's checker does most.
+fn containers(n: P<Node>) -> usize {
+    let start = |n: P<Node>| n.pos().order_key() as usize;
+    ast::get_source_file_of_node(n).map_or(0, |f| f.as_node().end().order_key() as usize)
+        + ast::get_containing_class(n).map_or(0, start)
+        + start(ast::get_this_container(n, true, false))
+        + start(ast::get_root_declaration(n))
+}
+
 fn bench(mode: &str, rounds: usize, threads: usize) {
     let lines: Vec<String> = std::io::stdin().lock().lines().map(Result::unwrap).collect();
     let read = |line: &String| {
@@ -541,7 +552,7 @@ fn bench(mode: &str, rounds: usize, threads: usize) {
                     symbols += file.symbol_count.get();
                 }
             }
-            if matches!(mode, "visit" | "climb" | "resolve") {
+            if matches!(mode, "visit" | "climb" | "containers" | "resolve") {
                 bound.lock().unwrap().append(&mut files);
                 parsed.wait();
                 let files = bound.lock().unwrap().clone();
@@ -555,6 +566,9 @@ fn bench(mode: &str, rounds: usize, threads: usize) {
                         "visit" => count_nodes(root, &|_| 1),
                         "climb" => count_nodes(root, &|n| {
                             if n.kind() == Kind::Identifier { count_ancestors(n) } else { 0 }
+                        }),
+                        "containers" => count_nodes(root, &|n| {
+                            if n.kind() == Kind::Identifier { containers(n) } else { 0 }
                         }),
                         _ => count_resolved(&NameResolver::new(options(), globals(root)), root),
                     };
