@@ -17,7 +17,7 @@ diagnostics. This file covers what is different in Blood.
 
 ## Commands
 
-`package.blood` pins Blood 0.0.23. Run these in `blood/`:
+`package.blood` pins Blood 0.0.28. Run these in `blood/`:
 
 ```sh
 blood check --all-errors
@@ -75,7 +75,7 @@ rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the 
 
 - Go's scanner calls the parser back on an error. Here it queues errors, and the parser calls `report_scan_errors`
   after each scan, which keeps Go's order.
-- The parser passes itself as `mut` to function values, as Go does. Blood 0.0.23 rejects that for a struct with a `[u8]`
+- The parser passes itself as `mut` to function values, as Go does. Blood 0.0.28 rejects that for a struct with a `[u8]`
   field, whose bytes the function could write. It also rejects a read-only `view [u8]` field, which is a bug
   (anomalyco/blood issue 244). So the scanner owns the source. `parse_owned_source_file` takes the bytes of a file without a copy
   if they have room for `scanner.PADDING`; `parse_source_file` copies.
@@ -97,7 +97,7 @@ rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the 
   `isNarrowableReference`. The binder marks the links it has already decided (`chain_mark`, `reference_mark`). The answers are Go's.
 - The stack of a thread does not grow as Go's does. So on the way through nested code, the parser keeps rare branches and saved
   states out of the frames that nest: in functions marked `@inline(never)`, or in a vector such as `arrow_tries`.
-- A view of one field can't be passed to a method of the whole parser. It can be passed to a method of another field:
+- A view of one field can't be passed to a method of the whole parser that writes the field. It can be passed to a method of another field:
   `take_nodes` passes a view of `p.node_stack` to `p.ast`.
 - Parameters can't be reassigned, so a function that changes one starts with `let pos = pos;`. `blood-lint.json`
   allows `shadowed_param` for this. It allows `bool_param_flag` because Go's signatures have such parameters, and
@@ -185,7 +185,7 @@ The rules that follow for the checker:
 ## Speed
 
 - Compare with `blood build binder_oracle.main --release --lto full` and `cargo build --release --example binder_oracle -p tsrs_binder`.
-- For PGO build with `--pgo generate=DIR`, run it, merge with `xcrun llvm-profdata merge`, and build with `--pgo use=FILE`. Blood 0.0.23 writes the
+- For PGO build with `--pgo generate=DIR`, run it, merge with `xcrun llvm-profdata merge`, and build with `--pgo use=FILE`. Blood 0.0.28 writes the
   format of Apple's `llvm-profdata`; the Rust toolchain needs that of LLVM 23.
 - A small function that is called for each node pays for its frame and its checks. What helped: `@inline(always)` on accessors, `@cold` on the rare
   branch, one slice for several words of a node, and `@overflow(wrap)` where a bounds check follows anyway.
@@ -194,9 +194,10 @@ The rules that follow for the checker:
 - A program that parses many times in one process gets used memory back from the allocator, which then has to clear all that `Ast.reserve` asks for. The repeated rounds
   of `binder_oracle` pay for that and a normal run does not, so compare whole runs with one round too.
 
-## Limits of Blood 0.0.23
+## Limits of Blood 0.0.28
 
-- A free function that calls itself inside a callback that captures a struct of views does not link (`unsupported link: bad_callback`). As a method it works.
-- A slice of a loop variable (`t[0..n]`) is refused with `LenderKilled`. Take the slice in a helper that gets the owner.
-- `[]` is not accepted as a slice. A parameter can't be both a view of a field and `mut` of its struct: use a loop over indexes.
-- A function that takes a callback and is inlined must wrap it to pass it on: `{ child => f(child) }`.
+- A method that takes `mut p` can get a view of a field of `p` only if it never writes that field. Else use a loop over indexes.
+- A function with `@inline` can call its callback in one place only, and `@overflow(wrap)` on it must match the caller. `for_each_child` is
+  therefore no `@inline` function.
+- The length of an array must be written as a number.
+- A struct with a `[u8]` or `view [u8]` field can't be passed on as `mut` ("Where the shape differs from Go").
