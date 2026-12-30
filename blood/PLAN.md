@@ -13,7 +13,7 @@ Line counts are Go lines without tests, at the pinned commit. "Same as Go" means
 | 2a | How trees, symbols and types are shared by threads; binder | 4k | `tools/oracle/binder` same as Go | Pull request 2 open |
 | 2b | File system, package.json, module resolution, tsconfig, loading a program | 25k | `tools/oracle/module` same as Go; same file lists and config diagnostics | |
 | 2c | What the checker imports: printer, source maps, evaluator, pseudochecker, astnav, module specifiers | 18k | `tools/oracle/printer` and `modulespecifiers` same as Go | |
-| 2d | Checker, first half, and the test runner | 30k | Every conformance test that reaches no unported function matches its baselines; the others are listed | |
+| 2d | Checker, first half, and the test runner | 30k | Every conformance test that reaches no unported function matches its baselines; the others are listed; walks to ancestors measured again ([why](PORTING.md#numbers)) | |
 | 2e | Checker, second half | 33k | All `.errors.txt`, `.types` and `.symbols` baselines pass that the Rust version passes | |
 | 2f | Checker threads, speed and memory of the whole check | | Same results at 1, 4 and 8 checkers; the speed rule holds for complete checks, against the default and the fast mode of Rust | |
 | 3a | JavaScript output and source maps | 20k | `.js`, `.js.map` and `.sourcemap.txt` baselines | |

@@ -214,6 +214,9 @@ work left: other forms of it, with one check for all words, with the parent in t
 the `src` folder of VS Code (12,032 files) spends 3% of its samples in all functions that go up from a node, and 2% in the name resolver.
 `resolve` takes up to 1.2 times the instructions of Rust, in fewer cycles on the tests.
 
+The user accepted the slower walks up (`climb` and `containers`) for now, on 2026-12-30. Part 2d must measure them again in the real checker. If they cost too much
+there, two ways are left to try: a table per file with the container of each node, which takes memory and code, or raw pointers from `std.Unsafe`, which have no safety checks.
+
 85 more inputs have one kind of code each, such as decorators, long strings, deep nesting or JavaScript assignments. With the plain build Blood is faster on
 all of them that take longer than 0.01 ms, in parsing, in binding and in both together, with one thread and with four. `load` needs less memory on all of them,
 except for a file of one byte with four threads (2.06 and 2.20 MB). With PGO on one thread a few of them are slower in one part, by at most 0.05 ms. In three runs of everything
