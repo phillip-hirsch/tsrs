@@ -5,9 +5,9 @@
 //
 // FLAGS and the lists are those of the AST oracle (tools/oracle/ast/main.go), whose driver also splits the test files into units.
 //
-// The dump has a line per node in ForEachChild order: kind, position, end, flags and what the binder keeps in the node. Symbols
-// and flow nodes are numbered in the order the dump first refers to them, and each has a line of its own after the nodes. Tables are
-// in insertion order. Then come the bind diagnostics, the global exports, the symbol count and the pattern ambient modules.
+// The dump has a line per node in ForEachChild order: kind, position, end, flags and what the binder keeps in the node. Then come the
+// global exports, the pattern ambient modules, a line for each symbol and each flow node, the bind diagnostics and the symbol count. Symbols
+// and flow nodes are numbered in the order the dump first refers to them. Tables are in insertion order.
 //
 // The JSDoc comments of a node follow its line, with a line per node of them. The Blood binder oracle parses them as a checker does, into
 // a tree of its own.

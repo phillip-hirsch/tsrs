@@ -47,8 +47,7 @@ can differ from itself.
 
 One namespace per Go package, one file per Go file where the size allows it: `core`, `stringutil`, `jsnum`,
 `tspath`, `diagnostics`, `ast`, `scanner`, `parser`, `binder`. The programs `oracle` and `binder_oracle` print what the
-comparisons need. `binder_oracle` also measures: it takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit`, `climb` or
-`containers`),
+comparisons need. `binder_oracle` also measures: it takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit`, `climb` or `containers`),
 rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the same work in Rust.
 
 ## Tree
@@ -94,10 +93,12 @@ rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the 
   `own.set_adopts(false)` on the `Ast` they build in.
 - Where Go tests the token with a `switch` or a chain of calls on a hot path, the parser may first look it up in a table by kind
   (`ast.kind_table`). Such a table holds only tokens for which Go's answer needs no context and no look-ahead. The port of Go's
-  function answers for the others. Blood takes no constant as the length of an array, so after an update adds a kind, replace
-  the number in the types of these tables by hand. The compiler shows each place.
+  function answers for the others. These tables have 512 entries, one for each value of the 9 bits that hold a kind, so a new
+  kind needs no change there.
 - Go walks long chains of nodes again and again: `a?.b?.c` of length n took n² steps in `containsNarrowableReference` and
   `isNarrowableReference`. The binder marks the links it has already decided (`chain_mark`, `reference_mark`). The answers are Go's.
+- Go's `slices.SortFunc` is not stable, but where it puts equal elements is always the same and can show in the output. `core.sort_func` is a port of it.
+  Use it for `SortFunc`. `Vec.sort_by` is stable: use it for `SortStableFunc`.
 - The stack of a thread does not grow as Go's does. So on the way through nested code, the parser keeps rare branches and saved
   states out of the frames that nest: in functions marked `@inline(never)`, or in a vector such as `arrow_tries`.
 - A view of one field can't be passed to a method of the whole parser that writes the field. It can be passed to a method of another field:
@@ -145,11 +146,12 @@ The rules that follow for the checker:
 - A checker changes only its own `Ast`, so it copies a symbol or a table of a file before it changes it, as Go's `cloneSymbol` does. `table_set_shared`
   puts a symbol of any `Ast` into a table of the checker. `table_set` and `table_get_or_reserve` read names in one `Ast` only: they are for the binder.
 - Go up with `climb` when only the kind decides where to stop, and otherwise with `find_ancestor`, whose callback gets the kind. Both look at
-  the table of blocks once and not at each step. `get_source_file_of_node` does not go up at all: an `Ast` keeps the ids of its roots in order, with
-  the first one after each run of 256 words.
+  the table of blocks once and not at each step. `get_source_file_of_node` does not go up at all for a node of a parsed file: an `Ast` keeps where the nodes of
+  each file end (`Ast.end_part`). It goes up for nodes that a checker made and while the file is still being parsed.
 - `new_modifier_list` and `modifiers_to_flags` read the kinds of the nodes. For nodes of a file, get the flags from the reader of both and make
   the list with `new_modifier_list_of`.
-- What a checker knows about a node or symbol is in a `core.LinkStore<V>`, found by the id. `core.IdMap` holds one number per id.
+- What a checker knows about a node or symbol is in a `core.LinkStore<V>`, found by the id. `core.IdMap` holds one number per id. A map takes
+  36 kB when it is empty, and 16 kB more for each range of 2^20 ids in which it has an entry, wherever that range is.
   Types belong to one checker, as in Go, so put them in vectors of the checker and name them by index. Do not use a `FlowId` as a key: the
   map keeps ids apart that differ by 4 or more, and a flow node has three words.
 - `Parser.jsdoc_of_shared` parses the JSDoc of a node into the checker's own `Ast` the first time the checker asks. Each checker that asks parses it
@@ -225,6 +227,8 @@ A few kinds take more instructions than Rust with PGO, at most 1.12 times, in le
 - A search over the ranges for each read instead of the table of blocks: 17 instructions instead of 9.
 - A list as the stored parent of its nodes: each step up needed a second read and a test. `climb` took 24 ms instead of 10.
 - Generated copies of the utilities for shared trees, or a trait with a default method per accessor: more code and not faster than `Ast<S>`.
+- One table of pages for all ids of a map of links: 0.15 to 0.2 ns less per read, but it reached up to the highest id. A checker behind four parser
+  threads paid 21 MB and 2 ms for each map.
 - Links in a plain table of pages (28.5 bytes per link), a hash map (18 bytes, 3.7 ns per read) or a number in every node (4 bytes per node
   for each checker, and it needs memory that checkers can write).
 - A `view` of the program inside `Checker`, or a `Shared` handle in it: Blood refuses the first, and the second needs a closure at every read.
@@ -253,7 +257,8 @@ A few kinds take more instructions than Rust with PGO, at most 1.12 times, in le
 - A program that parses many times in one process gets used memory back from the allocator, which then has to clear all that `Ast.reserve` asks for. The repeated rounds
   of `binder_oracle` pay for that and a normal run does not, so compare whole runs with one round too. A language server that parses one file again must
   reserve for that file only.
-- `load` with one round is what a user gets: each thread reads its files, and the tree takes over the text. All other modes read the files first and keep them,
+- `load` with one round is what a user gets: each thread reads its files, and the scanner takes over the text that was read, so that the only
+  copy is the one of the tree. All other modes read the files first and keep them,
   so the text is in memory twice.
 
 ## Limits of Blood 0.0.28

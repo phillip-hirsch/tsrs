@@ -535,9 +535,14 @@ fn bench(mode: &str, rounds: usize, threads: usize) {
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(line) = lines.get(i) else { break };
-                let loaded = (mode == "load").then(|| read(line));
-                let (text, opts, script_kind) = loaded.as_ref().unwrap_or_else(|| &inputs[i]);
-                let file = tsrs_parser::parse_source_file(opts.clone(), text, *script_kind);
+                // `load` hands over the text, as the compiler host does.
+                let file = if mode == "load" {
+                    let (text, opts, script_kind) = read(line);
+                    tsrs_parser::parse_source_file_owned(opts, text, script_kind)
+                } else {
+                    let (text, opts, script_kind) = &inputs[i];
+                    tsrs_parser::parse_source_file(opts.clone(), text, *script_kind)
+                };
                 if both {
                     tsrs_binder::bind_source_file(file);
                     symbols += file.symbol_count.get();
