@@ -5,31 +5,39 @@ namespace ast;
 pub fn Ast.collect_dynamic_import_or_require_calls(mut a: Ast, file: FileInfo) {
     let is_java_script_file = a.is_in_js_file(file.root);
     let last = file.text.count.to_u64();
-    let next_import = a.bytes(file.text).find(0, last, "import");
-    let next_require = a.bytes(file.text).find(0, last, "require");
+    let passed: Vec<Passed> = [];
+    let next_import = a.source(file).find(0, last, "import");
+    let next_require = a.source(file).find(0, last, "require");
     while next_import < last || next_require < last {
         let position = core.min(next_import, next_require);
         if position == next_import {
-            next_import = a.bytes(file.text).find(position + 6, last, "import");
+            next_import = a.source(file).find(position + 6, last, "import");
         } else {
-            next_require = a.bytes(file.text).find(position + 7, last, "require");
+            next_require = a.source(file).find(position + 7, last, "require");
         }
-        let node = a.get_node_at_position(file, position.to_u32(), is_java_script_file);
+        let node = a.get_node_at_position(file, position.to_u32(), is_java_script_file, mut passed);
         if is_java_script_file && a.is_require_call(node, true)
             || a.is_import_call(node)
                 && !a.arguments(node).is_empty()
                 && a.is_string_literal_like(a.at(a.arguments(node), 0))
         {
-            a.lists.imports.push(a.at(a.arguments(node), 0));
+            a.store.lists.imports.push(a.at(a.arguments(node), 0));
         } else if a.is_literal_import_type_node(node) {
-            a.lists.imports.push(a.literal_type_node_literal(a.import_type_node_argument(node)));
+            a.store.lists.imports.push(a.literal_type_node_literal(a.import_type_node_argument(node)));
         }
     }
 }
 
-/// The innermost node with `position` in [start-of-leading-trivia, end); looks into JSDoc only if requested.
-pub fn Ast.get_node_at_position(a: Ast, file: FileInfo, position: u32, include_jsdoc: bool) -> NodeId {
+/// The first `count` nodes of `list` end at or before the last position that was asked for.
+@derive(Copy)
+pub struct Passed { list: ListId, count: u32 }
+
+/// The innermost node with `position` in [start-of-leading-trivia, end); looks into JSDoc only if requested. `passed` is empty at the first
+/// call, and the same for positions that only go up. Go looks at all statements each time, which is quadratic in a file with many
+/// `require` calls.
+pub fn Ast.get_node_at_position<S: TreeStore>(a: Ast<S>, file: FileInfo, position: u32, include_jsdoc: bool, mut passed: Vec<Passed>) -> NodeId {
     let current = file.root;
+    let depth: u64 = 0; // of the long lists around the node, each of which has an entry in `passed`
     loop {
         let child: Option<NodeId> = .None;
         if include_jsdoc {
@@ -39,13 +47,46 @@ pub fn Ast.get_node_at_position(a: Ast, file: FileInfo, position: u32, include_j
             }
         }
         if child.is_none() {
-            let _ = a.for_each_child(current, { node =>
-                if a.node_contains_position(node, position) { child = .Some(node); }
-                child.is_some()
-            });
+            if a.long_list_of(current) is .Some(list) {
+                if depth == passed.len() { passed.push(Passed { list, count: 0 }); }
+                child = a.node_in_list_at_position(list, position, mut passed[depth]);
+                depth += 1;
+                if child.is_none() && a.is_source_file(current) && a.node_contains_position(a.source_file_end_of_file_token(current), position) {
+                    child = .Some(a.source_file_end_of_file_token(current));
+                }
+            } else {
+                let _ = a.for_each_child(current, { node =>
+                    if a.node_contains_position(node, position) { child = .Some(node); }
+                    child.is_some()
+                });
+            }
         }
         let .Some(next) = child else { return current };
         if a.is_meta_property(next) { return current; }
         current = next;
+    }
+}
+
+priv fn Ast.node_in_list_at_position<S: TreeStore>(a: Ast<S>, list: ListId, position: u32, mut passed: Passed) -> Option<NodeId> {
+    if passed.list != list { passed = Passed { list, count: 0 }; }
+    let nodes = a.nodes_of(list);
+    while passed.count < nodes.count && a.end(a.at(nodes, passed.count)) <= position { passed.count += 1; }
+    for i in passed.count..nodes.count {
+        let node = a.at(nodes, i);
+        if a.node_contains_position(node, position) { return .Some(node); }
+        // What was made from a comment comes before the node of the comment, which starts earlier.
+        if a.pos(node) > position && a.flags(node) & NodeFlags.Reparsed == 0 { break; }
+    }
+    .None
+}
+
+/// The list with all children of a node that may have very many. That of a file leaves out its last token.
+priv fn Ast.long_list_of<S: TreeStore>(a: Ast<S>, n: NodeId) -> Option<ListId> {
+    match a.kind(n) {
+        .SourceFile => .Some(a.source_file_statements(n)),
+        .Block => .Some(a.block_statements(n)),
+        .ArrayLiteralExpression => .Some(a.array_literal_expression_elements(n)),
+        .ObjectLiteralExpression => .Some(a.object_literal_expression_properties(n)),
+        _ => .None
     }
 }

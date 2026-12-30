@@ -1,14 +1,27 @@
 namespace parser;
 
 /// Go `ParseSourceFile`. The tree goes into `p.ast`, which keeps the trees of the files parsed before, and holds a copy
-/// of `source_text` and of the name.
-pub fn Parser.parse_source_file(mut p: Parser, file_name: str, options: ast.ExternalModuleIndicatorOptions, source_text: [u8], script_kind: core.ScriptKind) -> ast.FileInfo {
+/// of `source_text` and of the name. Returns the `SourceFile` node; `p.ast.file` has the rest of the file.
+pub fn Parser.parse_source_file(mut p: Parser, file_name: str, options: ast.ExternalModuleIndicatorOptions, source_text: [u8], script_kind: core.ScriptKind) -> ast.NodeId {
+    let text = p.ast.add_source(source_text);
+    p.parse_added_source_file(file_name, options, text, script_kind)
+}
+
+/// `parse_source_file` for the text that `p.ast.put_source` or `p.ast.add_source` returned.
+pub fn Parser.parse_added_source_file(
+    mut p: Parser,
+    file_name: str,
+    options: ast.ExternalModuleIndicatorOptions,
+    file_text: core.Text,
+    script_kind: core.ScriptKind
+) -> ast.NodeId {
     assert(script_kind != .Unknown);
-    let file_text = p.ast.add_source(source_text);
-    p.ast.start_facts_at(p.ast.used.to_u64());
+    p.ast.start_facts_at(p.ast.store.used.to_u64());
     let opts = ast.SourceFileParseOptions { file_name: p.ast.intern(file_name), external_module_indicator_options: options };
-    p.initialize_state(opts, source_text, file_text, script_kind);
-    if script_kind == .JSON { p.parse_json_text() } else { p.parse_source_file_worker(tspath.is_declaration_file_name(file_name)) }
+    p.initialize_state(opts, file_text, script_kind);
+    let file = if script_kind == .JSON { p.parse_json_text() } else { p.parse_source_file_worker(tspath.is_declaration_file_name(file_name)) };
+    p.ast.add_file(file);
+    file.root
 }
 
 priv fn Parser.parse_json_text(mut p: Parser) -> ast.FileInfo {
@@ -103,8 +116,8 @@ priv fn Parser.parse_source_file_worker(mut p: Parser, is_declaration_file: bool
     collect_external_module_references(mut p.ast, mut file);
     p.move_diagnostics(mut file);
     if p.ast.is_in_js_file(file.root) {
-        move_all(mut p.ast.lists.js_diagnostics, mut p.js_diagnostics);
-        file.js_diagnostics.close(p.ast.lists.js_diagnostics);
+        move_all(mut p.ast.store.lists.js_diagnostics, mut p.js_diagnostics);
+        file.js_diagnostics.close(p.ast.store.lists.js_diagnostics);
     }
     file
 }
@@ -116,44 +129,45 @@ priv const NO_OPTIONS: ast.SourceFileParseOptions = ast.SourceFileParseOptions {
 
 /// Moves the diagnostics of the parser to the file, once a reparse can no longer change them.
 priv fn Parser.move_diagnostics(mut p: Parser, mut file: ast.FileInfo) {
-    move_all(mut p.ast.lists.diagnostics, mut p.diagnostics);
-    file.diagnostics.close(p.ast.lists.diagnostics);
-    move_all(mut p.ast.lists.jsdoc_diagnostics, mut p.jsdoc_diagnostics);
-    file.jsdoc_diagnostics.close(p.ast.lists.jsdoc_diagnostics);
+    move_all(mut p.ast.store.lists.diagnostics, mut p.diagnostics);
+    file.diagnostics.close(p.ast.store.lists.diagnostics);
+    move_all(mut p.ast.store.lists.jsdoc_diagnostics, mut p.jsdoc_diagnostics);
+    file.jsdoc_diagnostics.close(p.ast.store.lists.jsdoc_diagnostics);
 }
 
 priv fn move_all(mut to: Vec<ast.Diagnostic>, mut from: Vec<ast.Diagnostic>) {
     if from.is_empty() { return; }
+    if to.is_empty() { return std.mem.swap(mut to, mut from); }
     for diagnostic in move std.mem.take(mut from) { to.push(diagnostic); }
 }
 
 /// Runs a second time after a reparse of top-level awaits, so it leaves the parser's own state in place.
 priv fn Parser.finish_source_file(mut p: Parser, mut file: ast.FileInfo, is_declaration_file: bool) {
-    p.ast.lists.comment_directives.truncate(file.comment_directives.start.to_u64());
-    for directive in p.scanner.comment_directives() { p.ast.lists.comment_directives.push(directive); }
-    file.comment_directives.close(p.ast.lists.comment_directives);
-    let pragmas = get_comment_pragmas(p.scanner.text());
+    p.ast.store.lists.comment_directives.truncate(file.comment_directives.start.to_u64());
+    for directive in p.scanner.comment_directives() { p.ast.store.lists.comment_directives.push(directive); }
+    file.comment_directives.close(p.ast.store.lists.comment_directives);
+    let pragmas = get_comment_pragmas(p.scanner.text(p.ast.padded_source(p.file_text)));
     p.process_pragmas_into_fields(mut file, pragmas);
-    p.ast.lists.pragmas.truncate(file.pragmas.start.to_u64());
-    for pragma in move pragmas { p.ast.lists.pragmas.push(pragma); }
-    file.pragmas.close(p.ast.lists.pragmas);
+    p.ast.store.lists.pragmas.truncate(file.pragmas.start.to_u64());
+    for pragma in move pragmas { p.ast.store.lists.pragmas.push(pragma); }
+    file.pragmas.close(p.ast.store.lists.pragmas);
     file.is_declaration_file = is_declaration_file;
     file.language_variant = p.language_variant;
     file.script_kind = p.script_kind;
     p.ast.add_flags(file.root, p.source_flags);
-    file.node_count = p.ast.node_count - p.nodes_before;
-    file.text_count = p.ast.text_count - p.texts_before;
+    file.node_count = p.ast.store.node_count - p.nodes_before;
+    file.text_count = p.ast.store.text_count - p.texts_before;
     file.identifier_count = p.identifier_count;
     // For non-JS files, JSDoc is parsed on demand.
     file.has_lazy_jsdoc = !p.is_java_script();
-    for info in p.jsdoc_infos { p.ast.lists.jsdoc_cache.insert(info.parent.ix, info.js_docs); }
-    p.ast.lists.reparsed_clones.truncate(file.reparsed_clones.start.to_u64());
+    for info in p.jsdoc_infos { p.ast.store.lists.jsdoc_cache.insert(info.parent.ix, info.js_docs); }
+    p.ast.store.lists.reparsed_clones.truncate(file.reparsed_clones.start.to_u64());
     if !p.reparsed_clones.is_empty() {
         let clones = p.reparsed_clones.clone();
-        clones.sort_by({ a, b => p.ast.compare_node_positions(a, b) });
-        for clone in clones { p.ast.lists.reparsed_clones.push(clone); }
+        core.sort_func(mut clones, { a, b => p.ast.compare_node_positions(a, b) });
+        for clone in clones { p.ast.store.lists.reparsed_clones.push(clone); }
     }
-    file.reparsed_clones.close(p.ast.lists.reparsed_clones);
+    file.reparsed_clones.close(p.ast.store.lists.reparsed_clones);
     let options = file.parse_options.external_module_indicator_options;
     p.ast.set_external_module_indicator(mut file, options);
     // CommonJS constructs only make a file a module when it has no ES module syntax.
@@ -168,7 +182,7 @@ priv fn Parser.finish_source_file(mut p: Parser, mut file: ast.FileInfo, is_decl
     file.common_js_module_indicator = p.common_js_module_indicator;
 }
 
-priv fn find_common_js_module_indicator(a: ast.Ast, root: ast.NodeId) -> Option<ast.NodeId> {
+priv fn find_common_js_module_indicator<S: ast.TreeStore>(a: ast.Ast<S>, root: ast.NodeId) -> Option<ast.NodeId> {
     a.find_child_node(root, { _ => true }, { node => is_common_js_module_indicator(a, node) })
 }
 
@@ -204,6 +218,7 @@ priv fn Parser.reparse_top_level_await(mut p: Parser, source_file: ast.NodeId) -
         p.keep_diagnostics(saved_parse_diagnostics, prev_pos, next_pos);
 
         let state = p.mark();
+        p.held_states += 1;
         // reparse all statements between start and pos. We skip existing diagnostics for the same range and allow the parser to generate new ones.
         p.context_flags |= ast.NodeFlags.AwaitContext;
         p.scanner.reset_pos(next_pos);
@@ -235,7 +250,8 @@ priv fn Parser.reparse_top_level_await(mut p: Parser, source_file: ast.NodeId) -
 
         // Keep diagnostics from the reparse
         state.diagnostics_len = p.diagnostics.len();
-        p.rewind(state);
+        p.rewind_keeping_nodes(state);
+        p.held_states -= 1;
         i += 2;
     }
 
@@ -255,19 +271,52 @@ priv fn Parser.reparse_top_level_await(mut p: Parser, source_file: ast.NodeId) -
     p.ast.new_source_file(list, eof)
 }
 
-/// Go `Node.JSDoc`: the JSDoc comments of `node`, a node of `file`, whose tree is in `p.ast`. Those of a TypeScript file are
-/// parsed at the first call. The scanner needs a copy of the file, so ask for all nodes of one file before those of another.
-pub fn Parser.jsdoc_of(mut p: Parser, file: ast.FileInfo, node: ast.NodeId) -> ast.Nodes {
+/// Go `Node.JSDoc`: the JSDoc comments of `node`, a node of the file `root`, whose tree is in `p.ast`. Those of a TypeScript file are
+/// parsed at the first call. Changing to another file takes some work, so ask for all nodes of one file before those of another.
+pub fn Parser.jsdoc_of(mut p: Parser, root: ast.NodeId, node: ast.NodeId) -> ast.Nodes {
     if p.ast.flags(node) & ast.NodeFlags.HasJSDoc == 0 { return ast.Nodes.EMPTY; }
-    if p.ast.lists.jsdoc_cache.lookup(node.ix) is .Some(jsdoc) { return jsdoc; }
+    if p.ast.store.lists.jsdoc_cache.lookup(node.ix) is .Some(jsdoc) { return jsdoc; }
+    let file = p.ast.file(root).clone();
     if !file.has_lazy_jsdoc { return ast.Nodes.EMPTY; }
-    if p.jsdoc_file != .Some(file.root) {
-        let source_text = p.ast.bytes(file.text).to_vec();
-        p.initialize_state(file.parse_options, source_text, file.text, file.script_kind);
-        p.jsdoc_file = .Some(file.root);
+    if p.jsdoc_file != .Some(root) {
+        p.initialize_state(file.parse_options, file.text, file.script_kind);
+        p.jsdoc_file = .Some(root);
     }
-    let start = p.parse_jsdoc_comments(node);
+    let ranges = get_jsdoc_comment_ranges(p.ast, node, p.scanner.text(p.ast.padded_source(p.file_text)));
+    let jsdoc = p.keep_jsdoc(node, p.ast.pos(node), ranges);
+    p.ast.end_part(root);
+    jsdoc
+}
+
+priv fn Parser.keep_jsdoc(mut p: Parser, node: ast.NodeId, node_pos: u32, comments: [ast.CommentRange]) -> ast.Nodes {
+    let start = p.parse_jsdoc_comments(node, node_pos, comments);
     let jsdoc = p.take_nodes(start);
-    p.ast.lists.jsdoc_cache.insert(node.ix, jsdoc);
+    p.ast.store.lists.jsdoc_cache.insert(node.ix, jsdoc);
+    jsdoc
+}
+
+/// `jsdoc_of` for a checker, whose files no thread may change: the comments go into `own`, the `Ast` of the checker, once for each checker
+/// that asks. `files` has the file `root` and its node `node`, which is their parent. `own` also gets a copy of the text of the file.
+pub fn Parser.jsdoc_of_shared<S: ast.TreeStore>(mut p: Parser, mut own: ast.Ast, files: ast.Ast<S>, root: ast.NodeId, node: ast.NodeId) -> ast.Nodes {
+    if files.flags(node) & ast.NodeFlags.HasJSDoc == 0 { return ast.Nodes.EMPTY; }
+    let parsed_before = files.jsdoc(node);
+    if parsed_before != ast.Nodes.EMPTY { return parsed_before; }
+    if own.store.lists.jsdoc_cache.lookup(node.ix) is .Some(jsdoc) { return jsdoc; }
+    let file = files.file(root);
+    if !file.has_lazy_jsdoc { return ast.Nodes.EMPTY; }
+    let source_text = files.source(file);
+    std.mem.swap(mut p.ast, mut own);
+    if p.jsdoc_file != .Some(root) {
+        let text = p.shared_texts.lookup(root.ix) ?? p.ast.add_source(source_text);
+        p.shared_texts.insert(root.ix, text);
+        // The name is a text of the other `Ast`, and a comment needs none.
+        let opts = ast.SourceFileParseOptions { file_name: core.Text.EMPTY, external_module_indicator_options: ast.ExternalModuleIndicatorOptions.NONE };
+        p.initialize_state(opts, text, file.script_kind);
+        p.jsdoc_file = .Some(root);
+    }
+    p.ast.set_adopts(true);
+    let jsdoc = p.keep_jsdoc(node, files.pos(node), get_jsdoc_comment_ranges(files, node, source_text));
+    p.ast.set_adopts(false);
+    std.mem.swap(mut p.ast, mut own);
     jsdoc
 }

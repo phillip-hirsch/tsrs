@@ -95,7 +95,7 @@ pub fn Dumper.field_strings(mut d: Dumper, name: str, texts: ast.Texts) {
     d.out.push_byte('{');
     for i in 0..texts.count {
         if i > 0 { d.out.push_byte(','); }
-        d.escaped(d.p.ast.bytes(d.p.ast.texts[(texts.start + i).to_u64()]).to_vec());
+        d.escaped(d.p.ast.bytes(texts.at(i)).to_vec());
     }
     d.out.push_byte('}');
 }
@@ -105,7 +105,7 @@ pub fn Dumper.field_bool(mut d: Dumper, name: str, v: bool) {
     d.out.push_str(if v { "=1" } else { "=0" });
 }
 
-pub fn Dumper.field_string(mut d: Dumper, name: str, v: core.Text) {
+pub fn Dumper.field_string(mut d: Dumper, name: str, v: ast.NameId) {
     d.name(name);
     d.out.push_byte('=');
     d.escaped(d.p.ast.bytes(v).to_vec());
@@ -161,7 +161,7 @@ fn Dumper.node(mut d: Dumper, n: ast.NodeId, depth: u32, parent: Option<ast.Node
         d.node_ref(d.p.ast.parent(n));
     }
     d.out.push_byte('\n');
-    let jsdoc = d.p.jsdoc_of(d.info, n);
+    let jsdoc = d.p.jsdoc_of(d.info.root, n);
     let below: Vec<Entry> = [];
     for i in 0..jsdoc.count {
         below.push(Entry { node: d.p.ast.at(jsdoc, i), depth: depth + 1, parent: .Some(n), tag: 'J' });
@@ -245,12 +245,17 @@ fn module_options(flags: [u8]) -> ast.ExternalModuleIndicatorOptions {
     ast.ExternalModuleIndicatorOptions { jsx: flags.count_byte('j') > 0, force: flags.count_byte('f') > 0 }
 }
 
-fn parse(mut p: parser.Parser, path: str, flags: [u8], text: [u8]) -> ast.FileInfo {
+pub fn parse_added(mut p: parser.Parser, path: str, flags: [u8], text: core.Text) -> ast.NodeId {
+    p.parse_added_source_file(path, module_options(flags), text, core.ensure_script_kind_from_file_name(path))
+}
+
+pub fn parse(mut p: parser.Parser, path: str, flags: [u8], text: [u8]) -> ast.NodeId {
     p.parse_source_file(path, module_options(flags), text, core.ensure_script_kind_from_file_name(path))
 }
 
 fn dump(mut p: parser.Parser, path: str, flags: [u8], text: [u8]) -> std.bytes.Bytes {
-    let info = parse(mut p, path, flags, text);
+    let root = parse(mut p, path, flags, text);
+    let info = p.ast.file(root).to_owned();
     let script_kind: u32 = match info.script_kind {
         .Unknown => 0
         .JS => 1
@@ -263,19 +268,18 @@ fn dump(mut p: parser.Parser, path: str, flags: [u8], text: [u8]) -> std.bytes.B
     let head = "FILE sk=$script_kind lv=$variant decl=${info.is_declaration_file} uri=${tristate(info.uses_uri_style_node_core_modules)} ids=${info.identifier_count} nodes=${info.node_count} texts=${info.text_count}\n";
     let d = Dumper { out: std.bytes.Bytes.new(), p: std.mem.replace(mut p, parser.Parser.new()), info };
     d.out.push_str(head);
-    let root = d.info.root;
     d.tree(root);
-    d.diagnostics("D", d.info.diagnostics.of(d.p.ast.lists.diagnostics).to_vec());
-    d.diagnostics("DJS", d.info.js_diagnostics.of(d.p.ast.lists.js_diagnostics).to_vec());
-    d.diagnostics("DJD", d.info.jsdoc_diagnostics.of(d.p.ast.lists.jsdoc_diagnostics).to_vec());
-    d.named("IMP ", d.info.imports.of(d.p.ast.lists.imports).to_vec());
-    d.named("AUG ", d.info.module_augmentations.of(d.p.ast.lists.module_augmentations).to_vec());
-    for name in d.info.ambient_module_names.of(d.p.ast.lists.ambient_module_names).to_vec() {
+    d.diagnostics("D", d.info.diagnostics.of(d.p.ast.store.lists.diagnostics).to_vec());
+    d.diagnostics("DJS", d.info.js_diagnostics.of(d.p.ast.store.lists.js_diagnostics).to_vec());
+    d.diagnostics("DJD", d.info.jsdoc_diagnostics.of(d.p.ast.store.lists.jsdoc_diagnostics).to_vec());
+    d.named("IMP ", d.info.imports.of(d.p.ast.store.lists.imports).to_vec());
+    d.named("AUG ", d.info.module_augmentations.of(d.p.ast.store.lists.module_augmentations).to_vec());
+    for name in d.info.ambient_module_names.of(d.p.ast.store.lists.ambient_module_names).to_vec() {
         d.out.push_str("AMB ");
         d.escaped(d.p.ast.bytes(name).to_vec());
         d.out.push_byte('\n');
     }
-    for c in d.info.comment_directives.of(d.p.ast.lists.comment_directives).to_vec() {
+    for c in d.info.comment_directives.of(d.p.ast.store.lists.comment_directives).to_vec() {
         let kind: u32 = match c.kind {
             .Unknown => 0
             .ExpectError => 1
@@ -283,8 +287,8 @@ fn dump(mut p: parser.Parser, path: str, flags: [u8], text: [u8]) -> std.bytes.B
         };
         d.out.push_str("CD ${c.loc.pos} ${c.loc.end} $kind\n");
     }
-    for n in d.info.reparsed_clones.of(d.p.ast.lists.reparsed_clones).to_vec() { d.ref_line("RC ", .Some(n)); }
-    for p in d.info.pragmas.of(d.p.ast.lists.pragmas).to_vec() {
+    for n in d.info.reparsed_clones.of(d.p.ast.store.lists.reparsed_clones).to_vec() { d.ref_line("RC ", .Some(n)); }
+    for p in d.info.pragmas.of(d.p.ast.store.lists.pragmas).to_vec() {
         let r = p.comment_range;
         d.out.push_str("PRAGMA ${p.name} ${r.kind.to_u32()} ${r.pos} ${r.end} ${r.has_trailing_new_line}");
         let args = p.args.clone();
@@ -298,9 +302,9 @@ fn dump(mut p: parser.Parser, path: str, flags: [u8], text: [u8]) -> std.bytes.B
         }
         d.out.push_byte('\n');
     }
-    d.file_refs("REF", d.info.referenced_files.of(d.p.ast.lists.referenced_files).to_vec());
-    d.file_refs("TREF", d.info.type_reference_directives.of(d.p.ast.lists.type_reference_directives).to_vec());
-    d.file_refs("LREF", d.info.lib_reference_directives.of(d.p.ast.lists.lib_reference_directives).to_vec());
+    d.file_refs("REF", d.info.referenced_files.of(d.p.ast.store.lists.referenced_files).to_vec());
+    d.file_refs("TREF", d.info.type_reference_directives.of(d.p.ast.store.lists.type_reference_directives).to_vec());
+    d.file_refs("LREF", d.info.lib_reference_directives.of(d.p.ast.store.lists.lib_reference_directives).to_vec());
     if d.info.check_js_directive is .Some(c) {
         d.out.push_str("CHECKJS ${c.enabled} ${c.range.pos} ${c.range.end}\n");
     }
@@ -315,7 +319,7 @@ fn dump(mut p: parser.Parser, path: str, flags: [u8], text: [u8]) -> std.bytes.B
 }
 
 /// Go `decodeBytes` of `internal/vfs`: the text of a file, without its byte order mark.
-fn decode_bytes(move bytes: Vec<u8>) -> Vec<u8> {
+pub fn decode_bytes(move bytes: Vec<u8>) -> Vec<u8> {
     if bytes[..].starts_with([0xFF, 0xFE]) { return decode_utf16(bytes, 0); }
     if bytes[..].starts_with([0xFE, 0xFF]) { return decode_utf16(bytes, 1); }
     if bytes[..].starts_with([0xEF, 0xBB, 0xBF]) { return bytes[3..].to_vec(); }
@@ -343,14 +347,14 @@ fn decode_utf16(bytes: [u8], low: u64) -> Vec<u8> {
 
 fn utf16_unit(bytes: [u8], at: u64, low: u64) -> u32 { bytes[at + 1 - low].to_u32() << 8 | bytes[at + low].to_u32() }
 
-fn fnv64a(data: [u8]) -> u64 {
+pub fn fnv64a(data: [u8]) -> u64 {
     let h: u64 = 0xCBF2_9CE4_8422_2325;
     for b in data { h = (h ^ b.to_u64()).wrapping_mul(0x0000_0100_0000_01B3); }
     h
 }
 
 /// The path and the flags of a list line.
-fn split_line(line: str) -> (str, str) {
+pub fn split_line(line: str) -> (str, str) {
     let bytes: [u8] = line;
     let tab = bytes.find_byte(0, bytes.len(), '\t');
     let flags = if tab < bytes.len() { line[tab + 1..].clone() } else { "" };
@@ -398,7 +402,7 @@ fn bench(mut lines: std.io.StdinLineReader, rounds: u64) needs { std.sys.Fs, std
     }
     // Every tree of every round is kept, as in the Rust benchmark and as a compiler does.
     let parsers: Vec<parser.Parser> = [];
-    let files: Vec<ast.FileInfo> = Vec.with_capacity(rounds * paths.len());
+    let files: Vec<ast.NodeId> = Vec.with_capacity(rounds * paths.len());
     for _ in 0..rounds {
         let allocs = std.perf.heap_allocs();
         let timer = std.time.Timer.start();
@@ -407,7 +411,7 @@ fn bench(mut lines: std.io.StdinLineReader, rounds: u64) needs { std.sys.Fs, std
         p.ast.reserve(total);
         for i in 0..paths.len() {
             let file = parse(mut p, paths[i], flags[i], texts[i]);
-            nodes += file.node_count;
+            nodes += p.ast.file(file).node_count;
             files.push(file);
         }
         let us = timer.elapsed_ns() / 1000;

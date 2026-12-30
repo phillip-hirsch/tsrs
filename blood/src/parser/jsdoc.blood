@@ -41,7 +41,8 @@ priv fn Parser.with_jsdoc_worker(mut p: Parser, node: ast.NodeId, info: u32) -> 
 
     // Should only be called once per node
     p.has_deprecated_tag = false;
-    let start = p.parse_jsdoc_comments(node);
+    let ranges = get_jsdoc_comment_ranges(p.ast, node, p.scanner.text(p.ast.padded_source(p.file_text)));
+    let start = p.parse_jsdoc_comments(node, p.ast.pos(node), ranges);
     if p.node_stack.len() > start {
         if (p.ast.flags(node) & ast.NodeFlags.HasJSDoc == 0) {
             p.ast.add_flags(node, ast.NodeFlags.HasJSDoc);
@@ -60,13 +61,12 @@ priv fn Parser.with_jsdoc_worker(mut p: Parser, node: ast.NodeId, info: u32) -> 
     ast.Nodes.EMPTY
 }
 
-/// Parses the JSDoc comments before `node` onto `node_stack` and returns the index of the first; the caller copies
-/// the rest of `node_stack` out with `take_nodes`.
-fn Parser.parse_jsdoc_comments(mut p: Parser, node: ast.NodeId) -> u64 {
-    let ranges = get_jsdoc_comment_ranges(p.ast, node, p.scanner.text());
+/// Parses the JSDoc comments `comments` before `node`, which starts at `node_pos`, onto `node_stack` and returns the index of the first; the
+/// caller copies the rest of `node_stack` out with `take_nodes`.
+fn Parser.parse_jsdoc_comments(mut p: Parser, node: ast.NodeId, node_pos: u32, comments: [ast.CommentRange]) -> u64 {
     let start = p.node_stack.len();
-    let pos = p.ast.pos(node);
-    for comment in ranges {
+    let pos = node_pos;
+    for comment in comments {
         if p.parse_jsdoc_comment(comment.pos, comment.end, pos) is .Some(parsed) {
             p.ast.set_parent(parsed, .Some(node));
             p.node_stack.push(parsed);
@@ -116,7 +116,7 @@ priv fn Parser.parse_jsdoc_comment(
     full_start: u32
 ) -> Option<ast.NodeId> {
     // Check for /** (JSDoc opening part)
-    if !is_jsdoc_like_text(p.scanner.text()[start.to_u64()..]) {
+    if !is_jsdoc_like_text(p.scanner.text(p.ast.padded_source(p.file_text))[start.to_u64()..]) {
         // TODO: This should be a panic, unless parseSingleJSDocComment is calling this (not ported yet)
         return .None;
     }
@@ -125,12 +125,13 @@ priv fn Parser.parse_jsdoc_comment(
     let save_context_flags = p.context_flags;
     let save_parsing_contexts = p.parsing_contexts;
     let save_scanner_state = p.scanner.take_state();
+    p.held_states += 1;
     let save_diagnostics_length = p.diagnostics.len();
     let save_has_parse_error = p.has_parse_error;
     let save_has_await_identifier = p.statement_has_await_identifier;
 
     // initial indent is start+4 to account for leading `/** `
-    let line_start = if p.scanner.text()[..start.to_u64()].rfind_byte('\n') is .Some(i) { i.to_u32() + 1 } else { 0 };
+    let line_start = if p.scanner.text(p.ast.padded_source(p.file_text))[..start.to_u64()].rfind_byte('\n') is .Some(i) { i.to_u32() + 1 } else { 0 };
     let initial_indent = start + 4 - line_start;
     // -2 for trailing `*/`
     p.scanner.set_text_end(end - 2);
@@ -146,10 +147,11 @@ priv fn Parser.parse_jsdoc_comment(
     }
     p.diagnostics.truncate(save_diagnostics_length);
 
-    p.scanner.restore_text();
+    p.scanner.restore_text(p.ast.padded_source(p.file_text));
     p.parsing_contexts = save_parsing_contexts;
     p.context_flags = save_context_flags;
     p.scanner.restore_state(save_scanner_state);
+    p.held_states -= 1;
     p.token = save_token;
     p.has_parse_error = save_has_parse_error;
     p.statement_has_await_identifier = save_has_await_identifier;
@@ -197,7 +199,7 @@ priv fn Parser.parse_jsdoc_comment_worker(
         let is_default = false;
         match p.token {
             .AtToken => {
-                if in_fenced_code_block || !p.scanner.can_follow_jsdoc_at() {
+                if in_fenced_code_block || !p.scanner.can_follow_jsdoc_at(p.ast.padded_source(p.file_text)) {
                     if in_fenced_code_block {
                         state = .SavingBackticks;
                     } else {
@@ -419,7 +421,7 @@ priv fn Parser.parse_tag(mut p: Parser, tags: [ast.NodeId], margin: u32) -> ast.
     let tag_name = p.parse_jsdoc_identifier_name(.Some(diagnostics.IDENTIFIER_EXPECTED));
     let indent_text = p.skip_whitespace_or_asterisk();
 
-    match p.display(p.ast.text(tag_name)) {
+    match p.display_name(tag_name) {
         "implements" => p.parse_implements_tag(start, tag_name, margin, indent_text),
         "augments" | "extends" => {
             p.parse_augments_tag(start, tag_name, margin, indent_text)
@@ -553,7 +555,7 @@ priv fn Parser.parse_tag_comments(
                 indent = 0;
             }
             .AtToken => {
-                if !in_fenced_code_block && p.scanner.can_follow_jsdoc_at() {
+                if !in_fenced_code_block && p.scanner.can_follow_jsdoc_at(p.ast.padded_source(p.file_text)) {
                     let pos = p.scanner.token_end() - 1;
                     p.scanner.reset_pos(pos);
                     break;
@@ -741,7 +743,7 @@ priv fn Parser.parse_jsdoc_link_prefix(mut p: Parser) -> Option<core.Text> {
         && token_is_identifier_or_keyword(p.next_token_jsdoc())
     {
         let kind = p.token_value();
-        if is_jsdoc_link_tag(p.ast.bytes(kind)) {
+        if is_jsdoc_link_tag(p.ast.raw_bytes(kind)) {
             return .Some(kind);
         }
     }
@@ -908,7 +910,7 @@ priv fn Parser.parse_return_tag(
             p.ast.pos(tag_name),
             end,
             diagnostics.X_0_TAG_ALREADY_SPECIFIED,
-            [p.display(p.ast.text(tag_name))],
+            [p.display_name(tag_name)],
         );
     }
 
@@ -933,7 +935,7 @@ priv fn Parser.parse_type_tag(
             p.ast.pos(tag_name),
             end,
             diagnostics.X_0_TAG_ALREADY_SPECIFIED,
-            [p.display(p.ast.text(tag_name))],
+            [p.display_name(tag_name)],
         );
     }
 
@@ -955,7 +957,7 @@ priv fn Parser.parse_see_tag(
     indent_text: core.Text
 ) -> ast.NodeId {
     let has_name_reference = p.is_identifier()
-        && !p.scanner.text()[p.scanner.token_end().to_u64()..].starts_with("://")
+        && !p.scanner.text(p.ast.padded_source(p.file_text))[p.scanner.token_end().to_u64()..].starts_with("://")
         || p.token == .OpenBraceToken
             && p.look_ahead(Parser.next_token_is_identifier_or_keyword);
     let name_expression: Option<ast.NodeId> = .None;
@@ -1368,7 +1370,7 @@ priv fn Parser.parse_child_parameter_or_property_tag(
     loop {
         match p.next_token_jsdoc() {
             .AtToken => {
-                if can_parse_tag && p.scanner.can_follow_jsdoc_at() {
+                if can_parse_tag && p.scanner.can_follow_jsdoc_at(p.ast.padded_source(p.file_text)) {
                     let child = p.try_parse_child_tag(target, indent);
                     if child is .Some(child) && name is .Some(name)
                         && (p.ast.kind(child) == .JSDocParameterTag
@@ -1419,7 +1421,7 @@ priv fn Parser.try_parse_child_tag(
     let tag_name = p.parse_jsdoc_identifier_name(.Some(diagnostics.IDENTIFIER_EXPECTED));
     let indent_text = p.skip_whitespace_or_asterisk();
     let t = 0;
-    match p.display(p.ast.text(tag_name)) {
+    match p.display_name(tag_name) {
         "type" => {
             if target == PropertyLikeParse.Property {
                 return .Some(p.parse_type_tag([], start, tag_name, .None, core.Text.EMPTY));
@@ -1595,13 +1597,13 @@ fn push_comment(mut comments: Vec<core.Text>, text: core.Text) -> u32 {
 
 fn Parser.remove_leading_newlines(p: Parser, mut comments: Vec<core.Text>) {
     let i: u64 = 0;
-    while i < comments.len() && p.ast.bytes(comments[i]).all({ b => b == '\r' || b == '\n' }) { i += 1; }
+    while i < comments.len() && p.ast.raw_bytes(comments[i]).all({ b => b == '\r' || b == '\n' }) { i += 1; }
     for k in i..comments.len() { comments[k - i] = comments[k]; }
     comments.truncate(comments.len() - i);
 }
 
 fn Parser.trim_right(p: Parser, text: core.Text, is_trimmed: u32 -> bool) -> core.Text {
-    let bytes = p.ast.bytes(text);
+    let bytes = p.ast.raw_bytes(text);
     let end = bytes.len();
     while end > 0 {
         let (ch, size) = stringutil.decode_last_rune(bytes[..end]);
@@ -1625,7 +1627,7 @@ fn Parser.remove_trailing_whitespace(p: Parser, mut comments: Vec<core.Text>) {
 
 fn is_jsdoc_link_tag(kind: [u8]) -> bool { kind.eq("link") || kind.eq("linkcode") || kind.eq("linkplain") }
 
-fn texts_equal(a: ast.Ast, first: ast.NodeId, second: ast.NodeId) -> bool {
+fn texts_equal<S: ast.TreeStore>(a: ast.Ast<S>, first: ast.NodeId, second: ast.NodeId) -> bool {
     let (x, y) = (first, second);
     while !a.is_identifier(x) || !a.is_identifier(y) {
         if a.is_identifier(x)
@@ -1640,7 +1642,7 @@ fn texts_equal(a: ast.Ast, first: ast.NodeId, second: ast.NodeId) -> bool {
     a.same_text(a.text(x), a.text(y))
 }
 
-priv fn is_object_or_object_array_type_reference(a: ast.Ast, node: ast.NodeId) -> bool {
+priv fn is_object_or_object_array_type_reference<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> bool {
     match a.kind(node) {
         .ObjectKeyword => true,
         .ArrayType => {
