@@ -42,7 +42,8 @@ use tsrs_ast::{
     SourceFileLike, TokenFlags,
 };
 use tsrs_core::{
-    ArenaStringBuilder, LanguageVariant, P, ScriptTarget, TextRange, UTF16Offset, alloc_str, jsnum,
+    ArenaStringBuilder, LanguageVariant, P, ScriptTarget, TextPos, TextRange, UTF16Offset,
+    alloc_str, jsnum,
     stringutil::{self, Rune},
 };
 use tsrs_diagnostics as diagnostics;
@@ -582,6 +583,28 @@ impl Scanner {
 
     pub fn token_end(&self) -> u32 {
         self.state.pos
+    }
+
+    /// tsrs-only: the source byte directly after the current token.
+    #[inline]
+    pub fn byte_after_token(&self) -> Option<u8> {
+        self.char()
+    }
+
+    /// tsrs-only: the source text after the current token.
+    #[inline]
+    pub fn bytes_after_token(&self) -> &[u8] {
+        self.bytes.get(self.state.pos as usize..).unwrap_or_default()
+    }
+
+    /// tsrs-only: the source byte after the current token and at most one space. Lets the parser answer a lookahead
+    /// whose result this byte decides without scanning the next token and rewinding.
+    #[inline]
+    pub fn byte_after_token_and_space(&self) -> Option<u8> {
+        match self.char() {
+            Some(b' ') => self.char_at(1),
+            byte => byte,
+        }
     }
 
     pub fn token_text(&self) -> &'static str {
@@ -3266,6 +3289,13 @@ pub(crate) fn is_word_character(ch: Rune) -> bool {
     stringutil::is_ascii_letter(ch) || stringutil::is_digit(ch) || ch == '_' as Rune
 }
 
+/// tsrs-only: whether `byte` alone starts an identifier or keyword. False for `\` and non-ASCII bytes, which may
+/// start one too, so only a true answer decides a lookahead.
+#[inline]
+pub const fn is_ascii_identifier_start(byte: u8) -> bool {
+    matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'$')
+}
+
 #[inline]
 pub fn is_identifier_start(ch: Rune) -> bool {
     stringutil::is_ascii_letter(ch)
@@ -3812,7 +3842,11 @@ pub fn get_error_range_for_node(source_file: P<SourceFile>, node: P<Node>) -> Te
             node.pos().expect_source("parsed nodes have source positions"),
         );
     };
-    let mut pos = error_node.pos().expect_source("parsed nodes have source positions");
+    let TextPos::Source(pos) = error_node.pos() else {
+        // A reparsed JSDoc `@this` parameter's name has no position (Go: -1, which `SkipTrivia` returns as it is).
+        return error_node.loc();
+    };
+    let mut pos = pos.get();
     if !ast::node_is_missing(Some(error_node)) && !ast::is_jsx_text(error_node) {
         pos = skip_trivia(source_file.text(), pos);
     }

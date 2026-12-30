@@ -3,7 +3,6 @@ use smallvec::SmallVec;
 use tsrs_ast::*;
 use tsrs_core::*;
 use tsrs_diagnostics as diagnostics;
-use tsrs_diagnostics::Message;
 
 // Non-function declarations in checker.go:17433-19607 (hand-ported by checker-foundation):
 //   type CacheHashKey (checker.go:17701)
@@ -2633,6 +2632,7 @@ impl Checker {
             }
             return false;
         }
+        self.keyof_memo.outside_uses = self.keyof_memo.outside_uses.wrapping_add(1);
         let serial = self.flow_memo.source_now();
         self.type_resolutions.push(TypeResolution { target, property_name, result: true, serial });
         true

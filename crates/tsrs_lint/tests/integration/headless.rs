@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use tsrs_core::json::{self, JsonMap, Value};
 use tsrs_lint::protocol;
 
-fn run(payload: &Value, flags: &[&str]) -> (i32, Vec<(u8, Value)>) {
+pub fn run(payload: &Value, flags: &[&str]) -> (i32, Vec<(u8, Value)>) {
     run_raw(&json::marshal(payload).unwrap(), flags)
 }
 
@@ -793,10 +793,10 @@ fn strict_boolean_expressions_rejects_invalid_options() {
         .to_string_lossy()
         .into_owned();
     for options in [
-        r"true",
-        r"false",
-        r"[]",
-        r"1",
+        "true",
+        "false",
+        "[]",
+        "1",
         r#""invalid""#,
         r#"{"allowAny":1}"#,
         r#"{"allowAny":[]}"#,
@@ -1473,12 +1473,54 @@ fn excluded_files_use_inferred_programs_and_node_modules_stops_config_search() {
 }
 
 #[test]
+fn a_json_file_outside_any_tsconfig_uses_the_inferred_program() {
+    // Only a file in a foreign format (such as `.vue`) that no tsconfig includes is skipped. A JSON file still gets
+    // its syntactic diagnostics from the inferred program.
+    let base = std::env::current_dir().unwrap().join("target/lint-inferred-json");
+    let file = base.join("data.json").to_string_lossy().into_owned();
+    let payload = protocol::object([
+        ("version", Value::Integer(2)),
+        (
+            "configs",
+            Value::Array(vec![protocol::object([
+                ("file_paths", Value::Array(vec![Value::String(file.clone())])),
+                ("rules", Value::Array(Vec::new())),
+            ])]),
+        ),
+        (
+            "source_overrides",
+            Value::Object(
+                std::iter::once((file.clone(), Value::String("{ \"a\": }".into()))).collect(),
+            ),
+        ),
+        ("report_syntactic", Value::Bool(true)),
+    ]);
+    let (status, frames) = run(&payload, &[]);
+    assert_eq!(status, 0, "{frames:?}");
+    let ids: Vec<_> = frames
+        .iter()
+        .map(|(_, frame)| {
+            let Value::Object(frame) = frame else { panic!("{frame:?}") };
+            assert_eq!(
+                frame["file_path"],
+                Value::String(tsrs_core::tspath::normalize_slashes(&file))
+            );
+            let Value::Object(ref message) = frame["message"] else { panic!("{frame:?}") };
+            message["id"].clone()
+        })
+        .collect();
+    assert_eq!(ids, [Value::String("TS1328".into()), Value::String("TS1109".into())]);
+}
+
+#[test]
 fn unrelated_invalid_config_does_not_capture_excluded_files() {
-    for config in [
-        r#"{"compilerOptions":{"badOption":true},"files":["b.ts"]}"#,
-        r#"{"files":[]}"#,
-        r#"{"compilerOptions":"#,
-        r#"{"files":["a.ts"],"compilerOptions":"#,
+    // A config with a syntax error counts as `{}`, which includes every file below it.
+    for (config, expected) in [
+        (r#"{"compilerOptions":{"badOption":true},"files":["b.ts"]}"#, "TS2322"),
+        (r#"{"files":[]}"#, "TS2322"),
+        (r#"{"compilerOptions":"#, "tsconfig-error"),
+        (r#"{"files":["b.ts"],"compilerOptions":"#, "tsconfig-error"),
+        (r#"true {"files":[]}"#, "tsconfig-error"),
     ] {
         let base = std::env::current_dir().unwrap().join("target/lint-invalid-config");
         let file = base.join("a.ts").to_string_lossy().into_owned();
@@ -1516,7 +1558,58 @@ fn unrelated_invalid_config_does_not_capture_excluded_files() {
         assert_eq!(frames.len(), 1, "{frames:?}");
         let Value::Object(diagnostic) = &frames[0].1 else { panic!() };
         let Value::Object(message) = &diagnostic["message"] else { panic!() };
-        assert_eq!(message["id"], Value::String("TS2322".into()));
+        assert_eq!(message["id"], Value::String(expected.into()), "{config}");
+    }
+}
+
+// https://github.com/oxc-project/tsrs/issues/1533: with default options, a.ts passes and the rule reports b.ts.
+#[test]
+fn tsconfig_syntax_error_is_reported_instead_of_linting_with_default_options() {
+    let base = std::env::current_dir().unwrap().join("target/lint-tsconfig-syntax-error");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("a.ts"), "export const first: string = ['a'][0];").unwrap();
+    std::fs::write(
+        base.join("b.ts"),
+        "export const live = (s: { [id: string]: { live: boolean } }) => s.x?.live !== true;",
+    )
+    .unwrap();
+    let files = ["a.ts", "b.ts"]
+        .map(|name| Value::String(base.join(name).to_string_lossy().into_owned()))
+        .to_vec();
+    let payload = type_check_payload_with_rule(files, "no-unnecessary-boolean-literal-compare");
+    for (comma, expected) in [("", "tsconfig.json tsconfig-error"), (",", "a.ts TS2322")] {
+        let options = format!(r#""strict": true{comma} "noUncheckedIndexedAccess": true"#);
+        std::fs::write(
+            base.join("tsconfig.json"),
+            format!(r#"{{ "compilerOptions": {{ {options} }} }}"#),
+        )
+        .unwrap();
+        assert_eq!(reported_ids(&payload, &[], "lint-tsconfig-syntax-error"), [expected]);
+    }
+}
+
+// As `{}`, the referenced project is not `composite`, whatever its broken config says (TS6306).
+#[test]
+fn a_syntax_error_in_a_referenced_tsconfig_is_reported() {
+    let base = std::env::current_dir().unwrap().join("target/lint-referenced-syntax-error");
+    std::fs::create_dir_all(base.join("lib")).unwrap();
+    std::fs::write(base.join("lib/l.ts"), "export const l = 1;").unwrap();
+    std::fs::write(base.join("a.ts"), "import { l } from './lib/l'; export const a: string = l;")
+        .unwrap();
+    std::fs::write(
+        base.join("tsconfig.json"),
+        r#"{ "files": ["a.ts"], "references": [{ "path": "./lib" }] }"#,
+    )
+    .unwrap();
+    let payload =
+        type_check_payload(vec![Value::String(base.join("a.ts").to_string_lossy().into_owned())]);
+    for (comma, expected) in [("", "tsconfig.json tsconfig-error"), (",", "a.ts TS2322")] {
+        std::fs::write(
+            base.join("lib/tsconfig.json"),
+            format!(r#"{{ "compilerOptions": {{ "composite": true{comma} "strict": true }} }}"#),
+        )
+        .unwrap();
+        assert_eq!(reported_ids(&payload, &[], "lint-referenced-syntax-error"), [expected]);
     }
 }
 
@@ -1756,16 +1849,16 @@ fn dot_notation_accepts_go_regex_syntax_for_ascii_property_names() {
         .into_owned();
     for (pattern, count) in [
         (r"^\Qa\E$", 0),
-        (r"^(?P<1>a)$", 0),
-        (r"^[a&&b]$", 0),
-        (r"^[^^]$", 0),
+        ("^(?P<1>a)$", 0),
+        ("^[a&&b]$", 0),
+        ("^[^^]$", 0),
         (r"^\141$", 0),
-        (r"^[[a]$", 0),
-        (r"^[[:alpha:]]$", 0),
-        (r"^a{01}$", 1),
-        (r"^a{1, 2}$", 1),
-        (r"^a{1,0002}$", 1),
-        (r"^a{foo|a$", 0),
+        ("^[[a]$", 0),
+        ("^[[:alpha:]]$", 0),
+        ("^a{01}$", 1),
+        ("^a{1, 2}$", 1),
+        ("^a{1,0002}$", 1),
+        ("^a{foo|a$", 0),
         (r"^[\d-a]$", 0),
         (r"^[\w-a]$", 0),
         (r"^[\pL-a]$", 0),
@@ -2167,6 +2260,55 @@ fn no_deprecated_preserves_bigint_property_names() {
         let Value::Object(message) = &diagnostic["message"] else { panic!() };
         assert_eq!(message["description"], Value::String("`1n` is deprecated. one n".into()));
     }
+}
+
+#[test]
+fn no_deprecated_skips_primitive_intersections_in_object_literal_contexts() {
+    let file = std::env::current_dir()
+        .unwrap()
+        .join("target/lint-deprecated-primitive-intersection/virtual.ts")
+        .to_string_lossy()
+        .into_owned();
+    let payload = |source: &str| {
+        protocol::object([
+            ("version", Value::Integer(2)),
+            (
+                "configs",
+                Value::Array(vec![protocol::object([
+                    ("file_paths", Value::Array(vec![Value::String(file.clone())])),
+                    (
+                        "rules",
+                        Value::Array(vec![protocol::object([(
+                            "name",
+                            Value::String("no-deprecated".into()),
+                        )])]),
+                    ),
+                ])]),
+            ),
+            (
+                "source_overrides",
+                Value::Object(
+                    std::iter::once((file.clone(), Value::String(source.into()))).collect(),
+                ),
+            ),
+        ])
+    };
+    for source in [
+        "type Cell = (string | { text: string; bold?: boolean }) & { colSpan?: number };\n\nexport const cell: Cell = { text: 'a', bold: true };\n",
+        "interface CellProps { colSpan?: number }\ninterface Text { text: string; bold?: boolean }\ntype Cell = (string & CellProps) | (Text & CellProps);\nconst cell: Cell = { text: 'x', bold: true };\n",
+    ] {
+        let (status, frames) = run(&payload(source), &[]);
+        assert_eq!(status, 0, "{frames:?}");
+        assert!(frames.is_empty(), "{source}: {frames:?}");
+    }
+
+    let source = "interface CellProps { colSpan?: number }\ninterface Text {\n  /** @deprecated legacy */\n  bold?: boolean;\n}\ntype Cell = (string & CellProps) | (Text & CellProps);\nconst cell: Cell = { bold: true };\n";
+    let (status, frames) = run(&payload(source), &[]);
+    assert_eq!(status, 0, "{frames:?}");
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    let Value::Object(diagnostic) = &frames[0].1 else { panic!() };
+    let Value::Object(message) = &diagnostic["message"] else { panic!() };
+    assert_eq!(message["description"], Value::String("`bold` is deprecated. legacy".into()));
 }
 
 #[test]
@@ -2606,6 +2748,56 @@ fn no_misused_promises_decodes_checks_conditionals_flag_unions() {
 }
 
 #[test]
+fn no_misused_promises_reports_async_functions_under_computed_keys() {
+    let file = std::env::current_dir()
+        .unwrap()
+        .join("target/lint-misused-computed-keys/virtual.ts")
+        .to_string_lossy()
+        .into_owned();
+    for source in [
+        "export const a: { run: () => void } = { ['run']: async () => {} };",
+        "enum Key { A = 'A' } export const b: { [K in Key]: () => void } = { [Key.A]: async () => {} };",
+        "declare const key: string; export const c: Record<string, () => void> = { [key]: async () => {} };",
+        "declare const run: unique symbol; export const d: { [run]: () => void } = { [run]: async () => {} };",
+    ] {
+        let payload = protocol::object([
+            ("version", Value::Integer(2)),
+            (
+                "configs",
+                Value::Array(vec![protocol::object([
+                    ("file_paths", Value::Array(vec![Value::String(file.clone())])),
+                    (
+                        "rules",
+                        Value::Array(vec![protocol::object([(
+                            "name",
+                            Value::String("no-misused-promises".into()),
+                        )])]),
+                    ),
+                ])]),
+            ),
+            (
+                "source_overrides",
+                Value::Object(
+                    std::iter::once((file.clone(), Value::String(source.into()))).collect(),
+                ),
+            ),
+        ]);
+        let (status, frames) = run(&payload, &[]);
+        assert_eq!(status, 0, "{source}: {frames:?}");
+        assert_eq!(frames.len(), 1, "{source}: {frames:?}");
+        let Value::Object(diagnostic) = &frames[0].1 else { panic!() };
+        let Value::Object(message) = &diagnostic["message"] else { panic!() };
+        assert_eq!(message["id"], Value::String("voidReturnProperty".into()), "{source}");
+        let pos = source.rfind("=> {}").unwrap();
+        assert_eq!(
+            diagnostic["range"],
+            json::unmarshal(&format!(r#"{{"pos":{pos},"end":{}}}"#, pos + 2)).unwrap(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn no_misused_spread_gates_await_suggestions_and_keeps_unicode_byte_ranges() {
     let file = std::env::current_dir()
         .unwrap()
@@ -2744,7 +2936,7 @@ fn no_redundant_type_constituents_quotes_aliased_literals_and_unicode_ranges() {
             (
                 "description",
                 Value::String(
-                    r#""\"x\u00a0\u061c\"" is overridden by string in this union type."#.into()
+                    "\"x\u{a0}\u{61c}\" is overridden by string in this union type.".into()
                 )
             ),
         ])
@@ -2760,16 +2952,16 @@ fn no_redundant_type_constituents_uses_pinned_surrogate_semantics() {
         .join("target/lint-redundant/virtual.ts")
         .to_string_lossy()
         .into_owned();
-    for (literal, alias, inline) in [
-        (r"\uD800", r"\\uD800", "���"),
-        (r"\uFDD0\uFDE0\uFDE0", r"\ufdd0\ufde0\ufde0", "\u{FDD0}\u{FDE0}\u{FDE0}"),
-        (r"\uDC00", r"\\uDC00", "���"),
-        (r"\uD800\uDC00", "𐀀", "𐀀"),
-        (r"\u{D800}", r"\\uD800", "���"),
-        (r"\u{DC00}", r"\\uDC00", "���"),
-        (r"\u{D800}\u{DC00}", "𐀀", "𐀀"),
-        (r"\uD800\u{DC00}", "𐀀", "𐀀"),
-        (r"\u{D800}\uDC00", "𐀀", "𐀀"),
+    for (literal, text) in [
+        (r"\uD800", "���"),
+        (r"\uFDD0\uFDE0\uFDE0", "\u{FDD0}\u{FDE0}\u{FDE0}"),
+        (r"\uDC00", "���"),
+        (r"\uD800\uDC00", "𐀀"),
+        (r"\u{D800}", "���"),
+        (r"\u{DC00}", "���"),
+        (r"\u{D800}\u{DC00}", "𐀀"),
+        (r"\uD800\u{DC00}", "𐀀"),
+        (r"\u{D800}\uDC00", "𐀀"),
     ] {
         for direct in [false, true] {
             let constituent = if direct { format!("\"{literal}\"") } else { "A".into() };
@@ -2800,10 +2992,9 @@ fn no_redundant_type_constituents_uses_pinned_surrogate_semantics() {
             assert_eq!(frames.len(), 1);
             let Value::Object(diagnostic) = &frames[0].1 else { panic!() };
             let Value::Object(message) = &diagnostic["message"] else { panic!() };
-            let text = if direct { inline.into() } else { format!("\"\\\"{alias}\\\"\"") };
             assert_eq!(
                 message["description"],
-                Value::String(format!("{text} is overridden by string in this union type.")),
+                Value::String(format!("\"{text}\" is overridden by string in this union type.")),
                 "{literal}, direct={direct}"
             );
         }
@@ -3791,6 +3982,67 @@ fn unsafe_assignments_keep_unicode_nested_pattern_and_generic_ranges_without_fix
             assert_eq!(message["description"], Value::String(description.into()));
             assert!(!diagnostic.contains_key("fixes"));
             assert!(!diagnostic.contains_key("suggestions"));
+        }
+    }
+}
+
+#[test]
+fn unsafe_assignment_checks_object_literal_properties_after_assignment_valued_property() {
+    let file = std::env::current_dir()
+        .unwrap()
+        .join("target/lint-unsafe-assignment/object-literal-assignments.ts")
+        .to_string_lossy()
+        .into_owned();
+    let payload = |source: &str| {
+        protocol::object([
+            ("version", Value::Integer(2)),
+            (
+                "configs",
+                Value::Array(vec![protocol::object([
+                    ("file_paths", Value::Array(vec![Value::String(file.clone())])),
+                    (
+                        "rules",
+                        Value::Array(vec![protocol::object([(
+                            "name",
+                            Value::String("no-unsafe-assignment".into()),
+                        )])]),
+                    ),
+                ])]),
+            ),
+            (
+                "source_overrides",
+                Value::Object(
+                    std::iter::once((file.clone(), Value::String(source.into()))).collect(),
+                ),
+            ),
+        ])
+    };
+    for (source, expected) in [
+        (
+            "declare const value: any;\nlet n: number;\nexport const before = { a: value, b: (n = 1) };\nexport const after = { b: (n = 1), a: value };",
+            vec![(65, 73), (124, 132)],
+        ),
+        (
+            "declare const value: any;\nlet n: any;\nexport const obj = { b: (n = value), a: value };",
+            vec![(59, 73), (75, 83), (63, 72)],
+        ),
+    ] {
+        let (status, frames) = run(&payload(source), &[]);
+        assert_eq!(status, 0, "{frames:?}");
+        assert_eq!(frames.len(), expected.len(), "{source}: {frames:?}");
+        for ((_, value), (pos, end)) in frames.iter().zip(expected) {
+            let Value::Object(diagnostic) = value else { panic!() };
+            assert_eq!(
+                diagnostic["range"],
+                json::unmarshal(&format!(r#"{{"pos":{pos},"end":{end}}}"#)).unwrap()
+            );
+            let Value::Object(message) = &diagnostic["message"] else { panic!() };
+            assert_eq!(message["id"], Value::String("anyAssignment".into()));
+            assert_eq!(
+                message["description"],
+                Value::String("Unsafe assignment of an any value.".into())
+            );
+            assert_eq!(diagnostic["rule"], Value::String("no-unsafe-assignment".into()));
         }
     }
 }
@@ -5278,74 +5530,74 @@ fn prefer_nullish_coalescing_reports_strictness_per_file_and_rejects_invalid_opt
 fn prefer_promise_reject_errors_preserves_utf8_options_and_executor_boundaries() {
     let cases = [
         (
-            r"export {}; const café = '😀'; (Promise['reject'])(café);",
-            r"null",
-            vec![r"(Promise['reject'])(café)"],
+            "export {}; const café = '😀'; (Promise['reject'])(café);",
+            "null",
+            vec!["(Promise['reject'])(café)"],
         ),
         (
-            r"export {}; const clé: 'reject' = 'reject'; Promise[clé]?.('é');",
-            r"null",
-            vec![r"Promise[clé]?.('é')"],
+            "export {}; const clé: 'reject' = 'reject'; Promise[clé]?.('é');",
+            "null",
+            vec!["Promise[clé]?.('é')"],
         ),
         (
-            r"export {}; new Promise(((résout, rejette) => { (() => (rejette)('😀'))(); function nested() { rejette(1); } const alias = rejette; alias('x'); function inner(rejette: (x: unknown) => void) { rejette(2); } }));",
-            r"null",
-            vec![r"(rejette)('😀')", r"rejette(1)"],
+            "export {}; new Promise(((résout, rejette) => { (() => (rejette)('😀'))(); function nested() { rejette(1); } const alias = rejette; alias('x'); function inner(rejette: (x: unknown) => void) { rejette(2); } }));",
+            "null",
+            vec!["(rejette)('😀')", "rejette(1)"],
         ),
         (
-            r"export {}; new Promise(undefined, (résout, rejette) => rejette('é'));",
-            r"null",
-            vec![r"rejette('é')"],
+            "export {}; new Promise(undefined, (résout, rejette) => rejette('é'));",
+            "null",
+            vec!["rejette('é')"],
         ),
         (
-            r"export {}; class P extends Promise<number> {} new P((résout, rejette) => rejette('é')); P.reject('é');",
-            r"null",
-            vec![r"P.reject('é')"],
+            "export {}; class P extends Promise<number> {} new P((résout, rejette) => rejette('é')); P.reject('é');",
+            "null",
+            vec!["P.reject('é')"],
         ),
         (
-            r"export {}; declare const é: Error | Readonly<Error>; Promise.reject(é);",
-            r"null",
-            vec![r"Promise.reject(é)"],
+            "export {}; declare const é: Error | Readonly<Error>; Promise.reject(é);",
+            "null",
+            vec!["Promise.reject(é)"],
         ),
         (
-            r"export {}; function f<T extends Readonly<Readonly<Error>>>(é: T) { Promise.reject(é); }",
-            r"null",
+            "export {}; function f<T extends Readonly<Readonly<Error>>>(é: T) { Promise.reject(é); }",
+            "null",
             vec![],
         ),
         (
-            r"export {}; type Readonly<T> = { reason: T }; declare const é: Readonly<Error>; Promise.reject(é);",
-            r"null",
-            vec![r"Promise.reject(é)"],
+            "export {}; type Readonly<T> = { reason: T }; declare const é: Readonly<Error>; Promise.reject(é);",
+            "null",
+            vec!["Promise.reject(é)"],
         ),
         (
-            r"export {}; const café = 1; Promise.reject(café); Promise.reject(undefined); Promise.reject();",
+            "export {}; const café = 1; Promise.reject(café); Promise.reject(undefined); Promise.reject();",
             r#"{"allow":["number","undefined"]}"#,
-            vec![r"Promise.reject(café)", r"Promise.reject()"],
+            vec!["Promise.reject(café)", "Promise.reject()"],
         ),
         (
-            r"export {}; declare const é: any; declare const u: unknown; Promise.reject(é); Promise.reject(u); Promise.reject();",
-            r"null",
-            vec![r"Promise.reject(é)", r"Promise.reject(u)", r"Promise.reject()"],
+            "export {}; declare const é: any; declare const u: unknown; Promise.reject(é); Promise.reject(u); Promise.reject();",
+            "null",
+            vec!["Promise.reject(é)", "Promise.reject(u)", "Promise.reject()"],
         ),
         (
-            r"export {}; declare const é: any; declare const u: unknown; Promise.reject(é); Promise.reject(u); Promise.reject();",
+            "export {}; declare const é: any; declare const u: unknown; Promise.reject(é); Promise.reject(u); Promise.reject();",
             r#"{"allowThrowingAny":true,"allowEmptyReject":true}"#,
-            vec![r"Promise.reject(u)"],
+            vec!["Promise.reject(u)"],
         ),
         (
-            r"export {}; declare const é: any; declare const u: unknown; Promise.reject(é); Promise.reject(u); Promise.reject();",
+            "export {}; declare const é: any; declare const u: unknown; Promise.reject(é); Promise.reject(u); Promise.reject();",
             r#"{"allowThrowingUnknown":true}"#,
-            vec![r"Promise.reject(é)", r"Promise.reject()"],
+            vec!["Promise.reject(é)", "Promise.reject()"],
         ),
         (
-            r"export {}; declare const é: any; declare const u: unknown; Promise.reject(é); Promise.reject(u); Promise.reject();",
+            "export {}; declare const é: any; declare const u: unknown; Promise.reject(é); Promise.reject(u); Promise.reject();",
             r#"{"allow":null,"allowEmptyReject":null,"allowThrowingAny":null,"allowThrowingUnknown":null}"#,
-            vec![r"Promise.reject(é)", r"Promise.reject(u)", r"Promise.reject()"],
+            vec!["Promise.reject(é)", "Promise.reject(u)", "Promise.reject()"],
         ),
         (
-            r"export {}; function f<T extends PromiseConstructor>(p: T) { p.reject('😀'); }",
-            r"null",
-            vec![r"p.reject('😀')"],
+            "export {}; function f<T extends PromiseConstructor>(p: T) { p.reject('😀'); }",
+            "null",
+            vec!["p.reject('😀')"],
         ),
     ];
     let mut configs = Vec::new();
@@ -7765,15 +8017,23 @@ fn run_external_code_lints_content_mapped_projects() {
             .collect::<Vec<_>>()
     };
 
-    // Without the flag the tsconfig is rejected, so index.ts is not linted (a.vue, no longer in the tsconfig, falls back
-    // to the inferred program).
+    // Without the flag TypeScript drops the mappers and reports TS18068. tsrs-lint does not report that error and lints
+    // the program without the mappers: index.ts is checked (it cannot resolve a.vue), and a.vue, which no mapper
+    // transforms, is not linted.
     let without = diagnostics(&[], &[]);
-    let Value::Object(message) = &without[0]["message"] else { panic!("{without:?}") };
-    assert_eq!(message["id"], Value::String("tsconfig-error".into()));
-    let Value::String(help) = &message["help"] else { panic!("{without:?}") };
-    assert!(help.contains("'--runExternalCode'"), "{help}");
     assert!(
-        without.iter().all(|diagnostic| diagnostic["file_path"] != Value::String(files[1].clone())),
+        without.iter().all(|diagnostic| {
+            let Value::Object(message) = &diagnostic["message"] else { panic!("{diagnostic:?}") };
+            message["id"] != Value::String("tsconfig-error".into())
+        }),
+        "{without:?}"
+    );
+    assert!(
+        without.iter().all(|diagnostic| diagnostic["file_path"] != Value::String(files[0].clone())),
+        "{without:?}"
+    );
+    assert!(
+        without.iter().any(|diagnostic| diagnostic["file_path"] == Value::String(files[1].clone())),
         "{without:?}"
     );
 
@@ -7902,14 +8162,14 @@ fn run_external_code_maps_a_referenced_projects_files_with_its_own_content_mappe
         ],
     );
     let files = ["test.ts", "uses.ts"];
-    let flag_required = [(
-        "app/tsconfig.json".into(),
-        "tsconfig-error".into(),
-        "Content mappers require the '--runExternalCode' command line flag to be enabled.".into(),
-    )];
 
-    assert_eq!(semantic_diagnostics_under(&base, &["test.ts"], &[], &[]), flag_required);
-    assert_eq!(semantic_diagnostics_under(&base, &files, &[], &[]), flag_required);
+    // Without the flag, `app/App.vue` gets an empty placeholder and TS18068 does not stop the program: `test.ts` is
+    // clean, and `uses.ts` sees the empty non-module placeholder.
+    assert_eq!(semantic_diagnostics_under(&base, &["test.ts"], &[], &[]), []);
+    assert_eq!(
+        semantic_diagnostics_under(&base, &files, &[], &[]),
+        [("uses.ts".into(), "TS2306".into(), "'./app/App.vue'".into())],
+    );
     for (flags, env) in
         [(&["--runExternalCode"][..], &[][..]), (&[], &[("TSRS_LINT_RUN_EXTERNAL_CODE", "1")])]
     {
@@ -8595,4 +8855,86 @@ process.stdin.on('end', () => process.exit(0))
             ),
         ],
     );
+}
+
+/// Rules that ask about the same expressions report the same, in the same order, whether they share the answers
+/// (`Checker::remember_types_at_locations`) or not.
+#[test]
+fn sharing_types_between_rules_changes_no_diagnostic() {
+    let base = std::env::current_dir().unwrap().join("target/lint-type-memo");
+    let file = base.join("a.ts").to_string_lossy().into_owned();
+    let config = base.join("tsconfig.json").to_string_lossy().into_owned();
+    let source = r#"
+declare const loose: any;
+declare function load(id: number): Promise<{ name: string | undefined; tags: string[] }>;
+export async function run(value: string | number, item: { a: 1 } | { a: 2 }) {
+    const taken = loose.first.second(value);
+    load(1);
+    const plain = await value;
+    if (typeof value === "string") {
+        const again = value as string;
+        return again + ({} + "");
+    }
+    const { name } = await load(value as number);
+    for (const key in [1, 2]) load(Number(key));
+    [1, 2].forEach(async n => { await load(n); });
+    const same = { inner: { a: item.a } } as { inner: { a: 1 | 2 } };
+    return `${name} ${{ taken }} ${plain} ${same.inner}` + value + 1n;
+}
+"#;
+    let rules = [
+        "await-thenable",
+        "no-base-to-string",
+        "no-floating-promises",
+        "no-for-in-array",
+        "no-misused-promises",
+        "no-unnecessary-type-assertion",
+        "no-unsafe-assignment",
+        "no-unsafe-call",
+        "no-unsafe-member-access",
+        "restrict-plus-operands",
+        "restrict-template-expressions",
+    ]
+    .map(|name| protocol::object([("name", Value::String(name.into()))]));
+    let payload = protocol::object([
+        ("version", Value::Integer(2)),
+        (
+            "configs",
+            Value::Array(vec![protocol::object([
+                ("file_paths", Value::Array(vec![Value::String(file.clone())])),
+                ("rules", Value::Array(rules.into())),
+            ])]),
+        ),
+        (
+            "source_overrides",
+            Value::Object(
+                [
+                    (file, Value::String(source.into())),
+                    (
+                        config,
+                        Value::String(
+                            r#"{"compilerOptions":{"strict":true,"target":"esnext","types":[]},"files":["a.ts"]}"#
+                                .into(),
+                        ),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        ),
+    ]);
+    let input = json::marshal(&payload).unwrap();
+    let (status, shared) = run_raw_with_env(&input, &[], &[("TSRS_LINT_TYPE_MEMO", "1")]);
+    assert_eq!(status, 0, "{shared:?}");
+    let reported: std::collections::BTreeSet<String> = shared
+        .iter()
+        .map(|(_, frame)| {
+            let Value::Object(diagnostic) = frame else { panic!("{frame:?}") };
+            let Value::String(rule) = &diagnostic["rule"] else { panic!("{frame:?}") };
+            rule.clone()
+        })
+        .collect();
+    assert_eq!(reported.len(), 11, "every rule reports something: {reported:?}");
+    let alone = run_raw_with_env(&input, &[], &[("TSRS_LINT_TYPE_MEMO", "0")]);
+    assert_eq!((status, shared), alone);
 }

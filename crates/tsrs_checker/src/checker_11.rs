@@ -7,14 +7,11 @@ pub(crate) struct AliasInstantiationMemoKey {
     pub(crate) arity: u8,
     pub(crate) args: [u32; 4],
 }
-use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use tsrs_ast as ast;
 use tsrs_ast::*;
-use tsrs_core::collections::OrderedSet;
 use tsrs_core::*;
 use tsrs_diagnostics as diagnostics;
-use tsrs_diagnostics::Message;
 
 // Non-function declarations in checker.go:21764-23953 (hand-ported by checker-foundation):
 //   type TupleNormalizer (checker.go:23816)
@@ -1314,6 +1311,9 @@ impl Checker {
             }
             return self.error_type;
         }
+        if self.keyof_memo.recording {
+            self.keyof_memo.record_mapper(m);
+        }
         let index = self.find_active_mapper(m);
         let mut key = CacheHashKey::default();
         match index {
@@ -1471,6 +1471,7 @@ impl Checker {
 
     // checker.go:22600
     pub(crate) fn clear_active_mapper_caches(&mut self) {
+        self.keyof_memo.outside_uses = self.keyof_memo.outside_uses.wrapping_add(1);
         for cache in &mut self.active_type_mappers_caches[..self.active_mappers.len()] {
             cache.clear();
         }
@@ -2703,10 +2704,6 @@ impl Checker {
     /// over `R` and `Target` has reliable variances (or a direct required property of that type
     /// parameter). Skipped constituents are guaranteed to fail assignability and evaluate to `never`.
     #[inline(never)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors get_conditional_type_instantiation_ex's local state"
-    )]
     fn try_distribute_conditional_by_ref_arg(
         &mut self,
         root: P<ConditionalRoot>,
@@ -3242,7 +3239,7 @@ impl Checker {
     }
 
     // checker.go:23103
-    pub(crate) fn get_constraint_type_from_mapped_type(&mut self, t: P<Type>) -> P<Type> {
+    pub fn get_constraint_type_from_mapped_type(&mut self, t: P<Type>) -> P<Type> {
         let m = t.as_mapped_type();
         if m.constraint_type.get().is_none() {
             let type_parameter = self.get_type_parameter_from_mapped_type(t);
@@ -3254,7 +3251,7 @@ impl Checker {
     }
 
     // checker.go:23111
-    pub(crate) fn get_name_type_from_mapped_type(&mut self, t: P<Type>) -> Option<P<Type>> {
+    pub fn get_name_type_from_mapped_type(&mut self, t: P<Type>) -> Option<P<Type>> {
         let m = t.as_mapped_type();
         let name_type_node = m.declaration.get().unwrap().as_mapped_type_node().name_type?;
         if m.name_type.get().is_none() {
@@ -3266,7 +3263,7 @@ impl Checker {
     }
 
     // checker.go:23122
-    pub(crate) fn get_template_type_from_mapped_type(&mut self, t: P<Type>) -> P<Type> {
+    pub fn get_template_type_from_mapped_type(&mut self, t: P<Type>) -> P<Type> {
         let m = t.as_mapped_type();
         if m.template_type.get().is_none() {
             if let Some(type_node) = m.declaration.get().unwrap().as_mapped_type_node().type_ {

@@ -7,6 +7,7 @@
 // signals are Mutex + Condvar stand-ins for Go's closed channels (buildtask.rs closeSignal). Each task's state is
 // Mutex/atomic; the shared host caches are Mutex-guarded.
 
+use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -256,50 +257,79 @@ impl Orchestrator {
         }
     }
 
-    // orchestrator.go:185
+    // orchestrator.go:185. Go queues every config on a work group; here each level of references is parsed in parallel
+    // (`resolves_configs_in_parallel`) before the tasks of the next one are created.
     fn create_build_tasks(
         &self,
         ctx: &Context,
         old_tasks: Option<&FxHashMap<Path, P<BuildTask>>>,
         configs: &[String],
     ) {
-        for config in configs {
+        let mut level = configs.to_vec();
+        while !level.is_empty() {
+            let mut created: Vec<(String, Path, P<BuildTask>)> = Vec::with_capacity(level.len());
+            for config in level {
+                if ctx.is_canceled() {
+                    return;
+                }
+                let path = self.to_path(&config);
+                let mut tasks = self.tasks.lock().unwrap();
+                let Entry::Vacant(entry) = tasks.entry(path.clone()) else {
+                    continue;
+                };
+                let mut task = None;
+                let mut build_info = None;
+                if let Some(existing) = old_tasks.and_then(|old| old.get(&path)) {
+                    if existing.dirty.load(Ordering::SeqCst) {
+                        existing.close_content_mapper_project();
+                        build_info = existing.take_build_info_entry();
+                    } else {
+                        // Reuse existing task if config is same
+                        task = Some(*existing);
+                    }
+                }
+                let task = task.unwrap_or_else(|| {
+                    let task = P::new(BuildTask::new(config.clone(), old_tasks.is_none()));
+                    task.pending.store(true, Ordering::SeqCst);
+                    task.set_build_info_entry(build_info);
+                    task
+                });
+                entry.insert(task);
+                created.push((config, path, task));
+            }
+            let resolve = |(config, path, task): &(String, Path, P<BuildTask>)| {
+                if ctx.is_canceled() {
+                    return;
+                }
+                *task.resolved.lock().unwrap() =
+                    self.host().get_resolved_project_reference(config, path.clone());
+                task.up_stream.lock().unwrap().clear();
+            };
+            if created.len() > 1 && self.resolves_configs_in_parallel() {
+                tsrs_compiler::worker_pool().scope(|scope| {
+                    for created in &created {
+                        scope.spawn(|_| resolve(created));
+                    }
+                });
+            } else {
+                created.iter().for_each(resolve);
+            }
             if ctx.is_canceled() {
                 return;
             }
-            let path = self.to_path(config);
-            let mut task = None;
-            let mut build_info = None;
-            if let Some(existing) = old_tasks.and_then(|old| old.get(&path)) {
-                if existing.dirty.load(Ordering::SeqCst) {
-                    existing.close_content_mapper_project();
-                    build_info = existing.take_build_info_entry();
-                } else {
-                    // Reuse existing task if config is same
-                    task = Some(*existing);
-                }
-            }
-            let task = task.unwrap_or_else(|| {
-                let task = P::new(BuildTask::new(config.clone(), old_tasks.is_none()));
-                task.pending.store(true, Ordering::SeqCst);
-                task.set_build_info_entry(build_info);
-                task
-            });
-            if self.tasks.lock().unwrap().contains_key(&path) {
-                continue;
-            }
-            self.tasks.lock().unwrap().insert(path.clone(), task);
-            *task.resolved.lock().unwrap() =
-                self.host().get_resolved_project_reference(config, path);
-            task.up_stream.lock().unwrap().clear();
-            if let Some(resolved) = task.resolved_opt() {
-                self.create_build_tasks(
-                    ctx,
-                    old_tasks,
-                    resolved.resolved_project_reference_paths(),
-                );
-            }
+            level = created
+                .iter()
+                .filter_map(|(_, _, task)| task.resolved_opt())
+                .flat_map(|resolved| resolved.resolved_project_reference_paths().to_vec())
+                .collect();
         }
+    }
+
+    /// API builds allocate the configs in the calling thread's region (`enter_api_region`), so they parse them there.
+    fn resolves_configs_in_parallel(&self) -> bool {
+        !tsrs_core::NO_THREADS
+            && !self.api_mode.load(Ordering::SeqCst)
+            && !self.opts.command.compiler_options.single_threaded.is_true()
     }
 
     // orchestrator.go:227
@@ -1096,7 +1126,7 @@ impl Orchestrator {
             if let (true, Some(program)) = (self.frees_built_programs(), program) {
                 // Keep the free thread's overlap with building, but bound the completed programs it retains when
                 // builders outpace it. Watch-mode frees still run in FIFO order (`Freer::run`).
-                self.freer.run_bounded(4, move || task.free_built_program(program, regions));
+                self.freer.run_bounded(4, move || BuildTask::free_built_program(program, regions));
             } else if let (true, Some(program)) = (self.api_mode.load(Ordering::SeqCst), program) {
                 // API builds free each project's program once it is built (its arenas go with the task region when
                 // the orchestrator is freed; this frees the heap side: program, checkers, processed data). It is a
@@ -1488,14 +1518,14 @@ impl Orchestrator {
         let fs = CompilerHost::fs(self.host());
         let names = resolved.file_names_by_path();
         let cwd = self.opts.sys.get_current_directory();
-        changed_paths.keys().any(|p| {
+        let may_change = |p: &str| {
             let listed = names.get(&self.to_path(p));
             let is_name = listed.is_some();
             if fs.file_exists(p) {
                 // An edit of a listed file keeps the set (unless it was renamed in case only: the path is the same,
                 // the spelling is not); a new file changes it if the wildcards may match it.
                 match listed {
-                    Some(name) => tspath::get_normalized_absolute_path(name, cwd) != *p,
+                    Some(name) => tspath::get_normalized_absolute_path(name, cwd) != p,
                     None => resolved.possibly_matches_file_name(p),
                 }
             } else {
@@ -1505,7 +1535,27 @@ impl Orchestrator {
                     || resolved.possibly_matches_directory_name(&self.to_path(p))
                     || resolved.possibly_matches_file_name(p)
             }
+        };
+        let aliases = self.wildcard_directory_aliases(resolved);
+        changed_paths.keys().any(|p| {
+            may_change(p) || paths_in_wildcard_directories(&aliases, p).any(|p| may_change(&p))
         })
+    }
+
+    // tsrs-only: the wildcard directories whose real path differs (reached through a symlink, a junction or a Windows
+    // 8.3 name), as (real path, directory). Their events have the real path (`compute_desired_watches` watches that),
+    // but the wildcards match only the project's own spelling.
+    fn wildcard_directory_aliases(
+        &self,
+        resolved: &tsrs_tsoptions::ParsedCommandLine,
+    ) -> Vec<(String, String)> {
+        resolved
+            .wildcard_directories()
+            .into_iter()
+            .flat_map(|dirs| dirs.keys())
+            .map(|dir| (self.cached_realpath(dir), dir.clone()))
+            .filter(|(real, dir)| real != dir)
+            .collect()
     }
 
     // The tsconfig, an extended config, or a content mapper's package manifest changed.
@@ -1755,9 +1805,14 @@ impl Orchestrator {
         }
         let order = self.order.lock().unwrap().clone();
         order.iter().any(|config| {
-            self.get_task(&self.to_path(config))
-                .resolved_opt()
-                .is_some_and(|resolved| resolved.possibly_matches_directory_name(&p))
+            self.get_task(&self.to_path(config)).resolved_opt().is_some_and(|resolved| {
+                resolved.possibly_matches_directory_name(&p)
+                    || paths_in_wildcard_directories(
+                        &self.wildcard_directory_aliases(&resolved),
+                        dir,
+                    )
+                    .any(|p| resolved.possibly_matches_directory_name(&self.to_path(&p)))
+            })
         })
     }
 
@@ -1809,6 +1864,18 @@ impl tsc::Watcher for OrchestratorWatcher {
     fn do_cycle(&mut self, ctx: &Context) {
         self.0.do_cycle(ctx);
     }
+}
+
+// tsrs-only: the event path `path` as the project spells it, for each of the `aliases`
+// (`wildcard_directory_aliases`) that it lies in.
+fn paths_in_wildcard_directories<'a>(
+    aliases: &'a [(String, String)],
+    path: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    aliases.iter().filter_map(move |(real, dir)| {
+        let rest = path.strip_prefix(real.as_str())?;
+        (rest.is_empty() || rest.starts_with('/')).then(|| format!("{dir}{rest}"))
+    })
 }
 
 // orchestrator.go:774
