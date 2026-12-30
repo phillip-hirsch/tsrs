@@ -18,32 +18,32 @@ and suggestions before its implementation commit. Upstream skips remain explicit
 | no-confusing-void-expression | Updated to ebed7309 |
 | no-deprecated | Updated to 451b730e (tsgolint #1595) |
 | no-duplicate-type-constituents | Updated to 3d461129 (tsgolint #1592) |
-| no-floating-promises | Updated to 1696fe03 |
+| no-floating-promises | Updated to fc8c695c (tsgolint #1466, #1467, #1469, #1470, #1471) |
 | no-for-in-array | Updated to Go HEAD |
-| no-implied-eval | Updated to Go HEAD |
-| no-meaningless-void-operator | Updated to bcdea900 |
-| no-misused-promises | Updated to 1ae4bbd5 |
+| no-implied-eval | Updated to fc8c695c (tsgolint #1472, #1473) |
+| no-meaningless-void-operator | Updated to fc8c695c (tsgolint #1475) |
+| no-misused-promises | Updated to fc8c695c (tsgolint #1476, #1477, #1479, #1480, #1481, #1558) |
 | no-misused-spread | Updated to Go HEAD |
-| no-mixed-enums | Updated to ddba56df |
-| no-redundant-type-constituents | Updated to Go HEAD |
+| no-mixed-enums | Updated to fc8c695c (tsgolint #1482, #1483, #1484) |
+| no-redundant-type-constituents | Updated to fc8c695c (tsgolint #1485, #1486, #1489-#1492) |
 | no-unnecessary-boolean-literal-compare | Updated to f34954b2 (tsgolint #1593) |
-| no-unnecessary-condition | Updated to 6753fe58 |
+| no-unnecessary-condition | Updated to fc8c695c (tsgolint #1494 to #1497 and #1499 to #1502) |
 | no-unnecessary-qualifier | Updated to db8a0556 |
-| no-unnecessary-template-expression | Updated to fc051153 |
+| no-unnecessary-template-expression | Updated to fc8c695c (tsgolint #1503 to #1508) |
 | no-unnecessary-type-conversion | Updated to 545623a6 (tsgolint #1596) |
-| no-unnecessary-type-arguments | Updated to c03595f3 |
-| no-unnecessary-type-parameters | Updated to Go HEAD |
+| no-unnecessary-type-arguments | Updated to fc8c695c (tsgolint #1509 and #1510) |
+| no-unnecessary-type-parameters | Updated to fc8c695c (tsgolint #1520) |
 | no-unnecessary-type-assertion | Updated to 376455db (tsgolint #1511, #1514, #1515) |
-| no-useless-default-assignment | Updated to 32380555, plus ef357f56 (tsgolint #1550) |
-| no-unsafe-argument | Updated to Go HEAD |
-| no-unsafe-assignment | Updated to 0b56f6a8 |
-| no-unsafe-call | Updated to Go HEAD |
+| no-useless-default-assignment | Updated to fc8c695c (tsgolint #1535 and #1550) |
+| no-unsafe-argument | Updated to fc8c695c (tsgolint #1521, #1522) |
+| no-unsafe-assignment | Updated to fc8c695c (tsgolint #1526, #1527, #1528) |
+| no-unsafe-call | Updated to fc8c695c (tsgolint #1531, #1532) |
 | no-unsafe-class-instance-assignment | Added from tsgolint #1372 |
-| no-unsafe-enum-assignment | Updated to Go HEAD |
+| no-unsafe-enum-assignment | Updated to fc8c695c (tsgolint #1536, #1537, #1538, #1539, #1552) |
 | no-unsafe-enum-comparison | Updated to a3d65118 |
-| no-unsafe-member-access | Updated to Go HEAD |
-| no-unsafe-return | Updated to Go HEAD |
-| no-unsafe-type-assertion | Updated to Go HEAD |
+| no-unsafe-member-access | Updated to fc8c695c (tsgolint #1542, #1543) |
+| no-unsafe-return | Updated to fc8c695c (tsgolint #1529) |
+| no-unsafe-type-assertion | Updated to fc8c695c (tsgolint #1534) |
 | no-unsafe-unary-minus | Updated to Go HEAD |
 | non-nullable-type-assertion-style | Updated to 020d62f7 |
 | only-throw-error | Updated to Go HEAD |
@@ -58,10 +58,10 @@ and suggestions before its implementation commit. Upstream skips remain explicit
 | prefer-reduce-type-parameter | Updated to Go HEAD |
 | prefer-return-this-type | Updated to ad57e7cc |
 | prefer-string-starts-ends-with | Updated to 8f5e7852 |
-| promise-function-async | Updated to b28c8705 |
+| promise-function-async | Updated to fc8c695c (tsgolint #1541) |
 | related-getter-setter-pairs | Updated to Go HEAD |
 | require-array-sort-compare | Updated to Go HEAD |
-| require-await | Updated to Go HEAD |
+| require-await | Updated to fc8c695c (tsgolint #1558) |
 | restrict-plus-operands | Updated to Go HEAD |
 | restrict-template-expressions | Updated to c21e8f5e |
 | return-await | Updated to Go HEAD |

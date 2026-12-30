@@ -1,11 +1,9 @@
 // `run()` end to end on native targets, over the in-memory `host::test_host`.
 
-use std::io::Write;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::MutexGuard;
 
 use tsrs_ast::Diagnostic;
 use tsrs_core::P;
-use tsrs_execute::tsc::System;
 
 use super::*;
 
@@ -200,12 +198,12 @@ fn host_write_error_reaches_ts5033() {
     host::test_host::FAIL_WRITES
         .lock()
         .unwrap()
-        .push(("/p/out".to_string(), "Permission denied (os error 13)".to_string()));
+        .push(("/p/out".to_string(), "mkdir /p/out: permission denied".to_string()));
     let (status, _, stdout) =
         run_captured("/p", 0, &["a.ts", "--outDir", "out", "--pretty", "false"]);
     assert_eq!(
         stdout,
-        "error TS5033: Could not write file '/p/out/a.js': Permission denied (os error 13).\n"
+        "error TS5033: Could not write file '/p/out/a.js': mkdir /p/out: permission denied.\n"
     );
     assert_eq!(status, 2);
 }

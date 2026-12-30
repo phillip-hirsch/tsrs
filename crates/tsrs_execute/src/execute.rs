@@ -9,7 +9,7 @@ use tsrs_core::P;
 use tsrs_core::tspath;
 use tsrs_diagnostics as diagnostics;
 use tsrs_tsoptions::{self as tsoptions, CompilerOptionsValue, ParseConfigHost, ParsedCommandLine};
-use tsrs_vfs::FS;
+use tsrs_vfs::{FS, listingvfs};
 
 use crate::tsc::{
     self, CommandLineResult, CompileTimes, EmitInput, ExitStatus, ExtendedConfigCache, System,
@@ -21,11 +21,33 @@ use crate::tsc::{
 pub struct SysParseConfigHost {
     sys: &'static dyn System,
     fs: Arc<dyn FS>,
+    listings: Option<Arc<listingvfs::FS<Arc<dyn FS>>>>,
 }
 
 /// The config parse host for `sys` (leaked: tsoptions keeps it for the parsed command line's lifetime).
 pub fn parse_config_host(sys: &'static dyn System) -> &'static SysParseConfigHost {
-    Box::leak(Box::new(SysParseConfigHost { sys, fs: sys.fs() }))
+    Box::leak(Box::new(SysParseConfigHost { sys, fs: sys.fs(), listings: None }))
+}
+
+/// The config parse host of a command that is not a build.
+///
+/// tsrs-only (notes/perf-windows-directory-listings.md): on Windows, config parsing and program construction share the
+/// directories they read. Watch mode calls `stop_sharing_listings` before it starts.
+fn one_shot_parse_config_host(sys: &'static dyn System) -> &'static SysParseConfigHost {
+    if !cfg!(windows) {
+        return parse_config_host(sys);
+    }
+    let listings = Arc::new(listingvfs::from(sys.fs()));
+    let fs: Arc<dyn FS> = Arc::<listingvfs::FS<_>>::clone(&listings);
+    Box::leak(Box::new(SysParseConfigHost { sys, fs, listings: Some(listings) }))
+}
+
+impl SysParseConfigHost {
+    fn stop_sharing_listings(&self) {
+        if let Some(listings) = &self.listings {
+            listings.disable();
+        }
+    }
 }
 
 impl ParseConfigHost for SysParseConfigHost {
@@ -133,7 +155,7 @@ pub fn command_line_with_testing(
         tsrs_compiler::set_max_memory_from_cli(bytes);
         args.drain(pos..pos + 2);
     }
-    let host = parse_config_host(sys);
+    let host = one_shot_parse_config_host(sys);
     let mut command = tsoptions::parse_command_line(&args, host);
     configure_performance(&command.raw);
     if tsrs_core::NO_THREADS {
@@ -208,7 +230,7 @@ fn tsc_compilation(
         };
     }
 
-    let fs = sys.fs();
+    let fs = Arc::clone(&host.fs);
     if !command_line_options.project.is_empty() {
         if !command_line.file_names().is_empty() {
             report_diagnostic(new_compiler_diagnostic(
@@ -351,6 +373,7 @@ fn tsc_compilation(
             return not_supported(sys, "watch mode (--watch) on this platform");
         }
         let backend = testing.and_then(crate::tsc::CommandLineTesting::watch_backend);
+        host.stop_sharing_listings();
         let watcher = crate::watcher::run_watcher(
             ctx,
             sys,
@@ -373,6 +396,7 @@ fn tsc_compilation(
         return perform_incremental_compilation(
             ctx,
             sys,
+            fs,
             config_for_compilation,
             &report_diagnostic,
             format_diagnostic.as_ref(),
@@ -385,6 +409,7 @@ fn tsc_compilation(
     perform_compilation(
         ctx,
         sys,
+        fs,
         config_for_compilation,
         &report_diagnostic,
         format_diagnostic.as_ref(),
@@ -441,6 +466,7 @@ fn leaf_freeing_allowed(
 fn perform_compilation(
     ctx: &Context,
     sys: &'static dyn System,
+    fs: Arc<dyn FS>,
     config: P<ParsedCommandLine>,
     report_diagnostic: &tsc::DiagnosticReporter,
     format_diagnostic: Option<&tsc::DiagnosticFormatter>,
@@ -458,7 +484,7 @@ fn perform_compilation(
     };
     let host = new_cached_fs_compiler_host(
         sys.get_current_directory(),
-        sys.fs(),
+        fs,
         sys.default_library_path(),
         Some(extended_config_cache),
         Some(get_trace_from_sys(sys, testing)),
@@ -506,6 +532,9 @@ fn perform_compilation(
     if let Some(content_mapper_host) = &content_mapper_host {
         compile_times.content_mapper_times = content_mapper_host.timings();
     }
+    if testing.is_none() {
+        program.prepare_one_shot_js_emit();
+    }
     let (result, _) = emit_and_report_statistics(
         ctx,
         &EmitInput {
@@ -534,6 +563,7 @@ fn perform_compilation(
 fn perform_incremental_compilation(
     ctx: &Context,
     sys: &'static dyn System,
+    fs: Arc<dyn FS>,
     config: P<ParsedCommandLine>,
     report_diagnostic: &tsc::DiagnosticReporter,
     format_diagnostic: Option<&tsc::DiagnosticFormatter>,
@@ -551,7 +581,7 @@ fn perform_incremental_compilation(
     };
     let host = new_cached_fs_compiler_host(
         sys.get_current_directory(),
-        sys.fs(),
+        fs,
         sys.default_library_path(),
         Some(extended_config_cache),
         Some(get_trace_from_sys(sys, testing)),
@@ -732,7 +762,7 @@ fn tsc_build_compilation(
         sys.write("Usage: tsrs -b [projects...] [options]\n  See `tsc -b --help` for options.\n  --fast  Enable tsrs performance modes that may differ from pinned TypeScript behavior.\n");
         return CommandLineResult { watcher: None, status: ExitStatus::Success };
     }
-    // tsrs-only: no file watching backend on this platform (Windows; Go has ReadDirectoryChangesW).
+    // tsrs-only: no file watching backend on this platform.
     if build_command.compiler_options.watch.is_true()
         && testing.is_none()
         && !tsrs_fswatch::default().available()

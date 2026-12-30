@@ -6,6 +6,8 @@ use std::time::SystemTime;
 use tsrs_core::{stringutil, tspath};
 
 use crate::internal::{self, Common, IoDirEntry, IoFS, RootFor};
+#[cfg(windows)]
+use crate::listingvfs::DirectoryListing;
 use crate::{Entries, FS, FileInfo, FileMode, FsError};
 
 // FS creates a new FS from the OS file system.
@@ -110,6 +112,26 @@ impl FS for OsFS {
         self.common.get_accessible_entries(path)
     }
 
+    // Only on Windows, where a few threads already reach the most calls per second: a listing costs more than a probe,
+    // but one replaces many (notes/perf-windows-directory-listings.md).
+    #[cfg(windows)]
+    fn list_directory(&self, path: &str, limit: usize) -> DirectoryListing {
+        if tspath::is_network_path(path) {
+            return DirectoryListing::Unknown;
+        }
+        let split = internal::split_path(path);
+        let directory = DirFS { dir: split.root() };
+        let entries = directory.join(split.rest()).and_then(|full| read_dir_entries(&full, limit));
+        match entries {
+            Ok(Some(mut entries)) => {
+                entries.sort_by(|a, b| a.name.cmp(&b.name));
+                DirectoryListing::Entries(entries)
+            }
+            Err(FsError::NotExist) => DirectoryListing::Missing,
+            Ok(None) | Err(_) => DirectoryListing::Unknown,
+        }
+    }
+
     fn stat(&self, path: &str) -> Option<FileInfo> {
         if tspath::is_network_path(path) {
             return None;
@@ -119,6 +141,21 @@ impl FS for OsFS {
 
     fn realpath(&self, path: &str) -> String {
         os_fs_realpath(path)
+    }
+
+    // Where `realpath` is `walk_symlinks`, which asks the system about every component of the path.
+    #[cfg(not(any(target_os = "linux", windows)))]
+    fn realpath_in(&self, real_directory: &dyn Fn() -> String, name: &str) -> Option<String> {
+        let mut path = real_directory();
+        if !path.ends_with('/') {
+            path.push('/');
+        }
+        path.push_str(name);
+        if path.contains('\\') || tspath::is_network_path(&path) {
+            return None;
+        }
+        let is_link = fs::symlink_metadata(&path).ok()?.file_type().is_symlink();
+        (!is_link).then_some(path)
     }
 
     fn write_file(&self, path: &str, content: &str) -> Result<(), String> {
@@ -619,6 +656,11 @@ fn is_reparse_point(path: &str) -> bool {
     }
 }
 
+// The text of Go's *fs.PathError.
+fn path_error(op: &str, path: &str, err: &io::Error) -> String {
+    format!("{op} {path}: {}", tsrs_core::gocompat::errno_text(err))
+}
+
 fn remove_all(path: &str) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -629,21 +671,49 @@ fn remove_all(path: &str) -> io::Result<()> {
 }
 
 impl OsFS {
-    fn write_file_with_flag(path: &str, content: &str, append: bool) -> io::Result<()> {
+    fn write_file_with_flag(path: &str, content: &str, append: bool) -> Result<(), String> {
         use std::io::Write;
-        let mut options = fs::File::options();
-        options.write(true).create(true);
-        if append {
-            options.append(true);
-        } else {
-            options.truncate(true);
+        // Go empties an existing file first. ext4 then starts writing the new data to disk when the file is closed, which
+        // makes a rebuild over old output wait for the disk. So overwrite the old contents and cut off what is left.
+        let mut file = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .append(append)
+            .open(path)
+            .map_err(|err| path_error("open", path, &err))?;
+        // An empty write changes nothing by itself, but `--build` compares the modified time of outputs, so cut then too.
+        let cut = !append
+            && file.metadata().is_ok_and(|info| {
+                info.is_file() && (content.is_empty() || info.len() > content.len() as u64)
+            });
+        file.write_all(content.as_bytes()).map_err(|err| path_error("write", path, &err))?;
+        if cut {
+            file.set_len(content.len() as u64).map_err(|err| path_error("truncate", path, &err))?;
         }
-        let mut file = options.open(path)?;
-        file.write_all(content.as_bytes())
+        Ok(())
     }
 
-    fn ensure_directory_exists(directory_path: &str) -> io::Result<()> {
-        fs::create_dir_all(directory_path)
+    // os.MkdirAll. `fs::create_dir_all` makes the same directories, but its error doesn't say which one failed.
+    fn ensure_directory_exists(directory_path: &str) -> Result<(), String> {
+        if let Ok(info) = fs::metadata(directory_path) {
+            return if info.is_dir() {
+                Ok(())
+            } else {
+                Err(format!("mkdir {directory_path}: not a directory"))
+            };
+        }
+        let parent = tspath::get_directory_path(directory_path);
+        if parent.len() < directory_path.len() {
+            Self::ensure_directory_exists(&parent)?;
+        }
+        match fs::create_dir(directory_path) {
+            // Another thread may have made it since the check above.
+            Err(err) if !fs::symlink_metadata(directory_path).is_ok_and(|info| info.is_dir()) => {
+                Err(path_error("mkdir", directory_path, &err))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn write_file_ensuring_dir(path: &str, content: &str, append: bool) -> Result<(), String> {
@@ -654,9 +724,8 @@ impl OsFS {
         if Self::write_file_with_flag(path, content, append).is_ok() {
             return Ok(());
         }
-        Self::ensure_directory_exists(&tspath::get_directory_path(&tspath::normalize_path(path)))
-            .map_err(|e| e.to_string())?;
-        Self::write_file_with_flag(path, content, append).map_err(|e| e.to_string())
+        Self::ensure_directory_exists(&tspath::get_directory_path(&tspath::normalize_path(path)))?;
+        Self::write_file_with_flag(path, content, append)
     }
 }
 
@@ -772,6 +841,24 @@ fn base(path: &str) -> String {
     }
 }
 
+// The entries of the directory at an OS path in the system's order; None when there are more than `limit`.
+fn read_dir_entries(full: &str, limit: usize) -> Result<Option<Vec<IoDirEntry>>, FsError> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(full).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        let type_ = match entry.file_type() {
+            Ok(ft) => file_type_mode(ft),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io_error(e)),
+        };
+        if entries.len() == limit {
+            return Ok(None);
+        }
+        entries.push(IoDirEntry { name: entry.file_name().to_string_lossy().into_owned(), type_ });
+    }
+    Ok(Some(entries))
+}
+
 impl IoFS for DirFS<'_> {
     fn stat(&self, name: &str) -> Result<FileInfo, FsError> {
         let full = self.join(name)?;
@@ -791,17 +878,7 @@ impl IoFS for DirFS<'_> {
 
     fn read_dir(&self, name: &str) -> Result<Vec<IoDirEntry>, FsError> {
         let full = self.join(name)?;
-        let mut entries = Vec::new();
-        for entry in fs::read_dir(&full).map_err(io_error)? {
-            let entry = entry.map_err(io_error)?;
-            let type_ = match entry.file_type() {
-                Ok(ft) => file_type_mode(ft),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(io_error(e)),
-            };
-            entries
-                .push(IoDirEntry { name: entry.file_name().to_string_lossy().into_owned(), type_ });
-        }
+        let mut entries = read_dir_entries(&full, usize::MAX)?.unwrap_or_default();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
     }
