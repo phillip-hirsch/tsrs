@@ -173,40 +173,40 @@ What a user gets (`load`: read, parse and bind once, the whole process):
 
 | Build, threads | Files | Time in ms | Instructions in millions | Peak memory in MB |
 | --- | --- | --- | --- | --- |
-| Plain, 1 | tests | 457 / 402 | 5,801 / 5,479 | 132.8 / 109.1 |
-| Plain, 1 | libraries | 15.8 / 12.5 | 208 / 173 | 17.0 / 14.9 |
-| Plain, 4 | tests | 148 / 138 | 5,813 / 5,492 | 135.9 / 108.8 |
-| Plain, 4 | libraries | 11.0 / 8.9 | 210 / 175 | 18.0 / 15.6 |
-| PGO, 1 | tests, half | 196 / 177 | 2,392 / 2,302 | 62.6 / 51.2 |
-| PGO, 1 | libraries, half | 9.9 / 8.4 | 121 / 109 | 12.6 / 10.9 |
-| PGO, 4 | tests, half | 66.8 / 63.6 | 2,398 / 2,308 | 63.7 / 51.8 |
-| PGO, 4 | libraries, half | 8.3 / 7.3 | 122 / 110 | 13.5 / 11.6 |
+| Plain, 1 | tests | 425 / 383 | 5,722 / 5,455 | 132.5 / 109.1 |
+| Plain, 1 | libraries | 14.8 / 12.0 | 201 / 173 | 16.9 / 14.9 |
+| Plain, 4 | tests | 148 / 139 | 5,740 / 5,480 | 135.6 / 109.1 |
+| Plain, 4 | libraries | 10.0 / 8.3 | 203 / 174 | 17.9 / 15.6 |
+| PGO, 1 | tests, half | 190 / 173 | 2,362 / 2,296 | 62.3 / 51.2 |
+| PGO, 1 | libraries, half | 10.3 / 8.8 | 117 / 109 | 12.5 / 10.9 |
+| PGO, 4 | tests, half | 66.0 / 62.8 | 2,366 / 2,299 | 63.5 / 51.7 |
+| PGO, 4 | libraries, half | 8.2 / 7.3 | 119 / 110 | 13.4 / 11.6 |
 
 The operating system opens and reads the files in most of that time. Without it, in ms:
 
 | Build, threads | Files | Parse | Parse and bind | Bind |
 | --- | --- | --- | --- | --- |
-| Plain, 1 | tests | 65.8 / 36.4 | 105.3 / 61.5 | 36.1 / 24.8 |
-| Plain, 1 | libraries | 6.20 / 4.05 | 9.92 / 6.36 | 3.74 / 2.28 |
-| Plain, 4 | tests | 18.1 / 10.1 | 28.8 / 17.4 | 10.2 / 7.14 |
-| Plain, 4 | libraries | 3.65 / 2.50 | 5.89 / 3.91 | 2.26 / 1.38 |
-| PGO, 1 | tests, half | 26.2 / 16.2 | 41.1 / 26.2 | 13.8 / 9.99 |
-| PGO, 1 | libraries, half | 3.29 / 2.31 | 5.16 / 3.60 | 1.80 / 1.24 |
-| PGO, 4 | tests, half | 7.37 / 4.49 | 11.6 / 7.75 | 4.01 / 3.08 |
-| PGO, 4 | libraries, half | 2.73 / 2.05 | 4.30 / 3.14 | 1.47 / 1.06 |
+| Plain, 1 | tests | 58.1 / 34.8 | 94.5 / 58.6 | 33.4 / 23.8 |
+| Plain, 1 | libraries | 5.53 / 3.81 | 9.04 / 6.10 | 3.46 / 2.24 |
+| Plain, 4 | tests | 17.2 / 10.0 | 27.5 / 17.2 | 10.0 / 7.12 |
+| Plain, 4 | libraries | 3.29 / 2.37 | 5.46 / 3.79 | 2.15 / 1.33 |
+| PGO, 1 | tests, half | 25.0 / 17.1 | 39.9 / 26.3 | 13.1 / 9.91 |
+| PGO, 1 | libraries, half | 3.15 / 2.24 | 4.92 / 3.52 | 1.77 / 1.28 |
+| PGO, 4 | tests, half | 7.11 / 4.47 | 11.4 / 7.65 | 4.29 / 3.08 |
+| PGO, 4 | libraries, half | 2.58 / 1.99 | 4.09 / 3.03 | 1.45 / 1.05 |
 
 Reads of shared trees as a checker does them, in ms, on all files with the plain build and on the half with PGO:
 
 | Mode | Files | Plain, 1 thread | Plain, 4 threads | PGO, 1 thread | PGO, 4 threads |
 | --- | --- | --- | --- | --- | --- |
-| `visit`: all nodes | tests | 8.30 / 7.64 | 3.58 / 2.76 | 3.91 / 3.45 | 1.68 / 1.26 |
-| | libraries | 0.70 / 0.65 | 0.45 / 0.38 | 0.49 / 0.43 | 0.42 / 0.38 |
-| `resolve`: the name of each identifier | tests | 31.5 / 27.1 | 9.48 / 7.94 | 12.9 / 11.9 | 4.05 / 3.63 |
-| | libraries | 3.35 / 2.71 | 2.03 / 1.64 | 1.69 / 1.60 | 1.41 / 1.39 |
-| `climb`: all ancestors of each identifier | tests | 10.6 / **13.2** | 4.13 / 4.11 | 5.51 / **6.24** | 2.06 / 1.93 |
-| | libraries | 0.88 / **1.14** | 0.55 / **0.69** | 0.68 / **0.79** | 0.59 / **0.67** |
-| `containers`: its file, class, `this` container and root declaration | tests | 15.0 / **18.8** | 5.29 / **5.79** | 8.23 / **9.10** | 2.75 / **2.82** |
-| | libraries | 1.19 / **1.72** | 0.72 / **1.08** | 1.04 / **1.28** | 0.88 / **1.11** |
+| `visit`: all nodes | tests | 8.25 / 7.60 | 3.56 / 2.77 | 3.88 / 3.53 | 1.68 / 1.27 |
+| | libraries | 0.69 / 0.65 | 0.42 / 0.40 | 0.48 / 0.43 | 0.41 / 0.37 |
+| `resolve`: the name of each identifier | tests | 29.7 / 26.9 | 9.42 / 8.04 | 12.7 / 11.7 | 4.02 / 3.65 |
+| | libraries | 3.45 / 2.72 | 2.08 / 1.52 | 1.90 / 1.59 | 1.54 / 1.31 |
+| `climb`: all ancestors of each identifier | tests | 10.5 / **13.0** | 4.22 / 4.10 | 5.42 / **6.10** | 2.06 / 1.96 |
+| | libraries | 0.88 / **1.17** | 0.53 / **0.69** | 0.68 / **0.77** | 0.61 / **0.67** |
+| `containers`: its file, class, `this` container and root declaration | tests | 14.6 / **19.0** | 5.25 / **5.76** | 7.81 / **9.12** | 2.73 / **2.82** |
+| | libraries | 1.18 / **1.71** | 0.71 / **1.05** | 0.99 / **1.22** | 0.83 / **1.06** |
 
 The bold numbers are the ones where Rust is faster. One step to the parent takes Blood 1.8 ns and Rust 0.8 ns. Rust follows a pointer. Here the id of the
 parent first has to become an address, with a subtraction and an addition between two loads, and each load waits for the one before. The loop has no other
@@ -218,12 +218,18 @@ The user accepted the slower walks up (`climb` and `containers`) for now, on 202
 there, two ways are left to try: a table per file with the container of each node, which takes memory and code, or raw pointers from `std.Unsafe`, which have no safety checks.
 
 85 more inputs have one kind of code each, such as decorators, long strings, deep nesting or JavaScript assignments. With the plain build Blood is faster on
-all of them that take longer than 0.01 ms, in parsing, in binding and in both together, with one thread and with four. `load` needs less memory on all of them,
-except for a file of one byte with four threads (2.06 and 2.20 MB). With PGO on one thread a few of them are slower in one part, by at most 0.05 ms. In three runs of everything
-these were binding 2,000 nested arrow functions (1.03 to 1.12 of the time), many regular expressions (1.06 to 1.07), nested calls (1.01 to 1.03),
-a long `else if` chain (1.00 to 1.07) and one large conformance file, `binderBinaryExpressionStressJs` (0.99 to 1.04), and parsing and binding 3,000
-nested JSX elements (0.99 to 1.07). Parsing and binding together takes less time on all others. With PGO it takes up to 1.12 times the instructions on some kinds
-(more on the file of one byte), and binding alone takes up to 1.42 times, on duplicate declarations.
+all of them that take longer than 0.01 ms, in parsing, in binding and in both together, with one thread and with four. `load` needs less memory on all of them with one thread.
+With four threads it needs more on a file of zero bytes (2.18 against 2.08 MB), on one of one byte (2.16 against 2.08 MB) and on nested calls (3.64 against 3.59 MB).
+
+With PGO on one thread, parsing and binding together is faster on all of them, but one step alone is slower on a few. In six runs, parsing a file of `require` calls took 1.02 to 1.08 times
+as long as in Rust (up to 0.4 ms more), and parsing 3,000 nested JSX elements 0.98 to 1.07 times. Binding took 1.06 to 1.12 times as long on the conformance file `binderBinaryExpressionStressJs`,
+0.98 to 1.12 times on many regular expressions, 1.02 to 1.10 times on nested arrow functions and 1.03 to 1.06 times on nested calls, less than 0.1 ms more each. Duplicate declarations
+and one more conformance file were within 3%. Parsing and binding together takes up to 1.17 times the instructions on some kinds (1.31 times on the file of one byte), and binding alone up to
+1.41 times, on duplicate declarations.
+
+The Rust parser got faster on 2026-12-26: it skips a lookahead when the current token or the next byte already decides it. Since then Blood takes more instructions than Rust to
+parse the libraries, 1.02 to 1.04 times with the plain build and 1.14 to 1.17 times with PGO, in less time. The Blood parser does not have these shortcuts yet.
+They are the next thing to port for the speed of the parser (`notes/perf-parse.md`), and the likely cause of the slower `require` calls.
 
 ### Measured and rejected
 
