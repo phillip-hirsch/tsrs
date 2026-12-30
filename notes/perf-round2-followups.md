@@ -122,8 +122,8 @@ is type-checked, CI runs on pull requests, and the workspace is at 0.11.0. The i
 
 ## Round 3, union and inference work (#100, landed; notes/perf-union-inference.md)
 
-- **Union front cache** (`TSRS_UNION_CACHE`, crates/tsrs_checker/src/unioncache.rs; on by default and off under
-  Go-compatible history, `--checkerAssignment go`; its shadow mode is in docs/DEBUGGING.md). It is a direct-mapped table in front of `getUnionType` for calls without an origin. It stores
+- **Union front cache** (`TSRS_UNION_CACHE`, crates/tsrs_checker/src/unioncache.rs; on by default, and since
+  2026-12-26 under Go-compatible history too, notes/perf-union-cache-default.md; its shadow mode is in docs/DEBUGGING.md). It is a direct-mapped table in front of `getUnionType` for calls without an origin. It stores
   a call only if that call created nothing but the union it returns, instantiated nothing, took no state-dependent
   reduction and did not return `errorType`.
   - Instructions: -0.5% to -1.1% on four corpora, with 1, 4 and 8 checkers.
@@ -420,7 +420,8 @@ or a changed constraint before revisiting the approach.
   instructions; the 128-id groups save the same at 64 and more at 4-16 for no instructions, and the sparse form is
   removed.
 - A symbol-table position index in 8/16 bits (change 6 of notes/mem-checker-heap.md): -1.4% to -1.5% peak for +0.39%
-  instructions, above the 0.3% bar.
+  instructions, above the 0.3% bar. Superseded: notes/mem-symbol-table-index.md landed 16-bit positions with fewer
+  instructions; its 8-bit variant was dropped.
 - Pre-faulting whole arena chunks on Linux (notes/linux-perf.md): peak RSS +1.2-2.2 GiB (+16% to +36%) and no wall
   gain (the faults it removes were ~25 K 2 MiB faults); with THP off it removes two thirds of the faults, but sys time
   still goes up.
