@@ -217,8 +217,10 @@ the `src` folder of VS Code (12,032 files) spends 3% of its samples in all funct
 85 more inputs have one kind of code each, such as decorators, long strings, deep nesting or JavaScript assignments. With the plain build Blood is faster on
 all of them that take longer than 0.01 ms, in parsing, in binding and in both together, with one thread and with four. `load` needs less memory on all of them,
 except for a file of one byte with four threads (2.06 and 2.20 MB). With PGO on one thread a few of them are slower in one part, by at most 0.05 ms. In three runs of everything
-these were binding 2,000 nested arrow functions (1.03 to 1.12 of the time), many regular expressions (1.06 to 1.07) and nested calls (1.01 to 1.03), and parsing and binding
-3,000 nested JSX elements (0.99 to 1.07). Parsing and binding together takes less time on all others. With PGO it takes up to 1.12 times the instructions on some kinds.
+these were binding 2,000 nested arrow functions (1.03 to 1.12 of the time), many regular expressions (1.06 to 1.07), nested calls (1.01 to 1.03),
+a long `else if` chain (1.00 to 1.07) and one large conformance file, `binderBinaryExpressionStressJs` (0.99 to 1.04), and parsing and binding 3,000
+nested JSX elements (0.99 to 1.07). Parsing and binding together takes less time on all others. With PGO it takes up to 1.12 times the instructions on some kinds
+(more on the file of one byte), and binding alone takes up to 1.42 times, on duplicate declarations.
 
 ### Measured and rejected
 
