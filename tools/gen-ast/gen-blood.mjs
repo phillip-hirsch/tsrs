@@ -244,6 +244,7 @@ for (const n of nodes) {
         f.slot = at;
         at += STORAGE[f.storage].slots;
     }
+    if (n.name === "Identifier") l.slots++; // the hash of the text, see `Ast.identifier_name`
     // The shallowest field of a name wins, as Go promotes embedded fields.
     l.byName = new Map();
     for (const f of l.fields) if (!l.byName.has(f.name)) l.byName.set(f.name, f);
@@ -348,6 +349,10 @@ function genFactory(out, n) {
     const slotsOf = (storage) => children.filter((f) => f.storage === storage).map((f) => writeSlots(f, values.get(f))[0]).join(", ");
     const adopted = `[${slotsOf("node")}], [${slotsOf("list")}]`;
     const pushes = l.fields.flatMap((f) => (values.has(f) ? writeSlots(f, values.get(f)) : Array(STORAGE[f.storage].slots).fill("0")));
+    if (n.name === "Identifier") {
+        before.push("    let hash = a.hash_of_text(text);");
+        pushes.push("hash");
+    }
     for (const name of kind ? [n.name] : [n.syntaxKindName, ...n.kindAliases]) {
         const fnName = `new_${snake(name === n.syntaxKindName ? n.name : name)}`;
         const create = `a.push_node(${kind ?? `.${name}`}, [${pushes.join(", ")}], ${adopted})`;

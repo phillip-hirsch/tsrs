@@ -114,7 +114,7 @@ rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the 
   room for more than eight. Iteration follows insertion, as Go's `SymbolTable` of the pinned commit does.
 - A `NameId` names two words with the place of a text. The names that Go starts with `\xFE` are in the first words of every `Ast` with the
   same ids, so `ast.NameId.DEFAULT` can be compared as a number. Two other ids may name the same text: compare them with `same_text`,
-  or look up `Ast.name_at(id)`, which has the hash.
+  or look up `Ast.name_at(id)`, which has the hash. An identifier keeps the hash of its text, so `identifier_name(n)` is only a read.
 - If a table has a symbol under another name than its own, a small symbol with `SymbolFlags.NameProxy` stands in the entry. The functions
   of `symbol.blood` hide it.
 
@@ -198,7 +198,10 @@ The rules that follow for the checker:
 - A `match` on the kind before other branches helps the processor to predict those. The generated `for_each_child` has one arm for the kinds with the
   same children, and a walk over a shared tree takes 35% less time with it than with a loop over a table of slots.
 - A program that parses many times in one process gets used memory back from the allocator, which then has to clear all that `Ast.reserve` asks for. The repeated rounds
-  of `binder_oracle` pay for that and a normal run does not, so compare whole runs with one round too.
+  of `binder_oracle` pay for that and a normal run does not, so compare whole runs with one round too. A language server that parses one file again must
+  reserve for that file only.
+- `load` with one round is what a user gets: each thread reads its files, and the tree takes over the text. All other modes read the files first and keep them,
+  so the text is in memory twice.
 
 ## Limits of Blood 0.0.28
 
