@@ -101,7 +101,8 @@ rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the 
   end of the next token, read from its bytes while the scanner stays where it is. It knows only ASCII names, keywords, `=>` and tokens of one byte, after
   at most one space. For all others it answers `.Unknown`, and then the look ahead of Go decides. `check_glances` in the tests compares both.
 - Code that looks past a line break must know that the scanner skips the whole line of a merge conflict marker. `next_visible_byte` does.
-- After broken JSX the token of the parser and the one of the scanner can differ, in Go too. Where Go writes `p.token = p.scanner.X()`, do it even if X has nothing to do.
+- After a JSX fragment without a closing tag, the token of the parser and the one of the scanner differ, in Go too. Each `rewind` of Go makes them the same again. So code
+  that answers in place of a look ahead or a `mark` and `rewind` calls `take_over_token` where Go rewinds, even if it only compares `p.token`.
 - Go walks long chains of nodes again and again: `a?.b?.c` of length n took n² steps in `containsNarrowableReference` and
   `isNarrowableReference`. The binder marks the links it has already decided (`chain_mark`, `reference_mark`). The answers are Go's.
 - Go's `slices.SortFunc` is not stable, but where it puts equal elements is always the same and can show in the output. `core.sort_func` is a port of it.
@@ -178,40 +179,40 @@ What a user gets (`load`: read, parse and bind once, the whole process):
 
 | Build, threads | Files | Time in ms | Instructions in millions | Peak memory in MB |
 | --- | --- | --- | --- | --- |
-| Plain, 1 | tests | 448 / 398 | 5,719 / 5,439 | 132.5 / 109.1 |
-| Plain, 1 | libraries | 15.3 / 12.0 | 201 / 170 | 16.9 / 14.9 |
-| Plain, 4 | tests | 145 / 136 | 5,730 / 5,452 | 135.6 / 109.2 |
-| Plain, 4 | libraries | 9.8 / 7.9 | 202 / 171 | 17.9 / 15.6 |
-| PGO, 1 | tests, half | 193 / 175 | 2,366 / 2,292 | 62.3 / 51.2 |
-| PGO, 1 | libraries, half | 9.5 / 8.2 | 117 / 107 | 12.5 / 10.9 |
-| PGO, 4 | tests, half | 66.5 / 63.1 | 2,372 / 2,299 | 63.6 / 51.9 |
-| PGO, 4 | libraries, half | 8.1 / 7.0 | 119 / 108 | 13.4 / 11.6 |
+| Plain, 1 | tests | 459 / 407 | 5,747 / 5,470 | 132.5 / 109.1 |
+| Plain, 1 | libraries | 16.5 / 13.1 | 201 / 170 | 16.9 / 14.9 |
+| Plain, 4 | tests | 150 / 141 | 5,760 / 5,484 | 135.6 / 110.1 |
+| Plain, 4 | libraries | 10.8 / 8.9 | 202 / 172 | 17.9 / 15.6 |
+| PGO, 1 | tests, half | 198 / 180 | 2,373 / 2,301 | 62.3 / 51.2 |
+| PGO, 1 | libraries, half | 10.4 / 9.1 | 117 / 107 | 12.5 / 10.9 |
+| PGO, 4 | tests, half | 68.7 / 65.0 | 2,380 / 2,307 | 63.5 / 51.8 |
+| PGO, 4 | libraries, half | 9.0 / 7.7 | 119 / 109 | 13.4 / 11.5 |
 
 The operating system opens and reads the files in most of that time. Without it, in ms:
 
 | Build, threads | Files | Parse | Parse and bind | Bind |
 | --- | --- | --- | --- | --- |
-| Plain, 1 | tests | 62.7 / 35.9 | 100.4 / 60.9 | 35.3 / 24.7 |
-| Plain, 1 | libraries | 5.87 / 3.77 | 9.66 / 6.14 | 3.67 / 2.27 |
-| Plain, 4 | tests | 17.1 / 9.87 | 27.5 / 17.1 | 10.0 / 7.10 |
-| Plain, 4 | libraries | 3.40 / 2.32 | 5.62 / 3.66 | 2.21 / 1.39 |
-| PGO, 1 | tests, half | 25.3 / 15.9 | 40.2 / 26.0 | 13.4 / 9.91 |
-| PGO, 1 | libraries, half | 3.13 / 2.16 | 4.97 / 3.42 | 1.75 / 1.24 |
-| PGO, 4 | tests, half | 7.08 / 4.42 | 11.3 / 7.59 | 4.03 / 3.06 |
-| PGO, 4 | libraries, half | 2.68 / 1.97 | 4.17 / 3.04 | 1.50 / 1.10 |
+| Plain, 1 | tests | 64.3 / 37.4 | 103.4 / 63.4 | 36.3 / 25.4 |
+| Plain, 1 | libraries | 5.98 / 3.98 | 9.94 / 6.25 | 3.73 / 2.38 |
+| Plain, 4 | tests | 17.6 / 10.0 | 28.2 / 17.8 | 10.2 / 7.24 |
+| Plain, 4 | libraries | 3.51 / 2.36 | 5.70 / 3.76 | 2.23 / 1.40 |
+| PGO, 1 | tests, half | 26.0 / 16.5 | 41.6 / 26.9 | 13.8 / 10.2 |
+| PGO, 1 | libraries, half | 3.15 / 2.16 | 5.20 / 3.57 | 1.75 / 1.25 |
+| PGO, 4 | tests, half | 7.17 / 4.46 | 11.5 / 7.71 | 4.13 / 3.13 |
+| PGO, 4 | libraries, half | 2.70 / 1.98 | 4.34 / 3.14 | 1.52 / 1.12 |
 
 Reads of shared trees as a checker does them, in ms, on all files with the plain build and on the half with PGO:
 
 | Mode | Files | Plain, 1 thread | Plain, 4 threads | PGO, 1 thread | PGO, 4 threads |
 | --- | --- | --- | --- | --- | --- |
-| `visit`: all nodes | tests | 8.17 / 7.84 | 3.56 / 2.73 | 3.90 / 3.48 | 1.69 / 1.25 |
-| | libraries | 0.70 / 0.65 | 0.44 / 0.39 | 0.48 / 0.45 | 0.42 / 0.37 |
-| `resolve`: the name of each identifier | tests | 30.5 / 26.8 | 9.29 / 7.89 | 12.6 / 12.0 | 3.98 / 3.57 |
-| | libraries | 3.47 / 2.70 | 2.10 / 1.61 | 1.89 / 1.64 | 1.51 / 1.34 |
-| `climb`: all ancestors of each identifier | tests | 10.6 / **13.1** | 4.09 / 4.07 | 5.49 / **6.12** | 2.04 / 1.95 |
-| | libraries | 0.89 / **1.21** | 0.56 / **0.70** | 0.67 / **0.79** | 0.58 / **0.67** |
-| `containers`: its file, class, `this` container and root declaration | tests | 14.9 / **18.9** | 5.24 / **5.69** | 8.04 / **9.02** | 2.71 / **2.78** |
-| | libraries | 1.17 / **1.76** | 0.73 / **1.09** | 0.99 / **1.30** | 0.83 / **1.09** |
+| `visit`: all nodes | tests | 8.37 / 8.03 | 3.64 / 2.78 | 3.93 / 3.71 | 1.69 / 1.28 |
+| | libraries | 0.70 / 0.64 | 0.44 / 0.41 | 0.49 / 0.44 | 0.42 / 0.37 |
+| `resolve`: the name of each identifier | tests | 31.5 / 27.6 | 9.57 / 8.02 | 13.0 / 12.6 | 4.04 / 3.65 |
+| | libraries | 3.50 / 2.74 | 2.16 / 1.61 | 1.94 / 1.65 | 1.63 / 1.37 |
+| `climb`: all ancestors of each identifier | tests | 10.7 / **13.6** | 4.38 / 4.11 | 5.53 / **6.36** | 2.08 / 1.95 |
+| | libraries | 0.88 / **1.17** | 0.56 / **0.71** | 0.68 / **0.79** | 0.58 / **0.68** |
+| `containers`: its file, class, `this` container and root declaration | tests | 15.3 / **20.0** | 5.37 / **5.81** | 8.30 / **9.71** | 2.73 / **2.83** |
+| | libraries | 1.21 / **1.78** | 0.75 / **1.08** | 1.00 / **1.33** | 0.87 / **1.14** |
 
 The bold numbers are the ones where Rust is faster. One step to the parent takes Blood 1.8 ns and Rust 0.8 ns. Rust follows a pointer. Here the id of the
 parent first has to become an address, with a subtraction and an addition between two loads, and each load waits for the one before. The loop has no other
@@ -224,14 +225,14 @@ there, two ways are left to try: a table per file with the container of each nod
 
 85 more inputs have one kind of code each, such as decorators, long strings, deep nesting or JavaScript assignments. With the plain build Blood is faster on
 all of them that take longer than 0.01 ms, in parsing, in binding and in both together, with one thread and with four. `load` needs less memory on all of them with one thread.
-With four threads it needs more on a file of zero bytes (2.20 against 2.08 MB), on one of one byte (2.21 against 2.08 MB) and on nested calls (3.61 against 3.59 MB).
+With four threads it needs more on a file of zero bytes (2.16 against 2.08 MB), on one of one byte (2.18 against 2.08 MB) and on nested calls (3.61 against 3.59 MB).
 
-With PGO on one thread, parsing is faster on all of them, and so are both steps together. Binding alone is slower on a few, by at most 0.05 ms. In six runs it took 1.06 to 1.13 times as long
-as in Rust on the conformance file `binderBinaryExpressionStressJs`, 1.06 to 1.09 times on many regular expressions, 1.05 to 1.09 times on nested arrow functions and up to 1.15 times on
-nested calls. Duplicate declarations were within 4%, with 1.41 times the instructions.
+With PGO on one thread, parsing is faster on all of them, and so are both steps together. Binding alone is slower on a few, by at most 0.05 ms. In six runs it took 1.06 to 1.11 times as long
+as in Rust on the conformance file `binderBinaryExpressionStressJs`, 1.04 to 1.07 times on many regular expressions, up to 1.10 times on nested arrow functions and up to 1.08 times on
+nested calls. Duplicate declarations were within 6%, with 1.41 times the instructions.
 
 The parser answers most look aheads of Go from the bytes of the next tokens: 41,000 are left of 174,000 on the tests, and 1,900 of 25,500 on the libraries. It takes
-fewer instructions than the Rust parser on the libraries and the tests. In repeated rounds with PGO it takes 1.11 times as many on the libraries (in 0.69 of the time), because each round clears
+fewer instructions than the Rust parser on the libraries and the tests. In repeated rounds with PGO it takes 1.12 times as many on the libraries (in 0.69 of the time), because each round clears
 the memory of the last one. A whole process with one round takes 0.92 times as many.
 
 ### Measured and rejected
