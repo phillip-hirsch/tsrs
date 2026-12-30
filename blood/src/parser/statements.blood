@@ -502,20 +502,20 @@ fn Parser.is_list_element(
         .TypeMembers => {
             // The first tests of `scan_type_member_start`, which need no look ahead.
             p.token is .OpenParenToken | .LessThanToken | .GetKeyword | .SetKeyword | .OpenBracketToken
-                || p.token is .Identifier | .StringLiteral && p.scanner.next_byte(p.ast.padded_source(p.file_text)) is ':' | '(' | ';' | ','
-                || p.look_ahead(Parser.scan_type_member_start)
+                || p.token is .Identifier | .StringLiteral | .NewKeyword
+                    && p.scanner.next_byte(p.ast.padded_source(p.file_text)) is ':' | '(' | ';' | ','
+                || p.is_named_type_member()
         }
         .ClassMembers => {
             // We allow semicolons as class elements (as specified by ES6) as long as we're
             // not in error recovery.  If we're in error recovery, we don't want an errant
             // semicolon to be treated as a class member (since they're almost always used
             // for statements.
+            if p.token == .SemicolonToken { return !in_error_recovery; }
             // `scan_class_member_start` accepts any of these whatever follows.
-            p.token is .Identifier | .StringLiteral | .NumericLiteral | .PublicKeyword | .PrivateKeyword | .ProtectedKeyword | .StaticKeyword
-                    | .GetKeyword | .SetKeyword | .OpenBracketToken | .AsteriskToken | .AtToken
-                || p.token == .ConstructorKeyword && p.scanner.next_byte(p.ast.padded_source(p.file_text)) == '('
-                || p.look_ahead(Parser.scan_class_member_start)
-                || p.token == .SemicolonToken && !in_error_recovery
+            p.token is .Identifier | .PrivateIdentifier | .StringLiteral | .NumericLiteral | .PublicKeyword | .PrivateKeyword
+                    | .ProtectedKeyword | .StaticKeyword | .GetKeyword | .SetKeyword | .OpenBracketToken | .AsteriskToken | .AtToken
+                || p.is_named_class_member()
         }
         .EnumMembers => {
             // Include open bracket computed properties. This technically also lets in indexers,
@@ -589,7 +589,7 @@ fn Parser.is_list_element(
             // bail out if the next token is [FromKeyword StringLiteral].
             // That means we're in something like `import { from "mod"`. Stop here can give better error message.
             if p.token == .FromKeyword
-                && p.look_ahead(Parser.next_token_is_token_string_literal)
+                && p.next_is({ t => t == .StringLiteral })
             {
                 return false;
             }
@@ -676,7 +676,7 @@ fn Parser.is_list_terminator(mut p: Parser, kind: ParsingContext) -> bool {
             p.token == .GreaterThanToken || p.token == .SlashToken
         }
         .JsxChildren => {
-            p.token == .LessThanToken && p.look_ahead(Parser.next_token_is_slash)
+            p.token == .LessThanToken && p.next_is({ t => t == .SlashToken })
         }
         _ => false,
     }
@@ -1017,14 +1017,7 @@ priv fn Parser.parse_declaration_worker(
 priv fn Parser.is_let_declaration(mut p: Parser) -> bool {
     // In ES6 'let' always starts a lexical declaration if followed by an identifier or {
     // or [.
-    p.look_ahead(Parser.next_token_is_binding_identifier_or_start_of_destructuring)
-}
-
-priv fn Parser.next_token_is_binding_identifier_or_start_of_destructuring(mut p: Parser) -> bool {
-    p.next_token();
-    p.is_binding_identifier()
-        || p.token == .OpenBraceToken
-        || p.token == .OpenBracketToken
+    p.next_is({ t => is_binding_identifier_kind(t) || t is .OpenBraceToken | .OpenBracketToken })
 }
 
 // Out of line, so that an arrow function without a block has no room for one on the stack.
@@ -1823,7 +1816,7 @@ priv fn Parser.parse_name_of_class_declaration_or_expression(mut p: Parser) -> O
 
 priv fn Parser.is_implements_clause(mut p: Parser) -> bool {
     p.token == .ImplementsKeyword
-        && p.look_ahead(Parser.next_token_is_identifier_or_keyword)
+        && p.next_is(token_is_identifier_or_keyword)
 }
 
 pub fn is_export_modifier<S: ast.TreeStore>(a: ast.Ast<S>, modifier: ast.NodeId) -> bool {
@@ -1923,7 +1916,7 @@ fn Parser.parse_class_element(mut p: Parser) -> ast.NodeId {
         true,
         true,
     );
-    if p.token == .StaticKeyword && p.look_ahead(Parser.next_token_is_open_brace) {
+    if p.token == .StaticKeyword && p.next_is({ t => t == .OpenBraceToken }) {
         return p.parse_class_static_block_declaration(pos, jsdoc, modifiers);
     }
     if p.parse_contextual_modifier(.GetKeyword) {
@@ -2020,11 +2013,10 @@ priv fn Parser.try_parse_constructor_declaration(
     jsdoc: u32,
     modifiers: Option<ast.ListId>
 ) -> Option<ast.NodeId> {
-    let state = p.mark();
     if p.token == .ConstructorKeyword
         || p.token == .StringLiteral
             && p.ast.raw_bytes(p.token_value()).eq("constructor")
-            && p.look_ahead(Parser.next_token_is_open_paren)
+            && p.next_is({ t => t == .OpenParenToken })
     {
         p.next_token();
         let type_parameters = p.parse_type_parameters();
@@ -2047,12 +2039,7 @@ priv fn Parser.try_parse_constructor_declaration(
         p.check_js_syntax(result);
         return .Some(result);
     }
-    p.rewind(state);
     .None
-}
-
-priv fn Parser.next_token_is_open_paren(mut p: Parser) -> bool {
-    p.next_token() == .OpenParenToken
 }
 
 priv fn Parser.parse_property_or_method_declaration(
@@ -2350,7 +2337,7 @@ priv fn Parser.parse_type_alias_declaration(
     let type_parameters = p.parse_type_parameters();
     p.parse_expected(.EqualsToken);
     let type_node =
-        if p.token == .IntrinsicKeyword && p.look_ahead(Parser.next_is_not_dot) {
+        if p.token == .IntrinsicKeyword && p.next_is({ t => t != .DotToken }) {
             p.parse_keyword_type_node()
         } else {
             p.parse_type()
@@ -2366,10 +2353,6 @@ priv fn Parser.parse_type_alias_declaration(
     p.with_jsdoc(result, jsdoc);
     p.check_js_syntax(result);
     result
-}
-
-priv fn Parser.next_is_not_dot(mut p: Parser) -> bool {
-    p.next_token() != .DotToken
 }
 
 // In an ambient declaration, the grammar only allows integer literals as initializers.
@@ -2544,7 +2527,7 @@ priv fn Parser.parse_import_declaration_or_import_equals_declaration(
     if (identifier is .Some(name) && p.ast.text_is(p.ast.text(name), "type"))
         && (p.token != .FromKeyword
             || p.is_identifier()
-                && p.look_ahead(Parser.next_token_is_from_keyword_or_equals_token))
+                && p.next_is({ t => t is .FromKeyword | .EqualsToken }))
         && (p.is_identifier()
             || p.token_after_import_definitely_produces_import_declaration())
     {
@@ -2601,15 +2584,10 @@ priv fn Parser.parse_import_declaration_or_import_equals_declaration(
     result
 }
 
-priv fn Parser.next_token_is_from_keyword_or_equals_token(mut p: Parser) -> bool {
-    p.next_token();
-    p.token == .FromKeyword || p.token == .EqualsToken
-}
-
 priv fn Parser.should_parse_import_phase_modifier(mut p: Parser) -> bool {
     match p.token {
         .CommaToken | .EqualsToken => false,
-        .FromKeyword => !p.look_ahead(Parser.next_token_is_token_string_literal),
+        .FromKeyword => !p.next_is({ t => t == .StringLiteral }),
         _ => true,
     }
 }
@@ -2652,7 +2630,7 @@ priv fn Parser.parse_import_equals_declaration(
 }
 
 priv fn Parser.parse_module_reference(mut p: Parser) -> ast.NodeId {
-    if p.token == .RequireKeyword && p.look_ahead(Parser.next_token_is_open_paren) {
+    if p.token == .RequireKeyword && p.next_is({ t => t == .OpenParenToken }) {
         return p.parse_external_module_reference();
     }
     p.parse_entity_name(
