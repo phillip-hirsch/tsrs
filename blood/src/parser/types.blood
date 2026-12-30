@@ -552,6 +552,7 @@ priv fn Parser.parse_postfix_type_rest(mut p: Parser, pos: u32, first: ast.NodeI
             .QuestionToken => {
                 // If next token is start of a type we have a conditional type
                 if p.glance().kind is .Identifier | .OpenBraceToken || p.look_ahead(Parser.next_is_start_of_type) {
+                    p.take_over_token();
                     return type_node;
                 }
                 p.next_token();
@@ -660,6 +661,7 @@ priv fn Parser.parse_non_array_type(mut p: Parser) -> ast.NodeId {
             if (next is '[' | '+' | '-' | 'r' | '/' | '*' | '\\' || next <= ' ' || next >= 0x7F) && p.is_start_of_mapped_type() {
                 return p.parse_mapped_type();
             }
+            p.take_over_token();
             p.parse_type_literal()
         }
         .OpenBracketToken => p.parse_tuple_type(),
@@ -903,7 +905,7 @@ pub fn Parser.re_scan_less_than_token(mut p: Parser) -> ast.Kind {
 
 @inline
 pub fn Parser.re_scan_greater_than_token(mut p: Parser) -> ast.Kind {
-    p.token = p.scanner.token(); // see `parse_binary_expression_or_higher`
+    p.take_over_token();
     if p.token != .GreaterThanToken { return p.token; }
     p.token = p.scanner.re_scan_greater_than_token(p.ast.padded_source(p.file_text));
     p.report_scan_errors();
@@ -1076,7 +1078,10 @@ fn Parser.is_start_of_mapped_type(mut p: Parser) -> bool {
     if bracket.kind == .OpenBracketToken {
         let name = p.glance_at(bracket.end);
         let after = p.glance_at(name.end).kind;
-        if after != .Unknown { return p.is_identifier_kind(name.kind) && after == .InKeyword; }
+        if after != .Unknown {
+            p.take_over_token();
+            return p.is_identifier_kind(name.kind) && after == .InKeyword;
+        }
     }
     p.look_ahead(Parser.next_is_start_of_mapped_type)
 }
@@ -1464,6 +1469,7 @@ priv fn Parser.parse_type_or_type_predicate(mut p: Parser) -> ast.NodeId {
     let next = p.scanner.next_byte(p.ast.padded_source(p.file_text));
     if p.is_identifier() && !(next is 'i' | ' ' | '\t' | 0x0B | 0x0C | '/' | '\\' || next >= 0x80) {
         // No `is` follows on this line. Go makes an identifier, finds that out and goes back to where it was.
+        p.take_over_token();
         p.ast.store.node_count += 1;
         p.ast.store.text_count += 1;
         p.identifier_count += 1;
@@ -1623,8 +1629,10 @@ priv fn Parser.is_index_signature_worker(mut p: Parser) -> bool {
     let first = p.glance();
     if p.is_identifier_kind(first.kind) && !ast.is_modifier_kind(first.kind) {
         let second = p.glance_at(first.end).kind;
-        if second is .ColonToken | .CommaToken { return true; }
-        if !(second is .Unknown | .QuestionToken) { return false; }
+        if !(second is .Unknown | .QuestionToken) {
+            p.take_over_token();
+            return second is .ColonToken | .CommaToken;
+        }
     }
     p.look_ahead(Parser.next_is_unambiguously_index_signature)
 }
@@ -1804,9 +1812,12 @@ fn Parser.parse_tuple_element_name_or_tuple_element_type(mut p: Parser) -> ast.N
 
 fn Parser.is_start_of_named_tuple_element(mut p: Parser) -> bool {
     if p.token != .DotDotDotToken {
-        if !token_is_identifier_or_keyword(p.token) { return false; }
-        let next = p.glance().kind;
-        if !(next is .Unknown | .QuestionToken) { return next == .ColonToken; }
+        let is_name = token_is_identifier_or_keyword(p.token);
+        let next = if is_name { p.glance().kind } else { ast.Kind.CommaToken };
+        if !(next is .Unknown | .QuestionToken) {
+            p.take_over_token();
+            return next == .ColonToken;
+        }
     }
     p.look_ahead(Parser.scan_start_of_named_tuple_element)
 }
@@ -2030,11 +2041,16 @@ priv fn Parser.parse_modifiers_for_constructor_type(mut p: Parser) -> Option<ast
 @inline(never)
 fn Parser.is_start_of_function_type_parameters(mut p: Parser) -> bool {
     let first = p.glance();
-    if first.kind == .CloseParenToken { return true; }
+    if first.kind == .CloseParenToken {
+        p.take_over_token();
+        return true;
+    }
     if !ast.is_modifier_kind(first.kind) && (p.is_identifier_kind(first.kind) || first.kind == .ThisKeyword) {
         let second = p.glance_at(first.end).kind;
-        if second is .ColonToken | .CommaToken | .QuestionToken | .EqualsToken { return true; }
-        if !(second is .Unknown | .CloseParenToken) { return false; }
+        if !(second is .Unknown | .CloseParenToken) {
+            p.take_over_token();
+            return second is .ColonToken | .CommaToken | .QuestionToken | .EqualsToken;
+        }
     }
     p.look_ahead(Parser.next_is_unambiguously_start_of_function_type)
 }
@@ -2102,6 +2118,7 @@ pub fn Parser.parse_modifiers_ex(
     stop_on_start_of_class_static_block: bool
 ) -> Option<ast.ListId> {
     if p.token == .Identifier || !(ast.is_modifier_kind(p.token) || allow_decorators && p.token == .AtToken) {
+        p.take_over_token();
         return .None;
     }
     p.parse_modifiers_worker(
@@ -2221,8 +2238,8 @@ priv fn Parser.try_parse_modifier(
 }
 
 pub fn Parser.parse_contextual_modifier(mut p: Parser, t: ast.Kind) -> bool {
-    // A nonmatching token would only mark and rewind unchanged parser state.
     if p.token != t {
+        p.take_over_token();
         return false;
     }
     p.parse_contextual_modifier_worker()
@@ -2240,7 +2257,7 @@ fn Parser.parse_contextual_modifier_worker(mut p: Parser) -> bool {
         .GetKeyword | .SetKeyword => can_follow_get_or_set_keyword(kind)
         _ => can_follow_modifier(kind)
     };
-    if follows { p.next_token(); }
+    if follows { p.next_token(); } else { p.take_over_token(); }
     follows
 }
 
@@ -2256,8 +2273,8 @@ fn Parser.look_ahead_for_modifier(mut p: Parser) -> bool {
 }
 
 priv fn Parser.parse_any_contextual_modifier(mut p: Parser) -> bool {
-    // Not a modifier: Go marks and rewinds an unchanged state (a no-op) before returning false.
     if !ast.is_modifier_kind(p.token) || (p.token == .ConstKeyword && !p.may_be_before_enum()) {
+        p.take_over_token();
         return false;
     }
     p.parse_contextual_modifier_worker()
