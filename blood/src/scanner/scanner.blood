@@ -125,6 +125,74 @@ pub fn Scanner.next_byte(s: Scanner, src: [u8]) -> u8 {
     if src[pos] == ' ' { src[pos + 1] } else { src[pos] }
 }
 
+/// A token that `glance` found and where it ends.
+@derive(Copy)
+pub struct Glance {
+    pub kind: ast.Kind
+    pub end: u32
+}
+
+/// The token at `pos`, or after one space there, if its bytes alone tell which one it is: an ASCII identifier, a keyword,
+/// `=>` or a token of one byte. Otherwise the kind is `.Unknown`, and so is that of a glance after it. The scanner does not
+/// move, so a look ahead that this answers has no state to save.
+@inline
+@overflow(wrap)
+pub fn Scanner.glance(s: Scanner, src: [u8], pos: u32) -> Glance {
+    let unknown = Glance { kind: .Unknown, end: 0xFFFF_FFFF };
+    let end = s.end.to_u64();
+    let start = pos.to_u64();
+    if start >= end || !s.skip_trivia { return unknown; }
+    let bytes = src[..end + core.PADDING.len()];
+    if bytes[start] == ' ' { start += 1; }
+    let kind = START_KINDS[bytes[start]];
+    if start >= end { return unknown; }
+    if kind == .Unknown {
+        let is_asterisk = bytes[start] == '*' && !(bytes[start + 1] is '*' | '=');
+        return if is_asterisk { Glance { kind: .AsteriskToken, end: start.to_u32() + 1 } } else { unknown };
+    }
+    if kind != .Identifier {
+        if CONTINUED_BY[bytes[start]] & CONTINUES[bytes[start + 1]] != 0 {
+            let is_arrow = bytes[start] == '=' && bytes[start + 1] == '>' && start + 1 < end;
+            return if is_arrow { Glance { kind: .EqualsGreaterThanToken, end: start.to_u32() + 2 } } else { unknown };
+        }
+        return Glance { kind, end: start.to_u32() + 1 };
+    }
+    let low = std.bytes.load_u64_le(bytes, start);
+    let ends = identifier_ends(low);
+    let at = start + ends.trailing_zeros() / 8;
+    if ends != 0 {
+        kind = short_identifier_kind(low & bytes_before(ends));
+    } else {
+        let high = std.bytes.load_u64_le(bytes, start + 8);
+        ends = identifier_ends(high);
+        at = start + 8 + ends.trailing_zeros() / 8;
+        if ends != 0 { kind = keyword_or_identifier(low, high & bytes_before(ends)); }
+        while ends == 0 && at < end {
+            ends = identifier_ends(std.bytes.load_u64_le(bytes, at));
+            at += ends.trailing_zeros() / 8;
+        }
+    }
+    if at > end || bytes[at] >= 0x80 || bytes[at] == '\\' || bytes[at] == '$' { return unknown; }
+    Glance { kind, end: at.to_u32() }
+}
+
+/// The byte after the current token and the spaces, tabs and line breaks there. 0 at the end of the text, and for a byte that may start a
+/// merge conflict marker, because the scanner skips the line of a marker.
+@inline(never)
+@overflow(wrap)
+pub fn Scanner.next_visible_byte(s: Scanner, src: [u8]) -> u8 {
+    let bytes = src[..s.end.to_u64() + core.PADDING.len()];
+    let pos = s.state.pos.to_u64();
+    let starts_line = false;
+    while pos < s.end.to_u64() {
+        let byte = bytes[pos];
+        if !(byte is ' ' | '\t' | '\n' | '\r') { return if starts_line && byte is '<' | '=' | '>' | '|' { 0 } else { byte }; }
+        starts_line = byte is '\n' | '\r';
+        pos += 1;
+    }
+    0
+}
+
 /// The bytes of a value that this scanner made.
 pub fn Scanner.value(s: Scanner, src: [u8], t: core.Text) -> [u8] {
     if t.count == 0 { return []; }
@@ -945,10 +1013,10 @@ priv fn Scanner.scan_byte_slash(mut s: Scanner, src: [u8]) -> Option<ast.Kind> {
 // After the first line break, only the closing delimiter and final line start remain relevant.
 // Keep the final line start for comment directives; CRLF ends after LF, like the scalar loop.
 priv fn Scanner.scan_multi_line_comment_tail(mut s: Scanner, src: [u8]) -> (bool, u32) {
-    let text = s.text(src);
     let start = s.state.pos.to_u64();
     let end = s.end.to_u64();
-    let close = text.find(start, end, "*/");
+    let text = src[..end + core.PADDING.len()];
+    let close = comment_end(text, start, end);
     let line_start = close;
     while line_start > start {
         let b = text[line_start - 1];
@@ -1604,6 +1672,8 @@ pub fn Scanner.scan_jsx_identifier(mut s: Scanner, src: [u8]) -> ast.Kind {
         // Do note that this means that `scanJsxIdentifier` effectively _mutates_ the visible token without advancing to a new token
         // Any caller should be expecting this behavior and should only read the pos or token value after calling it.
         // Here scanIdentifierParts is reused to ensure Unicode escapes are handled.
+        let next = src[s.state.pos.to_u64()];
+        if next < 0x80 && !IS_ASCII_IDENTIFIER_PART[next] && !(next is '-' | ':' | '\\') { return s.state.token; }
         let parts = s.scan_identifier_parts(src, IdentifierVariant.JSX);
         s.state.token_value = s.concat_value(src, s.state.token_value, parts);
         s.state.token = get_identifier_token(s.value(src, s.state.token_value));

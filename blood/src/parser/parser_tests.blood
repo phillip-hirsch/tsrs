@@ -202,6 +202,140 @@ test "the first tests for declarations and members agree with a look ahead" {
     }
 }
 
+test "a glance agrees with the scanner" {
+    let samples = token_samples();
+    for space in ["", " ", "  ", "\t", "\n", "/**/", "\\", "\u{A0}"] {
+        for next in samples {
+            for after in ["", " ", "=", "*", "a", "1", "$", "é", "\\u0061", ">", ".", "?", "ThisNameIsLongerThanSixteenBytes"] {
+                let p = at_first_token("($space$next$after");
+                let glance = p.glance();
+                if glance.kind == .Unknown { assert p.glance_at(glance.end).kind == .Unknown; continue; }
+                assert p.next_token() == glance.kind;
+                assert p.scanner.token_end() == glance.end && !p.has_preceding_line_break();
+            }
+        }
+    }
+}
+
+fn glance_kind(text: str) -> ast.Kind { at_first_token(text).glance().kind }
+
+test "a glance knows plain tokens and stops at the end of the text" {
+    assert glance_kind("( a") == .Identifier && glance_kind("(of)") == .OfKeyword && glance_kind("( =>") == .EqualsGreaterThanToken;
+    assert glance_kind("()") == .CloseParenToken && glance_kind("( [") == .OpenBracketToken && glance_kind("(*") == .AsteriskToken;
+    let p = at_first_token("(name=>");
+    p.scanner.set_text_end(3);
+    assert p.glance_at(1).kind == .Unknown;
+    p.scanner.set_text_end(5);
+    assert p.glance_at(1).kind == .Identifier && p.glance_at(5).kind == .Unknown;
+    p.scanner.set_text_end(6);
+    assert p.glance_at(5).kind != .EqualsGreaterThanToken;
+}
+
+test "the next visible byte starts the next token" {
+    let samples = token_samples();
+    for space in ["", " ", "\n", "\r\n\t", "\n<<<<<<< a\n", "\n=======\n", "\r\n||||||| b\r\n", " \n>>>>>>> c\n", "\n<<<<<<\n"] {
+        for next in samples {
+            let text = "{$space$next b";
+            let p = at_first_token(text);
+            let byte = p.scanner.next_visible_byte(p.ast.padded_source(p.file_text));
+            // The callers look ahead for the others.
+            if byte <= ' ' || byte >= 0x7F || byte is '/' | '*' { continue; }
+            p.next_token();
+            assert text.byte(p.scanner.token_start().to_u64()) == byte;
+        }
+    }
+    // A type reference and a mapped type after a marker.
+    for (text, kind) in [("any\n<<<<<<< a\n.x", ast.Kind.TypeReference), ("{\n<<<<<<< a\n[K in string]: K }", .MappedType)] {
+        let p = at_first_token(text);
+        let node = p.parse_type();
+        assert p.ast.kind(node) == kind;
+    }
+}
+
+test "after broken JSX the parser takes over the token of the scanner" {
+    // The children end at the marker, but the parser still holds the token after it.
+    let ends = parse("/a.jsx", "<><\n<<<<<<< ");
+    assert ends.ast.loc(ends.ast.source_file_end_of_file_token(ends.root)).pos == 12;
+    let power = parse("/a.jsx", "<><a\n<<<<<<< x\n** 2");
+    assert power.ast.kind(power.ast.expression_statement_expression(statement(power, 0))) == .JsxFragment;
+    // Here a list asks for class members first, and that is a look ahead in Go.
+    let attributes = parse("/a.tsx", "class C { x = <a b=<><c }\n<<<<<<< x\n y />; }");
+    assert attributes.ast.nodes_of(attributes.ast.source_file_statements(attributes.root)).count == 1;
+}
+
+test "what answers in place of a look ahead takes over the token of the scanner" {
+    let kinds = [ast.Kind.Identifier, .ConstKeyword, .TypeKeyword, .GetKeyword, .StaticKeyword, .AsyncKeyword, .OpenParenToken, .LessThanToken,
+        .OpenBracketToken, .DotDotDotToken, .SemicolonToken, .CloseBraceToken, .StringLiteral, .ReadonlyKeyword, .PlusToken];
+    for text in ["</ b", "</ (", "</ (a: b)", "</>", "</ a: b", "</\nb", "</ [a in b"] {
+        for kind in kinds {
+            for i in 0..9 {
+                let p = at_first_token(text);
+                p.token = kind;
+                match i {
+                    0 => { let _ = p.is_start_of_declaration(); }
+                    1 => { let _ = p.is_list_element(.TypeMembers, false); }
+                    2 => { let _ = p.is_list_element(.ClassMembers, true); }
+                    3 => { let _ = p.parse_modifiers_ex(false, true, true); }
+                    4 => { let _ = p.parse_contextual_modifier(.GetKeyword); }
+                    5 => { let _ = p.is_start_of_named_tuple_element(); }
+                    6 => { let _ = p.is_start_of_mapped_type(); }
+                    7 => { let _ = p.is_start_of_function_type_parameters(); }
+                    _ => { let _ = p.next_is({ t => t == .Identifier }); }
+                }
+                assert p.token == p.scanner.token();
+            }
+        }
+    }
+}
+
+/// Checks every answer that a few glances give against the look ahead they save, at the first token of `text`.
+fn check_glances(text: str) {
+    let p = at_first_token(text);
+    for context in [ast.NodeFlags.None, ast.NodeFlags.YieldContext | ast.NodeFlags.AwaitContext] {
+        p.context_flags = context;
+        let state = p.mark();
+        if ast.is_modifier_kind(p.token) {
+            let answer = (p.parse_contextual_modifier_worker(), p.token);
+            p.rewind(state);
+            assert answer == (p.look_ahead_for_modifier(), p.token);
+            p.rewind(state);
+        }
+        assert p.is_start_of_declaration() == p.look_ahead(Parser.scan_start_of_declaration);
+        assert p.is_list_element(.TypeMembers, false) == p.look_ahead(Parser.scan_type_member_start);
+        assert p.is_list_element(.ClassMembers, true) == p.look_ahead(Parser.scan_class_member_start);
+        assert p.is_start_of_named_tuple_element() == p.look_ahead(Parser.scan_start_of_named_tuple_element);
+        match p.token {
+            .OpenParenToken | .LessThanToken | .AsyncKeyword => {
+                let answer = p.is_parenthesized_arrow_function_expression();
+                assert answer == p.next_is_parenthesized_arrow_function_expression();
+                p.rewind(state);
+                assert p.is_un_parenthesized_async_arrow_function()
+                    == p.look_ahead(Parser.next_is_un_parenthesized_async_arrow_function);
+                if p.token == .OpenParenToken {
+                    assert p.is_start_of_function_type_parameters() == p.look_ahead(Parser.next_is_unambiguously_start_of_function_type);
+                }
+            }
+            .OpenBracketToken => assert p.is_index_signature() == p.look_ahead(Parser.next_is_unambiguously_index_signature)
+            .OpenBraceToken => assert p.is_start_of_mapped_type() == p.look_ahead(Parser.next_is_start_of_mapped_type)
+            _ => {}
+        }
+    }
+}
+
+test "what glances answer agrees with a look ahead" {
+    let names = ["a", "of", "type", "yield", "await", "this", "if", "in", "enum", "default", "export", "static", "readonly", "async", "function"];
+    let others = ["(", ")", "[", "]", "{", "}", "<", ">", ":", ",", ";", "=", "=>", "?", "?.", "...", ".", "*", "**", "+", "!", "@", "1", "\"s\"", "`t`", "#p", "\\u0061", "é", "\n", "/**/", "", "?:", "?,", "? =", "?)", ") =>", ") {"];
+    let next: Vec<str> = [];
+    for text in names { next.push(text.clone()); }
+    for text in others { next.push(text.clone()); }
+    for first in ["(", "<", "[", "{", "async", "export", "declare", "abstract", "import", "const", "static", "readonly", "get", "default", "interface", "module", "new", "a", "...", "{ [", "( a", "( this", "async (", "export type", "export default", "export declare"] {
+        for second in next {
+            for third in next { check_glances("$first $second $third b"); }
+            for third in others { check_glances("$first$second$third"); }
+        }
+    }
+}
+
 /// Everything about the tree of `text` that does not depend on positions.
 fn shape(mut p: Parser, text: str) -> str {
     let (nodes, texts, start) = (p.ast.store.node_count, p.ast.store.text_count, p.ast.store.lists.diagnostics.len());

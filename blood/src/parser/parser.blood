@@ -113,6 +113,8 @@ pub struct Parser {
     pub has_deprecated_tag: bool
     pub has_parse_error: bool
 
+    // Whether the closing name of a JSX element in this file was not that of its start.
+    jsx_names_differ: bool
     pub identifier_count: u64
     pub not_parenthesized_arrow: Set<u32>
     arrow_tries: Vec<ParserState>
@@ -159,6 +161,7 @@ pub fn Parser.new_in(range: ast.IdRange) -> Parser {
         statement_has_await_identifier: false,
         has_deprecated_tag: false,
         has_parse_error: false,
+        jsx_names_differ: false,
         identifier_count: 0,
         not_parenthesized_arrow: [],
         arrow_tries: [],
@@ -202,6 +205,7 @@ pub fn Parser.initialize_state(mut p: Parser, opts: ast.SourceFileParseOptions, 
     p.statement_has_await_identifier = false;
     p.has_deprecated_tag = false;
     p.has_parse_error = false;
+    p.jsx_names_differ = false;
     p.identifier_count = 0;
     p.not_parenthesized_arrow.clear();
     p.arrow_tries.clear();
@@ -328,6 +332,48 @@ pub fn Parser.look_ahead(mut p: Parser, callback: (mut Parser) -> bool) -> bool 
     p.held_states -= 1;
     p.rewind(state);
     result
+}
+
+/// Sets the token of the parser to the one of the scanner, as each `rewind` does. They are the same, except after a JSX fragment without a
+/// closing tag. So whatever answers in place of a look ahead of Go must do this where Go rewinds, or broken code gets another tree.
+@inline(always)
+pub fn Parser.take_over_token(mut p: Parser) { p.token = p.scanner.token(); }
+
+/// The next token, if its bytes tell which one it is. See `Scanner.glance`. No line break comes before it.
+@inline(always)
+pub fn Parser.glance(p: Parser) -> scanner.Glance { p.glance_at(p.scanner.token_end()) }
+
+/// The token at `pos`, which is where another glance ended. Out of line, so that the callers stay small enough to be inlined.
+@inline(never)
+pub fn Parser.glance_at(p: Parser, pos: u32) -> scanner.Glance { p.scanner.glance(p.ast.padded_source(p.file_text), pos) }
+
+/// Whether `accepts` holds for the kind of the next token.
+@inline(always)
+pub fn Parser.next_is(mut p: Parser, accepts: ast.Kind -> bool) -> bool {
+    let next = p.glance().kind;
+    p.take_over_token();
+    accepts(if next != .Unknown { next } else { p.scan_ahead().0 })
+}
+
+/// Whether `accepts` holds for the kind of the next token and no line break comes before that token.
+@inline(always)
+pub fn Parser.next_on_line_is(mut p: Parser, accepts: ast.Kind -> bool) -> bool {
+    let next = p.glance().kind;
+    p.take_over_token();
+    let (kind, after_line_break) = if next != .Unknown { (next, false) } else { p.scan_ahead() };
+    !after_line_break && accepts(kind)
+}
+
+/// The kind of the next token, and whether a line break comes before it. One token changes only what this saves.
+@inline(never)
+priv fn Parser.scan_ahead(mut p: Parser) -> (ast.Kind, bool) {
+    let (state, errors, has_parse_error) = (p.scanner.mark(), p.diagnostics.len(), p.has_parse_error);
+    let found = (p.next_token(), p.has_preceding_line_break());
+    p.scanner.rewind(state);
+    p.token = p.scanner.token();
+    scanner.truncate(mut p.diagnostics, errors);
+    p.has_parse_error = has_parse_error;
+    found
 }
 
 /// Remembers where `parse_possible_parenthesized_arrow_function_expression` starts. The state is in a vector of the

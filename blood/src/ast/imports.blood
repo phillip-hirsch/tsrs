@@ -4,18 +4,10 @@ namespace ast;
 /// caller asks: adds the module specifier of each to `Ast.lists.imports`.
 pub fn Ast.collect_dynamic_import_or_require_calls(mut a: Ast, file: FileInfo) {
     let is_java_script_file = a.is_in_js_file(file.root);
-    let last = file.text.count.to_u64();
     let passed: Vec<Passed> = [];
-    let next_import = a.source(file).find(0, last, "import");
-    let next_require = a.source(file).find(0, last, "require");
-    while next_import < last || next_require < last {
-        let position = core.min(next_import, next_require);
-        if position == next_import {
-            next_import = a.source(file).find(position + 6, last, "import");
-        } else {
-            next_require = a.source(file).find(position + 7, last, "require");
-        }
-        let node = a.get_node_at_position(file, position.to_u32(), is_java_script_file, mut passed);
+    let search = ImportSearch { from: 0, block: 0, found: 0 };
+    while search.next(a.padded_source_of(file)) is .Some(position) {
+        let node = a.get_node_at_position(file, position, is_java_script_file, mut passed);
         if is_java_script_file && a.is_require_call(node, true)
             || a.is_import_call(node)
                 && !a.arguments(node).is_empty()
@@ -27,6 +19,40 @@ pub fn Ast.collect_dynamic_import_or_require_calls(mut a: Ast, file: FileInfo) {
         }
     }
 }
+
+/// A search for "import" and "require". It looks for the second and third letter of both at once, in blocks of 16 bytes.
+@derive(Copy)
+struct ImportSearch {
+    from: u64 // Where the next word may start
+    block: u64 // Where the next block starts
+    found: u32 // A bit for each place in the block before it that has the two letters, less the places already looked at
+}
+
+/// The next place with one of the words in a text that has its padding.
+@overflow(wrap)
+fn ImportSearch.next(mut s: ImportSearch, padded: [u8]) -> Option<u32> {
+    let end = padded.len() - core.PADDING.len();
+    loop {
+        while s.found == 0 {
+            if s.block >= end { return .None; }
+            let (second, third) = (std.simd.u8x16.load(padded, s.block), std.simd.u8x16.load(padded, s.block + 1));
+            let import_letters = (second == std.simd.u8x16.splat('m')) & (third == std.simd.u8x16.splat('p'));
+            let require_letters = (second == std.simd.u8x16.splat('e')) & (third == std.simd.u8x16.splat('q'));
+            s.found = (import_letters | require_letters).bitmask();
+            s.block += 16;
+        }
+        let second = s.block - 16 + s.found.trailing_zeros().to_u64();
+        s.found &= s.found - 1;
+        if second <= s.from { continue; }
+        let word = std.bytes.load_u64_le(padded, second - 1);
+        let length: u64 = if word & 0xFFFF_FFFF_FFFF == IMPORT { 6 } else if word & 0xFF_FFFF_FFFF_FFFF == REQUIRE { 7 } else { continue };
+        s.from = second - 1 + length;
+        return .Some((second - 1).to_u32());
+    }
+}
+
+const IMPORT: u64 = 0x7472_6F70_6D69; // "import", read as a little-endian word
+const REQUIRE: u64 = 0x65_7269_7571_6572; // "require"
 
 /// The first `count` nodes of `list` end at or before the last position that was asked for.
 @derive(Copy)
