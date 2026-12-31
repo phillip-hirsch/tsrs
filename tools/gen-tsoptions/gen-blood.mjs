@@ -258,8 +258,8 @@ const assign = (o) => (o.type === "[]PluginImport" ? `if value.is_list() { optio
 // What Go hands on as `any`.
 function toValue(o, at) {
     switch (o.type) {
-        case "Tristate": return `Value.Bool(${at} == .True)`;
-        case "string": return `Value.String(${at}.clone())`;
+        case "Tristate": return `.Bool(${at} == .True)`;
+        case "string": return `.String(${at}.clone())`;
         case "*int": return `number_value(${at})`;
         case "[]string": return `strings_value(${at})`;
         case "*collections.OrderedMap[string, []string]": return `paths_value(${at})`;
@@ -326,10 +326,10 @@ function genFunctions() {
         let value = toValue(o, at);
         if (isEnum(o.type)) {
             const number = NUMERIC.has(o.type) ? `${at}.value` : `${at}.to_i32()`;
-            out.push(`    if EnumMap${enumMap(o.name)}.name_of(${number}) is .Some(name) { result.set(${str(o.name)}, Value.String(std.bytes.of_str(name))) }`);
+            out.push(`    if EnumMap${enumMap(o.name)}.name_of(${number}) is .Some(name) { result.set(${str(o.name)}, .String(std.bytes.of_str(name))) }`);
             continue;
         }
-        if (o.type === "string" && ["file", "directory", "fileOrDirectory"].includes(o.pathKind)) value = `Value.String(serialize_compiler_option_path(${at}, config_file_path, case_sensitivity))`;
+        if (o.type === "string" && ["file", "directory", "fileOrDirectory"].includes(o.pathKind)) value = `.String(serialize_compiler_option_path(${at}, config_file_path, case_sensitivity))`;
         if (o.type === "[]string" && o.pathKind === "directory") value = `serialize_compiler_option_paths(${at}, config_file_path, case_sensitivity)`;
         if (o.type === "[]string" && model.elements[o.name]?.kind === "Enum") value = `serialize_compiler_option_enum_list(${at})`;
         out.push(`    if ${isSet(o, at)} { result.set(${str(o.name)}, ${value}) }`);
