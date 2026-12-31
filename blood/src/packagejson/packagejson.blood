@@ -1,0 +1,295 @@
+/// Go `packagejson`: what the compiler reads from a `package.json`, and a cache of these files.
+///
+/// Go keeps a value of its own for each string. Here all strings of a file are in one pool, and fields hold their place in it.
+namespace packagejson;
+
+/// Go `Expected[T]`: a member that should have a certain type. A member that comes again is read into the earlier value, as in Go.
+@derive(Copy)
+pub struct Expected<T> {
+    actual: Option<json.Kind> = .None
+    pub null: bool = false
+    pub valid: bool = false
+    pub value: T // may hold a part of a value that isn't valid
+}
+
+pub fn Expected.is_present<T>(e: Expected<T>) -> bool { e.actual.is_some() }
+
+/// Go `ActualJSONType`.
+pub fn Expected.actual_json_type<T>(e: Expected<T>) -> str {
+    if e.actual is .Some(kind) { kind.name() } else { "" }
+}
+
+/// The strings of an object or array of strings: a slice of `Fields.pairs`. In an array, the first string of each pair is empty.
+@derive(Copy)
+pub struct Strings { at: u32 = 0, count: u32 = 0 }
+
+pub fn Strings.len(s: Strings) -> u64 { s.count.to_u64() }
+
+/// Go `Fields`.
+pub struct Fields {
+    priv pool: Vec<u8> = []
+    priv pairs: Vec<(Text, Text)> = []
+    priv elements: Vec<Element> = []
+
+    pub name: Expected<Text> = Expected { value: Text {} }
+    pub version: Expected<Text> = Expected { value: Text {} }
+    pub kind: Expected<Text> = Expected { value: Text {} } // "type"
+
+    pub tsconfig: Expected<Text> = Expected { value: Text {} }
+    pub main: Expected<Text> = Expected { value: Text {} }
+    pub types: Expected<Text> = Expected { value: Text {} }
+    pub typings: Expected<Text> = Expected { value: Text {} }
+    pub types_versions: JsonValue = JsonValue {}
+    pub imports: JsonValue = JsonValue {}
+    pub exports: JsonValue = JsonValue {}
+
+    pub dependencies: Expected<Strings> = Expected { value: Strings {} }
+    pub dev_dependencies: Expected<Strings> = Expected { value: Strings {} }
+    pub peer_dependencies: Expected<Strings> = Expected { value: Strings {} }
+    pub optional_dependencies: Expected<Strings> = Expected { value: Strings {} }
+
+    pub content_mapper: Option<Box<Expected<ContentMapperFields>>> = .None // `.None` if the file has none
+}
+
+/// Go `ContentMapperFields`.
+@derive(Copy)
+pub struct ContentMapperFields {
+    pub extensions: Expected<Strings> = Expected { value: Strings {} }
+    pub exec: Expected<Strings> = Expected { value: Strings {} }
+    pub compiler_options: Expected<Strings> = Expected { value: Strings {} }
+    pub dynamic_config: Expected<bool> = Expected { value: false }
+    pub output_extensions: Expected<Strings> = Expected { value: Strings {} }
+}
+
+/// The name and the value of the pair `i` of `s`.
+pub fn Fields.pair(f: Fields, s: Strings, i: u64) -> ([u8], [u8]) {
+    let (key, value) = f.pairs[s.at.to_u64() + i];
+    (f.text(key), f.text(value))
+}
+
+fn Fields.find_pair(f: Fields, s: Strings, key: [u8]) -> Option<u64> {
+    for i in 0..s.len() {
+        let (name, _) = f.pairs[s.at.to_u64() + i];
+        if name.count.to_u64() == key.len() && f.text(name).eq(key) { return .Some(i); }
+    }
+    .None
+}
+
+/// Whether the package depends on `name` in any of the four fields.
+pub fn Fields.has_dependency(f: Fields, name: [u8]) -> bool {
+    for field in [f.dependencies, f.dev_dependencies, f.peer_dependencies, f.optional_dependencies] {
+        if field.valid && f.find_pair(field.value, name).is_some() { return true; }
+    }
+    false
+}
+
+/// Calls `visit(name, version, field)` for each dependency. Go goes through each field in random order.
+pub fn Fields.range_dependencies(f: Fields, visit: ([u8], [u8], str) -> ()) {
+    for (field, title) in [(f.dependencies, "dependencies"), (f.dev_dependencies, "devDependencies"), (f.peer_dependencies, "peerDependencies"), (f.optional_dependencies, "optionalDependencies")] {
+        if !field.valid { continue; }
+        for i in 0..field.value.len() {
+            let (name, version) = f.pair(field.value, i);
+            visit(name, version, title);
+        }
+    }
+}
+
+/// Go reads these fields even if they aren't valid, so a part of one counts.
+pub fn Fields.get_runtime_dependency_names(f: Fields) -> core.ByteMap<()> {
+    let names: core.ByteMap<()> = core.ByteMap.new();
+    for field in [f.dependencies, f.peer_dependencies, f.optional_dependencies] {
+        for i in 0..field.value.len() {
+            let (name, _) = f.pair(field.value, i);
+            names.set(name, ());
+        }
+    }
+    names
+}
+
+/// Go `Parse`. `.None` if the text isn't JSON or isn't an object, where Go returns an error.
+pub fn parse(text: [u8]) -> Option<Fields> {
+    if !json.is_valid_utf8(text) { return .None; }
+    let f = Fields {};
+    try { f.read(text)? } catch { json.SyntaxError {} => return .None }
+    .Some(f)
+}
+
+fn Fields.read(mut f: Fields, text: [u8]) fails { json.SyntaxError } {
+    let at = json.skip_space(text, 0);
+    let open: Vec<Element> = [];
+    let name: Vec<u8> = [];
+    match json.kind_at(text, at)? {
+        .Null => json.read_literal(text, mut at, "null")?,
+        .Object => {
+            let more = json.first_element(text, mut at, '}');
+            while more {
+                name.clear();
+                json.read_string(text, mut at, mut name)?;
+                json.expect(text, mut at, ':')?;
+                f.read_member(mut open, name, text, mut at)?;
+                more = json.next_element(text, mut at, '}')?;
+            }
+        },
+        _ => fail json.SyntaxError {}
+    }
+    if json.skip_space(text, at) != text.len() { fail json.SyntaxError {}; }
+}
+
+fn Fields.read_member(mut f: Fields, mut open: Vec<Element>, name: [u8], text: [u8], mut at: u64) fails { json.SyntaxError } {
+    if name.eq("name") { f.name = f.read_text_field(f.name, text, mut at)?; }
+    else if name.eq("version") { f.version = f.read_text_field(f.version, text, mut at)?; }
+    else if name.eq("type") { f.kind = f.read_text_field(f.kind, text, mut at)?; }
+    else if name.eq("tsconfig") { f.tsconfig = f.read_text_field(f.tsconfig, text, mut at)?; }
+    else if name.eq("main") { f.main = f.read_text_field(f.main, text, mut at)?; }
+    else if name.eq("types") { f.types = f.read_text_field(f.types, text, mut at)?; }
+    else if name.eq("typings") { f.typings = f.read_text_field(f.typings, text, mut at)?; }
+    else if name.eq("typesVersions") { f.types_versions = f.read_again(f.types_versions, mut open, text, mut at)?; }
+    else if name.eq("imports") { f.imports = f.read_again(f.imports, mut open, text, mut at)?; }
+    else if name.eq("exports") { f.exports = f.read_again(f.exports, mut open, text, mut at)?; }
+    else if name.eq("dependencies") { f.dependencies = f.read_strings_field(f.dependencies, .Object, text, mut at)?; }
+    else if name.eq("devDependencies") { f.dev_dependencies = f.read_strings_field(f.dev_dependencies, .Object, text, mut at)?; }
+    else if name.eq("peerDependencies") { f.peer_dependencies = f.read_strings_field(f.peer_dependencies, .Object, text, mut at)?; }
+    else if name.eq("optionalDependencies") { f.optional_dependencies = f.read_strings_field(f.optional_dependencies, .Object, text, mut at)?; }
+    else if name.eq("typescript") { f.read_typescript(text, mut at)?; }
+    else { json.skip_value(text, mut at, 1)?; }
+}
+
+/// Reads a member that Go keeps as a `JSONValue`. Go reads one that comes again into the value of the first, and fails if a simple value meets one
+/// of another type.
+fn Fields.read_again(mut f: Fields, earlier: JsonValue, mut open: Vec<Element>, text: [u8], mut at: u64) -> JsonValue fails { json.SyntaxError } {
+    let value = f.read_value(mut open, text, mut at, 1)?;
+    let is_simple = value.kind == .String || value.kind == .Number || value.kind == .Boolean;
+    if is_simple && earlier.kind != .NotPresent && earlier.kind != .Null && earlier.kind != value.kind { fail json.SyntaxError {}; }
+    value
+}
+
+/// Appends the string at `at` to the pool.
+fn Fields.read_text(mut f: Fields, text: [u8], mut at: u64) -> Text fails { json.SyntaxError } {
+    let start = f.pool.len();
+    json.read_string(text, mut at, mut f.pool)?;
+    Text { at: start.to_u32(), count: (f.pool.len() - start).to_u32() }
+}
+
+/// Go `Expected[string].UnmarshalJSON`.
+fn Fields.read_text_field(mut f: Fields, earlier: Expected<Text>, text: [u8], mut at: u64) -> Expected<Text> fails { json.SyntaxError } {
+    let kind = json.kind_at(text, at)?;
+    if kind == .String {
+        let value = f.read_text(text, mut at)?;
+        return Expected { actual: .Some(kind), valid: true, value, ..earlier };
+    }
+    json.skip_value(text, mut at, 1)?;
+    if kind == .Null { return Expected { actual: .Some(kind), null: true, valid: false, value: Text {} }; }
+    Expected { actual: .Some(kind), ..earlier }
+}
+
+/// Go `UnmarshalJSON` of an `Expected[map[string]string]` or, for `.Array`, an `Expected[[]string]`.
+fn Fields.read_strings_field(mut f: Fields, earlier: Expected<Strings>, wanted: json.Kind, text: [u8], mut at: u64) -> Expected<Strings> fails { json.SyntaxError } {
+    let kind = json.kind_at(text, at)?;
+    if kind != wanted {
+        json.skip_value(text, mut at, 1)?;
+        if kind == .Null { return Expected { actual: .Some(kind), null: true, valid: false, value: Strings {} }; }
+        return Expected { actual: .Some(kind), ..earlier };
+    }
+    let start = f.pairs.len();
+    let seen: Vec<bool> = []; // for each pair that a map keeps from an earlier member, whether this one has it too
+    if kind == .Object && earlier.value.len() > 0 {
+        for i in 0..earlier.value.len() { f.pairs.push(f.pairs[earlier.value.at.to_u64() + i]); }
+        seen = Vec.filled(earlier.value.len(), false);
+    }
+    let value = Strings { at: start.to_u32(), count: (f.pairs.len() - start).to_u32() };
+    let good = true; // Go stops at the first element that it can't read
+    let close: u8 = if kind == .Array { ']' } else { '}' };
+    let more = json.first_element(text, mut at, close);
+    while more {
+        let key = Text {};
+        let known: Option<u64> = .None;
+        if kind == .Object {
+            if good {
+                key = f.read_text(text, mut at)?;
+                known = f.find_pair(value, f.text(key));
+                if known is .Some(i) {
+                    good = i < seen.len() && !seen[i]; // else the name is twice in this object
+                    if good { seen[i] = true; }
+                }
+            } else { let _ = json.skip_string(text, mut at)?; }
+            json.expect(text, mut at, ':')?;
+        }
+        if good {
+            let element = json.kind_at(text, at)?;
+            let t = Text {};
+            if element == .String { t = f.read_text(text, mut at)?; } else {
+                json.skip_value(text, mut at, 2)?;
+                good = element == .Null;
+                if !good && known is .Some(i) { t = f.pairs[start + i].1; }
+            }
+            // Go adds an element even if it can't read its value.
+            if known is .Some(i) { f.pairs[start + i] = (key, t); } else { f.pairs.push((key, t)); }
+            value.count = (f.pairs.len() - start).to_u32();
+        } else { json.skip_value(text, mut at, 2)?; }
+        more = json.next_element(text, mut at, close)?;
+    }
+    Expected { actual: .Some(kind), valid: earlier.valid || good, value, ..earlier }
+}
+
+/// Reads the member `typescript`, which Go reads into a struct of its own. In the value of an `Expected`, Go doesn't let an object repeat a name.
+fn Fields.read_typescript(mut f: Fields, text: [u8], mut at: u64) fails { json.SyntaxError } {
+    let start = at;
+    json.skip_value(text, mut at, 1)?;
+    let kind = json.kind_at(text, start)?;
+    if kind == .Null { f.content_mapper = .None; }
+    if kind != .Object { return; }
+    let i = start;
+    let names: core.ByteMap<()> = core.ByteMap.new();
+    let more = json.first_element(text, mut i, '}');
+    while more {
+        let name: Vec<u8> = [];
+        json.read_string(text, mut i, mut name)?;
+        json.expect(text, mut i, ':')?;
+        if names.has(name) || json.has_duplicate_names(text, i) { return; }
+        names.set(name, ());
+        if name.view_of().eq("contentMapper") { f.read_content_mapper(text, i)?; }
+        json.skip_value(text, mut i, 2)?;
+        more = json.next_element(text, mut i, '}')?;
+    }
+}
+
+/// Go `Expected[ContentMapperFields].UnmarshalJSON` for the value at `start`.
+fn Fields.read_content_mapper(mut f: Fields, text: [u8], start: u64) fails { json.SyntaxError } {
+    let kind = json.kind_at(text, start)?;
+    if kind == .Null {
+        f.content_mapper = .Some(Box.new(Expected { actual: .Some(kind), null: true, value: ContentMapperFields {} }));
+        return;
+    }
+    let mapper: Expected<ContentMapperFields> = Expected { value: ContentMapperFields {} };
+    if f.content_mapper is .Some(earlier) { mapper = earlier.get(); }
+    mapper.actual = .Some(kind);
+    if kind == .Object {
+        mapper.valid = true;
+        let at = start;
+        let more = json.first_element(text, mut at, '}');
+        while more {
+            let name: Vec<u8> = [];
+            json.read_string(text, mut at, mut name)?;
+            json.expect(text, mut at, ':')?;
+            if name.view_of().eq("extensions") { mapper.value.extensions = f.read_strings_field(mapper.value.extensions, .Array, text, mut at)?; }
+            else if name.view_of().eq("exec") { mapper.value.exec = f.read_strings_field(mapper.value.exec, .Array, text, mut at)?; }
+            else if name.view_of().eq("compilerOptions") { mapper.value.compiler_options = f.read_strings_field(mapper.value.compiler_options, .Array, text, mut at)?; }
+            else if name.view_of().eq("outputExtensions") { mapper.value.output_extensions = f.read_strings_field(mapper.value.output_extensions, .Object, text, mut at)?; }
+            else if name.view_of().eq("dynamicConfig") { mapper.value.dynamic_config = read_bool_field(mapper.value.dynamic_config, text, mut at)?; }
+            else { json.skip_value(text, mut at, 3)?; }
+            more = json.next_element(text, mut at, '}')?;
+        }
+    }
+    f.content_mapper = .Some(Box.new(mapper));
+}
+
+fn read_bool_field(earlier: Expected<bool>, text: [u8], mut at: u64) -> Expected<bool> fails { json.SyntaxError } {
+    let kind = json.kind_at(text, at)?;
+    let is_true = text[at] == 't';
+    json.skip_value(text, mut at, 3)?;
+    match kind {
+        .Null => Expected { actual: .Some(kind), null: true, value: false },
+        .Boolean => Expected { actual: .Some(kind), valid: true, value: is_true, ..earlier },
+        _ => Expected { actual: .Some(kind), ..earlier }
+    }
+}
