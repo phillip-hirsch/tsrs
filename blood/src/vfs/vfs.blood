@@ -1,0 +1,136 @@
+/// Go `internal/vfs`: the file system behind the compiler. Go's `FS` is an interface; here it is an enum of the file systems there are, and
+/// each function goes on to the one that `fs` is. All of them may be called by several threads at once.
+///
+/// Paths are absolute and normalized, with `/` as the separator. A file system answers questions and never fails: what can't be read isn't
+/// there.
+namespace vfs;
+
+pub linear enum FS {
+    Os(OsFS)
+    Map(Box<MapFS>)
+    Cached(Box<CachedFS>)
+}
+
+/// What Go asks with `FileExists` and `DirectoryExists`, which need one system call together.
+@derive(Copy, Eq)
+pub enum Kind { Missing, File, Directory }
+
+/// Go `FileInfo`, without the name.
+@derive(Copy, Eq)
+pub struct FileInfo {
+    kind: std.sys.FileKind
+    size: u64
+    modified: i64 // nanoseconds since 1970
+}
+
+pub fn FileInfo.exists_as(info: FileInfo) -> Kind { if info.kind == .Dir { .Directory } else { .File } }
+
+/// Why a file could not be written.
+pub struct Error {
+    operation: str
+    path: Vec<u8>
+    code: i32 // `errno`
+}
+
+pub fn FS.release(move fs: FS) {
+    match move fs {
+        .Os(_) => {}
+        .Map(f) => f.into_inner().release()
+        .Cached(f) => f.into_inner().release()
+    }
+}
+
+pub fn FS.case_sensitivity(fs: FS) -> tspath.CaseSensitivity {
+    match fs {
+        .Os(f) => f.case_sensitivity
+        .Map(f) => f.view().case_sensitivity
+        .Cached(f) => f.view().fs.case_sensitivity()
+    }
+}
+
+pub fn FS.kind(fs: FS, path: [u8]) -> Kind needs { std.os.Libc } {
+    match fs {
+        .Os(f) => f.kind(path)
+        .Map(f) => f.view().kind(path)
+        .Cached(f) => f.view().kind(path)
+    }
+}
+
+pub fn FS.file_exists(fs: FS, path: [u8]) -> bool needs { std.os.Libc } { fs.kind(path) == .File }
+
+pub fn FS.directory_exists(fs: FS, path: [u8]) -> bool needs { std.os.Libc } { fs.kind(path) == .Directory }
+
+pub fn FS.stat(fs: FS, path: [u8]) -> Option<FileInfo> needs { std.os.Libc } {
+    match fs {
+        .Os(f) => f.stat(path)
+        .Map(f) => f.view().stat(path)
+        .Cached(f) => f.view().stat(path)
+    }
+}
+
+/// The text of a file without its byte order mark, and UTF-16 as UTF-8.
+pub fn FS.read_file(fs: FS, path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    match fs {
+        .Os(f) => f.read_file(path)
+        .Map(f) => f.view().read_file(path)
+        .Cached(f) => f.view().fs.read_file(path)
+    }
+}
+
+/// Go `GetAccessibleEntries`: lends the entries to `body`, so that a cached list needs no copy.
+pub fn FS.with_accessible_entries<R: std.Storable>(fs: FS, path: [u8], body: |Entries| -> R from { body }) -> R needs { std.os.Libc } {
+    match fs {
+        .Os(f) => body(f.get_accessible_entries(path))
+        .Map(f) => body(f.view().get_accessible_entries(path))
+        .Cached(f) => {
+            let entries = f.view().get_accessible_entries(path);
+            let result = std.sync.Shared.with(entries, body);
+            std.sync.Shared.release(move entries);
+            result
+        }
+    }
+}
+
+/// The path without links, or `path` itself when there is none.
+pub fn FS.realpath(fs: FS, path: [u8]) -> Vec<u8> needs { std.os.Libc } {
+    match fs {
+        .Os(f) => f.realpath(path)
+        .Map(f) => f.view().realpath(path)
+        .Cached(f) => f.view().realpath(path)
+    }
+}
+
+/// Also makes the directories on the way.
+pub fn FS.write_file(fs: FS, path: [u8], text: [u8]) needs { std.os.Libc } fails { Error } {
+    match fs {
+        .Os(f) => f.write_file(path, text)?
+        .Map(f) => f.view().write_file(path, text)?
+        .Cached(f) => f.view().fs.write_file(path, text)?
+    }
+}
+
+pub fn FS.append_file(fs: FS, path: [u8], text: [u8]) needs { std.os.Libc } fails { Error } {
+    match fs {
+        .Os(f) => f.append_file(path, text)?
+        .Map(f) => f.view().append_file(path, text)?
+        .Cached(f) => f.view().fs.append_file(path, text)?
+    }
+}
+
+/// Removes a file, or a directory with all that is in it.
+pub fn FS.remove(fs: FS, path: [u8]) needs { std.os.Libc } fails { Error } {
+    match fs {
+        .Os(f) => f.remove(path)?
+        .Map(f) => f.view().remove(path)
+        .Cached(f) => f.view().fs.remove(path)?
+    }
+}
+
+/// Go `Chtimes`. The times are nanoseconds since 1970.
+pub fn FS.change_times(fs: FS, path: [u8], accessed: i64, modified: i64) needs { std.os.Libc } fails { Error } {
+    match fs {
+        .Os(f) => f.change_times(path, accessed, modified)?
+        .Map(f) => f.view().change_times(path, modified)?
+        .Cached(f) => f.view().fs.change_times(path, accessed, modified)?
+    }
+}

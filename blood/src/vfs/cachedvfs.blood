@@ -1,0 +1,187 @@
+/// Go `internal/vfs/cachedvfs`: remembers what another file system answered. `clear_cache` forgets it all and frees the memory.
+namespace vfs;
+
+pub linear struct CachedFS {
+    fs: FS
+    priv enabled: std.sync.Atomic<u32>
+    priv kinds: core.SyncMap // Go has a cache for each question; one call to the system answers both
+    priv realpaths: core.SyncMap
+    priv entries: core.SyncMap // the number of a list in `lists`
+    priv lists: std.sync.Mutex<Lists>
+    priv stats: core.SyncMap
+}
+
+/// Numbers are not used again after `clear_cache`: a thread may have read one just before.
+priv struct Lists {
+    first: u32
+    items: Vec<std.sync.Shared<Entries>>
+}
+
+/// Go `cachedvfs.From`.
+pub fn FS.cached(move fs: FS) -> FS {
+    .Cached(Box.new(CachedFS {
+        fs: move fs,
+        enabled: std.sync.Atomic.new(1u32),
+        kinds: core.SyncMap.new(),
+        realpaths: core.SyncMap.new(),
+        entries: core.SyncMap.new(),
+        lists: std.sync.Mutex.new(Lists { first: 0, items: Vec.new_linear() }),
+        stats: core.SyncMap.new(),
+    }))
+}
+
+fn CachedFS.release(move c: CachedFS) {
+    let CachedFS { fs, enabled: _, kinds, realpaths, entries, lists, stats } = move c;
+    fs.release();
+    kinds.release();
+    realpaths.release();
+    entries.release();
+    let Lists { first: _, items } = std.sync.Mutex.into_inner(move lists);
+    items.drain_with({ move list => std.sync.Shared.release(move list); });
+    stats.release();
+}
+
+/// The three of these do nothing to a file system without a cache.
+pub fn FS.disable_and_clear_cache(fs: FS) {
+    if fs is .Cached(f) { f.view().disable(); }
+}
+
+pub fn FS.enable_cache(fs: FS) { if fs is .Cached(f) { f.view().enable(); } }
+pub fn FS.clear_cache(fs: FS) { if fs is .Cached(f) { f.view().clear_cache(); } }
+
+priv fn CachedFS.disable(c: CachedFS) {
+    let (_, was_enabled) = c.enabled.compare_exchange(1, 0, .SeqCst, .SeqCst);
+    if was_enabled { c.clear_cache(); }
+}
+
+priv fn CachedFS.enable(c: CachedFS) { c.enabled.store(1, .SeqCst); }
+priv fn CachedFS.is_enabled(c: CachedFS) -> bool { c.enabled.load(.SeqCst) == 1 }
+
+priv fn CachedFS.clear_cache(c: CachedFS) {
+    c.kinds.clear();
+    c.realpaths.clear();
+    c.entries.clear();
+    c.stats.clear();
+    std.sync.Mutex.with(c.lists, { mut lists =>
+        lists.first += lists.items.len().to_u32();
+        while lists.items.len() > 0 { std.sync.Shared.release(lists.items.pop_linear() ?? core.unreachable()); }
+    });
+}
+
+fn CachedFS.kind(c: CachedFS, path: [u8]) -> Kind needs { std.os.Libc } {
+    if !c.is_enabled() { return c.fs.kind(path); }
+    let hash = core.hash_bytes(path);
+    if c.kinds.load(hash, path) is .Some(kind) { return match kind { 0 => .Missing, 1 => .File, _ => .Directory }; }
+    let kind = c.fs.kind(path);
+    c.kinds.store(hash, path, match kind { .Missing => 0, .File => 1, .Directory => 2 });
+    kind
+}
+
+fn CachedFS.stat(c: CachedFS, path: [u8]) -> Option<FileInfo> needs { std.os.Libc } {
+    if !c.is_enabled() { return c.fs.stat(path); }
+    let hash = core.hash_bytes(path);
+    if c.stats.load_bytes(hash, path) is .Some(found) { return if found is .Some(bytes) { .Some(FileInfo.unpack(bytes)) } else { .None }; }
+    let info = c.fs.stat(path);
+    c.stats.store_bytes(hash, path, if info is .Some(i) { .Some(i.pack().view_of()) } else { .None });
+    info
+}
+
+fn CachedFS.get_accessible_entries(c: CachedFS, path: [u8]) -> std.sync.Shared<Entries> needs { std.os.Libc } {
+    if !c.is_enabled() { return c.read_entries(path); }
+    let hash = core.hash_bytes(path);
+    if c.entries.load(hash, path) is .Some(number) {
+        let found = std.sync.Mutex.with(c.lists, { mut lists =>
+            if number < lists.first { Option<std.sync.Shared<Entries>>.None } else { Option<std.sync.Shared<Entries>>.Some(std.sync.Shared.share(lists.items.view_linear()[(number - lists.first).to_u64()])) }
+        });
+        if move found is .Some(entries) { return entries; }
+    }
+    let entries = c.read_entries(path);
+    let kept = std.sync.Shared.share(entries);
+    let number = std.sync.Mutex.with(c.lists, { mut lists =>
+        lists.items.push_linear(move kept);
+        lists.first + lists.items.len().to_u32() - 1
+    });
+    c.entries.store(hash, path, number);
+    entries
+}
+
+priv fn CachedFS.read_entries(c: CachedFS, path: [u8]) -> std.sync.Shared<Entries> needs { std.os.Libc } {
+    std.sync.Shared.new(match c.fs {
+        .Os(f) => f.get_accessible_entries(path)
+        .Map(f) => f.view().get_accessible_entries(path)
+        .Cached(_) => core.unreachable<Entries>() // a cache of a cache
+    })
+}
+
+fn CachedFS.realpath(c: CachedFS, path: [u8]) -> Vec<u8> needs { std.os.Libc } {
+    if !c.is_enabled() { return c.fs.realpath(path); }
+    c.try_realpath(path, 0) ?? path.to_vec()
+}
+
+/// `.None` for a path that leads nowhere; Go answers with the path itself.
+priv fn CachedFS.try_realpath(c: CachedFS, path: [u8], links: u32) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let hash = core.hash_bytes(path);
+    if c.realpaths.load_bytes(hash, path) is .Some(found) { return found; }
+    let result = if c.fs is .Os(_) { c.realpath_by_directory(path, links) } else { .Some(c.fs.realpath(path)) };
+    c.realpaths.store_bytes(hash, path, if result is .Some(real) { .Some(real.view_of()) } else { .None });
+    result
+}
+
+/// Go asks the system for each directory on the way (on Linux it opens the file). The real path of the directory is in the cache most of the
+/// time, and then the last name is all there is to ask for.
+priv fn CachedFS.realpath_by_directory(c: CachedFS, path: [u8], links: u32) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let slash = path.rfind_byte('/') ?? 0;
+    let name = path[core.min(slash + 1, path.len())..];
+    if path.len() < 2 || path[0] != '/' || name.is_empty() || name.eq(".") || name.eq("..") || path.count_byte('\\') > 0 || nativepath.is_network_path(path) || links > 32 {
+        let real = c.fs.realpath(path);
+        // Go's error is lost here. It matters only for a link that leads here, and those have been followed by the system.
+        return .Some(real);
+    }
+    let real = if slash == 0 { b"/".to_vec() } else {
+        let .Some(directory) = c.try_realpath(path[..slash], links) else { return .None };
+        directory
+    };
+    let directory_len = real.len();
+    if directory_len > 1 { real.push('/'); }
+    real.push_bytes(name);
+    let kind = try { std.sys.stat_meta(std.os.lstat_bytes(real)?).kind } catch { std.os.Errno { .. } => return .None };
+    if kind != .Symlink { return .Some(real); }
+    let .Some(target) = nativepath.read_link(real) else { return .None };
+    if !is_simple_target(target) {
+        let .Some(found) = nativepath.realpath(real) else { return .None };
+        return .Some(tspath.rooted_path_from_absolute(found));
+    }
+    let next = if target[0] == '/' { target } else { tspath.combine_paths(real[..directory_len], target) };
+    c.try_realpath(tspath.normalize_path(next), links + 1)
+}
+
+/// Whether the names of a link's target can be put after a real path: `..` only at the start, where no link can come before it.
+priv fn is_simple_target(target: [u8]) -> bool {
+    if target.is_empty() || target.count_byte('\\') > 0 || nativepath.is_network_path(target) { return false; }
+    let i: u64 = 0;
+    if target[0] == '/' { i = 1; } else { while target[i..].starts_with("../") { i += 3; } }
+    if target[i..].eq("..") { return true; }
+    while i <= target.len() {
+        let end = target.find_byte(i, target.len(), '/');
+        let name = target[i..end];
+        if name.is_empty() || name.eq(".") || name.eq("..") { return false; }
+        i = end + 1;
+    }
+    true
+}
+
+priv fn FileInfo.pack(info: FileInfo) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new();
+    bytes.push_byte(match info.kind { .File => 0, .Dir => 1, .Symlink => 2, .Other => 3 });
+    bytes.push_u64_le(info.size);
+    bytes.push_u64_le((info.modified & 0xffff_ffff).to_u64() | (info.modified >> 32 & 0xffff_ffff).to_u64() << 32);
+    bytes.into_vec()
+}
+
+priv fn FileInfo.unpack(bytes: [u8]) -> FileInfo {
+    FileInfo {
+        kind: match bytes[0] { 0 => .File, 1 => .Dir, 2 => .Symlink, _ => .Other },
+        size: std.bytes.load_u64_le(bytes, 1),
+        modified: std.bytes.load_i64_le(bytes, 9),
+    }
+}

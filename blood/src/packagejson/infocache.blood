@@ -1,0 +1,114 @@
+namespace packagejson;
+
+/// What is known about the `package.json` of a directory: Go `InfoCacheEntry`. Go also keeps the directory as the first caller wrote it, and
+/// then gives each caller its own spelling (`WithPackageDirectory`); here each caller keeps its own. Release it after use.
+pub linear struct Info {
+    directory_exists: bool
+    contents: Option<std.sync.Shared<PackageJson>> // `.None` without a file
+}
+
+pub fn Info.exists(info: Info) -> bool { info.contents.is_some() }
+
+pub fn Info.release(move info: Info) {
+    let Info { directory_exists: _, contents } = move info;
+    if move contents is .Some(p) { std.sync.Shared.release(move p); }
+}
+
+/// Go `InfoCache`: the `package.json` files that several threads and several programs share. The keys are the path keys of directories.
+pub linear struct InfoCache {
+    case_sensitivity: tspath.CaseSensitivity
+    priv shards: Vec<std.sync.CachePadded<std.sync.Mutex<Shard>>>
+}
+
+priv linear struct Shard {
+    numbers: core.ByteMap<u32> // the number of a file in `files`, or one of the two below
+    files: Vec<std.sync.Shared<PackageJson>>
+}
+
+const NO_FILE: u32 = 0xffff_ffff;
+const NO_DIRECTORY: u32 = 0xffff_fffe;
+const SHARD_COUNT: u64 = 64;
+
+/// `ByteMap` uses the low bits and the high half of the hash.
+@inline(always)
+priv fn shard_of(hash: u64) -> u64 { hash >> 26 & SHARD_COUNT - 1 }
+
+pub fn InfoCache.new(case_sensitivity: tspath.CaseSensitivity) -> InfoCache {
+    let shards: Vec<std.sync.CachePadded<std.sync.Mutex<Shard>>> = Vec.new_linear();
+    for _ in 0..SHARD_COUNT { shards.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(Shard { numbers: core.ByteMap.new<u32>(), files: Vec.new_linear() }))); }
+    InfoCache { case_sensitivity, shards }
+}
+
+pub fn InfoCache.release(move c: InfoCache) {
+    let InfoCache { case_sensitivity: _, shards } = move c;
+    shards.drain_with({ move shard =>
+        let Shard { numbers: _, files } = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move shard));
+        files.drain_with({ move file => std.sync.Shared.release(move file); });
+    });
+}
+
+/// Go `Clone`: a cache that starts with all of these entries.
+pub fn InfoCache.share_entries(c: InfoCache) -> InfoCache {
+    let result = InfoCache.new(c.case_sensitivity);
+    let from = c.shards.view_linear();
+    let to = result.shards.view_linear();
+    for i in 0..SHARD_COUNT {
+        let copy = std.sync.Mutex.with(from[i].value, { mut shard => shard.copy_of() });
+        let empty = std.sync.Mutex.with(to[i].value, { mut shard => std.mem.replace(mut shard, move copy) });
+        empty.release();
+    }
+    result
+}
+
+priv fn Shard.copy_of(shard: Shard) -> Shard {
+    let files: Vec<std.sync.Shared<PackageJson>> = Vec.new_linear();
+    for i in 0..shard.files.len() { files.push_linear(std.sync.Shared.share(shard.files.view_linear()[i])); }
+    Shard { numbers: shard.numbers.clone(), files }
+}
+
+priv fn Shard.release(move shard: Shard) {
+    let Shard { numbers: _, files } = move shard;
+    files.drain_with({ move file => std.sync.Shared.release(move file); });
+}
+
+priv fn Shard.info(shard: Shard, number: u32) -> Info {
+    if number >= NO_DIRECTORY { return Info { directory_exists: number == NO_FILE, contents: .None }; }
+    Info { directory_exists: true, contents: .Some(std.sync.Shared.share(shard.files.view_linear()[number.to_u64()])) }
+}
+
+pub fn InfoCache.get(c: InfoCache, key: [u8]) -> Option<Info> {
+    let hash = core.hash_bytes(key);
+    let shards = c.shards.view_linear();
+    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard =>
+        if shard.numbers.get_hashed(hash, key) is .Some(number) { Option<Info>.Some(shard.info(number)) } else { Option<Info>.None }
+    })
+}
+
+/// Go `Set`: keeps an entry that is there already, and returns the one that the cache then has.
+pub fn InfoCache.set(c: InfoCache, key: [u8], move info: Info) -> Info {
+    let hash = core.hash_bytes(key);
+    let shards = c.shards.view_linear();
+    let kept = info.share();
+    let actual = std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.set(hash, key, move kept) });
+    info.release();
+    actual
+}
+
+priv fn Info.share(info: Info) -> Info {
+    Info { directory_exists: info.directory_exists, contents: if info.contents is .Some(p) { Option<std.sync.Shared<PackageJson>>.Some(std.sync.Shared.share(p)) } else { .None } }
+}
+
+priv fn Shard.set(mut shard: Shard, hash: u64, key: [u8], move info: Info) -> Info {
+    if shard.numbers.get_hashed(hash, key) is .Some(number) {
+        info.release();
+        return shard.info(number);
+    }
+    let Info { directory_exists, contents } = move info;
+    let number = if directory_exists { NO_FILE } else { NO_DIRECTORY };
+    if move contents is .Some(p) {
+        number = shard.files.len().to_u32();
+        shard.files.push_linear(move p);
+    }
+    let _ = shard.numbers.add_hashed(hash, key, number);
+    shard.info(number)
+}
