@@ -1,0 +1,53 @@
+#!/usr/bin/env node
+// Checks that the Blood printer (blood/) prints the same text and the same source map as the pinned Go printer: every conformance test file and
+// every library file, in all modes of `main.go` and `cases.go`. Needs `blood`, `go` and `ts-ref`; writes only to target/blood-oracle.
+//
+//   node tools/oracle/printer/blood.mjs [--mode all] [--list FILE] [--diffs 3] [--build true]
+import path from "node:path";
+import { args, main, read, requireValue, ROOT, run, write } from "../../lib/cli.mjs";
+import { unified } from "../../lib/diff.mjs";
+import { buildBlood, buildGo, buildGoAst, listFiles } from "../blood.mjs";
+import { hashAll } from "../hash.mjs";
+
+const JOBS = 4;
+const OUT = path.join(ROOT, "target/blood-oracle");
+
+/// The files for which the two programs do not say the same. Go says "PANIC" when it cannot print a file. Then there is nothing to compare.
+async function compare(go, blood, name, lines, mode, diffs, isDetail = false) {
+    const [before, after] = [await hashAll(go, lines, JOBS, mode), await hashAll(blood, lines, JOBS, mode)];
+    const file = (line) => line.split("\t")[0];
+    const different = lines.filter((line) => before[file(line)] !== after[file(line)] && before[file(line)] !== "PANIC");
+    const panics = lines.filter((line) => before[file(line)] === "PANIC");
+    if (different.length || !isDetail) console.log(`${name} [${mode}]: ${lines.length - different.length - panics.length}/${lines.length} identical, Go panics on ${panics.length}`);
+    for (const line of different.slice(0, diffs)) {
+        const [input, flags = "-"] = line.split("\t");
+        const texts = [go, blood].map((binary) => {
+            const p = run([binary, "print", mode, input, flags], { check: false });
+            return p.stdout + p.stderr.slice(-2000);
+        });
+        console.log(`=== ${line}\n${unified(...texts, "go", "blood").split("\n").slice(0, +(process.env.ORACLE_LINES ?? 60)).join("\n")}`);
+    }
+    return { different, panics };
+}
+
+main(async () => {
+    const a = args("Compare the Blood printer with Go.", { mode: "all", list: null, diffs: 3, build: "true" });
+    const bin = (name) => path.join(OUT, "bin", name);
+    const [go, blood] = a.build === "true" ? [buildGo("printer", ["main.go", "cases.go"]), buildBlood("tsrs-blood-printer", "printer_oracle")] : [bin("tsrs-oracle-printer"), bin("tsrs-blood-printer")];
+    const lists = a.list ? { list: read(a.list) } : listFiles(a.build === "true" ? buildGoAst() : bin("tsrs-oracle-ast"));
+    let count = 0;
+    const failed = [];
+    for (const [name, text] of Object.entries(lists)) {
+        const lines = text.split("\n").filter(Boolean);
+        const { different, panics } = await compare(go, blood, name, lines, a.mode, a.diffs);
+        // One panic hides the other modes of a file.
+        if (a.mode === "all" && panics.length) {
+            const modes = run([go, "modes"]).stdout.trim().split("\n");
+            for (const mode of modes) different.push(...(await compare(go, blood, name, panics, mode, a.diffs, true)).different);
+        }
+        count += different.length;
+        failed.push(...different);
+    }
+    write(path.join(OUT, "printer.list"), failed.map((line) => `${line}\n`).join(""));
+    requireValue(count === 0, `${count} files differ from Go; see ${path.join(OUT, "printer.list")}`);
+});

@@ -49,7 +49,8 @@ pub struct Printer {
 
     // Go's `currentSourceFile`, and what the printer reads from it again and again.
     current: Option<ast.NodeId>
-    source: core.Text // of the `Ast` that holds `current`
+    source: core.Text // of the `Ast` that holds `text_file`
+    text_file: ast.NodeId // The copies of a file that code makes share the text of the first one.
     original_file: ast.NodeId // the parsed file that `current` was made from
     script_kind: core.ScriptKind
     is_declaration_file: bool
@@ -143,6 +144,7 @@ pub fn Printer.new(options: PrinterOptions) -> Printer {
         has_generator: false,
         current: .None,
         source: core.Text.EMPTY,
+        text_file: ast.NodeId.NONE,
         original_file: ast.NodeId.NONE,
         script_kind: .Unknown,
         is_declaration_file: false,
@@ -208,7 +210,7 @@ pub fn Printer.map_positions_of(mut p: Printer, file: ast.NodeId) { p.mapped_fil
 
 /// The text of the current file. It comes from the parameters and not from `p`, so that `p` can change while the text is in use.
 @inline(always)
-fn text_of_file(a: ast.Ast<ast.Both>, current: Option<ast.NodeId>, source: core.Text) -> [u8] { a.text_near(core.unwrap(current), source) }
+fn text_of_file(a: ast.Ast<ast.Both>, text_file: ast.NodeId, source: core.Text) -> [u8] { a.text_near(text_file, source) }
 
 /// The source text of a node without its trivia.
 priv fn source_text_of_node(a: ast.Ast<ast.Both>, text: [u8], node: ast.NodeId) -> [u8] {
@@ -220,7 +222,7 @@ priv fn source_text_of_node(a: ast.Ast<ast.Both>, text: [u8], node: ast.NodeId) 
 priv fn has_other_source_text(a: ast.Ast<ast.Both>, node: ast.NodeId) -> bool { a.flags(node) & (ast.NodeFlags.JSDoc | ast.NodeFlags.Reparsed | ast.NodeFlags.ReparserTransformedLiteral) != 0 }
 
 priv fn Printer.push_source_text_of_node(p: Printer, a: ast.Ast<ast.Both>, node: ast.NodeId, mut out: Vec<u8>) {
-    let text = a.text_near(core.unwrap(p.current), p.source);
+    let text = text_of_file(a, p.text_file, p.source);
     if has_other_source_text(a, node) { out.append_copy(scanner.get_text_of_node_from_source_text(a, text, node, false)); } else { out.push_bytes(source_text_of_node(a, text, node)); }
 }
 
@@ -462,7 +464,7 @@ fn Printer.get_lines_between_nodes(mut p: Printer, e: EmitContext, f: ast.Forest
     if e.emit_flags(node2) & EmitFlags.StartOnNewLine != 0 { return 1; }
 
     if p.current.is_some() && !a.node_is_synthesized(parent) && !a.node_is_synthesized(node1) && !a.node_is_synthesized(node2) {
-        let text = text_of_file(e.at(f), p.current, p.source);
+        let text = text_of_file(e.at(f), p.text_file, p.source);
         if p.options.preserve_source_newlines { return p.get_effective_lines_between(text, a.end(node1), a.pos(node2)); }
         return if p.positions_are_on_same_line(text, a.end(node1), get_start_position_of_range(text, a.pos(node2), false)) { 0 } else { 1 };
     }
@@ -492,7 +494,7 @@ fn Printer.get_lines_after_range(mut p: Printer, e: EmitContext, f: ast.ForestRe
 priv fn Printer.get_lines_between_ranges(mut p: Printer, e: EmitContext, f: ast.ForestReader, parent: ast.NodeId, range1: core.TextRange, range2: core.TextRange) -> u32 {
     let a = e.at(f);
     if p.current.is_none() || a.node_is_synthesized(skip_synthesized_parentheses(a, parent)) || ast.range_is_synthesized(range1) || ast.range_is_synthesized(range2) { return 0; }
-    let text = text_of_file(e.at(f), p.current, p.source);
+    let text = text_of_file(e.at(f), p.text_file, p.source);
     if p.options.preserve_source_newlines { return p.get_effective_lines_between(text, range1.end, range2.pos); }
     if p.positions_are_on_same_line(text, range1.end, get_start_position_of_range(text, range2.pos, false)) { 0 } else { 1 }
 }
@@ -540,7 +542,7 @@ fn Printer.get_leading_line_terminator_count(mut p: Printer, e: EmitContext, f: 
     if format & ListFormat.PreserveLines != 0 || p.options.preserve_source_newlines {
         if format & ListFormat.PreferNewLine != 0 { return 1; }
         let a = e.at(f);
-        let .Some(first_child) = first_child else { return line_count_of(p.current.is_none() || !p.range_is_on_single_line(text_of_file(e.at(f), p.current, p.source), a.loc(parent_node))) };
+        let .Some(first_child) = first_child else { return line_count_of(p.current.is_none() || !p.range_is_on_single_line(text_of_file(e.at(f), p.text_file, p.source), a.loc(parent_node))) };
         // If this child starts at the beginning of a list item in a parent list, its leading
         // line terminators have already been written as the separating line terminators of the
         // parent list. Example:
@@ -560,7 +562,7 @@ fn Printer.get_leading_line_terminator_count(mut p: Printer, e: EmitContext, f: 
         // JsxText will be written with its leading whitespace, so don't add more manually.
         if a.kind(first_child) == .JsxText { return 0; }
         if p.current.is_some() && !ast.position_is_synthesized(a.pos(parent_node)) && !a.node_is_synthesized(first_child) && a.parent(first_child).is_none() {
-            let text = text_of_file(e.at(f), p.current, p.source);
+            let text = text_of_file(e.at(f), p.text_file, p.source);
             if p.options.preserve_source_newlines {
                 let lines = p.get_lines_to_preceding_character(text, a.pos(first_child), a.pos(parent_node), true);
                 return if lines == 0 { p.get_lines_to_preceding_character(text, a.pos(first_child), a.pos(parent_node), false) } else { lines };
@@ -581,14 +583,14 @@ fn Printer.get_separating_line_terminator_count(mut p: Printer, e: EmitContext, 
         if a.kind(next_node) == .JsxText { return 0; }
         if p.current.is_some() && !a.node_is_synthesized(previous_node) && !a.node_is_synthesized(next_node) {
             if p.options.preserve_source_newlines {
-                if sibling_node_positions_are_comparable(e, f, previous_node, next_node) { return p.get_effective_lines_between(text_of_file(e.at(f), p.current, p.source), a.end(previous_node), a.pos(next_node)); }
+                if sibling_node_positions_are_comparable(e, f, previous_node, next_node) { return p.get_effective_lines_between(text_of_file(e.at(f), p.text_file, p.source), a.end(previous_node), a.pos(next_node)); }
             } else if original_nodes_have_same_parent(e, f, previous_node, next_node) {
                 // If `preserveSourceNewlines` is `false` we do not intend to preserve the effective lines between the
                 // previous and next node. Instead we naively check whether nodes are on separate lines within the
                 // same node parent. If so, we intend to preserve a single line terminator. This is less precise and
                 // expensive than checking with `preserveSourceNewlines` as above, but the goal is not to preserve the
                 // effective source lines between two sibling nodes.
-                let text = text_of_file(e.at(f), p.current, p.source);
+                let text = text_of_file(e.at(f), p.text_file, p.source);
                 return line_count_of(!p.positions_are_on_same_line(text, a.end(previous_node), get_start_position_of_range(text, a.pos(next_node), false)));
             }
             // If the two nodes are not comparable, add a line terminator based on the format that can indicate
@@ -606,9 +608,9 @@ fn Printer.get_closing_line_terminator_count(mut p: Printer, e: EmitContext, f: 
     if format & ListFormat.PreserveLines != 0 || p.options.preserve_source_newlines {
         if format & ListFormat.PreferNewLine != 0 { return 1; }
         let a = e.at(f);
-        let .Some(last_child) = last_child else { return line_count_of(p.current.is_none() || !p.range_is_on_single_line(text_of_file(e.at(f), p.current, p.source), a.loc(parent_node))) };
+        let .Some(last_child) = last_child else { return line_count_of(p.current.is_none() || !p.range_is_on_single_line(text_of_file(e.at(f), p.text_file, p.source), a.loc(parent_node))) };
         if p.current.is_some() && !ast.position_is_synthesized(a.pos(parent_node)) && !a.node_is_synthesized(last_child) && (a.parent(last_child).is_none() || a.parent(last_child) == .Some(parent_node)) {
-            let text = text_of_file(e.at(f), p.current, p.source);
+            let text = text_of_file(e.at(f), p.text_file, p.source);
             if p.options.preserve_source_newlines {
                 let end = greatest_end(a.end(last_child), children_text_range.end);
                 let lines = p.get_lines_to_next_character(text, end, a.end(parent_node), true);
@@ -623,7 +625,7 @@ fn Printer.get_closing_line_terminator_count(mut p: Printer, e: EmitContext, f: 
 
 fn Printer.write_comment_range(mut p: Printer, e: EmitContext, f: ast.ForestReader, comment: ast.CommentRange) {
     if p.current.is_none() { return; }
-    let text = text_of_file(e.at(f), p.current, p.source);
+    let text = text_of_file(e.at(f), p.text_file, p.source);
     if comment.kind != .MultiLineCommentTrivia { return p.writer.write(text[comment.pos.to_u64()..comment.end.to_u64()], .Comment); }
     let first_line = p.lines.lines.line_of(text, comment.pos);
     write_multi_line_comment(mut p.writer, text, p.lines.lines.starts, first_line.to_u64(), core.new_text_range(comment.pos, comment.end));
@@ -714,7 +716,7 @@ fn Printer.should_emit_block_function_body_on_single_line(mut p: Printer, e: Emi
     if e.emit_flags(body) & EmitFlags.SingleLine != 0 { return true; }
     let a = e.at(f);
     if a.block_multi_line(body) { return false; }
-    if !a.node_is_synthesized(body) && p.current.is_some() && !p.range_is_on_single_line(text_of_file(e.at(f), p.current, p.source), a.loc(body)) { return false; }
+    if !a.node_is_synthesized(body) && p.current.is_some() && !p.range_is_on_single_line(text_of_file(e.at(f), p.text_file, p.source), a.loc(body)) { return false; }
 
     let list = a.block_statements(body);
     let statements = a.nodes_of(list);
@@ -749,7 +751,7 @@ priv fn should_emit_detached_comments(a: ast.Ast<ast.Both>, node: ast.NodeId) ->
 
 fn Printer.has_comments_at_position(p: Printer, e: EmitContext, f: ast.ForestReader, pos: u32) -> bool {
     if p.current.is_none() { return false; }
-    let text = text_of_file(e.at(f), p.current, p.source);
+    let text = text_of_file(e.at(f), p.text_file, p.source);
     let found = false;
     scanner.for_each_comment_range(text, pos + 1, true, { _ => found = true; });
     if !found { scanner.for_each_comment_range(text, pos + 1, false, { _ => found = true; }); }
@@ -839,7 +841,7 @@ fn Printer.emit_literal(mut p: Printer, mut e: EmitContext, f: ast.ForestReader,
     let a = e.at(f);
     if links.text_source == 0 && p.current.is_some() && !has_other_source_text(a, node) && can_use_original_text(a, node, p.literal_text_flags(links.emit_flags, flags)) {
         // The most literals are written as they are in the file, without a copy.
-        return p.writer.write(source_text_of_node(a, text_of_file(e.at(f), p.current, p.source), node), .StringLiteral);
+        return p.writer.write(source_text_of_node(a, text_of_file(e.at(f), p.text_file, p.source), node), .StringLiteral);
     }
     let text = std.mem.take(mut p.scratch);
     text.clear();
@@ -965,7 +967,7 @@ fn Printer.emit_list_range(mut p: Printer, mut e: EmitContext, f: ast.ForestRead
 
     if is_empty {
         // Write a line terminator if the parent node was multi-line
-        if format & ListFormat.MultiLine != 0 && !(p.options.preserve_source_newlines && p.current.is_some() && p.range_is_on_single_line(text_of_file(e.at(f), p.current, p.source), e.at(f).loc(parent_node))) {
+        if format & ListFormat.MultiLine != 0 && !(p.options.preserve_source_newlines && p.current.is_some() && p.range_is_on_single_line(text_of_file(e.at(f), p.text_file, p.source), e.at(f).loc(parent_node))) {
             p.write_line();
         } else if format & ListFormat.SpaceBetweenBraces != 0 && format & ListFormat.NoSpaceIfEmpty == 0 {
             p.write_space();
@@ -987,10 +989,10 @@ fn Printer.emit_list_range(mut p: Printer, mut e: EmitContext, f: ast.ForestRead
 }
 
 @inline
-fn Printer.before_emit_node_list(mut p: Printer, list: Option<ast.ListId>) { if p.writer.mode == .ChangeTracker && list is .Some(l) { p.writer.set_pos(l.ix); } }
+fn Printer.before_emit_node_list(mut p: Printer, list: Option<ast.ListId>) { if p.writer.mode == .ChangeTracker && list is .Some(l) { p.writer.set_list_pos(l); } }
 
 @inline
-fn Printer.after_emit_node_list(mut p: Printer, list: Option<ast.ListId>) { if p.writer.mode == .ChangeTracker && list is .Some(l) { p.writer.set_end(l.ix); } }
+fn Printer.after_emit_node_list(mut p: Printer, list: Option<ast.ListId>) { if p.writer.mode == .ChangeTracker && list is .Some(l) { p.writer.set_list_end(l); } }
 
 fn Printer.has_trailing_comma(p: Printer, e: EmitContext, f: ast.ForestReader, parent_node: ast.NodeId, children: ast.ListId) -> bool {
     // NodeList.HasTrailingComma() is unreliable on transformed nodes as some nodes may have been removed. In the event
@@ -1218,6 +1220,7 @@ fn Printer.set_current_source_file(mut p: Printer, e: EmitContext, f: ast.Forest
     let a = e.at(f);
     let info = a.file(file);
     p.source = info.text;
+    p.text_file = info.root;
     p.script_kind = info.script_kind;
     p.is_declaration_file = info.is_declaration_file;
     p.original_file = e.most_original(file);
@@ -1406,7 +1409,7 @@ priv fn Printer.emit_comments_before_token(mut p: Printer, e: EmitContext, f: as
     let pos = start_pos;
     // Skip trivia even without comments, so that the returned pos correctly identifies the token position.
     // This is needed for trailing source map positions (write_token_text advances pos by token length).
-    if p.current.is_some() { pos = scanner.skip_trivia(text_of_file(e.at(f), p.current, p.source), start_pos); }
+    if p.current.is_some() { pos = scanner.skip_trivia(text_of_file(e.at(f), p.text_file, p.source), start_pos); }
     if flags & TOKEN_NO_COMMENTS != 0 || p.comments_disabled { return (false, pos); }
 
     let a = e.at(f);
@@ -1414,7 +1417,7 @@ priv fn Printer.emit_comments_before_token(mut p: Printer, e: EmitContext, f: as
     if a.kind(node) != a.kind(context_node) { return (false, pos); }
 
     if a.pos(context_node) != start_pos {
-        let needs_indent = flags & TOKEN_INDENT_LEADING_COMMENTS != 0 && p.current.is_some() && !p.positions_are_on_same_line(text_of_file(e.at(f), p.current, p.source), start_pos, pos);
+        let needs_indent = flags & TOKEN_INDENT_LEADING_COMMENTS != 0 && p.current.is_some() && !p.positions_are_on_same_line(text_of_file(e.at(f), p.text_file, p.source), start_pos, pos);
         p.increase_indent_if(needs_indent);
         let _ = p.emit_leading_comments(e, f, start_pos, false);
         p.decrease_indent_if(needs_indent);
@@ -1559,7 +1562,7 @@ fn Printer.emit_leading_comments(mut p: Printer, e: EmitContext, f: ast.ForestRe
         p.detached_comments_info.truncate(depth - 1);
     }
 
-    let text = text_of_file(e.at(f), p.current, p.source);
+    let text = text_of_file(e.at(f), p.text_file, p.source);
     if !scanner.may_have_comment(text, pos) { return false; }
     p.emit_leading_comments_at(e, f, text, pos, triple_slash)
 }
@@ -1593,7 +1596,7 @@ fn Printer.emit_leading_comments_of_position(mut p: Printer, e: EmitContext, f: 
 @inline
 fn Printer.emit_trailing_comments(mut p: Printer, e: EmitContext, f: ast.ForestReader, pos: u32, comment_separator: CommentSeparator) {
     if p.skips_trailing_comments(pos) { return; }
-    let text = text_of_file(e.at(f), p.current, p.source);
+    let text = text_of_file(e.at(f), p.text_file, p.source);
     if scanner.may_have_comment(text, pos) { p.emit_trailing_comments_at(e, f, text, pos, comment_separator); }
 }
 
@@ -1615,7 +1618,7 @@ priv fn Printer.emit_trailing_comments_at(mut p: Printer, e: EmitContext, f: ast
 @inline
 fn Printer.emit_trailing_comments_of_position(mut p: Printer, e: EmitContext, f: ast.ForestReader, pos: u32, prefix_space: bool, force_no_newline: bool) {
     if p.skips_trailing_comments(pos) { return; }
-    let text = text_of_file(e.at(f), p.current, p.source);
+    let text = text_of_file(e.at(f), p.text_file, p.source);
     if scanner.may_have_comment(text, pos) { p.emit_trailing_comments_of_position_at(e, f, text, pos, prefix_space, force_no_newline); }
 }
 
@@ -1649,7 +1652,7 @@ fn Printer.emit_detached_comments_and_update_comments_info(mut p: Printer, e: Em
 }
 
 priv fn Printer.emit_detached_comments(mut p: Printer, e: EmitContext, f: ast.ForestReader, text_range: core.TextRange) -> Option<DetachedCommentsInfo> {
-    let text = text_of_file(e.at(f), p.current, p.source);
+    let text = text_of_file(e.at(f), p.text_file, p.source);
     let pos = text_range.pos;
     // removeComments is true, only reserve pinned comment at the top of file
     // For example:
@@ -1761,7 +1764,7 @@ priv fn Printer.add_source(mut p: Printer, file_name: [u8], text: [u8]) -> i64 {
 fn Printer.emit_pos(mut p: Printer, e: EmitContext, f: ast.ForestReader, pos: u32) {
     if p.source_maps_disabled || !p.has_source_map_source || p.source_map_source_is_json || ast.position_is_synthesized(pos) { return; }
     if p.mapped_file.is_some() { return p.emit_mapped_pos(e, f, pos); }
-    let (line, character) = p.lines.get_line_and_character(text_of_file(e.at(f), p.current, p.source), pos);
+    let (line, character) = p.lines.get_line_and_character(text_of_file(e.at(f), p.text_file, p.source), pos);
     p.add_source_mapping(p.source_map_source_index, line, character);
 }
 
@@ -1795,7 +1798,7 @@ priv fn Printer.emit_mapped_pos(mut p: Printer, e: EmitContext, f: ast.ForestRea
         let (line, character) = p.mapped_lines.get_line_and_character(text, mapped);
         return p.add_source_mapping(p.mapped_source_index, line, character);
     }
-    let (line, character) = p.lines.get_line_and_character(text_of_file(e.at(f), p.current, p.source), pos);
+    let (line, character) = p.lines.get_line_and_character(text_of_file(e.at(f), p.text_file, p.source), pos);
     p.add_source_mapping(p.source_map_source_index, line, character);
 }
 
@@ -1805,7 +1808,7 @@ priv fn Printer.emit_source_maps_before_node(mut p: Printer, e: EmitContext, f: 
     state.has_source_maps = true;
     let pos = state.source_map_range.pos;
     if kind != .NotEmittedStatement && state.emit_flags & EmitFlags.NoLeadingSourceMap == 0 && p.current.is_some() && !ast.position_is_synthesized(pos) {
-        p.emit_pos(e, f, scanner.skip_trivia(text_of_file(e.at(f), p.current, p.source), pos));
+        p.emit_pos(e, f, scanner.skip_trivia(text_of_file(e.at(f), p.text_file, p.source), pos));
     }
     if state.emit_flags & EmitFlags.NoNestedSourceMaps != 0 { p.source_maps_disabled = true; }
 }
@@ -1888,7 +1891,7 @@ fn Printer.enter_token(mut p: Printer, e: EmitContext, f: ast.ForestReader, toke
             state.source_map_range = loc;
             map_pos = loc.pos;
         }
-        if !ast.position_is_synthesized(map_pos) && p.current.is_some() { map_pos = scanner.skip_trivia(text_of_file(e.at(f), p.current, p.source), map_pos); }
+        if !ast.position_is_synthesized(map_pos) && p.current.is_some() { map_pos = scanner.skip_trivia(text_of_file(e.at(f), p.text_file, p.source), map_pos); }
         if state.emit_flags & EmitFlags.NoTokenLeadingSourceMaps == 0 { p.emit_pos(e, f, map_pos); }
     }
     (state, pos)
