@@ -228,7 +228,7 @@ function isSame(question, go, blood) {
         if (!x.startsWith(name) || !y.startsWith(name)) return false;
         const [p, q] = [x, y].map((word) => word.slice(name.length)).map((hex) => (hex === NAN ? -100n : bits(hex)));
         const [base, exponent] = question.split(" ").slice(1, 3).map((hex) => toNumber(bits(hex)));
-        if (base > 0 && base < 2 ** -1022 && !Number.isInteger(exponent) && Math.abs(exponent) !== 0.5) return p >= 0n && q >= 0n;
+        if (base > 0 && base < 2 ** -1022 && Number.isFinite(exponent) && !Number.isInteger(exponent) && Math.abs(exponent) !== 0.5) return p >= 0n && q >= 0n;
         return p - q <= 8n && q - p <= 8n;
     };
     return a.length === b.length && a.every((word, i) => word === b[i] || isClose(word, b[i]));

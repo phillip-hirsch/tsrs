@@ -69,9 +69,11 @@ test "a changed tree has the modifier flags, hashes, ends and children of its ne
     assert a.at(a.syntax_list_children(updated), 1) != arguments[1];
 }
 
-fn print_statement(mut e: EmitContext, mut p: Printer, f: ast.ForestReader, node: ast.NodeId) -> str {
+fn print_statement(mut e: EmitContext, mut p: Printer, f: ast.ForestReader, node: ast.NodeId) -> str { print_in(mut e, mut p, f, node, .None) }
+
+fn print_in(mut e: EmitContext, mut p: Printer, f: ast.ForestReader, node: ast.NodeId, file: Option<ast.NodeId>) -> str {
     let w = new_text_writer(.LF, 0);
-    p.write(mut e, f, node, .None, mut w);
+    p.write(mut e, f, node, file, mut w);
     core.display(w.string())
 }
 
@@ -114,4 +116,81 @@ test "kept nodes outlive the texts after them" {
         }
     }
     assert cache.len() == 20;
+}
+
+/// Nodes of a file are older than any mark, so what is known about them can change after one.
+test "what became known about an old node since a mark is forgotten" {
+    let ids = ast.IdSpace.new();
+    let (tree, root) = parse_and_bind("/a.ts", "a; b;", core.unwrap(ids.take(1 << 16)));
+    let forest = ast.Forest.new([tree]);
+    let f = forest.open();
+    let e = EmitContext.new(core.unwrap(ids.take(1 << 16)));
+    let p = Printer.new(PrinterOptions.DEFAULT);
+    let (first, second) = (f.reader().at(f.reader().nodes_of(f.reader().source_file_statements(root)), 0), f.reader().at(f.reader().nodes_of(f.reader().source_file_statements(root)), 1));
+    e.set_emit_flags(first, EmitFlags.SingleLine);
+    e.set_emit_flags(second, EmitFlags.SingleLine);
+    e.add_synthetic_leading_comment(second, .MultiLineCommentTrivia, "old", false);
+    let kept = e.mark();
+    for _ in 0..3 {
+        for node in [first, second] {
+            e.set_snippet_element(node, SnippetElement { kind: .TabStop, order: 1 });
+            e.add_synthetic_leading_comment(node, .MultiLineCommentTrivia, "new", false);
+            e.add_emit_flags(node, EmitFlags.NoComments);
+        }
+        assert e.get_synthetic_leading_comments(second).len() == 2;
+        e.reset_to(kept);
+        for node in [first, second] {
+            assert e.snippet_element(node).is_none();
+            assert e.emit_flags(node) == EmitFlags.SingleLine;
+        }
+        assert print_statement(mut e, mut p, f, first) == "a;";
+        assert print_statement(mut e, mut p, f, second) == "/*old*/ b;";
+    }
+}
+
+test "a copy of a file made by code has its own diagnostics" {
+    let ids = ast.IdSpace.new();
+    let forest = ast.Forest.new([ast.Ast.new_in(core.unwrap(ids.take(1000)))]);
+    let f = forest.open();
+    let e = EmitContext.new(core.unwrap(ids.take(1 << 16)));
+    let file = e.create_synthetic_source_file("new", "/a.js", .{ jsx: false, force: false });
+    e.own.add_js_diagnostics(file, [ast.new_diagnostic(core.TextRange.UNDEFINED, diagnostics.STATEMENT_EXPECTED, [])]);
+    let copy = e.clone_node(f, file);
+    assert e.at(f).file(copy).js_diagnostics.count == 0;
+    let again = e.clone_node(f, copy);
+    e.own.add_js_diagnostics(again, [ast.new_diagnostic(core.TextRange.UNDEFINED, diagnostics.STATEMENT_EXPECTED, [])]);
+    let a = e.at(f);
+    assert [a.file(n).js_diagnostics.count for n in [file, copy, again]] == [1, 0, 1];
+}
+
+/// Go reads the text of a node with a position from the file, whatever the name was made from.
+test "a name in a file made by code is printed as it is in the file" {
+    let ids = ast.IdSpace.new();
+    let forest = ast.Forest.new([ast.Ast.new_in(core.unwrap(ids.take(1000)))]);
+    let f = forest.open();
+    let e = EmitContext.new(core.unwrap(ids.take(1 << 16)));
+    let p = Printer.new(PrinterOptions.DEFAULT);
+    let old = e.own.add_source("old");
+    let name = e.own.new_identifier(old);
+    let file = e.create_synthetic_source_file("new", "/a.ts", .{ jsx: false, force: false });
+    assert print_in(mut e, mut p, f, name, .Some(file)) == "old";
+    e.own.set_parent(name, .Some(file));
+    e.own.set_loc(name, core.new_text_range(0, 3));
+    assert print_in(mut e, mut p, f, name, .Some(file)) == "new";
+}
+
+/// The type eraser removes the declarations that the parser made from JSDoc, and knows them by their kind.
+test "an updated declaration from JSDoc keeps its kind" {
+    let ids = ast.IdSpace.new();
+    let forest = ast.Forest.new([ast.Ast.new_in(core.unwrap(ids.take(1000)))]);
+    let f = forest.open();
+    let e = EmitContext.new(core.unwrap(ids.take(1 << 16)));
+    let (name, type_node) = (e.new_identifier("T"), e.own.new_keyword_type_node(.AnyKeyword));
+    let alias = e.own.new_js_type_alias_declaration(.None, name, .None, .None);
+    assert e.own.kind(e.update_type_alias_declaration(f, alias, .None, name, .None, .Some(type_node))) == .JSTypeAliasDeclaration;
+    let (from, to) = (e.new_string_literal("a"), e.new_string_literal("b"));
+    let imported = e.own.new_js_import_declaration(.None, .None, from, .None);
+    assert e.own.kind(e.update_import_declaration(f, imported, .None, .None, to, .None)) == .JSImportDeclaration;
+    let ordinary = e.own.new_import_declaration(.None, .None, from, .None);
+    assert e.own.kind(e.update_import_declaration(f, ordinary, .None, .None, to, .None)) == .ImportDeclaration;
 }

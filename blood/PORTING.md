@@ -291,7 +291,8 @@ The checker, the transformers and the language service make nodes that don't com
   tables of the generator. The hooks have the names of Go's `NodeVisitorHooks`. `has_scopes` chooses between Go's two constructors.
 - `e.reset()` between files drops the nodes and the tables and keeps the memory. All ids of nodes of `own` mean something else afterwards. Do not keep one, neither as a key of a table nor as a value, and make a new
   writer for the change tracker, which knows nodes by their ids.
-- `let kept = e.mark()` and later `e.reset_to(kept)` drop only what came after `mark`. The nodes before it must not change in between, but they can be printed and cloned.
+- `let kept = e.mark()` and later `e.reset_to(kept)` drop only what came after `mark`: the new nodes, and what became known about any node, also about one of a file. The older new nodes themselves and their originals must not change in between, but they can be
+  printed and cloned. In Go, what is known about the node of a file stays for as long as the context.
 - `e.deep_clone_node(f, node)` is Go's `DeepCloneNode`, `e.clone_node(f, node)` its `node.Clone`. The second one costs little: it copies the words.
 
 What a checker (2d) must do:
@@ -301,6 +302,7 @@ What a checker (2d) must do:
 - Go's `getNodeBuilder` lets go of the memory of the nodes after each text, and the garbage collector keeps those that `serializedTypes` still has. A cached type isn't always what a new run would give (`symbolDepth` cuts a deep one), so the cache
   can't be dropped. After the outermost text, and never after a nested one, whose nodes the outer text still needs: call `e.clear_display_type_arguments()`, and
   then `kept = e.mark()` if this text put a node in the cache, and `e.reset_to(kept)` if not. The mode `kept` of the comparison does the same.
+- That keeps all nodes of a text that put one in the cache, and Go keeps only the cached ones. Rust keeps the nodes of all texts until the end. So take a range of ids that is large enough (`IdSpace.take`), and measure how much stays when the checker runs. If it is too much, copy the cached nodes to the place of the mark instead of moving the mark.
 - The nodes and symbols that live as long as the checker belong in the `Ast` of the checker, and not in an `EmitContext`. A reader has room for two trees, a forest and one own `Ast`. If the node builder needs to read synthetic nodes of both at once, add a third view to `ast.Both`
   and measure it: its test for "not in the forest" is the slow way already.
 - If a table of the checker has a node of an `EmitContext` as a key or a value, clear it together with the context, or keep the nodes with a mark. `links` of Go's node builder has both: its keys are mostly nodes of files, and its values have the cached nodes.

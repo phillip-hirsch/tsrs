@@ -80,9 +80,7 @@ func printCase(mode string, file *ast.SourceFile) string {
 	case mode == "jsdocstyle":
 		return printWithMap(file, file, printer.PrinterOptions{SourceMap: true, OnlyPrintJSDocStyle: true, OmitBraceSourceMapPositions: true}, nil)
 	case mode == "parts":
-		w := &partWriter{EmitTextWriter: printer.NewTextWriter("\n", 2)}
-		printer.NewPrinter(printer.PrinterOptions{}, printer.PrintHandlers{}, nil).Write(file.AsNode(), file, w, nil)
-		return w.log.String()
+		return printParts(file, nil)
 	case mode == "nodes":
 		return printNodes(file)
 	case mode == "position", mode == "position-clone":
@@ -131,6 +129,12 @@ func printMapped(original *ast.SourceFile, file *ast.SourceFile, o printer.Print
 	w := printer.NewTextWriter(o.NewLine.GetNewLineCharacter(), 0)
 	printer.NewPrinter(o, handlers, ec).Write(file.AsNode(), file, w, generator)
 	return w.String() + "\n//map " + generator.String() + "\n"
+}
+
+func printParts(file *ast.SourceFile, ec *printer.EmitContext) string {
+	w := &partWriter{EmitTextWriter: printer.NewTextWriter("\n", 2)}
+	printer.NewPrinter(printer.PrinterOptions{}, printer.PrintHandlers{}, ec).Write(file.AsNode(), file, w, nil)
+	return w.log.String()
 }
 
 // Writes down what is written and with which function. It does not say how many calls of RawWrite the white space in a comment took.
@@ -356,7 +360,19 @@ func printContentMapped(file *ast.SourceFile, seed uint32) string {
 		}
 		return source, int(mapped), true
 	}}
-	return printMapped(file, file, printer.PrinterOptions{SourceMap: true, InlineSources: true, OmitBraceSourceMapPositions: true}, handlers, printer.NewEmitContext())
+	// Some nodes get another range, which may start or end inside a character.
+	ec := printer.NewEmitContext()
+	c = choicesOf(file, seed+1)
+	var move func(node *ast.Node) bool
+	move = func(node *ast.Node) bool {
+		if c.below(12) == 0 {
+			pos := int(c.below(uint32(len(text) + 1)))
+			ec.SetSourceMapRange(node, core.NewTextRange(pos, min(pos+int(c.below(5)), len(text))))
+		}
+		return node.ForEachChild(move)
+	}
+	move(file.AsNode())
+	return printMapped(file, file, printer.PrinterOptions{SourceMap: true, InlineSources: true, OmitBraceSourceMapPositions: true}, handlers, ec)
 }
 
 // A changer is a transformer without a purpose.
@@ -385,7 +401,7 @@ func printChanged(file *ast.SourceFile, mask int, seed uint32) string {
 		o.PreserveSourceNewlines = true
 		o.NeverAsciiEscape = true
 	}
-	return printWithMap(file, changed, o, t.ec) + describe(t.ec, changed)
+	return printWithMap(file, changed, o, t.ec) + describe(t.ec, changed) + printParts(changed, t.ec)
 }
 
 // The whole tree. Emit reads the flags and the originals of a changed tree.
@@ -836,6 +852,12 @@ func printFactory(file *ast.SourceFile, seed uint32) string {
 		return x()
 	}
 	name := func() *ast.Node { return f.NewIdentifier("name") }
+	maybeName := func() *ast.Node {
+		if coin() {
+			return nil
+		}
+		return name()
+	}
 	block := func() *ast.Node {
 		return f.NewBlock(f.NewNodeList([]*ast.Node{f.NewExpressionStatement(x())}), coin())
 	}
@@ -853,7 +875,7 @@ func printFactory(file *ast.SourceFile, seed uint32) string {
 		}
 	}
 	for i := 0; i < 60; i++ {
-		switch c.below(60) {
+		switch c.below(64) {
 		case 0:
 			add(f.NewCommaExpression(x(), x()))
 		case 1:
@@ -997,6 +1019,18 @@ func printFactory(file *ast.SourceFile, seed uint32) string {
 			add(f.NewRestHelper(value, elements, nil, file.Loc))
 		case 59:
 			ec.SetAssignedName(declaration(), name())
+		// The printer leaves these children out if they are nil.
+		case 60:
+			spread := f.NewSpreadAssignment(maybe())
+			add(f.NewObjectLiteralExpression(f.NewNodeList([]*ast.Node{spread}), coin()))
+		case 61:
+			property := f.NewPropertyAssignment(nil, maybeName(), nil, nil, x())
+			add(f.NewObjectLiteralExpression(f.NewNodeList([]*ast.Node{property}), coin()))
+		case 62:
+			add(f.NewModuleDeclaration(nil, ast.KindNamespaceKeyword, maybeName(), nil, nil))
+		case 63:
+			specifier := f.NewExportSpecifier(coin(), nil, maybeName())
+			add(f.NewExportDeclaration(nil, false, f.NewNamedExports(f.NewNodeList([]*ast.Node{specifier})), nil, nil))
 		}
 	}
 	changed := f.UpdateSourceFile(file, f.NewNodeList(statements), file.EndOfFileToken).AsSourceFile()

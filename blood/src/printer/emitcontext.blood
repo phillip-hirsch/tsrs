@@ -17,6 +17,16 @@ pub struct EmitContext {
     identifiers_of: ast.NodeId
     displayed: Vec<u64> // the places in `links` that have type arguments for display
     start: Mark
+    // Links and extras before these places are older than the last mark. They are written down in `changed`, or copied, before they change.
+    kept_links: u64
+    kept_extras: u64
+    changed: Vec<ChangedLinks>
+}
+
+@derive(Copy)
+priv struct ChangedLinks {
+    place: u64
+    before: NodeLinks
 }
 
 /// How much there was at some time, for `reset_to`.
@@ -26,6 +36,7 @@ pub struct Mark {
     links: u64
     auto_generate: u64
     extras: u64
+    changed: u64
 }
 
 /// Go has a map from nodes for each of the fields. One look finds all of them here. 0 stands for none.
@@ -143,7 +154,7 @@ pub fn EmitContext.new(range: ast.IdRange) -> EmitContext {
     let own = ast.Ast.new_in(range);
     own.set_adopts(false);
     let _ = own.set_new_flags(ast.NodeFlags.Synthesized); // Go's `onCreate`
-    let start = Mark { own: own.mark(), links: 1, auto_generate: 1, extras: 1 };
+    let start = Mark { own: own.mark(), links: 1, auto_generate: 1, extras: 1, changed: 0 };
     EmitContext {
         own,
         originals: [],
@@ -158,15 +169,24 @@ pub fn EmitContext.new(range: ast.IdRange) -> EmitContext {
         identifiers_of: ast.NodeId.NONE,
         displayed: [],
         start,
+        kept_links: 1,
+        kept_extras: 1,
+        changed: [],
     }
 }
 
 /// Drops all nodes and what is known about nodes, and keeps the memory for the next file.
 pub fn EmitContext.reset(mut e: EmitContext) { e.reset_to(e.start); }
 
-/// Drops the nodes since `kept`, and what became known about any node since then. The nodes before it must not have changed. So a cache can keep nodes,
-/// as the one of the checker for types.
+/// Drops the nodes since `kept`, and what became known about any node since then. The older nodes themselves and their originals must not have changed.
+/// So a cache can keep nodes, as the one of the checker for types.
 pub fn EmitContext.reset_to(mut e: EmitContext, kept: Mark) {
+    while e.changed.len() > kept.changed {
+        let ChangedLinks { place, before } = e.changed.pop() ?? core.unreachable();
+        e.links.values[place] = before;
+    }
+    e.kept_links = kept.links;
+    e.kept_extras = kept.extras;
     e.own.drop_to(kept.own);
     e.originals.truncate(core.min(e.originals.len(), kept.own.used.to_u64() / 4));
     if kept.links == 1 {
@@ -184,8 +204,10 @@ pub fn EmitContext.reset_to(mut e: EmitContext, kept: Mark) {
     e.identifiers_of = ast.NodeId.NONE;
 }
 
-pub fn EmitContext.mark(e: EmitContext) -> Mark {
-    Mark { own: e.own.mark(), links: e.links.values.len(), auto_generate: e.auto_generate.len(), extras: e.extras.len() }
+pub fn EmitContext.mark(mut e: EmitContext) -> Mark {
+    e.kept_links = e.links.values.len();
+    e.kept_extras = e.extras.len();
+    Mark { own: e.own.mark(), links: e.kept_links, auto_generate: e.auto_generate.len(), extras: e.kept_extras, changed: e.changed.len() }
 }
 
 /// The nodes of the files and the new ones.
@@ -196,6 +218,7 @@ pub fn EmitContext.at(e: EmitContext, f: ast.ForestReader) -> ast.Ast<ast.Both> 
 @inline
 priv fn EmitContext.link(mut e: EmitContext, n: ast.NodeId) -> u64 {
     let i = e.links.get(n.ix);
+    if i < e.kept_links { e.changed.push(ChangedLinks { place: i, before: e.links.values[i] }); }
     e.links.values[i].node = n.ix;
     i
 }
@@ -210,9 +233,11 @@ priv fn EmitContext.emit_node(mut e: EmitContext, n: ast.NodeId) -> u64 {
 /// The fields of the emit node that few nodes have.
 priv fn EmitContext.emit_extra(mut e: EmitContext, n: ast.NodeId) -> u64 {
     let i = e.emit_node(n);
-    if e.links.values[i].extra == 0 {
+    let extra = e.links.values[i].extra.to_u64();
+    // The first one is empty, and stands for none.
+    if extra < e.kept_extras {
         e.links.values[i].extra = e.extras.len().to_u32();
-        e.extras.push(EmitExtra.new());
+        e.extras.push(e.extras[extra].clone());
     }
     e.links.values[i].extra.to_u64()
 }

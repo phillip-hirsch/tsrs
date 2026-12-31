@@ -391,12 +391,15 @@ function genUpdate(out, n) {
         same.push(`${p} == a.${prefix}_${f.blood}(n)`);
     }
     const kind = args.includes("a.kind(n)");
+    const create = (name) => `e.own.new_${name}(${args.join(", ").replace("a.kind(n)", "kind")})`;
+    // A node keeps its kind where one struct is for several.
+    const created = kind ? create(prefix) : n.kindAliases.reduceRight((other, k) => `if kind == .${k} { ${create(snake(k))} } else { ${other} }`, create(prefix));
     fn(out, `update_${prefix}`, [
         `pub fn EmitContext.update_${prefix}(mut e: EmitContext, f: ast.ForestReader, n: ast.NodeId, ${params.join(", ").replace(/\b(NodeId|ListId|Nodes|Texts|Kind)\b/g, "ast.$1")}) -> ast.NodeId {`,
         "    let a = e.at(f);",
         `    if ${same.join(" && ")} { return n; }`,
-        ...(kind ? ["    let kind = a.kind(n);"] : []),
-        `    let updated = e.own.new_${prefix}(${args.join(", ").replace("a.kind(n)", "kind")});`,
+        ...(kind || n.kindAliases.length ? ["    let kind = a.kind(n);"] : []),
+        `    let updated = ${created};`,
         "    e.update_node(f, updated, n)",
         "}",
     ]);
