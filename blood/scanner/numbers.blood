@@ -1,0 +1,373 @@
+namespace scanner
+
+pub fn Scanner.scan_number(mut s: Scanner, src: [u8]) -> ast.Kind {
+    let start = s.state.pos
+    let fixed_part = core.Text.EMPTY
+    if s.char(src) is .Some('0') {
+        s.state.pos += 1
+        if s.char(src) is .Some('_') {
+            s.state.token_flags |=
+                ast.TokenFlags.ContainsSeparator | ast.TokenFlags.ContainsInvalidSeparator
+            s.error_at(
+                diagnostics.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE,
+                s.state.pos,
+                1,
+                [],
+            )
+            s.state.pos = start
+            fixed_part = s.scan_number_fragment(src)
+        } else {
+            let (digits, is_octal) = s.scan_digits(src)
+            if digits.is_empty() {
+                fixed_part = s.slice(start, s.state.pos)
+            } else if !is_octal {
+                s.state.token_flags |= ast.TokenFlags.ContainsLeadingZero
+                fixed_part = digits
+            } else {
+                let val = parse_int(s.value(src, digits), 8, MAX_I64)
+                s.state.token_value = s.keep("$val")
+                s.state.token_flags |= ast.TokenFlags.Octal
+                let with_minus = s.state.token == .MinusToken
+                let literal = "${if with_minus { "-" } else { "" }}0o${octal(val)}"
+                if with_minus {
+                    start -= 1
+                }
+                s.error_at(
+                    diagnostics.OCTAL_LITERALS_ARE_NOT_ALLOWED_USE_THE_SYNTAX_0,
+                    start,
+                    s.state.pos - start,
+                    [literal],
+                )
+                return .NumericLiteral
+            }
+        }
+    } else {
+        fixed_part = s.scan_number_fragment(src)
+    }
+    let fixed_part_end = s.state.pos
+    let fractional_part = core.Text.EMPTY
+    let exponent_preamble = core.Text.EMPTY
+    let exponent_part = core.Text.EMPTY
+    if s.char(src) is .Some('.') {
+        s.state.pos += 1
+        fractional_part = s.scan_number_fragment(src)
+    }
+    let end = s.state.pos
+    if s.char(src) is .Some('E') || s.char(src) is .Some('e') {
+        s.state.pos += 1
+        s.state.token_flags |= ast.TokenFlags.Scientific
+        if s.char(src) is .Some('+') || s.char(src) is .Some('-') {
+            s.state.pos += 1
+        }
+        let start_numeric_part = s.state.pos
+        exponent_part = s.scan_number_fragment(src)
+        if exponent_part.is_empty() {
+            s.error(diagnostics.DIGIT_EXPECTED)
+        } else {
+            exponent_preamble = s.slice(end, start_numeric_part)
+            end = s.state.pos
+        }
+    }
+    if (s.state.token_flags & ast.TokenFlags.ContainsSeparator != 0) && fractional_part.is_empty() && exponent_part.is_empty() {
+        s.state.token_value = fixed_part
+    } else if (s.state.token_flags & ast.TokenFlags.ContainsSeparator != 0) {
+        let value: Vec<u8> = []
+        value.push_bytes(s.value(src, fixed_part))
+        if !fractional_part.is_empty() {
+            value.push('.')
+            value.push_bytes(s.value(src, fractional_part))
+        }
+        if !exponent_part.is_empty() {
+            value.push_bytes(s.value(src, exponent_preamble))
+            value.push_bytes(s.value(src, exponent_part))
+        }
+        s.state.token_value = s.keep(value)
+    } else {
+        s.state.token_value = s.slice(start, end)
+    }
+    if (s.state.token_flags & ast.TokenFlags.ContainsLeadingZero != 0) {
+        s.error_at(
+            diagnostics.DECIMALS_WITH_LEADING_ZEROS_ARE_NOT_ALLOWED,
+            start,
+            s.state.pos - start,
+            [],
+        )
+        s.state.token_value = s.canonical_number(src, s.state.token_value)
+        return .NumericLiteral
+    }
+
+    let result = if fixed_part_end == s.state.pos {
+        s.scan_big_int_suffix(src)
+    } else {
+        s.state.token_value = s.canonical_number(src, s.state.token_value)
+        ast.Kind.NumericLiteral
+    }
+    let (ch, _) = s.char_and_size(src)
+    if is_identifier_start(ch) {
+        let id_start = s.state.pos
+        let id = s.scan_identifier_parts(src, .Standard)
+        if result != .BigIntLiteral
+            && id.count == 1
+            && src[id_start.to_u64()] == 'n'
+        {
+            if (s.state.token_flags & ast.TokenFlags.Scientific != 0) {
+                s.error_at(
+                    diagnostics.A_BIGINT_LITERAL_CANNOT_USE_EXPONENTIAL_NOTATION,
+                    start,
+                    s.state.pos - start,
+                    [],
+                )
+                return result
+            }
+            if fixed_part_end < id_start {
+                s.error_at(
+                    diagnostics.A_BIGINT_LITERAL_MUST_BE_AN_INTEGER,
+                    start,
+                    s.state.pos - start,
+                    [],
+                )
+                return result
+            }
+        }
+        s.error_at(
+            diagnostics.AN_IDENTIFIER_OR_KEYWORD_CANNOT_IMMEDIATELY_FOLLOW_A_NUMERIC_LITERAL,
+            id_start,
+            s.state.pos - id_start,
+            [],
+        )
+        s.state.pos = id_start
+    }
+    result
+}
+
+/// Go `jsnum.FromString(v).String()`, reusing `v` when it is already canonical.
+priv fn Scanner.canonical_number(mut s: Scanner, src: [u8], v: core.Text) -> core.Text {
+    let bytes = s.value(src, v)
+    if jsnum.is_canonical(bytes) { return v }
+    let text = jsnum.canonical(bytes)
+    if bytes.eq(text.bytes()) { return v }
+    s.keep(text.bytes())
+}
+
+priv fn octal(v: i64) -> str {
+    let rest = if v >= 8 { octal(v / 8) } else { "" }
+    "$rest${v % 8}"
+}
+
+priv fn Scanner.scan_number_fragment(mut s: Scanner, src: [u8]) -> core.Text {
+    let start = s.state.pos
+    let allow_separator = false
+    let is_previous_token_separator = false
+    let result = s.pool.len()
+    loop {
+        let before = s.state.pos
+        s.scan_ascii_while(src, { b => b >= '0' && b <= '9' })
+        if s.state.pos > before {
+            allow_separator = true
+            is_previous_token_separator = false
+        }
+        let ch = s.char(src)
+        if ch is .Some('_') {
+            s.state.token_flags |= ast.TokenFlags.ContainsSeparator
+            if allow_separator {
+                allow_separator = false
+                is_previous_token_separator = true
+                s.append(src, s.slice(start, s.state.pos))
+            } else {
+                s.state.token_flags |= ast.TokenFlags.ContainsInvalidSeparator
+                if is_previous_token_separator {
+                    s.error_at(
+                        diagnostics.MULTIPLE_CONSECUTIVE_NUMERIC_SEPARATORS_ARE_NOT_PERMITTED,
+                        s.state.pos,
+                        1,
+                        [],
+                    )
+                } else {
+                    s.error_at(
+                        diagnostics.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE,
+                        s.state.pos,
+                        1,
+                        [],
+                    )
+                }
+            }
+            s.state.pos += 1
+            start = s.state.pos
+            continue
+        }
+        break
+    }
+    if is_previous_token_separator {
+        s.state.token_flags |= ast.TokenFlags.ContainsInvalidSeparator
+        s.error_at(
+            diagnostics.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE,
+            s.state.pos - 1,
+            1,
+            [],
+        )
+    }
+    if s.pool.len() == result { return s.slice(start, s.state.pos) }
+    s.append(src, s.slice(start, s.state.pos))
+    s.kept_since(result)
+}
+
+pub fn Scanner.scan_digits(mut s: Scanner, src: [u8]) -> (core.Text, bool) {
+    let start = s.state.pos
+    let is_octal = true
+    while (s.char(src) is .Some(ch) && stringutil.is_digit(ch.to_u32())) {
+        if !(s.char(src) is .Some(ch) && stringutil.is_octal_digit(ch.to_u32())) {
+            is_octal = false
+        }
+        s.state.pos += 1
+    }
+    (s.slice(start, s.state.pos), is_octal)
+}
+
+pub fn Scanner.scan_hex_digits(
+    mut s: Scanner, src: [u8],
+    min_count: u32,
+    scan_as_many_as_possible: bool,
+    can_have_separators: bool
+) -> core.Text {
+    let digit_count = 0
+    let start = s.state.pos
+    let allow_separator = false
+    let is_previous_token_separator = false
+    while digit_count < min_count || scan_as_many_as_possible {
+        let ch = s.char(src)
+        if (ch is .Some(ch) && stringutil.is_hex_digit(ch.to_u32())) {
+            allow_separator = can_have_separators
+            is_previous_token_separator = false
+            digit_count += 1
+        } else if can_have_separators && ch is .Some('_') {
+            s.state.token_flags |= ast.TokenFlags.ContainsSeparator
+            if allow_separator {
+                allow_separator = false
+                is_previous_token_separator = true
+            } else if is_previous_token_separator {
+                s.error_at(
+                    diagnostics.MULTIPLE_CONSECUTIVE_NUMERIC_SEPARATORS_ARE_NOT_PERMITTED,
+                    s.state.pos,
+                    1,
+                    [],
+                )
+            } else {
+                s.error_at(
+                    diagnostics.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE,
+                    s.state.pos,
+                    1,
+                    [],
+                )
+            }
+        } else {
+            break
+        }
+        s.state.pos += 1
+    }
+    if is_previous_token_separator {
+        s.error_at(
+            diagnostics.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE,
+            s.state.pos - 1,
+            1,
+            [],
+        )
+    }
+    if digit_count < min_count {
+        return core.Text.EMPTY
+    }
+    s.slice(start, s.state.pos)
+}
+
+/// `0x` and the `digits` of the literal at `start` in lowercase without separators, reusing the source when it is
+/// already canonical.
+pub fn Scanner.canonical_hex_number(mut s: Scanner, src: [u8], start: u32, digits: core.Text) -> core.Text {
+    let raw = s.slice(start, s.state.pos)
+    let bytes = s.value(src, raw)
+    if bytes[1] == 'x' && !bytes.any({ b => b == '_' || b >= 'A' && b <= 'Z' }) { return raw }
+    let start = s.pool.len()
+    s.pool.push_bytes("0x")
+    let from = (digits.at - s.base).to_u64()
+    for i in from..from + digits.count.to_u64() {
+        if src[i] != '_' { s.pool.push(src[i] | 0x20) }
+    }
+    s.kept_since(start)
+}
+
+pub fn Scanner.scan_binary_or_octal_digits(mut s: Scanner, src: [u8], base: u8, prefix: str) -> (core.Text, bool) {
+    let value = s.pool.len()
+    s.pool.push_bytes(prefix)
+    let has_digits = false
+    let allow_separator = false
+    let is_previous_token_separator = false
+    loop {
+        let ch = s.char(src)
+        if ch is .Some(ch) && ch >= '0' && ch - '0' < base {
+            s.pool.push(ch)
+            has_digits = true
+            allow_separator = true
+            is_previous_token_separator = false
+        } else if ch is .Some('_') {
+            s.state.token_flags |= ast.TokenFlags.ContainsSeparator
+            if allow_separator {
+                allow_separator = false
+                is_previous_token_separator = true
+            } else if is_previous_token_separator {
+                s.error_at(
+                    diagnostics.MULTIPLE_CONSECUTIVE_NUMERIC_SEPARATORS_ARE_NOT_PERMITTED,
+                    s.state.pos,
+                    1,
+                    [],
+                )
+            } else {
+                s.error_at(
+                    diagnostics.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE,
+                    s.state.pos,
+                    1,
+                    [],
+                )
+            }
+        } else {
+            break
+        }
+        s.state.pos += 1
+    }
+    if is_previous_token_separator {
+        s.error_at(
+            diagnostics.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE,
+            s.state.pos - 1,
+            1,
+            [],
+        )
+    }
+    (s.kept_since(value), has_digits)
+}
+
+pub fn Scanner.scan_big_int_suffix(mut s: Scanner, src: [u8]) -> ast.Kind {
+    if s.char(src) is .Some('n') {
+        // Go: tokenValue += "n"; when the value is a text slice directly followed by the `n`
+        // this is again a text slice.
+        let n = s.slice(s.state.pos, s.state.pos + 1)
+        s.state.token_value = s.concat_value(src, s.state.token_value, n)
+        if (s.state.token_flags & ast.TokenFlags.BinaryOrOctalSpecifier != 0) {
+            let digits = jsnum.parse_pseudo_big_int(s.value(src, s.state.token_value))
+            s.state.token_value = s.keep("${digits}n")
+        }
+        s.state.pos += 1
+        return .BigIntLiteral
+    }
+    s.state.token_value = s.canonical_number(src, s.state.token_value)
+    .NumericLiteral
+}
+
+priv const MAX_I64: i64 = 0x7FFF_FFFF_FFFF_FFFF
+
+/// Go `strconv.ParseInt` of digits of `radix`, ignoring the error: too large a value becomes `limit`.
+priv fn parse_int(s: [u8], radix: i64, limit: i64) -> i64 {
+    let v: i64 = 0
+    for b in s {
+        let digit = (if b <= '9' { b - '0' } else { (b | 0x20) - 'a' + 10 }).to_i64()
+        if v > (limit - digit) / radix { return limit }
+        v = v * radix + digit
+    }
+    v
+}

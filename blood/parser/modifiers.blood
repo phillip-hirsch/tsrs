@@ -1,0 +1,245 @@
+namespace parser
+
+pub fn Parser.parse_modifiers(mut p: Parser) -> Option<ast.ListId> {
+    p.parse_modifiers_ex(false, false, false)
+}
+
+// Keep speculative modifier parsing and list construction out of the empty-list path.
+@inline
+pub fn Parser.parse_modifiers_ex(
+    mut p: Parser,
+    allow_decorators: bool,
+    permit_const_as_modifier: bool,
+    stop_on_start_of_class_static_block: bool
+) -> Option<ast.ListId> {
+    if p.token == .Identifier || !(ast.is_modifier_kind(p.token) || allow_decorators && p.token == .AtToken) {
+        p.take_over_token()
+        return .None
+    }
+    p.parse_modifiers_worker(
+        allow_decorators,
+        permit_const_as_modifier,
+        stop_on_start_of_class_static_block,
+    )
+}
+
+@inline(never)
+priv fn Parser.parse_modifiers_worker(
+    mut p: Parser,
+    allow_decorators: bool,
+    permit_const_as_modifier: bool,
+    stop_on_start_of_class_static_block: bool
+) -> Option<ast.ListId> {
+    let has_leading_modifier = false
+    let has_trailing_decorator = false
+    let has_trailing_modifier = false
+    let has_static_modifier = false
+    // Decorators should be contiguous in a list of modifiers but can potentially appear in two places (i.e., `[...leadingDecorators, ...leadingModifiers, ...trailingDecorators, ...trailingModifiers]`).
+    // The leading modifiers *should* only contain `export` and `default` when trailingDecorators are present, but we'll handle errors for any other leading modifiers in the checker.
+    // It is illegal to have both leadingDecorators and trailingDecorators, but we will report that as a grammar check in the checker.
+    // parse leading decorators
+    let pos = p.node_pos()
+    let start = p.node_stack.len()
+    loop {
+        if allow_decorators && p.token == .AtToken && !has_trailing_modifier {
+            let decorator = p.parse_decorator()
+            p.node_stack.push(decorator)
+            if has_leading_modifier {
+                has_trailing_decorator = true
+            }
+        } else {
+            let .Some(modifier) = p.try_parse_modifier(
+                has_static_modifier,
+                permit_const_as_modifier,
+                stop_on_start_of_class_static_block,
+            ) else {
+                break
+            }
+            if p.ast.kind(modifier) == .StaticKeyword {
+                has_static_modifier = true
+            }
+            p.node_stack.push(modifier)
+            if has_trailing_decorator {
+                has_trailing_modifier = true
+            } else {
+                has_leading_modifier = true
+            }
+        }
+    }
+    if p.node_stack.len() > start {
+        let end = p.node_pos()
+        let list = p.ast.new_modifier_list(core.new_text_range(pos, end), p.node_stack[start..])
+        p.node_stack.truncate(start)
+        return .Some(list)
+    }
+    .None
+}
+
+priv fn Parser.parse_decorator(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    p.parse_expected(.AtToken)
+    let expression = p.do_in_context(
+        ast.NodeFlags.DecoratorContext,
+        true,
+        Parser.parse_decorator_expression,
+    )
+    p.has_decorators = true
+    let node = p.ast.new_decorator(expression)
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.parse_decorator_expression(mut p: Parser) -> ast.NodeId {
+    if p.in_await_context() && p.token == .AwaitKeyword {
+        // `@await` is disallowed in an [Await] context, but can cause parsing to go off the rails
+        // This simply parses the missing identifier and moves on.
+        let pos = p.node_pos()
+        let await_expression = p
+            .parse_identifier_with_diagnostic(.Some(diagnostics.EXPRESSION_EXPECTED), .None)
+        p.next_token()
+        let member_expression = p.parse_member_expression_rest(
+            pos,
+            await_expression,
+            true,
+        )
+        return p.parse_call_expression_rest(pos, member_expression)
+    }
+    p.parse_left_hand_side_expression_or_higher()
+}
+
+priv fn Parser.try_parse_modifier(
+    mut p: Parser,
+    has_seen_static_modifier: bool,
+    permit_const_as_modifier: bool,
+    stop_on_start_of_class_static_block: bool
+) -> Option<ast.NodeId> {
+    let pos = p.node_pos()
+    let kind = p.token
+    if p.token == .ConstKeyword && permit_const_as_modifier {
+        // We need to ensure that any subsequent modifiers appear on the same line
+        // so that when 'const' is a standalone declaration, we don't issue an error.
+        if !p.next_on_line_is(can_follow_modifier) {
+            return .None
+        }
+        p.next_token()
+    } else if (stop_on_start_of_class_static_block
+        && p.token == .StaticKeyword
+        && p.next_is({ t => t == .OpenBraceToken }))
+        || (has_seen_static_modifier && p.token == .StaticKeyword)
+        || (!p.parse_any_contextual_modifier())
+    {
+        return .None
+    }
+    let loc = core.new_text_range(pos, p.node_pos())
+    .Some(p.ast.new_finished_token(kind, loc, p.take_node_flags()))
+}
+
+pub fn Parser.parse_contextual_modifier(mut p: Parser, t: ast.Kind) -> bool {
+    if p.token != t {
+        p.take_over_token()
+        return false
+    }
+    p.parse_contextual_modifier_worker()
+}
+
+fn Parser.parse_contextual_modifier_worker(mut p: Parser) -> bool {
+    let next = p.glance()
+    let kind = next.kind
+    // `next_token_can_follow_modifier` by glances alone.
+    if p.token == .ExportKeyword && kind == .TypeKeyword { kind = p.glance_at(next.end).kind }
+    if kind == .Unknown || kind == .DefaultKeyword || p.token == .DefaultKeyword { return p.look_ahead_for_modifier() }
+    let follows = match p.token {
+        .ConstKeyword => kind == .EnumKeyword
+        .ExportKeyword => can_follow_export_modifier(kind)
+        .GetKeyword | .SetKeyword => can_follow_get_or_set_keyword(kind)
+        _ => can_follow_modifier(kind)
+    }
+    if follows { p.next_token() } else { p.take_over_token() }
+    follows
+}
+
+// Out of line, so that a decorator, which may hold a class with decorators, does not nest around the saved state.
+@inline(never)
+fn Parser.look_ahead_for_modifier(mut p: Parser) -> bool {
+    let state = p.mark()
+    if p.next_token_can_follow_modifier() {
+        return true
+    }
+    p.rewind(state)
+    false
+}
+
+priv fn Parser.parse_any_contextual_modifier(mut p: Parser) -> bool {
+    if !ast.is_modifier_kind(p.token) || (p.token == .ConstKeyword && !p.may_be_before_enum()) {
+        p.take_over_token()
+        return false
+    }
+    p.parse_contextual_modifier_worker()
+}
+
+/// Whether the next token may be `enum`, by the byte that follows. For most tokens this answers without a look ahead.
+fn Parser.may_be_before_enum(p: Parser) -> bool {
+    let next = p.scanner.next_byte(p.ast.padded_source(p.file_text))
+    !(next >= 'A' && next <= 'z' && next != 'e' && next != '\\' || next is '{' | '$')
+}
+
+priv fn Parser.next_token_can_follow_modifier(mut p: Parser) -> bool {
+    match p.token {
+        .ConstKeyword => {
+            // 'const' is only a modifier if followed by 'enum'.
+            p.next_token() == .EnumKeyword
+        }
+        .ExportKeyword => {
+            p.next_token()
+            if p.token == .DefaultKeyword {
+                return p.look_ahead(Parser.next_token_can_follow_default_keyword)
+            }
+            if p.token == .TypeKeyword {
+                return p.next_is(can_follow_export_modifier)
+            }
+            can_follow_export_modifier(p.token)
+        }
+        .DefaultKeyword => p.next_token_can_follow_default_keyword(),
+        .StaticKeyword => {
+            p.next_token()
+            can_follow_modifier(p.token)
+        }
+        .GetKeyword | .SetKeyword => {
+            p.next_token()
+            can_follow_get_or_set_keyword(p.token)
+        }
+        _ => p.next_token_is_on_same_line_and_can_follow_modifier(),
+    }
+}
+
+priv fn Parser.next_token_can_follow_default_keyword(mut p: Parser) -> bool {
+    match p.next_token() {
+        .ClassKeyword | .FunctionKeyword | .InterfaceKeyword | .AtToken => {
+            true
+        }
+        .AbstractKeyword => {
+            p.next_on_line_is({ t => t == .ClassKeyword })
+        }
+        .AsyncKeyword => {
+            p.next_on_line_is({ t => t == .FunctionKeyword })
+        }
+        _ => false,
+    }
+}
+
+priv fn can_follow_export_modifier(token: ast.Kind) -> bool {
+    token == .AtToken || !(token is .AsteriskToken | .AsKeyword | .OpenBraceToken) && can_follow_modifier(token)
+}
+
+priv fn can_follow_modifier(token: ast.Kind) -> bool {
+    token is .OpenBracketToken | .OpenBraceToken | .AsteriskToken | .DotDotDotToken || is_literal_property_name_kind(token)
+}
+
+priv fn can_follow_get_or_set_keyword(token: ast.Kind) -> bool { token == .OpenBracketToken || is_literal_property_name_kind(token) }
+
+priv fn Parser.next_token_is_on_same_line_and_can_follow_modifier(mut p: Parser) -> bool {
+    p.next_token()
+    if p.has_preceding_line_break() {
+        return false
+    }
+    can_follow_modifier(p.token)
+}

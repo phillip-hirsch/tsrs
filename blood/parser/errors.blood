@@ -1,0 +1,111 @@
+namespace parser
+
+@cold
+pub fn Parser.parse_error_for_missing_semicolon_after(mut p: Parser, node: ast.NodeId) {
+    // Tagged template literals are sometimes used in places where only simple strings are allowed, i.e.:
+    //   module `M1` {
+    //   ^^^^^^^^^^^ This block is parsed as a template literal like module`M1`.
+    if p.ast.kind(node) == .TaggedTemplateExpression {
+        let loc = p.skip_range_trivia(p.ast.loc(p.ast.tagged_template_expression_template(node)))
+        p.parse_error_at_range(
+            loc,
+            diagnostics.MODULE_DECLARATION_NAMES_MAY_ONLY_USE_OR_QUOTED_STRINGS,
+            [],
+        )
+        return
+    }
+    // Otherwise, if this isn't a well-known keyword-like identifier, give the generic fallback message.
+    let expression_text = if p.ast.kind(node) == .Identifier { p.ast.bytes(p.ast.text(node)).to_vec() } else { [] }
+    if expression_text.is_empty() {
+        p.parse_error_at_current_token(
+            diagnostics.X_0_EXPECTED,
+            [scanner.token_to_string(.SemicolonToken)],
+        )
+        return
+    }
+    let pos = scanner.skip_trivia(
+        p.scanner.text(p.ast.padded_source(p.file_text)),
+        p.ast.pos(node),
+    )
+    let end = p.ast.end(node)
+    // Some known keywords are likely signs of syntax being used improperly.
+    match scanner.get_identifier_token(expression_text) {
+        .ConstKeyword | .LetKeyword | .VarKeyword => {
+            p.parse_error_at(
+                pos,
+                end,
+                diagnostics.VARIABLE_DECLARATION_NOT_ALLOWED_AT_THIS_LOCATION,
+                [],
+            )
+            return
+        }
+        .DeclareKeyword => {
+            // If a declared node failed to parse, it would have emitted a diagnostic already.
+            return
+        }
+        .InterfaceKeyword => {
+            p.parse_error_for_invalid_name(
+                diagnostics.INTERFACE_NAME_CANNOT_BE_0,
+                diagnostics.INTERFACE_MUST_BE_GIVEN_A_NAME,
+                .OpenBraceToken,
+            )
+            return
+        }
+        .IsKeyword => {
+            let end = p.scanner.token_start()
+            p.parse_error_at(pos, end, diagnostics.A_TYPE_PREDICATE_IS_ONLY_ALLOWED_IN_RETURN_TYPE_POSITION_FOR_FUNCTIONS_AND_METHODS, [])
+            return
+        }
+        .ModuleKeyword | .NamespaceKeyword => {
+            p.parse_error_for_invalid_name(
+                diagnostics.NAMESPACE_NAME_CANNOT_BE_0,
+                diagnostics.NAMESPACE_MUST_BE_GIVEN_A_NAME,
+                .OpenBraceToken,
+            )
+            return
+        }
+        .TypeKeyword => {
+            p.parse_error_for_invalid_name(
+                diagnostics.TYPE_ALIAS_NAME_CANNOT_BE_0,
+                diagnostics.TYPE_ALIAS_MUST_BE_GIVEN_A_NAME,
+                .EqualsToken,
+            )
+            return
+        }
+        _ => {}
+    }
+    // The user alternatively might have misspelled or forgotten to add a space after a common keyword.
+    let suggestion = core.get_spelling_suggestion_for_strings(expression_text, scanner.KEYWORD_SUGGESTIONS)
+        ?? get_space_suggestion(expression_text)
+    if !suggestion.is_empty() {
+        p.parse_error_at(
+            pos,
+            end,
+            diagnostics.UNKNOWN_KEYWORD_OR_IDENTIFIER_DID_YOU_MEAN_0,
+            [suggestion],
+        )
+        return
+    }
+    // Unknown tokens are handled with their own errors in the scanner
+    if p.token == .Unknown {
+        return
+    }
+    // Otherwise, we know this some kind of unknown word, not just a missing expected semicolon.
+    p.parse_error_at(pos, end, diagnostics.UNEXPECTED_KEYWORD_OR_IDENTIFIER, [])
+}
+
+@cold
+priv fn Parser.parse_error_for_invalid_name(
+    mut p: Parser,
+    name_diagnostic: diagnostics.Message,
+    blank_diagnostic: diagnostics.Message,
+    token_if_blank_name: ast.Kind
+) {
+    if p.token == token_if_blank_name {
+        p.parse_error_at_current_token(blank_diagnostic, [])
+    } else {
+        let value = p.token_value()
+        let name = p.display(value)
+        p.parse_error_at_current_token(name_diagnostic, [name])
+    }
+}

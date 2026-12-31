@@ -1,0 +1,154 @@
+namespace binder
+
+// The binder visits every node in the syntax tree so it is a convenient place to perform a single localized
+// check for reserved words used as identifiers in strict mode code, as well as `yield` or `await` in
+// [Yield] or [Await] contexts, respectively.
+//
+// The parser has marked the identifiers that need the check (`Ast.set_identifier_flow`).
+@inline(never)
+pub fn Binder.check_contextual_identifier(mut b: Binder, node: ast.NodeId) {
+    // Report error only if there are no parse errors in file
+    if b.has_diagnostics { return }
+    // strict mode identifiers
+    let original_keyword_kind = scanner.get_identifier_token(b.ast.bytes(b.ast.identifier_text(node)))
+    let flags = b.ast.flags(node)
+    if flags & (ast.NodeFlags.Ambient | ast.NodeFlags.JSDoc) != 0 || b.ast.is_identifier_name(node) { return }
+    let message = if original_keyword_kind >= ast.Kind.FIRST_FUTURE_RESERVED_WORD && original_keyword_kind <= ast.Kind.LAST_FUTURE_RESERVED_WORD {
+        b.get_strict_mode_identifier_message(node)
+    } else if original_keyword_kind == .AwaitKeyword && b.external_module_indicator.is_some() && b.ast.is_in_top_level_context(node) {
+        diagnostics.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_AT_THE_TOP_LEVEL_OF_A_MODULE
+    } else if original_keyword_kind == .AwaitKeyword && flags & ast.NodeFlags.AwaitContext != 0 {
+        diagnostics.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_THAT_CANNOT_BE_USED_HERE
+    } else {
+        return
+    }
+    let name = core.display(scanner.declaration_name_to_string(b.ast, node))
+    b.error_on_node(node, message, [name])
+}
+
+@inline(never)
+pub fn Binder.check_private_identifier(mut b: Binder, node: ast.NodeId) {
+    // Report error only if there are no parse errors in file
+    if !b.has_diagnostics && b.ast.text_is(b.ast.text(node), "#constructor") {
+        let name = core.display(scanner.declaration_name_to_string(b.ast, node))
+        b.error_on_node(node, diagnostics.X_CONSTRUCTOR_IS_A_RESERVED_WORD, [name])
+    }
+}
+
+priv fn Binder.get_strict_mode_identifier_message(b: Binder, node: ast.NodeId) -> diagnostics.Message {
+    // Provide specialized messages to help the user understand why we think they're in
+    // strict mode.
+    if b.ast.get_containing_class(node).is_some() {
+        return diagnostics.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_IN_STRICT_MODE_CLASS_DEFINITIONS_ARE_AUTOMATICALLY_IN_STRICT_MODE
+    }
+    if b.external_module_indicator.is_some() {
+        return diagnostics.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_IN_STRICT_MODE_MODULES_ARE_AUTOMATICALLY_IN_STRICT_MODE
+    }
+    diagnostics.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_IN_STRICT_MODE
+}
+
+// Should be called only on prologue directives (ast.IsPrologueDirective(node) should be true)
+priv fn is_use_strict_prologue_directive<S: ast.TreeStore>(a: ast.Ast<S>, source_file: ast.NodeId, node: ast.NodeId) -> bool {
+    let node_text = scanner.get_source_text_of_node_from_source_file(a, source_file, a.expression_statement_expression(node), false)
+    // Note: the node text must be exactly "use strict" or 'use strict'.  It is not ok for the
+    // string to contain unicode escapes (as per ES5).
+    node_text[..].eq("\"use strict\"") || node_text[..].eq("'use strict'")
+}
+
+pub fn find_use_strict_prologue<S: ast.TreeStore>(a: ast.Ast<S>, source_file: ast.NodeId, statements: ast.Nodes) -> Option<ast.NodeId> {
+    for ix in a.view_nodes(statements) {
+        let statement = ast.NodeId { ix }
+        if !a.is_prologue_directive(statement) { return .None }
+        if is_use_strict_prologue_directive(a, source_file, statement) { return .Some(statement) }
+    }
+    .None
+}
+
+pub fn Binder.check_strict_mode_function_name(mut b: Binder, node: ast.NodeId) {
+    // It is a SyntaxError if the identifier eval or arguments appears within a FormalParameterList of a strict mode FunctionDeclaration or FunctionExpression (13.1))
+    if b.ast.flags(node) & ast.NodeFlags.Ambient == 0 { b.check_strict_mode_eval_or_arguments(node, b.ast.name(node)) }
+}
+
+@inline(never)
+pub fn Binder.check_strict_mode_binary_expression(mut b: Binder, node: ast.NodeId) {
+    // ECMA 262 (Annex C) The identifier eval or arguments may not appear as the LeftHandSideExpression of an
+    // Assignment operator(11.13) or of a PostfixExpression(11.3)
+    // The caller has asked whether the operator is one.
+    b.check_strict_mode_eval_or_arguments(node, .Some(b.ast.binary_expression_left(node)))
+}
+
+@inline(never)
+pub fn Binder.check_strict_mode_catch_clause(mut b: Binder, node: ast.NodeId) {
+    // It is a SyntaxError if a TryStatement with a Catch occurs within strict code and the Identifier of the
+    // Catch production is eval or arguments
+    let .Some(variable_declaration) = b.ast.catch_clause_variable_declaration(node) else { return }
+    b.check_strict_mode_eval_or_arguments(node, b.ast.name(variable_declaration))
+}
+
+@inline(never)
+pub fn Binder.check_strict_mode_delete_expression(mut b: Binder, node: ast.NodeId) {
+    // Grammar checking
+    let expression = b.ast.delete_expression_expression(node)
+    // When a delete operator occurs within strict mode code, a SyntaxError is thrown if its
+    // UnaryExpression is a direct reference to a variable, function argument, or function name
+    if b.ast.is_identifier(expression) {
+        b.error_on_node(expression, diagnostics.X_DELETE_CANNOT_BE_CALLED_ON_AN_IDENTIFIER_IN_STRICT_MODE, [])
+    }
+}
+
+@inline(never)
+pub fn Binder.check_strict_mode_postfix_unary_expression(mut b: Binder, node: ast.NodeId) {
+    // Grammar checking
+    // The identifier eval or arguments may not appear as the LeftHandSideExpression of an
+    // Assignment operator(11.13) or of a PostfixExpression(11.3) or as the UnaryExpression
+    // operated upon by a Prefix Increment(11.4.4) or a Prefix Decrement(11.4.5) operator.
+    b.check_strict_mode_eval_or_arguments(node, .Some(b.ast.postfix_unary_expression_operand(node)))
+}
+
+@inline(never)
+pub fn Binder.check_strict_mode_prefix_unary_expression(mut b: Binder, node: ast.NodeId) {
+    // Grammar checking
+    if b.ast.prefix_unary_expression_operator(node) is .PlusPlusToken | .MinusMinusToken {
+        b.check_strict_mode_eval_or_arguments(node, .Some(b.ast.prefix_unary_expression_operand(node)))
+    }
+}
+
+@inline(never)
+pub fn Binder.check_strict_mode_with_statement(mut b: Binder, node: ast.NodeId) {
+    // Grammar checking for withStatement
+    b.error_on_first_token(node, diagnostics.X_WITH_STATEMENTS_ARE_NOT_ALLOWED_IN_STRICT_MODE, [])
+}
+
+@inline(never)
+pub fn Binder.check_strict_mode_labeled_statement(mut b: Binder, node: ast.NodeId) {
+    // Grammar checking for labeledStatement
+    let statement = b.ast.labeled_statement_statement(node)
+    if b.ast.is_declaration_statement(statement) || b.ast.is_variable_statement(statement) {
+        b.error_on_first_token(b.ast.labeled_statement_label(node), diagnostics.A_LABEL_IS_NOT_ALLOWED_HERE, [])
+    }
+}
+
+priv fn is_eval_or_arguments_identifier<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> bool {
+    if !a.is_identifier(node) { return false }
+    let text = a.identifier_text(node)
+    let count = a.text_len(text)
+    count == 4 && a.text_is(text, "eval") || count == 9 && a.text_is(text, "arguments")
+}
+
+pub fn Binder.check_strict_mode_eval_or_arguments(mut b: Binder, context_node: ast.NodeId, name: Option<ast.NodeId>) {
+    if name is .Some(name) && is_eval_or_arguments_identifier(b.ast, name) {
+        // We check first if the name is inside class declaration or class expression; if so give explicit message
+        // otherwise report generic error message.
+        let message = b.get_strict_mode_eval_or_arguments_message(context_node)
+        b.error_on_node(name, message, [core.display(b.ast.bytes(b.ast.text(name)))])
+    }
+}
+
+priv fn Binder.get_strict_mode_eval_or_arguments_message(b: Binder, node: ast.NodeId) -> diagnostics.Message {
+    // Provide specialized messages to help the user understand why we think they're in strict mode
+    if b.ast.is_class_like(node) || b.ast.get_containing_class(node).is_some() {
+        return diagnostics.CODE_CONTAINED_IN_A_CLASS_IS_EVALUATED_IN_JAVA_SCRIPT_S_STRICT_MODE_WHICH_DOES_NOT_ALLOW_THIS_USE_OF_0_FOR_MOR_1210
+    }
+    if b.external_module_indicator.is_some() { return diagnostics.INVALID_USE_OF_0_MODULES_ARE_AUTOMATICALLY_IN_STRICT_MODE }
+    diagnostics.INVALID_USE_OF_0_IN_STRICT_MODE
+}

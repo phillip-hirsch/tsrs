@@ -1,0 +1,158 @@
+namespace scanner
+
+pub fn Scanner.scan_identifier(mut s: Scanner, src: [u8], prefix_length: u32, variant: IdentifierVariant) -> bool {
+    let start = s.state.pos
+    s.state.pos += prefix_length
+    let identifier_start = s.state.pos
+    let ch = s.char(src)
+    // Fast path for simple ASCII identifiers
+    if variant != .JSX
+        && (ch is .Some(ch) && {
+            stringutil.is_ascii_letter(ch.to_u32()) || ch == '_' || ch == '$'
+        })
+    {
+        s.state.pos += 1
+        s.scan_table_while(src, IS_ASCII_IDENTIFIER_PART)
+        let ch = s.char(src)
+        if !(ch is .Some(ch) && !(ch < stringutil.RUNE_SELF.to_u8() && ch != '\\')) {
+            s.state.token_value = s.slice(start, s.state.pos)
+            return true
+        }
+        s.state.pos = identifier_start
+    }
+    let (ch, size) = s.char_and_size(src)
+    if is_identifier_start(ch) {
+        let language_variant = if variant == .JSX {
+            core.LanguageVariant.JSX
+        } else {
+            core.LanguageVariant.Standard
+        }
+        loop {
+            s.state.pos += size
+            let (next_ch, next_size) = s.char_and_size(src)
+            ch = next_ch
+            size = next_size
+            if !is_identifier_part_ex(ch, language_variant) {
+                break
+            }
+        }
+        s.state.token_value = s.slice(start, s.state.pos)
+        if ch == '\\' {
+            let parts = s.scan_identifier_parts(src, variant)
+            s.state.token_value = s.concat_value(src, s.state.token_value, parts)
+        }
+        return true
+    }
+    if ch == '\\'
+        && s.scan_identifier_escape(src,  is_identifier_start, variant == .RegExpGroupName, ) is .Some(escaped)
+    {
+        let value: Vec<u8> = []
+        value.push_bytes(s.value(src, s.slice(start, identifier_start)))
+        stringutil.push_rune(mut value, escaped)
+        let parts = s.scan_identifier_parts(src, variant)
+        value.push_bytes(s.value(src, parts))
+        s.state.token_value = s.keep(value)
+        return true
+    }
+    false
+}
+
+pub fn Scanner.scan_identifier_parts(mut s: Scanner, src: [u8], variant: IdentifierVariant) -> core.Text {
+    let sb: Vec<u8> = [] // empty until the first escape
+    let start = s.state.pos
+    let language_variant = if variant == .JSX { core.LanguageVariant.JSX } else { core.LanguageVariant.Standard }
+    loop {
+        let (ch, size) = s.char_and_size(src)
+        if is_identifier_part_ex(ch, language_variant) {
+            s.state.pos += size
+            continue
+        }
+        if ch != '\\' { break }
+        let escape_start = s.state.pos
+        let .Some(escaped) = s.scan_identifier_escape(src, { ch => is_identifier_part_ex(ch, language_variant) }, variant == .RegExpGroupName) else { break }
+        sb.push_bytes(s.value(src, s.slice(start, escape_start)))
+        stringutil.push_rune(mut sb, escaped)
+        start = s.state.pos
+    }
+    if sb.len() == 0 { return s.slice(start, s.state.pos) }
+    sb.push_bytes(s.value(src, s.slice(start, s.state.pos)))
+    s.keep(sb)
+}
+
+priv fn Scanner.scan_identifier_escape(
+    mut s: Scanner, src: [u8],
+    is_valid: u32 -> bool,
+    allow_surrogate_pair_escape: bool
+) -> Option<u32> {
+    let escaped = s.peek_unicode_escape(src)?
+    if is_valid(escaped) {
+        return s.scan_unicode_escape(src, true)
+    }
+    if allow_surrogate_pair_escape
+        && !(s.char_at(src, 2) is .Some('{'))
+        && stringutil.is_high_surrogate(escaped)
+    {
+        // Unlike normal identifiers, group names in regular expressions, whether in Unicode mode or not,
+        // accept \u HexLeadSurrogate \u HexTrailSurrogate as part of RegExpIdentifierName.
+        // See https://github.com/tc39/ecma262/pull/1869 for the change.
+        let saved_pos = s.state.pos
+        let saved_token_flags = s.state.token_flags
+        let _ = s.scan_unicode_escape(src, false)
+        // scanLowSurrogateEscape also accepts the braced form used in string literals,
+        // but RegExpIdentifierName does not allow it.
+        if !(s.char_at(src, 2) is .Some('{')) && s.scan_low_surrogate_escape(src, escaped) is .Some(code_point) {
+            if is_valid(code_point) { return .Some(code_point) }
+        }
+        s.state.pos = saved_pos
+        s.state.token_flags = saved_token_flags
+    }
+    .None
+}
+
+pub fn is_valid_identifier(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let (ch, size) = stringutil.decode_rune(s[i..])
+        if !(if i == 0 { is_identifier_start(ch) } else { is_identifier_part(ch) }) { return false }
+        i += size
+    }
+    s.len() != 0
+}
+
+// Section 6.1.4
+pub fn is_word_character(ch: u32) -> bool {
+    stringutil.is_ascii_letter(ch) || stringutil.is_digit(ch) || ch == '_'
+}
+
+pub fn is_identifier_start(ch: u32) -> bool {
+    stringutil.is_ascii_letter(ch)
+        || ch == '_'
+        || ch == '$'
+        || ch >= stringutil.RUNE_SELF && stringutil.is_unicode_identifier_start(ch)
+}
+
+pub fn is_identifier_part(ch: u32) -> bool {
+    is_identifier_part_ex(ch, .Standard)
+}
+
+pub fn is_identifier_part_ex(ch: u32, language_variant: core.LanguageVariant) -> bool {
+    is_word_character(ch)
+        || ch == '$'
+        || ch >= stringutil.RUNE_SELF && stringutil.is_unicode_identifier_part(ch)
+        || language_variant == .JSX && ch == '-' // ":" is part of JSXNamespacedName, but not JSXIdentifier.
+}
+
+pub fn token_is_identifier_or_keyword(token: ast.Kind) -> bool { token >= .Identifier }
+
+pub fn token_to_string(token: ast.Kind) -> str { TOKEN_TEXTS[token.to_u32()].clone() }
+
+pub fn is_identifier_text(name: [u8], language_variant: core.LanguageVariant) -> bool {
+    let (first, size) = stringutil.decode_rune(name)
+    if !is_identifier_start(first) { return false }
+    while size < name.len() {
+        let (ch, length) = stringutil.decode_rune(name[size..])
+        if !is_identifier_part_ex(ch, language_variant) { return false }
+        size += length
+    }
+    true
+}

@@ -1,0 +1,644 @@
+namespace parser
+
+pub fn Parser.parse_left_hand_side_expression_or_higher(mut p: Parser) -> ast.NodeId {
+    // Original Ecma:
+    // LeftHandSideExpression: See 11.2
+    //      NewExpression
+    //      CallExpression
+    //
+    // Our simplification:
+    //
+    // LeftHandSideExpression: See 11.2
+    //      MemberExpression
+    //      CallExpression
+    //
+    // See comment in parseMemberExpressionOrHigher on how we replaced NewExpression with
+    // MemberExpression to make our lives easier.
+    //
+    // to best understand the below code, it's important to see how CallExpression expands
+    // out into its own productions:
+    //
+    // CallExpression:
+    //      MemberExpression Arguments
+    //      CallExpression Arguments
+    //      CallExpression[Expression]
+    //      CallExpression.IdentifierName
+    //      import (AssignmentExpression)
+    //      super Arguments
+    //      super.IdentifierName
+    //
+    // Because of the recursion in these calls, we need to bottom out first. There are three
+    // bottom out states we can run into: 1) We see 'super' which must start either of
+    // the last two CallExpression productions. 2) We see 'import' which must start import call.
+    // 3)we have a MemberExpression which either completes the LeftHandSideExpression,
+    // or starts the beginning of the first four CallExpression productions.
+    let pos = p.node_pos()
+    let expression = if p.token == .ImportKeyword {
+        p.parse_import_expression(pos)
+    } else if p.token == .SuperKeyword {
+        p.parse_super_expression()
+    } else {
+        p.parse_member_expression_or_higher()
+    }
+    // Now, we *may* be complete.  However, we might have consumed the start of a
+    // CallExpression or OptionalExpression.  As such, we need to consume the rest
+    // of it here to be complete.
+    p.parse_call_expression_rest(pos, expression)
+}
+
+priv fn Parser.parse_import_expression(mut p: Parser, pos: u32) -> ast.NodeId {
+    if p.next_is({ t => t is .OpenParenToken | .LessThanToken }) {
+        // We don't want to eagerly consume all import keyword as import call expression so we look ahead to find "("
+        // For example:
+        //      var foo3 = require("subfolder
+        //      import * as foo1 from "module-from-node
+        // We want this import to be a statement rather than import call expression
+        p.source_flags |= ast.NodeFlags.PossiblyContainsDynamicImport
+        return p.parse_keyword_expression()
+    }
+    if p.next_is({ t => t == .DotToken }) {
+        // This is an 'import.*' metaproperty (i.e. 'import.meta')
+        p.next_token() // advance past the 'import'
+        p.next_token() // advance past the dot
+        let name = p.parse_import_meta_property_name()
+        let node = p.ast.new_meta_property(.ImportKeyword, name)
+        let expression = p.finish_node(node, pos)
+        if p.ast.is_import_phase_meta_property(expression) {
+            if p.token == .OpenParenToken || p.token == .LessThanToken {
+                p.source_flags |= ast.NodeFlags.PossiblyContainsDynamicImport
+            }
+        } else {
+            p.source_flags |= ast.NodeFlags.PossiblyContainsImportMeta
+        }
+        return expression
+    }
+    p.parse_member_expression_or_higher()
+}
+
+priv fn Parser.parse_import_meta_property_name(mut p: Parser) -> ast.NodeId {
+    if (p.token is .DeferKeyword | .SourceKeyword)
+        && p.current_import_phase_modifier() == .Unknown
+    {
+        p.parse_error_at_current_token(
+            diagnostics.KEYWORDS_CANNOT_CONTAIN_ESCAPE_CHARACTERS,
+            [],
+        )
+    }
+    p.parse_identifier_name()
+}
+
+priv fn Parser.parse_super_expression(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let expression = p.parse_keyword_expression()
+    if p.token == .LessThanToken {
+        let start_pos = p.node_pos()
+        let type_arguments = p.try_parse_type_arguments_in_expression()
+        if type_arguments.is_some() {
+            if p.is_template_start_of_tagged_template() {
+                // A template following `super<...>` parses as a tagged template whose tag is a recovered
+                // `super.` property access. End the property access at `super` with a missing identifier
+                // at `startPos`, and place the type arguments on the tagged template so they stay inside
+                // the AST with non-overlapping ranges. Only the missing member access is reported, as for
+                // `super` followed by a template without type arguments.
+                p.parse_error_at_current_token(
+                    diagnostics.X_SUPER_MUST_BE_FOLLOWED_BY_AN_ARGUMENT_LIST_OR_MEMBER_ACCESS,
+                    [],
+                )
+                let name = p.create_missing_identifier_at(start_pos)
+                let node = p.ast.new_property_access_expression(
+                    expression,
+                    .None,
+                    name,
+                    ast.NodeFlags.None,
+                )
+                let access = p.finish_node_with_end(node, pos, start_pos)
+                return p.parse_tagged_template_rest(
+                    pos,
+                    access,
+                    .None,
+                    type_arguments,
+                )
+            }
+            let end = p.node_pos()
+            p.parse_error_at(
+                start_pos,
+                end,
+                diagnostics.X_SUPER_MAY_NOT_USE_TYPE_ARGUMENTS,
+                [],
+            )
+            let node =
+                p.ast.new_expression_with_type_arguments(expression, type_arguments)
+            expression = p.finish_node(node, pos)
+        }
+    }
+    if p.token == .OpenParenToken
+        || p.token == .DotToken
+        || p.token == .OpenBracketToken
+    {
+        return expression
+    }
+    // If we have seen "super" it must be followed by '(' or '.'.
+    // If it wasn't then just try to parse out a '.' and report an error.
+    p.parse_error_at_current_token(
+        diagnostics.X_SUPER_MUST_BE_FOLLOWED_BY_AN_ARGUMENT_LIST_OR_MEMBER_ACCESS,
+        [],
+    )
+    // private names will never work with `super` (`super.#foo`), but that's a semantic error, not syntactic
+    let name = p.parse_right_side_of_dot(
+        true,
+        true,
+        true,
+    )
+    let node = p.ast.new_property_access_expression(
+        expression,
+        .None,
+        name,
+        ast.NodeFlags.None,
+    )
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.is_template_start_of_tagged_template(p: Parser) -> bool {
+    p.token == .NoSubstitutionTemplateLiteral || p.token == .TemplateHead
+}
+
+@inline
+priv fn Parser.try_parse_type_arguments_in_expression(mut p: Parser) -> Option<ast.ListId> {
+    // TypeArguments must not be parsed in JavaScript files to avoid ambiguity with binary operators.
+    // Check the cheap preconditions before saving the parser state: unless the current token is `<`
+    // (or `<<`, which reScanLessThanToken would split), there is nothing to speculatively parse and
+    // the mark/rewind would be a no-op.
+    if (p.context_flags & ast.NodeFlags.JavaScriptFile != 0)
+        || (p.token != .LessThanToken && p.token != .LessThanLessThanToken)
+    {
+        return .None
+    }
+    p.try_parse_type_arguments_in_expression_worker()
+}
+
+@inline(never)
+priv fn Parser.try_parse_type_arguments_in_expression_worker(mut p: Parser) -> Option<ast.ListId> {
+    let state = p.mark()
+    p.held_states += 1 // A type can have an expression with statements in it.
+    if p.re_scan_less_than_token() == .LessThanToken {
+        p.next_token()
+        let type_arguments =
+            p.parse_delimited_list(.TypeArguments, { mut p => .Some(p.parse_type()) })
+        // If it doesn't have the closing `>` then it's definitely not an type argument list.
+        if p.re_scan_greater_than_token() == .GreaterThanToken {
+            p.next_token()
+            // We successfully parsed a type argument list. The next token determines whether we want to
+            // treat it as such. If the type argument list is followed by `(` or a template literal, as in
+            // `f<number>(42)`, we favor the type argument interpretation even though JavaScript would view
+            // it as a relational expression.
+            if p.can_follow_type_arguments_in_expression() {
+                p.held_states -= 1
+                return type_arguments
+            }
+        }
+    }
+    p.rewind(state)
+    p.held_states -= 1
+    .None
+}
+
+priv fn Parser.can_follow_type_arguments_in_expression(mut p: Parser) -> bool {
+    match p.token {
+        // These tokens can follow a type argument list in a call expression:
+        // foo<x>(
+        // foo<T> `...`
+        // foo<T> `...${100}...`
+        .OpenParenToken | .NoSubstitutionTemplateLiteral | .TemplateHead => {
+            return true
+        }
+        // A type argument list followed by `<` never makes sense, and a type argument list followed
+        // by `>` is ambiguous with a (re-scanned) `>>` operator, so we disqualify both. Also, in
+        // this context, `+` and `-` are unary operators, not binary operators.
+        .LessThanToken | .GreaterThanToken | .PlusToken | .MinusToken => {
+            return false
+        }
+        _ => {}
+    }
+    // We favor the type argument list interpretation when it is immediately followed by
+    // a line break, a binary operator, or something that can't start an expression.
+    p.has_preceding_line_break()
+        || p.is_binary_operator()
+        || !p.is_start_of_expression()
+}
+
+priv fn Parser.parse_member_expression_or_higher(mut p: Parser) -> ast.NodeId {
+    // Note: to make our lives simpler, we decompose the NewExpression productions and
+    // place ObjectCreationExpression and FunctionExpression into PrimaryExpression.
+    // like so:
+    //
+    //   PrimaryExpression : See 11.1
+    //      this
+    //      Identifier
+    //      Literal
+    //      ArrayLiteral
+    //      ObjectLiteral
+    //      (Expression)
+    //      FunctionExpression
+    //      new MemberExpression Arguments?
+    //
+    //   MemberExpression : See 11.2
+    //      PrimaryExpression
+    //      MemberExpression[Expression]
+    //      MemberExpression.IdentifierName
+    //
+    //   CallExpression : See 11.2
+    //      MemberExpression
+    //      CallExpression Arguments
+    //      CallExpression[Expression]
+    //      CallExpression.IdentifierName
+    //
+    // Technically this is ambiguous.  i.e. CallExpression defines:
+    //
+    //   CallExpression:
+    //      CallExpression Arguments
+    //
+    // If you see: "new Foo()"
+    //
+    // Then that could be treated as a single ObjectCreationExpression, or it could be
+    // treated as the invocation of "new Foo".  We disambiguate that in code (to match
+    // the original grammar) by making sure that if we see an ObjectCreationExpression
+    // we always consume arguments if they are there. So we treat "new Foo()" as an
+    // object creation only, and not at all as an invocation.  Another way to think
+    // about this is that for every "new" that we see, we will consume an argument list if
+    // it is there as part of the *associated* object creation node.  Any additional
+    // argument lists we see, will become invocation expressions.
+    //
+    // Because there are no other places in the grammar now that refer to FunctionExpression
+    // or ObjectCreationExpression, it is safe to push down into the PrimaryExpression
+    // production.
+    //
+    // Because CallExpression and MemberExpression are left recursive, we need to bottom out
+    // of the recursion immediately.  So we parse out a primary expression to start with.
+    let pos = p.node_pos()
+    let expression = p.parse_primary_expression()
+    p.parse_member_expression_rest(pos, expression, true)
+}
+
+@inline
+pub fn Parser.parse_member_expression_rest(
+    mut p: Parser,
+    pos: u32,
+    expression: ast.NodeId,
+    allow_optional_chain: bool
+) -> ast.NodeId {
+    // Every other token leaves the expression unchanged without scanning or allocating. Keep that
+    // return outside the worker's frame, which also contains node construction and error recovery.
+    if !p.is_start_of_member_expression_rest() {
+        return expression
+    }
+    p.parse_member_expression_rest_worker(pos, expression, allow_optional_chain)
+}
+
+@inline
+priv fn Parser.is_start_of_member_expression_rest(p: Parser) -> bool {
+    starts_member_expression_rest(p.token)
+}
+
+priv fn starts_member_expression_rest(token: ast.Kind) -> bool {
+    (token is .DotToken
+            | .QuestionDotToken
+            | .OpenBracketToken
+            | .NoSubstitutionTemplateLiteral
+            | .TemplateHead
+            | .ExclamationToken
+            | .LessThanToken
+            | .LessThanLessThanToken)
+}
+
+@inline(never)
+priv fn Parser.parse_member_expression_rest_worker(
+    mut p: Parser,
+    pos: u32,
+    expression: ast.NodeId,
+    allow_optional_chain: bool
+) -> ast.NodeId {
+    let expression = expression
+    loop {
+        if !p.is_start_of_member_expression_rest() { return expression }
+        let question_dot_token: Option<ast.NodeId> = .None
+        let is_property_access = if allow_optional_chain && p.is_start_of_optional_property_or_element_access_chain()
+        {
+            question_dot_token = .Some(p.parse_expected_token(.QuestionDotToken))
+            token_is_identifier_or_keyword(p.token)
+        } else {
+            p.parse_optional(.DotToken)
+        }
+        if is_property_access {
+            expression =
+                p.parse_property_access_expression_rest(pos, expression, question_dot_token)
+            continue
+        }
+        // when in the [Decorator] context, we do not parse ElementAccess as it could be part of a ComputedPropertyName
+        if (question_dot_token.is_some() || !p.in_decorator_context())
+            && p.parse_optional(.OpenBracketToken)
+        {
+            expression =
+                p.parse_element_access_expression_rest(pos, expression, question_dot_token)
+            continue
+        }
+        if p.is_template_start_of_tagged_template() {
+            // Absorb type arguments into TemplateExpression when preceding expression is ExpressionWithTypeArguments
+            if question_dot_token.is_none()
+                && p.ast.is_expression_with_type_arguments(expression)
+            {
+                let original = expression
+                expression = p.parse_tagged_template_rest(
+                    pos,
+                    p.ast.expression_with_type_arguments_expression(original),
+                    question_dot_token,
+                    p.ast.expression_with_type_arguments_type_arguments(original),
+                )
+                p.ast.unparse_expression_with_type_arguments(p.ast.expression_with_type_arguments_expression(original),
+                    p.ast.expression_with_type_arguments_type_arguments(original),
+                    expression,
+                )
+            } else {
+                expression = p.parse_tagged_template_rest(
+                    pos,
+                    expression,
+                    question_dot_token,
+                    .None,
+                )
+            }
+            continue
+        }
+        if question_dot_token.is_none() {
+            if p.token == .ExclamationToken && !p.has_preceding_line_break() {
+                p.next_token()
+                let node = p.ast.new_non_null_expression(expression, ast.NodeFlags.None)
+                let node = p.finish_node(node, pos)
+                expression = p.check_js_syntax(node)
+                continue
+            }
+            let type_arguments = p.try_parse_type_arguments_in_expression()
+            if type_arguments.is_some() {
+                let node =
+                    p.ast.new_expression_with_type_arguments(expression, type_arguments)
+                expression = p.finish_node(node, pos)
+                continue
+            }
+        }
+        return expression
+    }
+}
+
+priv fn Parser.is_start_of_optional_property_or_element_access_chain(mut p: Parser) -> bool {
+    p.token == .QuestionDotToken
+        && p.next_is({ t => token_is_identifier_or_keyword(t) || t is .OpenBracketToken | .NoSubstitutionTemplateLiteral | .TemplateHead })
+}
+
+priv fn Parser.parse_property_access_expression_rest(
+    mut p: Parser,
+    pos: u32,
+    expression: ast.NodeId,
+    question_dot_token: Option<ast.NodeId>
+) -> ast.NodeId {
+    // Without a line break before it, an identifier is the name whatever follows.
+    let name = if p.token == .Identifier && !p.has_preceding_line_break() {
+        p.parse_identifier_token()
+    } else {
+        p.parse_right_side_of_dot(true, true, true)
+    }
+    let is_optional_chain =
+        question_dot_token.is_some() || p.ast.try_reparse_optional_chain(expression)
+    if is_optional_chain && p.ast.is_private_identifier(name) {
+        let loc = p.skip_range_trivia(p.ast.loc(name))
+        p.parse_error_at_range(
+            loc,
+            diagnostics.AN_OPTIONAL_CHAIN_CANNOT_CONTAIN_PRIVATE_IDENTIFIERS,
+            [],
+        )
+    }
+    if p.ast.is_expression_with_type_arguments(expression)
+        && p.ast.type_argument_list(expression) is .Some(type_arguments)
+    {
+        let loc = core.new_text_range(
+            p.ast.list_pos(type_arguments) - 1,
+            scanner.skip_trivia(
+                p.scanner.text(p.ast.padded_source(p.file_text)),
+                p.ast.list_end(type_arguments),
+            ) + 1,
+        )
+        p.parse_error_at_range(
+            loc,
+            diagnostics.AN_INSTANTIATION_EXPRESSION_CANNOT_BE_FOLLOWED_BY_A_PROPERTY_ACCESS,
+            [],
+        )
+    }
+    p.ast.new_finished_property_access_expression(
+        expression,
+        question_dot_token,
+        name,
+        if is_optional_chain { ast.NodeFlags.OptionalChain } else { ast.NodeFlags.None },
+        p.range_from(pos),
+        p.take_node_flags(),
+    )
+}
+
+priv fn Parser.parse_element_access_expression_rest(
+    mut p: Parser,
+    pos: u32,
+    expression: ast.NodeId,
+    question_dot_token: Option<ast.NodeId>
+) -> ast.NodeId {
+    let argument_expression = p.create_missing_identifier()
+    if p.token == .CloseBracketToken {
+        let node_pos = p.node_pos()
+        p.parse_error_at(
+            node_pos,
+            node_pos,
+            diagnostics.AN_ELEMENT_ACCESS_EXPRESSION_SHOULD_TAKE_AN_ARGUMENT,
+            [],
+        )
+    } else {
+        argument_expression = p.parse_expression_allow_in()
+    }
+    p.parse_expected(.CloseBracketToken)
+    let is_optional_chain =
+        question_dot_token.is_some() || p.ast.try_reparse_optional_chain(expression)
+    p.ast.new_finished_element_access_expression(
+        expression,
+        question_dot_token,
+        argument_expression,
+        if is_optional_chain { ast.NodeFlags.OptionalChain } else { ast.NodeFlags.None },
+        p.range_from(pos),
+        p.take_node_flags(),
+    )
+}
+
+@inline
+pub fn Parser.parse_call_expression_rest(mut p: Parser, pos: u32, expression: ast.NodeId) -> ast.NodeId {
+    if p.token != .OpenParenToken && !p.is_start_of_member_expression_rest() {
+        return expression
+    }
+    p.parse_call_expression_rest_worker(pos, expression)
+}
+
+@inline(never)
+priv fn Parser.parse_call_expression_rest_worker(
+    mut p: Parser,
+    pos: u32,
+    expression: ast.NodeId
+) -> ast.NodeId {
+    let expression = expression
+    loop {
+        expression = p
+            .parse_member_expression_rest(pos, expression, true)
+        let type_arguments: Option<ast.ListId> = .None
+        let question_dot_token = p.parse_optional_token(.QuestionDotToken)
+        if question_dot_token.is_some() {
+            type_arguments = p.try_parse_type_arguments_in_expression()
+            if p.is_template_start_of_tagged_template() {
+                expression = p.parse_tagged_template_rest(
+                    pos,
+                    expression,
+                    question_dot_token,
+                    type_arguments,
+                )
+                continue
+            }
+        }
+        if type_arguments.is_some() || p.token == .OpenParenToken {
+            // Absorb type arguments into CallExpression when preceding expression is ExpressionWithTypeArguments
+            if question_dot_token.is_none()
+                && p.ast.kind(expression) == .ExpressionWithTypeArguments
+            {
+                type_arguments = p.ast.type_argument_list(expression)
+                expression = p.ast.expression_with_type_arguments_expression(expression)
+            }
+            let inner = expression
+            let argument_list = p.parse_argument_list()
+            let is_optional_chain =
+                question_dot_token.is_some() || p.ast.try_reparse_optional_chain(expression)
+            let node = p.ast.new_finished_call_expression(
+                expression,
+                question_dot_token,
+                type_arguments,
+                argument_list,
+                if is_optional_chain { ast.NodeFlags.OptionalChain } else { ast.NodeFlags.None },
+                p.range_from(pos),
+                p.take_node_flags(),
+            )
+            let node = p.check_js_syntax(node)
+            expression = p.check_common_js_module_indicator(node)
+            // Without type arguments the new call is the parent already.
+            if type_arguments.is_some() { p.ast.unparse_expression_with_type_arguments(inner, type_arguments, expression) }
+            continue
+        }
+        if question_dot_token.is_some() {
+            // We parsed `?.` but then failed to parse anything, so report a missing identifier here.
+            p.parse_error_at_current_token(diagnostics.IDENTIFIER_EXPECTED, [])
+            let name = p.create_missing_identifier()
+            let node = p.ast.new_property_access_expression(
+                expression,
+                question_dot_token,
+                name,
+                ast.NodeFlags.OptionalChain,
+            )
+            expression = p.finish_node(node, pos)
+        }
+        break
+    }
+    expression
+}
+
+pub fn Parser.parse_argument_list(mut p: Parser) -> ast.ListId {
+    p.parse_expected(.OpenParenToken)
+    let result = core.unwrap(p
+        .parse_delimited_list(
+            .ArgumentExpressions,
+            { mut p => .Some(p.parse_argument_expression()) },
+        ))
+    p.parse_expected(.CloseParenToken)
+    result
+}
+
+fn Parser.parse_argument_expression(mut p: Parser) -> ast.NodeId {
+    p.do_in_context(
+        ast.NodeFlags.DisallowInContext | ast.NodeFlags.DecoratorContext,
+        false,
+        Parser.parse_argument_or_array_literal_element,
+    )
+}
+
+fn Parser.parse_argument_or_array_literal_element(mut p: Parser) -> ast.NodeId {
+    match p.token {
+        .DotDotDotToken => return p.parse_spread_element(),
+        .CommaToken => {
+            let node = p.ast.new_omitted_expression()
+            let pos = p.node_pos()
+            return p.finish_node(node, pos)
+        }
+        _ => {}
+    }
+    p.parse_assignment_expression_or_higher()
+}
+
+priv fn Parser.parse_spread_element(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    p.parse_expected(.DotDotDotToken)
+    let expression = p.parse_assignment_expression_or_higher()
+    let node = p.ast.new_spread_element(expression)
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.parse_tagged_template_rest(
+    mut p: Parser,
+    pos: u32,
+    tag: ast.NodeId,
+    question_dot_token: Option<ast.NodeId>,
+    type_arguments: Option<ast.ListId>
+) -> ast.NodeId {
+    let template: ast.NodeId = if p.token == .NoSubstitutionTemplateLiteral {
+        p.re_scan_template_token(true)
+        p.parse_literal_expression()
+    } else {
+        p.parse_template_expression(true)
+    }
+    let is_optional_chain =
+        question_dot_token.is_some() || (p.ast.flags(tag) & ast.NodeFlags.OptionalChain != 0)
+    let node = p.ast.new_tagged_template_expression(
+        tag,
+        question_dot_token,
+        type_arguments,
+        template,
+        if is_optional_chain { ast.NodeFlags.OptionalChain } else { ast.NodeFlags.None },
+    )
+    let node = p.finish_node(node, pos)
+    p.check_js_syntax(node)
+}
+
+pub fn Parser.parse_template_expression(mut p: Parser, is_tagged_template: bool) -> ast.NodeId {
+    let pos = p.node_pos()
+    let head = p.parse_template_head(is_tagged_template)
+    let spans = p.parse_template_spans(is_tagged_template)
+    let node = p.ast.new_template_expression(head, spans)
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.parse_template_spans(mut p: Parser, is_tagged_template: bool) -> ast.ListId {
+    let pos = p.node_pos()
+    let start = p.node_stack.len()
+    loop {
+        let span = p.parse_template_span(is_tagged_template)
+        p.node_stack.push(span)
+        if p.ast.kind(p.ast.template_span_literal(span)) != .TemplateMiddle {
+            break
+        }
+    }
+    let end = p.node_pos()
+    p.finish_node_list(start, core.new_text_range(pos, end))
+}
+
+priv fn Parser.parse_template_span(mut p: Parser, is_tagged_template: bool) -> ast.NodeId {
+    let pos = p.node_pos()
+    let expression = p.parse_expression_allow_in()
+    let literal = p.parse_literal_of_template_span(is_tagged_template)
+    let node = p.ast.new_template_span(expression, literal)
+    p.finish_node(node, pos)
+}

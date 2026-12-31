@@ -1,0 +1,575 @@
+namespace ast
+
+@derive(Copy)
+pub struct OuterExpressionKinds {}
+
+pub const OuterExpressionKinds.Parentheses: u32 = 1 << 0
+pub const OuterExpressionKinds.TypeAssertions: u32 = 1 << 1
+pub const OuterExpressionKinds.NonNullAssertions: u32 = 1 << 2
+pub const OuterExpressionKinds.PartiallyEmittedExpressions: u32 = 1 << 3
+pub const OuterExpressionKinds.ExpressionsWithTypeArguments: u32 = 1 << 4
+pub const OuterExpressionKinds.Satisfies: u32 = 1 << 5
+pub const OuterExpressionKinds.ExcludeJSDocTypeAssertion: u32 = 1 << 6
+pub const OuterExpressionKinds.Assignments: u32 = 1 << 7
+pub const OuterExpressionKinds.Comma: u32 = 1 << 8
+pub const OuterExpressionKinds.Assertions: u32 = OuterExpressionKinds.TypeAssertions | OuterExpressionKinds.NonNullAssertions | OuterExpressionKinds.Satisfies
+pub const OuterExpressionKinds.All: u32 = OuterExpressionKinds.Parentheses | OuterExpressionKinds.Assertions | OuterExpressionKinds.PartiallyEmittedExpressions | OuterExpressionKinds.ExpressionsWithTypeArguments
+pub const OuterExpressionKinds.AllExceptAssertionsOrExpressionsWithTypeArguments: u32 = OuterExpressionKinds.All & ~OuterExpressionKinds.Assertions & ~OuterExpressionKinds.ExpressionsWithTypeArguments
+pub const OuterExpressionKinds.ExpressionTypePassthrough: u32 = OuterExpressionKinds.Parentheses | OuterExpressionKinds.Assignments | OuterExpressionKinds.Comma
+
+pub fn Ast.is_destructuring_assignment<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_binary_expression(node)
+        && a.kind(a.binary_expression_left(node)) is .ObjectLiteralExpression | .ArrayLiteralExpression
+        && a.is_assignment_expression(node, true)
+}
+
+// A node is an assignment target if it is on the left hand side of an '=' token, if it is parented by a property
+// assignment in an object literal that is an assignment target, or if it is parented by an array literal that is
+// an assignment target. Examples include 'a = xxx', '{ p: a } = xxx', '[{ a }] = xxx'.
+// (Note that `p` is not a target in the above examples, only `a`.)
+pub fn Ast.is_assignment_target<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.get_assignment_target(node).is_some() }
+
+// Returns the BinaryExpression, PrefixUnaryExpression, PostfixUnaryExpression, or ForInOrOfStatement that references
+// the given node as an assignment target
+pub fn Ast.get_assignment_target<S: TreeStore>(a: Ast<S>, start: NodeId) -> Option<NodeId> {
+    let node = start
+    loop {
+        let parent = a.up(node)
+        match a.kind(parent) {
+            .BinaryExpression => {
+                if is_assignment_operator(a.kind(a.binary_expression_operator_token(parent))) && a.binary_expression_left(parent) == node {
+                    return .Some(parent)
+                }
+                return .None
+            }
+            .PrefixUnaryExpression => {
+                if a.prefix_unary_expression_operator(parent) is .PlusPlusToken | .MinusMinusToken { return .Some(parent) }
+                return .None
+            }
+            .PostfixUnaryExpression => {
+                if a.postfix_unary_expression_operator(parent) is .PlusPlusToken | .MinusMinusToken { return .Some(parent) }
+                return .None
+            }
+            .ForInStatement | .ForOfStatement => {
+                if a.initializer(parent) == .Some(node) { return .Some(parent) }
+                return .None
+            }
+            .ParenthesizedExpression | .ArrayLiteralExpression | .SpreadElement | .NonNullExpression => { node = parent }
+            .SpreadAssignment => { node = a.up(parent) }
+            .ShorthandPropertyAssignment => {
+                if a.name(parent) != .Some(node) { return .None }
+                node = a.up(parent)
+            }
+            .PropertyAssignment => {
+                if a.name(parent) == .Some(node) { return .None }
+                node = a.up(parent)
+            }
+            _ => { return .None }
+        }
+    }
+}
+
+pub fn is_logical_binary_operator(token: Kind) -> bool { token is .BarBarToken | .AmpersandAmpersandToken }
+
+pub fn is_logical_or_coalescing_binary_operator(token: Kind) -> bool {
+    is_logical_binary_operator(token) || token == .QuestionQuestionToken
+}
+
+pub fn Ast.is_logical_or_coalescing_binary_expression<S: TreeStore>(a: Ast<S>, expr: NodeId) -> bool {
+    a.is_binary_expression(expr) && is_logical_or_coalescing_binary_operator(a.kind(a.binary_expression_operator_token(expr)))
+}
+
+pub fn Ast.is_logical_or_coalescing_assignment_expression<S: TreeStore>(a: Ast<S>, expr: NodeId) -> bool {
+    a.is_binary_expression(expr) && is_logical_or_coalescing_assignment_operator(a.kind(a.binary_expression_operator_token(expr)))
+}
+
+pub fn Ast.is_logical_expression<S: TreeStore>(a: Ast<S>, start: NodeId) -> bool {
+    let node = start
+    loop {
+        if a.kind(node) == .ParenthesizedExpression {
+            node = core.unwrap(a.expression(node))
+        } else if a.kind(node) == .PrefixUnaryExpression && a.prefix_unary_expression_operator(node) == .ExclamationToken {
+            node = a.prefix_unary_expression_operand(node)
+        } else {
+            return a.is_logical_or_coalescing_binary_expression(node)
+        }
+    }
+}
+
+pub fn Ast.is_push_or_unshift_identifier<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    let text = a.text(node)
+    let count = a.text_len(text)
+    count == 4 && a.text_is(text, "push") || count == 7 && a.text_is(text, "unshift")
+}
+
+pub fn Ast.is_boolean_literal<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.kind(node) is .TrueKeyword | .FalseKeyword }
+
+pub fn Ast.is_signed_numeric_literal<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) == .PrefixUnaryExpression
+        && a.prefix_unary_expression_operator(node) is .PlusToken | .MinusToken
+        && a.is_numeric_literal(a.prefix_unary_expression_operand(node))
+}
+
+// Determines if a node is the root expression of an OptionalChain
+pub fn Ast.is_optional_chain_root<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_optional_chain(node) && !a.is_non_null_expression(node) && a.question_dot_token(node).is_some()
+}
+
+// Determines whether a node is the outermost `OptionalChain` in an ECMAScript `OptionalExpression`:
+//
+//  1. For `a?.b.c`, the outermost chain is `a?.b.c` (`c` is the end of the chain starting at `a?.`)
+//  2. For `a?.b!`, the outermost chain is `a?.b` (`b` is the end of the chain starting at `a?.`)
+//  3. For `(a?.b.c).d`, the outermost chain is `a?.b.c` (`c` is the end of the chain starting at `a?.` since parens end the chain)
+//  4. For `a?.b.c?.d`, both `a?.b.c` and `a?.b.c?.d` are outermost (`c` is the end of the chain starting at `a?.`, and `d` is
+//     the end of the chain starting at `c?.`)
+//  5. For `a?.(b?.c).d`, both `b?.c` and `a?.(b?.c)d` are outermost (`c` is the end of the chain starting at `b`, and `d` is
+//     the end of the chain starting at `a?.`)
+pub fn Ast.is_outermost_optional_chain<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    let parent = a.up(node)
+    !a.is_optional_chain(parent) // cases 1, 2, and 3
+        || a.is_optional_chain_root(parent) // case 4
+        || a.expression(parent) != .Some(node) // case 5
+}
+
+// Determines whether a node is the expression preceding an optional chain (i.e. `a` in `a?.b`).
+pub fn Ast.is_expression_of_optional_chain_root<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    let parent = a.up(node)
+    a.is_optional_chain_root(parent) && a.expression(parent) == .Some(node)
+}
+
+pub fn Ast.is_nullish_coalesce<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) == .BinaryExpression && a.kind(a.binary_expression_operator_token(node)) == .QuestionQuestionToken
+}
+
+pub fn Ast.is_function_expression_or_arrow_function<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) is .FunctionExpression | .ArrowFunction
+}
+
+/// Descends into an expression, skipping past "outer expressions" of the given kinds.
+pub fn Ast.skip_outer_expressions<S: TreeStore>(a: Ast<S>, start: NodeId, kinds: u32) -> NodeId {
+    let node = start
+    while a.is_outer_expression(node, kinds) {
+        node = if a.is_binary_expression(node) { a.binary_expression_right(node) } else { core.unwrap(a.expression(node)) }
+    }
+    node
+}
+
+pub fn Ast.is_jsdoc_type_assertion<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    if !a.is_parenthesized_expression(node) || !a.is_in_js_file(node) { return false }
+    let expr = core.unwrap(a.expression(node))
+    a.is_as_expression(expr) && a.flags(a.as_expression_type(expr)) & NodeFlags.Reparsed != 0
+}
+
+pub fn Ast.is_this_identifier<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) == .Identifier && a.text_is(a.identifier_text(node), "this")
+}
+
+pub fn Ast.is_dotted_name<S: TreeStore>(a: Ast<S>, start: NodeId) -> bool {
+    let node = start
+    while a.kind(node) is .PropertyAccessExpression | .ParenthesizedExpression { node = core.unwrap(a.expression(node)) }
+    a.kind(node) is .Identifier | .ThisKeyword | .SuperKeyword | .MetaProperty
+}
+
+pub fn Ast.get_immediately_invoked_function_expression<S: TreeStore>(a: Ast<S>, func: NodeId) -> Option<NodeId> {
+    if !a.is_function_expression_or_arrow_function(func) { return .None }
+    let prev = func
+    let parent = a.up(func)
+    while a.is_parenthesized_expression(parent) {
+        prev = parent
+        parent = a.up(parent)
+    }
+    if a.is_call_expression(parent) && a.call_expression_expression(parent) == prev { return .Some(parent) }
+    .None
+}
+
+pub fn Ast.expression_is_alias<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.is_entity_name_expression(node) || a.is_class_expression(node) }
+
+pub fn Ast.is_const_assertion<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) is .AsExpression | .TypeAssertionExpression && a.is_const_type_reference(core.unwrap(a.type_node(node)))
+}
+
+pub fn Ast.is_const_type_reference<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    if !a.is_type_reference_node(node) || !a.type_arguments(node).is_empty() { return false }
+    let name = a.type_reference_node_type_name(node)
+    a.is_identifier(name) && a.text_is(a.identifier_text(name), "const")
+}
+
+pub fn Ast.get_leftmost_access_expression<S: TreeStore>(a: Ast<S>, start: NodeId) -> NodeId {
+    let expr = start
+    while a.is_access_expression(expr) { expr = core.unwrap(a.expression(expr)) }
+    expr
+}
+
+pub fn Ast.get_assignment_declaration_kind<S: TreeStore>(a: Ast<S>, node: NodeId) -> JSDeclarationKind {
+    match a.kind(node) {
+        .BinaryExpression => {
+            if a.kind(a.binary_expression_operator_token(node)) != .EqualsToken { return .None }
+            let left = a.binary_expression_left(node)
+            if !a.is_access_expression(left) { return .None }
+            let is_property_access = a.is_property_access_expression(left)
+            let left_expression = if is_property_access { a.property_access_expression_expression(left) } else { a.element_access_expression_expression(left) }
+            let in_js_file = a.is_in_js_file(left)
+            // Go makes each of its tests with all it needs. Here the kind of `left_expression` comes first, because it leaves few of them.
+            match a.kind(left_expression) {
+                .Identifier => {
+                    if in_js_file {
+                        let name = a.identifier_text(left_expression)
+                        if a.text_is(name, "module")
+                            && a.is_module_exports_access_expression(left)
+                            && !a.is_exports_identifier(a.binary_expression_right(node))
+                        {
+                            return .ModuleExports
+                        }
+                        if a.text_is(name, "exports") && a.get_element_or_property_access_name(left).is_some() { return .ExportsProperty }
+                    }
+                }
+                .ThisKeyword => { return if in_js_file { .ThisProperty } else { .None } }
+                .PropertyAccessExpression | .ElementAccessExpression => {
+                    if in_js_file
+                        && a.is_module_exports_access_expression(left_expression)
+                        && a.get_element_or_property_access_name(left).is_some()
+                    {
+                        return .ExportsProperty
+                    }
+                    if !a.is_entity_name_expression_ex(left_expression, in_js_file) { return .None }
+                }
+                _ => { return .None }
+            }
+            if !is_property_access || a.is_identifier(a.property_access_expression_name(left)) { return .Property }
+        }
+        .CallExpression => {
+            if a.is_in_js_file(node) && a.is_bindable_object_define_property_call(node) {
+                let entity_name = a.at(a.arguments(node), 0)
+                if a.is_exports_identifier(entity_name)
+                    || a.is_module_exports_access_expression(entity_name)
+                {
+                    return .ObjectDefinePropertyExports
+                }
+                return .ObjectDefinePropertyValue
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+// Determines if a node is a property or element access expression
+pub fn Ast.is_access_expression<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) == .PropertyAccessExpression || a.kind(node) == .ElementAccessExpression
+}
+
+pub fn Ast.is_module_exports_access_expression<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    let expression = match a.kind(node) {
+        .PropertyAccessExpression => a.property_access_expression_expression(node)
+        .ElementAccessExpression => a.element_access_expression_expression(node)
+        _ => { return false }
+    }
+    if a.is_module_identifier(expression) && a.get_element_or_property_access_name(node) is .Some(name) {
+        return a.text_is(a.text(name), "exports")
+    }
+    false
+}
+
+pub fn Ast.is_module_identifier<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_identifier(node) && a.text_is(a.identifier_text(node), "module")
+}
+
+// Does not handle signed numeric names like `a[+0]` - handling those would require handling prefix unary expressions
+// throughout late binding handling as well, which is awkward (but ultimately probably doable if there is demand)
+pub fn Ast.get_element_or_property_access_name<S: TreeStore>(a: Ast<S>, node: NodeId) -> Option<NodeId> {
+    match a.kind(node) {
+        .PropertyAccessExpression => {
+            let name = core.unwrap(a.name(node))
+            if a.is_identifier(name) {
+                return .Some(name)
+            }
+            .None
+        }
+        .ElementAccessExpression => {
+            let arg = a.skip_parentheses(a.element_access_expression_argument_expression(node))
+            if a.is_string_or_numeric_literal_like(arg) {
+                return .Some(arg)
+            }
+            .None
+        }
+        _ => core.unreachable(),
+    }
+}
+
+// Skips past the parentheses of an expression
+@inline
+pub fn Ast.skip_parentheses<S: TreeStore>(a: Ast<S>, node: NodeId) -> NodeId {
+    if a.kind(node) != .ParenthesizedExpression { return node }
+    a.skip_outer_expressions(node, OuterExpressionKinds.Parentheses)
+}
+
+// Determines whether node is an "outer expression" of the provided kinds
+pub fn Ast.is_outer_expression<S: TreeStore>(a: Ast<S>, node: NodeId, kinds: u32) -> bool {
+    match a.kind(node) {
+        .ParenthesizedExpression => {
+            (kinds & OuterExpressionKinds.Parentheses != 0)
+                && !((kinds & OuterExpressionKinds.ExcludeJSDocTypeAssertion != 0)
+                    && a.is_jsdoc_type_assertion(node))
+        }
+        .TypeAssertionExpression | .AsExpression => (kinds & OuterExpressionKinds.TypeAssertions != 0),
+        .SatisfiesExpression => {
+            (kinds & (OuterExpressionKinds.ExpressionsWithTypeArguments | OuterExpressionKinds.Satisfies) != 0)
+        }
+        .ExpressionWithTypeArguments => (kinds & OuterExpressionKinds.ExpressionsWithTypeArguments != 0),
+        .NonNullExpression => (kinds & OuterExpressionKinds.NonNullAssertions != 0),
+        .PartiallyEmittedExpression => (kinds & OuterExpressionKinds.PartiallyEmittedExpressions != 0),
+        .BinaryExpression => match a.kind(a.binary_expression_operator_token(node)) {
+            .EqualsToken => (kinds & OuterExpressionKinds.Assignments != 0),
+            .CommaToken => (kinds & OuterExpressionKinds.Comma != 0),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn Ast.is_string_or_numeric_literal_like<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_string_literal_like(node) || a.is_numeric_literal(node)
+}
+
+pub fn Ast.is_string_literal_like<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    (a.kind(node) is .StringLiteral | .NoSubstitutionTemplateLiteral)
+}
+
+pub fn Ast.is_exports_identifier<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_identifier(node) && a.text_is(a.identifier_text(node), "exports")
+}
+
+priv fn Ast.is_entity_name_expression_ex<S: TreeStore>(a: Ast<S>, node: NodeId, allow_js: bool) -> bool {
+    a.is_identifier(node)
+        || a.is_property_access_entity_name_expression(node, allow_js)
+        || allow_js
+            && (a.kind(node) == .ThisKeyword
+                || a.is_element_access_entity_name_expression(node, allow_js))
+}
+
+pub fn Ast.is_property_access_entity_name_expression<S: TreeStore>(a: Ast<S>, node: NodeId, allow_js: bool) -> bool {
+    a.is_property_access_expression(node)
+        && a.is_identifier(core.unwrap(a.name(node)))
+        && a.is_entity_name_expression_ex(core.unwrap(a.expression(node)), allow_js)
+}
+
+priv fn Ast.is_element_access_entity_name_expression<S: TreeStore>(a: Ast<S>, node: NodeId, allow_js: bool) -> bool {
+    a.is_element_access_expression(node)
+        && a.is_string_or_numeric_literal_like(
+            a.element_access_expression_argument_expression(node),
+        )
+        && a.is_entity_name_expression_ex(core.unwrap(a.expression(node)), allow_js)
+}
+
+pub fn Ast.is_bindable_object_define_property_call<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    let args = a.arguments(node)
+    if args.count == 3 {
+        let expr = core.unwrap(a.expression(node))
+        if a.is_property_access_expression(expr)
+            && a.is_identifier(core.unwrap(a.expression(expr)))
+            && a.text_is(a.text(core.unwrap(a.expression(expr))), "Object")
+            && a.text_is(a.text(core.unwrap(a.name(expr))), "defineProperty")
+            && a.is_string_or_numeric_literal_like(a.at(args, 1))
+            && a.is_bindable_static_name_expression(a.at(args, 0), true)
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Ast.is_bindable_static_name_expression<S: TreeStore>(a: Ast<S>, node: NodeId, exclude_this_keyword: bool) -> bool {
+    a.is_entity_name_expression(node)
+        || a.is_bindable_static_access_expression(node, exclude_this_keyword)
+}
+
+pub fn Ast.is_entity_name_expression<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_entity_name_expression_ex(node, false)
+}
+
+pub fn Ast.is_bindable_static_access_expression<S: TreeStore>(a: Ast<S>, node: NodeId, exclude_this_keyword: bool) -> bool {
+    a.is_property_access_expression(node)
+        && (!exclude_this_keyword && a.kind(core.unwrap(a.expression(node))) == .ThisKeyword
+            || a.is_identifier(core.unwrap(a.name(node)))
+                && a.is_bindable_static_name_expression(
+                    core.unwrap(a.expression(node)),
+                    true,
+                ))
+        || a.is_bindable_static_element_access_expression(node, exclude_this_keyword)
+}
+
+priv fn Ast.is_bindable_static_element_access_expression<S: TreeStore>(
+    a: Ast<S>,
+    node: NodeId,
+    exclude_this_keyword: bool
+) -> bool {
+    a.is_literal_like_element_access(node)
+        && ((!exclude_this_keyword && a.kind(core.unwrap(a.expression(node))) == .ThisKeyword)
+            || a.is_entity_name_expression(core.unwrap(a.expression(node)))
+            || a.is_bindable_static_access_expression(
+                core.unwrap(a.expression(node)),
+                true,
+            ))
+}
+
+priv fn Ast.is_literal_like_element_access<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_element_access_expression(node)
+        && a.is_string_or_numeric_literal_like(
+            a.element_access_expression_argument_expression(node),
+        )
+}
+
+// Determines if a node is part of an OptionalChain
+pub fn Ast.is_optional_chain<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    if (a.flags(node) & NodeFlags.OptionalChain != 0) {
+        return (a.kind(node) is .PropertyAccessExpression
+                | .ElementAccessExpression
+                | .CallExpression
+                | .NonNullExpression)
+    }
+    false
+}
+
+// Determines whether a node is a LeftHandSideExpression based only on its kind.
+pub fn Ast.is_left_hand_side_expression<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    is_left_hand_side_expression_kind(a.kind(a.skip_partially_emitted_expressions(node)))
+}
+
+priv fn is_left_hand_side_expression_kind(kind: Kind) -> bool {
+    (kind is .PropertyAccessExpression
+            | .ElementAccessExpression
+            | .NewExpression
+            | .CallExpression
+            | .JsxElement
+            | .JsxSelfClosingElement
+            | .JsxFragment
+            | .TaggedTemplateExpression
+            | .ArrayLiteralExpression
+            | .ParenthesizedExpression
+            | .ObjectLiteralExpression
+            | .ClassExpression
+            | .FunctionExpression
+            | .Identifier
+            | .PrivateIdentifier
+            | .RegularExpressionLiteral
+            | .NumericLiteral
+            | .BigIntLiteral
+            | .StringLiteral
+            | .NoSubstitutionTemplateLiteral
+            | .TemplateExpression
+            | .FalseKeyword
+            | .NullKeyword
+            | .ThisKeyword
+            | .TrueKeyword
+            | .SuperKeyword
+            | .NonNullExpression
+            | .ExpressionWithTypeArguments
+            | .MetaProperty
+            | .ImportKeyword)
+}
+
+pub fn Ast.skip_partially_emitted_expressions<S: TreeStore>(a: Ast<S>, start: NodeId) -> NodeId {
+    let node = start
+    while a.kind(node) == .PartiallyEmittedExpression { node = a.partially_emitted_expression_expression(node) }
+    node
+}
+
+pub fn Ast.is_expando_initializer<S: TreeStore>(a: Ast<S>, declaration: NodeId, initializer: Option<NodeId>) -> bool {
+    let .Some(initializer) = initializer else { return false }
+    if a.is_function_expression_or_arrow_function(initializer) { return true }
+    a.is_in_js_file(initializer)
+        && (a.is_class_expression(initializer)
+            || a.is_object_literal_expression(initializer)
+                && a.properties(initializer).is_empty()
+                && a.type_node(declaration).is_none())
+}
+
+pub fn Ast.get_right_most_assigned_expression<S: TreeStore>(a: Ast<S>, start: NodeId) -> NodeId {
+    let node = start
+    while a.is_assignment_expression(node, false) {
+        node = a.binary_expression_right(node)
+    }
+    node
+}
+
+pub fn Ast.is_assignment_expression<S: TreeStore>(a: Ast<S>, node: NodeId, exclude_compound_assignment: bool) -> bool {
+    if a.kind(node) == .BinaryExpression {
+        let expr = node
+        return (a.kind(a.binary_expression_operator_token(expr)) == .EqualsToken
+            || !exclude_compound_assignment && is_assignment_operator(a.kind(a.binary_expression_operator_token(expr))))
+            && a.is_left_hand_side_expression(a.binary_expression_left(expr))
+    }
+    false
+}
+
+/// Go `Parser.tryReparseOptionalChain`: whether `node` is in an optional chain, marking the non-null expressions
+/// between it and the chain.
+@inline(always)
+pub fn Ast.try_reparse_optional_chain(mut a: Ast, node: NodeId) -> bool {
+    if a.flags(node) & NodeFlags.OptionalChain != 0 { return true }
+    a.is_non_null_expression(node) && a.try_reparse_non_null_optional_chain(node)
+}
+
+@inline(never)
+priv fn Ast.try_reparse_non_null_optional_chain(mut a: Ast, node: NodeId) -> bool {
+    // check for an optional chain in a non-null expression
+    let expr = node
+    while a.is_non_null_expression(expr) && a.flags(expr) & NodeFlags.OptionalChain == 0 {
+        expr = core.unwrap(a.expression(expr))
+    }
+    if a.flags(expr) & NodeFlags.OptionalChain == 0 { return false }
+    // this is part of an optional chain. Walk down from `node` to `expression` and set the flag.
+    let n = node
+    while a.is_non_null_expression(n) {
+        a.add_flags(n, NodeFlags.OptionalChain)
+        n = core.unwrap(a.expression(n))
+    }
+    true
+}
+
+/// Go `Parser.unparseExpressionWithTypeArguments`.
+pub fn Ast.unparse_expression_with_type_arguments(
+    mut a: Ast,
+    expression: NodeId,
+    type_arguments: Option<ListId>,
+    result: NodeId
+) {
+    // force overwrite the `.Parent` of the expression and type arguments to erase the fact that they may have
+    // originally been parsed as an ExpressionWithTypeArguments and be parented to such
+    a.set_parent(expression, .Some(result))
+    let nodes = a.nodes_of_opt(type_arguments)
+    for i in 0..nodes.count { a.set_parent(a.at(nodes, i), .Some(result)) }
+}
+
+pub fn is_unary_expression_kind(kind: Kind) -> bool {
+    if kind is .PrefixUnaryExpression | .PostfixUnaryExpression | .DeleteExpression | .TypeOfExpression | .VoidExpression | .AwaitExpression | .TypeAssertionExpression { return true }
+    is_left_hand_side_expression_kind(kind)
+}
+
+pub fn is_expression_kind(kind: Kind) -> bool {
+    if kind is .ConditionalExpression
+        | .YieldExpression
+        | .ArrowFunction
+        | .BinaryExpression
+        | .SpreadElement
+        | .AsExpression
+        | .OmittedExpression
+        | .PartiallyEmittedExpression
+        | .SatisfiesExpression
+    {
+        return true
+    }
+    is_unary_expression_kind(kind)
+}
+
+/// Determines whether a node is an expression based only on its kind. Note that this does not account for contextual usage, such as an
+/// identifier that is the name of a declaration.
+pub fn Ast.is_expression<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { is_expression_kind(a.kind(a.skip_partially_emitted_expressions(node))) }
+
+pub fn is_template_literal_kind(kind: Kind) -> bool { kind == .NoSubstitutionTemplateLiteral || is_pseudo_literal_kind(kind) }
+
+pub fn Ast.is_unterminated_literal<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    let kind = a.kind(node)
+    is_literal_kind(kind) && a.any_literal_like_node_token_flags(node) & TokenFlags.Unterminated != 0
+        || is_template_literal_kind(kind) && a.any_template_literal_like_node_template_flags(node) & TokenFlags.Unterminated != 0
+}

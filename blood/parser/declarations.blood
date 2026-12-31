@@ -1,0 +1,245 @@
+namespace parser
+
+@inline(never)
+pub fn Parser.parse_declaration(mut p: Parser) -> ast.NodeId {
+    // `parseListElement` attempted to get the reused node at this position,
+    // but the ambient context flag was not yet set, so the node appeared
+    // not reusable in that context.
+    let pos = p.node_pos()
+    let jsdoc = p.jsdoc_scanner_info()
+    let modifiers = p.parse_modifiers_ex(
+        true,
+        false,
+        false,
+    )
+    let is_ambient = modifiers is .Some(modifiers) && p.ast.list_modifier_flags(modifiers) & ast.ModifierFlags.Ambient != 0
+    if is_ambient {
+        // !!! incremental parsing
+        // node := p.tryReuseAmbientDeclaration(pos)
+        // if node {
+        // 	return node
+        // }
+        let m_nodes = p.ast.nodes_of(core.unwrap(modifiers))
+        for m_ix in 0..m_nodes.count {
+            let m = p.ast.at(m_nodes, m_ix)
+            p.ast.add_flags(m, ast.NodeFlags.Ambient)
+        }
+        let save_context_flags = p.context_flags
+        p.set_context_flags(ast.NodeFlags.Ambient, true)
+        let result = p.parse_declaration_worker(pos, jsdoc, modifiers)
+        p.context_flags = save_context_flags
+        result
+    } else {
+        p.parse_declaration_worker(pos, jsdoc, modifiers)
+    }
+}
+
+priv fn Parser.parse_declaration_worker(
+    mut p: Parser,
+    pos: u32,
+    jsdoc: u32,
+    modifiers: Option<ast.ListId>
+) -> ast.NodeId {
+    match p.token {
+        .VarKeyword | .LetKeyword | .ConstKeyword | .UsingKeyword => {
+            return p.parse_variable_statement(pos, jsdoc, modifiers)
+        }
+        .AwaitKeyword => {
+            if p.is_await_using_declaration() {
+                return p.parse_variable_statement(pos, jsdoc, modifiers)
+            }
+        }
+        .FunctionKeyword => return p.parse_function_declaration(pos, jsdoc, modifiers),
+        .ClassKeyword => return p.parse_class_declaration(pos, jsdoc, modifiers),
+        .InterfaceKeyword => {
+            return p.parse_interface_declaration(pos, jsdoc, modifiers)
+        }
+        .TypeKeyword => return p.parse_type_alias_declaration(pos, jsdoc, modifiers),
+        .EnumKeyword => return p.parse_enum_declaration(pos, jsdoc, modifiers),
+        .GlobalKeyword | .ModuleKeyword | .NamespaceKeyword => {
+            return p.parse_module_declaration(pos, jsdoc, modifiers)
+        }
+        .ImportKeyword => {
+            return p
+                .parse_import_declaration_or_import_equals_declaration(pos, jsdoc, modifiers)
+        }
+        .ExportKeyword => {
+            p.next_token()
+            return match p.token {
+                .DefaultKeyword | .EqualsToken => {
+                    p.parse_export_assignment(pos, jsdoc, modifiers)
+                }
+                .AsKeyword => {
+                    p.parse_namespace_export_declaration(pos, jsdoc, modifiers)
+                }
+                _ => p.parse_export_declaration(pos, jsdoc, modifiers),
+            }
+        }
+        _ => {}
+    }
+    if modifiers.is_some() {
+        // We reached this point because we encountered decorators and/or modifiers and assumed a declaration
+        // would follow. For recovery and error reporting purposes, return an incomplete declaration.
+        let node_pos = p.node_pos()
+        p.parse_error_at(node_pos, node_pos, diagnostics.DECLARATION_EXPECTED, [])
+        let result = p.ast.new_missing_declaration(modifiers)
+        return p.finish_node(result, pos)
+    }
+    core.unreachable()
+}
+
+pub fn Parser.is_let_declaration(mut p: Parser) -> bool {
+    // In ES6 'let' always starts a lexical declaration if followed by an identifier or {
+    // or [.
+    p.next_is({ t => is_binding_identifier_kind(t) || t is .OpenBraceToken | .OpenBracketToken })
+}
+
+pub fn Parser.parse_function_declaration(
+    mut p: Parser,
+    pos: u32,
+    jsdoc: u32,
+    modifiers: Option<ast.ListId>
+) -> ast.NodeId {
+    p.parse_expected(.FunctionKeyword)
+    let asterisk_token = p.parse_optional_token(.AsteriskToken)
+    // We don't parse the name here in await context, instead we will report a grammar error in the checker.
+    let name: Option<ast.NodeId> = .None
+    if !(modifiers is .Some(modifiers) && !((p.ast.list_modifier_flags(modifiers) & ast.ModifierFlags.Default == 0)))
+        || p.is_binding_identifier()
+    {
+        name = .Some(p.parse_binding_identifier())
+    }
+    let signature_flags =
+        (if asterisk_token.is_some() { ParseFlags.Yield } else { ParseFlags.None })
+            | (if modifiers is .Some(modifiers) && p.ast.list_modifier_flags(modifiers) & ast.ModifierFlags.Async != 0 {
+                ParseFlags.Await
+            } else {
+                ParseFlags.None
+            })
+    let type_parameters = p.parse_type_parameters()
+    let save_context_flags = p.context_flags
+    if (modifiers is .Some(modifiers) && (p.ast.list_modifier_flags(modifiers) & ast.ModifierFlags.Export != 0))
+    {
+        p.set_context_flags(ast.NodeFlags.AwaitContext, true)
+    }
+    let parameters = p.parse_parameters(signature_flags)
+    let return_type = p.parse_return_type(.ColonToken, false)
+    let body = p
+        .parse_function_block_or_semicolon(signature_flags, .Some(diagnostics.X_OR_EXPECTED))
+    p.context_flags = save_context_flags
+    let result = p.ast.new_finished_function_declaration(
+        modifiers,
+        asterisk_token,
+        name,
+        type_parameters,
+        .Some(parameters),
+        return_type,
+        .None,
+        body,
+        p.range_from(pos),
+        p.take_node_flags(),
+    )
+    p.with_jsdoc(result, jsdoc)
+    p.check_js_syntax(result)
+    result
+}
+
+priv fn Parser.parse_interface_declaration(
+    mut p: Parser,
+    pos: u32,
+    jsdoc: u32,
+    modifiers: Option<ast.ListId>
+) -> ast.NodeId {
+    p.parse_expected(.InterfaceKeyword)
+    let name = p.parse_identifier()
+    let type_parameters = p.parse_type_parameters()
+    let heritage_clauses = p.parse_heritage_clauses(true)
+    let members = p.parse_object_type_members()
+    let result = p.ast.new_interface_declaration(
+        modifiers,
+        name,
+        type_parameters,
+        heritage_clauses,
+        members,
+    )
+    let result = p.finish_node(result, pos)
+    p.with_jsdoc(result, jsdoc)
+    p.check_js_syntax(result)
+    result
+}
+
+priv fn Parser.parse_type_alias_declaration(
+    mut p: Parser,
+    pos: u32,
+    jsdoc: u32,
+    modifiers: Option<ast.ListId>
+) -> ast.NodeId {
+    p.parse_expected(.TypeKeyword)
+    if p.has_preceding_line_break() {
+        p.parse_error_at_current_token(diagnostics.LINE_BREAK_NOT_PERMITTED_HERE, [])
+    }
+    let name = p.parse_identifier()
+    let type_parameters = p.parse_type_parameters()
+    p.parse_expected(.EqualsToken)
+    let type_node =
+        if p.token == .IntrinsicKeyword && p.next_is({ t => t != .DotToken }) {
+            p.parse_keyword_type_node()
+        } else {
+            p.parse_type()
+        }
+    p.parse_semicolon()
+    let result = p.ast.new_type_alias_declaration(
+        modifiers,
+        name,
+        type_parameters,
+        .Some(type_node),
+    )
+    let result = p.finish_node(result, pos)
+    p.with_jsdoc(result, jsdoc)
+    p.check_js_syntax(result)
+    result
+}
+
+// In an ambient declaration, the grammar only allows integer literals as initializers.
+// In a non-ambient declaration, the grammar allows uninitialized members only in a
+// ConstantEnumMemberSection, which starts at the beginning of an enum declaration
+// or any time an integer literal initializer is encountered.
+fn Parser.parse_enum_member(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let jsdoc = p.jsdoc_scanner_info()
+    let name = p.parse_property_name()
+    let initializer =
+        p.do_in_context(ast.NodeFlags.DisallowInContext, false, Parser.parse_initializer)
+    let result = p.ast.new_enum_member(name, initializer)
+    let result = p.finish_node(result, pos)
+    p.with_jsdoc(result, jsdoc)
+    result
+}
+
+priv fn Parser.parse_enum_declaration(
+    mut p: Parser,
+    pos: u32,
+    jsdoc: u32,
+    modifiers: Option<ast.ListId>
+) -> ast.NodeId {
+    let save_has_await_identifier = p.statement_has_await_identifier
+    p.parse_expected(.EnumKeyword)
+    let name = p.parse_identifier()
+    let members = if p.parse_expected(.OpenBraceToken) {
+        let save_context_flags = p.context_flags
+        p.set_context_flags(ast.NodeFlags.YieldContext | ast.NodeFlags.AwaitContext, false)
+        let list = core.unwrap(p
+            .parse_delimited_list(.EnumMembers, { mut p => .Some(p.parse_enum_member()) }))
+        p.context_flags = save_context_flags
+        p.parse_expected(.CloseBraceToken)
+        list
+    } else {
+        p.create_missing_list()
+    }
+    let result = p.ast.new_enum_declaration(modifiers, name, members)
+    let result = p.finish_node(result, pos)
+    p.with_jsdoc(result, jsdoc)
+    p.check_js_syntax(result)
+    p.statement_has_await_identifier = save_has_await_identifier
+    result
+}

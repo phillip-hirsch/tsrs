@@ -1,0 +1,125 @@
+namespace scanner
+
+pub fn Scanner.scan_jsdoc_comment_text_token(mut s: Scanner, src: [u8], in_backticks: bool) -> ast.Kind {
+    s.state.full_start_pos = s.state.pos
+    s.state.token_flags = ast.TokenFlags.None
+    if s.state.pos >= s.text_end {
+        s.state.token = .EndOfFile
+        return s.state.token
+    }
+    s.state.token_start = s.state.pos
+    while s.state.pos < s.text_end {
+        s.scan_jsdoc_text(src, in_backticks)
+        if s.state.pos == s.text_end {
+            break
+        }
+        let (ch, size) = s.char_and_size(src)
+        if stringutil.is_line_break(ch) || ch == '`' {
+            break
+        }
+        if !in_backticks {
+            if ch == '{' {
+                break
+            } else if ch == '@' {
+                // @ doesn't start a new tag inside ``, and elsewhere, only after whitespace and before identifier
+                let (previous, _) = stringutil.decode_last_rune(src[..s.state.pos.to_u64()])
+                if stringutil.is_white_space_single_line(previous) {
+                    let (next, _) = stringutil.decode_rune(s.text(src)[(s.state.pos + size).to_u64()..])
+                    if is_identifier_start(next) {
+                        break
+                    }
+                }
+            }
+        }
+        s.state.pos += size
+    }
+    if s.state.pos == s.state.token_start {
+        return s.scan_jsdoc_token(src)
+    }
+    s.state.token_value = s.slice(s.state.token_start, s.state.pos)
+    s.state.token = .JSDocCommentTextToken
+    s.state.token
+}
+
+// Peek at the character at the current scanner position (expected to be right after '@')
+// and return true if a JSDoc tag can follow. Identifier starts indicate a tag name.
+// Whitespace, newlines, and EOF are also accepted to support incomplete tags for code completion.
+pub fn Scanner.can_follow_jsdoc_at(s: Scanner, src: [u8]) -> bool {
+    if s.state.pos >= s.text_end {
+        return true
+    }
+    let (ch, _) = stringutil.decode_rune(s.text(src)[s.state.pos.to_u64()..])
+    is_identifier_start(ch)
+        || stringutil.is_white_space_single_line(ch)
+        || stringutil.is_line_break(ch)
+}
+
+pub fn Scanner.scan_jsdoc_token(mut s: Scanner, src: [u8]) -> ast.Kind {
+    s.state.full_start_pos = s.state.pos
+    s.state.token_flags = ast.TokenFlags.None
+    if s.state.pos >= s.text_end {
+        s.state.token = .EndOfFile
+        return s.state.token
+    }
+
+    s.state.token_start = s.state.pos
+    let (ch, size) = s.char_and_size(src)
+    s.state.pos += size
+    let token = match ch {
+        0x09 | 0x0B | 0x0C | 0x20 => {
+            let (ch2, size2) = s.char_and_size(src)
+            while size2 > 0 && stringutil.is_white_space_single_line(ch2) {
+                s.state.pos += size2
+                let (next_ch2, next_size2) = s.char_and_size(src)
+                ch2 = next_ch2
+                size2 = next_size2
+            }
+            Option.Some(ast.Kind.WhitespaceTrivia)
+        }
+        0x40 => Option.Some(ast.Kind.AtToken),
+        0x0D | 0x0A => {
+            if ch == '\r' && s.char(src) is .Some('\n') {
+                s.state.pos += 1
+            }
+            s.state.token_flags |= ast.TokenFlags.PrecedingLineBreak
+            Option.Some(ast.Kind.NewLineTrivia)
+        }
+        0x2A => Option.Some(ast.Kind.AsteriskToken),
+        0x7B => Option.Some(ast.Kind.OpenBraceToken),
+        0x7D => Option.Some(ast.Kind.CloseBraceToken),
+        0x5B => Option.Some(ast.Kind.OpenBracketToken),
+        0x5D => Option.Some(ast.Kind.CloseBracketToken),
+        0x28 => Option.Some(ast.Kind.OpenParenToken),
+        0x29 => Option.Some(ast.Kind.CloseParenToken),
+        0x3C => Option.Some(ast.Kind.LessThanToken),
+        0x3E => Option.Some(ast.Kind.GreaterThanToken),
+        0x3D => Option.Some(ast.Kind.EqualsToken),
+        0x2C => Option.Some(ast.Kind.CommaToken),
+        0x2E => Option.Some(ast.Kind.DotToken),
+        0x60 => Option.Some(ast.Kind.BacktickToken),
+        0x23 => Option.Some(ast.Kind.HashToken),
+        _ => Option<ast.Kind>.None,
+    }
+    if token is .Some(token) {
+        s.state.token = token
+        return s.state.token
+    }
+
+    s.state.pos = s.state.token_start
+    if s.scan_identifier(src, 0, IdentifierVariant.JSX) {
+        s.state.token = get_identifier_token(s.value(src, s.state.token_value))
+        return s.state.token
+    }
+    s.state.pos = s.state.token_start + size
+    s.state.token = .Unknown
+    s.state.token
+}
+
+// hasJSDocTag reports whether text starts with the given tag name followed
+// by a valid JSDoc tag terminator (whitespace, '}', '*', or end-of-string).
+priv fn has_jsdoc_tag(text: [u8], tag: [u8]) -> bool {
+    if !text.starts_with(tag) { return false }
+    if text.len() == tag.len() { return true }
+    let ch = text[tag.len()]
+    ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '}' || ch == '*'
+}

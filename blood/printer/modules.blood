@@ -1,0 +1,333 @@
+namespace printer
+
+fn Printer.emit_module_declaration(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let modifiers = a.module_declaration_modifiers(node)
+    let keyword = a.module_declaration_keyword(node)
+    let name = a.module_declaration_name(node)
+    let attributes = a.module_declaration_attributes(node)
+    let body = a.module_declaration_body(node)
+    let state = p.enter_node(e, f, node)
+    let _ = p.emit_modifier_list(mut e, f, node, modifiers, false)
+    if keyword != .GlobalKeyword {
+        p.write_keyword(if keyword == .NamespaceKeyword { "namespace" } else { "module" })
+        p.write_space()
+    }
+    p.emit_module_name(mut e, f, name)
+    while body is .Some(module) && e.at(f).kind(module) == .ModuleDeclaration {
+        p.write_punctuation(".")
+        p.emit_nested_module_name(mut e, f, e.at(f).module_declaration_name(module))
+        body = e.at(f).module_declaration_body(module)
+    }
+    if attributes is .Some(attributes) {
+        p.write_space()
+        p.write_keyword("with")
+        p.write_space()
+        p.emit_type_node(mut e, f, attributes, .NonArray)
+    }
+    if body is .Some(body) {
+        p.write_space()
+        p.emit_module_block(mut e, f, body)
+    } else {
+        p.write_trailing_semicolon()
+    }
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_module_block(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let statements = e.at(f).module_block_statements(node)
+    let state = p.enter_node(e, f, node)
+    p.generate_names(mut e, f, node)
+    let _ = p.emit_token(e, f, .OpenBraceToken, e.at(f).pos(node), .Punctuation, node)
+    let single_line = p.is_empty_block(e, f, node, statements) || e.emit_flags(node) & EmitFlags.SingleLine != 0
+    p.emit_list(mut e, f, .Statement, node, .Some(statements), if single_line { ListFormat.SingleLineBlockStatements } else { ListFormat.MultiLineBlockStatements })
+    let _ = p.emit_token_ex(e, f, .CloseBraceToken, e.at(f).list_end(statements), .Punctuation, node, if single_line { TOKEN_NONE } else { TOKEN_INDENT_LEADING_COMMENTS })
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_import_equals_declaration(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let modifiers = a.import_equals_declaration_modifiers(node)
+    let name = a.import_equals_declaration_name(node)
+    let is_type_only = a.import_equals_declaration_is_type_only(node)
+    let module_reference = a.import_equals_declaration_module_reference(node)
+    let state = p.enter_node(e, f, node)
+    let _ = p.emit_modifier_list(mut e, f, node, modifiers, false)
+    let pos = p.emit_token(e, f, .ImportKeyword, greatest_end(e.at(f).pos(node), list_end_of(e.at(f), modifiers)), .Keyword, node)
+    p.write_space()
+    if is_type_only {
+        let _ = p.emit_token(e, f, .TypeKeyword, pos, .Keyword, node)
+        p.write_space()
+    }
+    p.emit_binding_identifier(mut e, f, name)
+    p.write_space()
+    let _ = p.emit_token(e, f, .EqualsToken, e.at(f).end(name), .Punctuation, node)
+    p.write_space()
+    p.emit_module_reference(mut e, f, module_reference)
+    p.write_trailing_semicolon()
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_module_reference(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    match e.at(f).kind(node) {
+        .Identifier => p.emit_identifier_reference(mut e, f, node)
+        .QualifiedName => p.emit_qualified_name(mut e, f, node)
+        .ExternalModuleReference => p.emit_external_module_reference(mut e, f, node)
+        _ => core.unreachable<()>()
+    }
+}
+
+fn Printer.emit_import_declaration(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let modifiers = a.import_declaration_modifiers(node)
+    let import_clause = a.import_declaration_import_clause(node)
+    let module_specifier = a.import_declaration_module_specifier(node)
+    let attributes = a.import_declaration_attributes(node)
+    let state = p.enter_node(e, f, node)
+    let _ = p.emit_modifier_list(mut e, f, node, modifiers, false)
+    let _ = p.emit_token(e, f, .ImportKeyword, greatest_end(e.at(f).pos(node), list_end_of(e.at(f), modifiers)), .Keyword, node)
+    p.write_space()
+    if import_clause is .Some(import_clause) {
+        p.emit_import_clause(mut e, f, import_clause)
+        p.write_space()
+        let _ = p.emit_token(e, f, .FromKeyword, e.at(f).end(import_clause), .Keyword, node)
+        p.write_space()
+    }
+    p.emit_expression(mut e, f, module_specifier, ast.OperatorPrecedence.LOWEST)
+    if attributes is .Some(attributes) {
+        p.write_space()
+        p.emit_import_attributes(mut e, f, attributes)
+    }
+    p.write_trailing_semicolon()
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_import_clause(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let phase_modifier = a.import_clause_phase_modifier(node)
+    let name = a.import_clause_name(node)
+    let named_bindings = a.import_clause_named_bindings(node)
+    let state = p.enter_node(e, f, node)
+    if phase_modifier != .Unknown {
+        let _ = p.emit_token(e, f, phase_modifier, e.at(f).pos(node), .Keyword, node)
+        p.write_space()
+    }
+    if name is .Some(name) {
+        p.emit_binding_identifier(mut e, f, name)
+        if named_bindings.is_some() {
+            let _ = p.emit_token(e, f, .CommaToken, e.at(f).end(name), .Punctuation, node)
+            p.write_space()
+        }
+    }
+    p.emit_named_import_bindings(mut e, f, named_bindings)
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_namespace_import(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let name = a.namespace_import_name(node)
+    let state = p.enter_node(e, f, node)
+    let pos = p.emit_token(e, f, .AsteriskToken, e.at(f).pos(node), .Punctuation, node)
+    p.write_space()
+    let _ = p.emit_token(e, f, .AsKeyword, pos, .Keyword, node)
+    p.write_space()
+    p.emit_binding_identifier(mut e, f, name)
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_named_imports(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let elements = a.named_imports_elements(node)
+    let state = p.enter_node(e, f, node)
+    p.write_punctuation("{")
+    p.emit_list(mut e, f, .ImportSpecifier, node, .Some(elements), ListFormat.NamedImportsOrExportsElements)
+    p.write_punctuation("}")
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_named_import_bindings(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: Option<ast.NodeId>) {
+    let .Some(node) = node else { return }
+    match e.at(f).kind(node) {
+        .NamespaceImport => p.emit_namespace_import(mut e, f, node)
+        .NamedImports => p.emit_named_imports(mut e, f, node)
+        _ => core.unreachable<()>()
+    }
+}
+
+fn Printer.emit_import_specifier(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let name = a.import_specifier_name(node)
+    let is_type_only = a.import_specifier_is_type_only(node)
+    let property_name = a.import_specifier_property_name(node)
+    let state = p.enter_node(e, f, node)
+    if is_type_only {
+        p.write_keyword("type")
+        p.write_space()
+    }
+    if property_name is .Some(property_name) {
+        p.emit_module_export_name(mut e, f, property_name)
+        p.write_space()
+        let _ = p.emit_token(e, f, .AsKeyword, e.at(f).end(property_name), .Keyword, node)
+        p.write_space()
+    }
+    p.emit_binding_identifier(mut e, f, name)
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_export_assignment(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let is_export_equals = a.export_assignment_is_export_equals(node)
+    let expression = a.export_assignment_expression(node)
+    let state = p.enter_node(e, f, node)
+    let next_pos = p.emit_token(e, f, .ExportKeyword, e.at(f).pos(node), .Keyword, node)
+    p.write_space()
+    if is_export_equals {
+        let _ = p.emit_token(e, f, .EqualsToken, next_pos, .Operator, node)
+    } else {
+        let _ = p.emit_token(e, f, .DefaultKeyword, next_pos, .Keyword, node)
+    }
+    p.write_space()
+    // parenthesize `class` and `function` expressions so as not to conflict with exported `class` and `function` declarations
+    let leftmost = e.at(f).kind(e.at(f).get_leftmost_expression(expression, false))
+    p.emit_expression(mut e, f, expression, if !is_export_equals && (leftmost == .ClassExpression || leftmost == .FunctionExpression) { .Parentheses } else { .Assignment })
+    p.write_trailing_semicolon()
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_export_declaration(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let modifiers = a.export_declaration_modifiers(node)
+    let is_type_only = a.export_declaration_is_type_only(node)
+    let export_clause = a.export_declaration_export_clause(node)
+    let module_specifier = a.export_declaration_module_specifier(node)
+    let attributes = a.export_declaration_attributes(node)
+    let state = p.enter_node(e, f, node)
+    let _ = p.emit_modifier_list(mut e, f, node, modifiers, false)
+    let pos = p.emit_token(e, f, .ExportKeyword, e.at(f).pos(node), .Keyword, node)
+    p.write_space()
+    if is_type_only {
+        pos = p.emit_token(e, f, .TypeKeyword, pos, .Keyword, node)
+        p.write_space()
+    }
+    if export_clause is .Some(clause) {
+        p.emit_named_export_bindings(mut e, f, clause)
+    } else {
+        pos = p.emit_token(e, f, .AsteriskToken, pos, .Punctuation, node)
+    }
+    if module_specifier is .Some(specifier) {
+        p.write_space()
+        let _ = p.emit_token(e, f, .FromKeyword, greatest_end(pos, end_of(e.at(f), export_clause)), .Keyword, node)
+        p.write_space()
+        p.emit_expression(mut e, f, specifier, ast.OperatorPrecedence.LOWEST)
+    }
+    if attributes is .Some(attributes) {
+        p.write_space()
+        p.emit_import_attributes(mut e, f, attributes)
+    }
+    p.write_trailing_semicolon()
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_import_attributes(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let token = a.import_attributes_token(node)
+    let attributes = a.import_attributes_attributes(node)
+    let state = p.enter_node(e, f, node)
+    let _ = p.emit_token(e, f, token, e.at(f).pos(node), .Keyword, node)
+    p.write_space()
+    p.emit_list(mut e, f, .ImportAttribute, node, .Some(attributes), ListFormat.ImportAttributes)
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_import_attribute(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let name = a.import_attribute_name(node)
+    let value = a.import_attribute_value(node)
+    let state = p.enter_node(e, f, node)
+    p.emit_import_attribute_name(mut e, f, core.unwrap(name))
+    p.write_punctuation(":")
+    p.write_space()
+    let value = value
+    if e.emit_flags(value) & EmitFlags.NoLeadingComments == 0 {
+        let comment_range = e.comment_range(f, value)
+        p.emit_trailing_comments(e, f, comment_range.pos, .After)
+    }
+    p.emit_expression(mut e, f, value, ast.OperatorPrecedence.DISALLOW_COMMA)
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_namespace_export_declaration(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let name = a.namespace_export_declaration_name(node)
+    let state = p.enter_node(e, f, node)
+    let pos = p.emit_token(e, f, .ExportKeyword, e.at(f).pos(node), .Keyword, node)
+    p.write_space()
+    pos = p.emit_token(e, f, .AsKeyword, pos, .Keyword, node)
+    p.write_space()
+    let _ = p.emit_token(e, f, .NamespaceKeyword, pos, .Keyword, node)
+    p.write_space()
+    p.emit_binding_identifier(mut e, f, name)
+    p.write_trailing_semicolon()
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_namespace_export(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let name = a.namespace_export_name(node)
+    let state = p.enter_node(e, f, node)
+    let pos = p.emit_token(e, f, .AsteriskToken, e.at(f).pos(node), .Punctuation, node)
+    p.write_space()
+    let _ = p.emit_token(e, f, .AsKeyword, pos, .Keyword, node)
+    p.write_space()
+    p.emit_module_export_name(mut e, f, name)
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_named_exports(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let elements = a.named_exports_elements(node)
+    let state = p.enter_node(e, f, node)
+    p.write_punctuation("{")
+    p.emit_list(mut e, f, .ExportSpecifier, node, .Some(elements), ListFormat.NamedImportsOrExportsElements)
+    p.write_punctuation("}")
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_named_export_bindings(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    match e.at(f).kind(node) {
+        .NamespaceExport => p.emit_namespace_export(mut e, f, node)
+        .NamedExports => p.emit_named_exports(mut e, f, node)
+        _ => core.unreachable<()>()
+    }
+}
+
+fn Printer.emit_export_specifier(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let name = a.export_specifier_name(node)
+    let is_type_only = a.export_specifier_is_type_only(node)
+    let property_name = a.export_specifier_property_name(node)
+    let state = p.enter_node(e, f, node)
+    if is_type_only {
+        p.write_keyword("type")
+        p.write_space()
+    }
+    if property_name is .Some(property_name) {
+        p.emit_module_export_name(mut e, f, property_name)
+        p.write_space()
+        let _ = p.emit_token(e, f, .AsKeyword, e.at(f).end(property_name), .Keyword, node)
+        p.write_space()
+    }
+    p.emit_module_export_name(mut e, f, name)
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_external_module_reference(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let expression = a.external_module_reference_expression(node)
+    let state = p.enter_node(e, f, node)
+    p.write_keyword("require")
+    p.write_punctuation("(")
+    p.emit_expression(mut e, f, expression, ast.OperatorPrecedence.DISALLOW_COMMA)
+    p.write_punctuation(")")
+    p.exit_node(e, f, node, state)
+}

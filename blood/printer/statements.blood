@@ -1,0 +1,517 @@
+namespace printer
+
+fn Printer.emit_semicolon_class_element(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let state = p.enter_node(e, f, node)
+    p.write_trailing_semicolon()
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.is_empty_block(mut p: Printer, e: EmitContext, f: ast.ForestReader, block: ast.NodeId, statements: ast.ListId) -> bool {
+    if e.at(f).nodes_of(statements).count != 0 { return false }
+    if p.current.is_none() { return true }
+    let text = text_of_file(e.at(f), p.text_file, p.source)
+    let loc = e.at(f).loc(block)
+    p.positions_are_on_same_line(text, loc.end, get_start_position_of_range(text, loc.pos, false))
+}
+
+fn Printer.emit_block(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let statements = e.at(f).block_statements(node)
+    let state = p.enter_node(e, f, node)
+    p.generate_names(mut e, f, node)
+    let _ = p.emit_token(e, f, .OpenBraceToken, e.at(f).pos(node), .Punctuation, node)
+    let single_line = !e.at(f).block_multi_line(node) && p.is_empty_block(e, f, node, statements) || e.emit_flags(node) & EmitFlags.SingleLine != 0
+    p.emit_list(mut e, f, .Statement, node, .Some(statements), if single_line { ListFormat.SingleLineBlockStatements } else { ListFormat.MultiLineBlockStatements })
+    let _ = p.emit_token_ex(e, f, .CloseBraceToken, e.at(f).list_end(statements), .Punctuation, node, if single_line { TOKEN_NONE } else { TOKEN_INDENT_LEADING_COMMENTS })
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_variable_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let modifiers = a.variable_statement_modifiers(node)
+    let declaration_list = a.variable_statement_declaration_list(node)
+    let state = p.enter_node(e, f, node)
+    let _ = p.emit_modifier_list(mut e, f, node, modifiers, false)
+    p.emit_variable_declaration_list(mut e, f, declaration_list)
+    p.write_trailing_semicolon()
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_empty_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, is_embedded_statement: bool) {
+    let state = p.enter_node(e, f, node)
+
+    // While most trailing semicolons are possibly insignificant, an embedded "empty"
+    // statement is significant and cannot be elided by a trailing-semicolon-omitting writer.
+    if is_embedded_statement {
+        p.write_punctuation(";")
+    } else {
+        p.write_trailing_semicolon()
+    }
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_expression_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let expression = e.at(f).expression_statement_expression(node)
+    let state = p.enter_node(e, f, node)
+
+    if p.current.is_some() && p.script_kind == .JSON {
+        // !!! In strada, this was handled by an undefined parenthesizerRule, so this is a hack.
+        p.emit_expression(mut e, f, expression, .Comma)
+    } else if is_immediately_invoked_function_expression_or_arrow_function(e.at(f), expression) {
+        // For IIFEs, parenthesize just the callee (not the whole call), matching TypeScript's
+        // parenthesizeExpressionOfExpressionStatement which wraps the function/arrow in parens:
+        //   (function() { })()  -- not (function() { }())
+        p.emit_iife_with_parenthesized_callee(mut e, f, expression)
+    } else {
+        let leftmost = e.at(f).kind(e.at(f).get_leftmost_expression(expression, false))
+        p.emit_expression(mut e, f, expression, if leftmost == .FunctionExpression || leftmost == .ObjectLiteralExpression { .Parentheses } else { .Comma })
+    }
+
+    // Emit semicolon in non json files
+    // or if json file that created synthesized expression(eg.define expression statement when --out and amd code generation)
+    if p.current.is_none() || p.script_kind != .JSON || e.at(f).node_is_synthesized(expression) { p.write_trailing_semicolon() }
+
+    p.exit_node(e, f, node, state)
+}
+
+// emitIIFEWithParenthesizedCallee emits a call expression that is an IIFE,
+// wrapping just the callee in parens rather than the entire call expression.
+// This matches TypeScript's parenthesizeExpressionOfExpressionStatement behavior:
+//
+//	(function() { })()   -- parens around callee only
+//
+// instead of:
+//
+//	(function() { }())   -- parens around entire call
+fn Printer.emit_iife_with_parenthesized_callee(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    // Walk through PartiallyEmittedExpression wrappers to find the call
+    let call = a.skip_partially_emitted_expressions(node)
+    let expression = a.call_expression_expression(call)
+    let question_dot_token = a.call_expression_question_dot_token(call)
+    let type_arguments = a.call_expression_type_arguments(call)
+    let arguments = a.call_expression_arguments(call)
+    let state = p.enter_node(e, f, call)
+    // Emit the callee wrapped in parens
+    p.write_punctuation("(")
+    p.emit_expression(mut e, f, expression, ast.OperatorPrecedence.LOWEST)
+    p.write_punctuation(")")
+    p.emit_token_node(e, f, question_dot_token)
+    p.emit_type_arguments(mut e, f, call, type_arguments)
+    p.emit_list(mut e, f, .Argument, call, .Some(arguments), ListFormat.CallExpressionArguments)
+    p.exit_node(e, f, call, state)
+}
+
+fn Printer.emit_if_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let expression = a.if_statement_expression(node)
+    let then_statement = a.if_statement_then_statement(node)
+    let else_statement = a.if_statement_else_statement(node)
+    let state = p.enter_node(e, f, node)
+    let pos = p.emit_token(e, f, .IfKeyword, e.at(f).pos(node), .Keyword, node)
+    p.write_space()
+    let _ = p.emit_token(e, f, .OpenParenToken, pos, .Punctuation, node)
+    p.emit_expression(mut e, f, expression, ast.OperatorPrecedence.LOWEST)
+    let _ = p.emit_token(e, f, .CloseParenToken, e.at(f).end(expression), .Punctuation, node)
+    p.emit_embedded_statement(mut e, f, node, then_statement)
+    if else_statement is .Some(else_statement) {
+        p.write_line_or_space(e, f, node, then_statement, else_statement)
+        let _ = p.emit_token(e, f, .ElseKeyword, e.at(f).end(then_statement), .Keyword, node)
+        if e.at(f).kind(else_statement) == .IfStatement {
+            p.write_space()
+            p.emit_if_statement(mut e, f, else_statement)
+        } else {
+            p.emit_embedded_statement(mut e, f, node, else_statement)
+        }
+    }
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_while_clause(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, expression: ast.NodeId, start_pos: u32) {
+    let pos = p.emit_token(e, f, .WhileKeyword, start_pos, .Keyword, node)
+    p.write_space()
+    let _ = p.emit_token(e, f, .OpenParenToken, pos, .Punctuation, node)
+    p.emit_expression(mut e, f, expression, ast.OperatorPrecedence.LOWEST)
+    let _ = p.emit_token(e, f, .CloseParenToken, e.at(f).end(expression), .Punctuation, node)
+}
+
+fn Printer.emit_do_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let statement = a.do_statement_statement(node)
+    let expression = a.do_statement_expression(node)
+    let state = p.enter_node(e, f, node)
+    let _ = p.emit_token(e, f, .DoKeyword, e.at(f).pos(node), .Keyword, node)
+    p.emit_embedded_statement(mut e, f, node, statement)
+    if e.at(f).is_block(statement) && !p.options.preserve_source_newlines {
+        p.write_space()
+    } else {
+        p.write_line_or_space(e, f, node, statement, expression)
+    }
+
+    p.emit_while_clause(mut e, f, node, expression, e.at(f).end(statement))
+    p.write_trailing_semicolon()
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_while_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let expression = a.while_statement_expression(node)
+    let statement = a.while_statement_statement(node)
+    let state = p.enter_node(e, f, node)
+    p.emit_while_clause(mut e, f, node, expression, e.at(f).pos(node))
+    p.emit_embedded_statement(mut e, f, node, statement)
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_for_initializer(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    if e.at(f).kind(node) == .VariableDeclarationList {
+        p.emit_variable_declaration_list(mut e, f, node)
+    } else {
+        p.emit_expression(mut e, f, node, ast.OperatorPrecedence.LOWEST)
+    }
+}
+
+fn Printer.emit_for_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let initializer = a.for_statement_initializer(node)
+    let condition = a.for_statement_condition(node)
+    let incrementor = a.for_statement_incrementor(node)
+    let statement = a.for_statement_statement(node)
+    let state = p.enter_node(e, f, node)
+    let pos = p.emit_token(e, f, .ForKeyword, e.at(f).pos(node), .Keyword, node)
+    p.write_space()
+    pos = p.emit_token(e, f, .OpenParenToken, pos, .Punctuation, node)
+    if initializer is .Some(initializer) {
+        p.emit_for_initializer(mut e, f, initializer)
+        pos = e.at(f).end(initializer)
+    }
+    pos = p.emit_token(e, f, .SemicolonToken, pos, .Punctuation, node)
+    if condition is .Some(condition) {
+        p.write_space()
+        p.emit_expression(mut e, f, condition, ast.OperatorPrecedence.LOWEST)
+        pos = e.at(f).end(condition)
+    }
+    pos = p.emit_token(e, f, .SemicolonToken, pos, .Punctuation, node)
+    if incrementor is .Some(incrementor) {
+        p.write_space()
+        p.emit_expression(mut e, f, incrementor, ast.OperatorPrecedence.LOWEST)
+        pos = e.at(f).end(incrementor)
+    }
+    let _ = p.emit_token(e, f, .CloseParenToken, pos, .Punctuation, node)
+    p.emit_embedded_statement(mut e, f, node, statement)
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_for_in_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let initializer = a.for_in_or_of_statement_initializer(node)
+    let expression = a.for_in_or_of_statement_expression(node)
+    let statement = a.for_in_or_of_statement_statement(node)
+    let state = p.enter_node(e, f, node)
+    let pos = p.emit_token(e, f, .ForKeyword, e.at(f).pos(node), .Keyword, node)
+    p.write_space()
+    let _ = p.emit_token(e, f, .OpenParenToken, pos, .Punctuation, node)
+    p.emit_for_initializer(mut e, f, initializer)
+    p.write_space()
+    let _ = p.emit_token(e, f, .InKeyword, e.at(f).end(initializer), .Keyword, node)
+    p.write_space()
+    p.emit_expression(mut e, f, expression, ast.OperatorPrecedence.LOWEST)
+    let _ = p.emit_token(e, f, .CloseParenToken, e.at(f).end(expression), .Punctuation, node)
+    p.emit_embedded_statement(mut e, f, node, statement)
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_for_of_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let await_modifier = a.for_in_or_of_statement_await_modifier(node)
+    let initializer = a.for_in_or_of_statement_initializer(node)
+    let expression = a.for_in_or_of_statement_expression(node)
+    let statement = a.for_in_or_of_statement_statement(node)
+    let state = p.enter_node(e, f, node)
+    let open_paren_pos = p.emit_token(e, f, .ForKeyword, e.at(f).pos(node), .Keyword, node)
+    p.write_space()
+    if await_modifier is .Some(await_modifier) {
+        p.emit_keyword_node(e, f, await_modifier)
+        p.write_space()
+    }
+    let _ = p.emit_token(e, f, .OpenParenToken, open_paren_pos, .Punctuation, node)
+    p.emit_for_initializer(mut e, f, initializer)
+    p.write_space()
+    let _ = p.emit_token(e, f, .OfKeyword, e.at(f).end(initializer), .Keyword, node)
+    p.write_space()
+    p.emit_expression(mut e, f, expression, ast.OperatorPrecedence.LOWEST)
+    let _ = p.emit_token(e, f, .CloseParenToken, e.at(f).end(expression), .Punctuation, node)
+    p.emit_embedded_statement(mut e, f, node, statement)
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_continue_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let label = a.continue_statement_label(node)
+    let state = p.enter_node(e, f, node)
+    let _ = p.emit_token(e, f, .ContinueKeyword, e.at(f).pos(node), .Keyword, node)
+    if label is .Some(label) {
+        p.write_space()
+        p.emit_label_identifier(mut e, f, label)
+    }
+    p.write_trailing_semicolon()
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_break_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let label = a.break_statement_label(node)
+    let state = p.enter_node(e, f, node)
+    let _ = p.emit_token(e, f, .BreakKeyword, e.at(f).pos(node), .Keyword, node)
+    if label is .Some(label) {
+        p.write_space()
+        p.emit_label_identifier(mut e, f, label)
+    }
+    p.write_trailing_semicolon()
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_return_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let expression = a.return_statement_expression(node)
+    let state = p.enter_node(e, f, node)
+    let _ = p.emit_token(e, f, .ReturnKeyword, e.at(f).pos(node), .Keyword, node)
+    if expression is .Some(expression) {
+        p.write_space()
+        p.emit_expression_no_asi(mut e, f, expression, ast.OperatorPrecedence.LOWEST)
+    }
+    p.write_trailing_semicolon()
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_with_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let expression = a.with_statement_expression(node)
+    let statement = a.with_statement_statement(node)
+    let state = p.enter_node(e, f, node)
+    let pos = p.emit_token(e, f, .WithKeyword, e.at(f).pos(node), .Keyword, node)
+    p.write_space()
+    let _ = p.emit_token(e, f, .OpenParenToken, pos, .Punctuation, node)
+    p.emit_expression(mut e, f, expression, ast.OperatorPrecedence.LOWEST)
+    let _ = p.emit_token(e, f, .CloseParenToken, e.at(f).end(expression), .Punctuation, node)
+    p.emit_embedded_statement(mut e, f, node, statement)
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_switch_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let expression = a.switch_statement_expression(node)
+    let case_block = a.switch_statement_case_block(node)
+    let state = p.enter_node(e, f, node)
+    let pos = p.emit_token(e, f, .SwitchKeyword, e.at(f).pos(node), .Keyword, node)
+    p.write_space()
+    let _ = p.emit_token(e, f, .OpenParenToken, pos, .Punctuation, node)
+    p.emit_expression(mut e, f, expression, ast.OperatorPrecedence.LOWEST)
+    let _ = p.emit_token(e, f, .CloseParenToken, e.at(f).end(expression), .Punctuation, node)
+    p.write_space()
+    p.emit_case_block(mut e, f, case_block)
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_labeled_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let label = a.labeled_statement_label(node)
+    let statement = a.labeled_statement_statement(node)
+    let state = p.enter_node(e, f, node)
+    p.emit_label_identifier(mut e, f, label)
+    let _ = p.emit_token(e, f, .ColonToken, e.at(f).end(label), .Punctuation, node)
+
+    // TODO: use emit_embedded_statement rather than write_space/emit_statement here after Strada migration as it is
+    //       more consistent with similar emit elsewhere. write_space/emit_statement is used here to reduce spurious
+    //       diffs when testing the Strada migration.
+
+    p.write_space()
+    p.emit_statement(mut e, f, statement)
+
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_throw_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let expression = a.throw_statement_expression(node)
+    let state = p.enter_node(e, f, node)
+    let _ = p.emit_token(e, f, .ThrowKeyword, e.at(f).pos(node), .Keyword, node)
+    p.write_space()
+    p.emit_expression_no_asi(mut e, f, expression, ast.OperatorPrecedence.LOWEST)
+    p.write_trailing_semicolon()
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_try_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let try_block = a.try_statement_try_block(node)
+    let catch_clause = a.try_statement_catch_clause(node)
+    let finally_block = a.try_statement_finally_block(node)
+    let state = p.enter_node(e, f, node)
+    let _ = p.emit_token(e, f, .TryKeyword, e.at(f).pos(node), .Keyword, node)
+    p.write_space()
+    p.emit_block(mut e, f, try_block)
+    if catch_clause is .Some(clause) {
+        p.write_line_or_space(e, f, node, try_block, clause)
+        p.emit_catch_clause(mut e, f, clause)
+    }
+    if finally_block is .Some(block) {
+        let previous = catch_clause ?? try_block
+        p.write_line_or_space(e, f, node, previous, block)
+        let _ = p.emit_token(e, f, .FinallyKeyword, e.at(f).end(previous), .Keyword, node)
+        p.write_space()
+        p.emit_block(mut e, f, block)
+    }
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_debugger_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let state = p.enter_node(e, f, node)
+    let _ = p.emit_token(e, f, .DebuggerKeyword, e.at(f).pos(node), .Keyword, node)
+    p.write_trailing_semicolon()
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_not_emitted_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) { p.exit_node(e, f, node, p.enter_node(e, f, node)) }
+
+fn Printer.emit_not_emitted_type_element(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) { p.exit_node(e, f, node, p.enter_node(e, f, node)) }
+
+fn Printer.emit_case_block(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let clauses = a.case_block_clauses(node)
+    let state = p.enter_node(e, f, node)
+    let _ = p.emit_token(e, f, .OpenBraceToken, e.at(f).pos(node), .Punctuation, node)
+    p.emit_list(mut e, f, .CaseOrDefaultClause, node, .Some(clauses), ListFormat.CaseBlockClauses)
+    let _ = p.emit_token_ex(e, f, .CloseBraceToken, e.at(f).list_end(clauses), .Punctuation, node, TOKEN_INDENT_LEADING_COMMENTS)
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_embedded_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, parent_node: ast.NodeId, node: ast.NodeId) {
+    if e.at(f).kind(node) == .Block || e.emit_flags(parent_node) & EmitFlags.SingleLine != 0 || p.options.preserve_source_newlines && p.get_leading_line_terminator_count(e, f, parent_node, .Some(node), ListFormat.None) == 0 {
+        p.write_space()
+        p.emit_statement(mut e, f, node)
+    } else {
+        p.write_line()
+        p.increase_indent()
+        if e.at(f).kind(node) == .EmptyStatement {
+            p.emit_empty_statement(mut e, f, node, true)
+        } else {
+            p.emit_statement(mut e, f, node)
+        }
+        p.decrease_indent()
+    }
+}
+
+fn Printer.emit_statement(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    if e.links_of(node).extra != 0 && e.snippet_element(node) is .Some(snippet_element) {
+        p.emit_snippet_node(e.at(f), node, snippet_element)
+        return
+    }
+
+    match e.at(f).kind(node) {
+        // Statements
+        .Block => p.emit_block(mut e, f, node)
+        .EmptyStatement => p.emit_empty_statement(mut e, f, node, false)
+        .VariableStatement => p.emit_variable_statement(mut e, f, node)
+        .ExpressionStatement => p.emit_expression_statement(mut e, f, node)
+        .IfStatement => p.emit_if_statement(mut e, f, node)
+        .DoStatement => p.emit_do_statement(mut e, f, node)
+        .WhileStatement => p.emit_while_statement(mut e, f, node)
+        .ForStatement => p.emit_for_statement(mut e, f, node)
+        .ForInStatement => p.emit_for_in_statement(mut e, f, node)
+        .ForOfStatement => p.emit_for_of_statement(mut e, f, node)
+        .ContinueStatement => p.emit_continue_statement(mut e, f, node)
+        .BreakStatement => p.emit_break_statement(mut e, f, node)
+        .ReturnStatement => p.emit_return_statement(mut e, f, node)
+        .WithStatement => p.emit_with_statement(mut e, f, node)
+        .SwitchStatement => p.emit_switch_statement(mut e, f, node)
+        .LabeledStatement => p.emit_labeled_statement(mut e, f, node)
+        .ThrowStatement => p.emit_throw_statement(mut e, f, node)
+        .TryStatement => p.emit_try_statement(mut e, f, node)
+        .DebuggerStatement => p.emit_debugger_statement(mut e, f, node)
+        .NotEmittedStatement => p.emit_not_emitted_statement(mut e, f, node)
+
+        // Declaration Statements
+        .FunctionDeclaration => p.emit_function_declaration(mut e, f, node)
+        .ClassDeclaration => p.emit_class_declaration(mut e, f, node)
+        .InterfaceDeclaration => p.emit_interface_declaration(mut e, f, node)
+        .TypeAliasDeclaration | .JSTypeAliasDeclaration => p.emit_type_alias_declaration(mut e, f, node)
+        .EnumDeclaration => p.emit_enum_declaration(mut e, f, node)
+        .ModuleDeclaration => p.emit_module_declaration(mut e, f, node)
+        .MissingDeclaration => {} // Missing declarations do not emit a statement.
+
+        // Import/Export Statements
+        .NamespaceExportDeclaration => p.emit_namespace_export_declaration(mut e, f, node)
+        .ImportEqualsDeclaration => p.emit_import_equals_declaration(mut e, f, node)
+        .ImportDeclaration => p.emit_import_declaration(mut e, f, node)
+        .ExportAssignment => p.emit_export_assignment(mut e, f, node)
+        .ExportDeclaration => p.emit_export_declaration(mut e, f, node)
+
+        _ => core.unreachable<()>()
+    }
+}
+
+fn Printer.emit_case_or_default_clause_statements(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, colon_pos: u32) {
+    let a = e.at(f)
+    let statements = a.any_case_or_default_clause_statements(node)
+    let nodes = a.nodes_of(statements)
+    // treat synthesized nodes as located on the same line for emit purposes
+    let emit_as_single_statement = nodes.count == 1 && (p.current.is_none() || a.node_is_synthesized(node) || a.node_is_synthesized(a.at(nodes, 0)) || p.range_starts_are_on_same_line(text_of_file(e.at(f), p.text_file, p.source), a.pos(node), a.pos(a.at(nodes, 0))))
+
+    let format = ListFormat.CaseOrDefaultClauseStatements
+    if emit_as_single_statement {
+        // When emitting as a single statement, use writeToken (no comments) for the colon
+        // to avoid duplicating trailing comments that will be picked up by the statement list.
+        let _ = p.write_token_text(.ColonToken, .Punctuation, colon_pos)
+        p.write_space()
+        format &= ~(ListFormat.MultiLine | ListFormat.Indented)
+    } else {
+        let _ = p.emit_token(e, f, .ColonToken, colon_pos, .Punctuation, node)
+    }
+
+    p.emit_list(mut e, f, .Statement, node, .Some(statements), format)
+}
+
+fn Printer.emit_case_clause(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let expression = a.case_clause_expression(node)
+    let state = p.enter_node(e, f, node)
+    let _ = p.emit_token(e, f, .CaseKeyword, e.at(f).pos(node), .Keyword, node)
+    p.write_space()
+    p.emit_expression(mut e, f, expression, ast.OperatorPrecedence.LOWEST)
+    p.emit_case_or_default_clause_statements(mut e, f, node, e.at(f).end(expression))
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_default_clause(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let state = p.enter_node(e, f, node)
+    let pos = p.emit_token(e, f, .DefaultKeyword, e.at(f).pos(node), .Keyword, node)
+    p.emit_case_or_default_clause_statements(mut e, f, node, pos)
+    p.exit_node(e, f, node, state)
+}
+
+fn Printer.emit_case_or_default_clause_node(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    match e.at(f).kind(node) {
+        .CaseClause => p.emit_case_clause(mut e, f, node)
+        .DefaultClause => p.emit_default_clause(mut e, f, node)
+        _ => core.unreachable<()>()
+    }
+}
+
+fn Printer.emit_catch_clause(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let variable_declaration = a.catch_clause_variable_declaration(node)
+    let block = a.catch_clause_block(node)
+    let state = p.enter_node(e, f, node)
+    let open_paren_pos = p.emit_token(e, f, .CatchKeyword, e.at(f).pos(node), .Keyword, node)
+    p.write_space()
+
+    if variable_declaration is .Some(variable_declaration) {
+        let _ = p.emit_token(e, f, .OpenParenToken, open_paren_pos, .Punctuation, node)
+        p.emit_variable_declaration(mut e, f, variable_declaration)
+        let _ = p.emit_token(e, f, .CloseParenToken, e.at(f).end(variable_declaration), .Punctuation, node)
+        p.write_space()
+    }
+
+    p.emit_block(mut e, f, block)
+    p.exit_node(e, f, node, state)
+}

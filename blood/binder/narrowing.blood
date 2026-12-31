@@ -1,0 +1,143 @@
+namespace binder
+
+pub fn Binder.is_narrowing_expression(mut b: Binder, expr: ast.NodeId) -> bool {
+    match b.ast.kind(expr) {
+        .Identifier | .ThisKeyword => true,
+        .PropertyAccessExpression | .ElementAccessExpression => b.contains_narrowable_reference(expr),
+        .CallExpression => b.has_narrowable_argument(expr),
+        .ParenthesizedExpression | .NonNullExpression | .TypeOfExpression => b.is_narrowing_expression(core.unwrap(b.ast.expression(expr))),
+        .BinaryExpression => b.is_narrowing_binary_expression(expr),
+        .PrefixUnaryExpression => {
+            b.ast.prefix_unary_expression_operator(expr) == .ExclamationToken && b.is_narrowing_expression(b.ast.prefix_unary_expression_operand(expr))
+        }
+        _ => false,
+    }
+}
+
+/// A walk with more steps than this leaves a mark, so that the next one can stop there. Each link of a chain asks about the links
+/// below it, which takes quadratic time in Go.
+priv const LONG_CHAIN: u32 = 16
+
+/// Go's function without its recursion: a link of an optional chain has a narrowable reference if the link below it has one.
+priv fn Binder.contains_narrowable_reference(mut b: Binder, start: ast.NodeId) -> bool {
+    let node = start
+    let steps: u32 = 0
+    let has_literal = false
+    while node != b.chain_mark && b.ast.is_optional_chain(node) {
+        has_literal = b.ast.is_element_access_expression(node)
+            && b.ast.is_string_or_numeric_literal_like(b.ast.element_access_expression_argument_expression(node))
+        if has_literal { break }
+        node = core.unwrap(b.ast.expression(node))
+        steps += 1
+    }
+    let result = has_literal || (if node == b.chain_mark { b.chain_mark_contains } else { b.is_narrowable_reference(node) })
+    // The binder asks about the innermost link first.
+    if steps > LONG_CHAIN {
+        b.chain_mark = start
+        b.chain_mark_contains = result
+    }
+    result
+}
+
+pub fn Binder.is_narrowable_reference(mut b: Binder, start: ast.NodeId) -> bool {
+    let node = start
+    for _ in 0..LONG_CHAIN {
+        let next = deciding_reference(b.ast, node)
+        if next == node { return true }
+        if next == ast.NodeId.NONE { return false }
+        node = next
+    }
+    b.is_long_reference_narrowable(start, node)
+}
+
+/// The rest of `is_narrowable_reference`, after the steps from `start` to `reached`. The binder asks about the outermost link first,
+/// so the mark of the last walk is on the way.
+@cold
+priv fn Binder.is_long_reference_narrowable(mut b: Binder, start: ast.NodeId, reached: ast.NodeId) -> bool {
+    let node = start
+    while node != reached && node != b.reference_mark { node = deciding_reference(b.ast, node) }
+    if node != b.reference_mark {
+        loop {
+            let next = deciding_reference(b.ast, node)
+            if next == node || next == ast.NodeId.NONE {
+                b.reference_mark_is_narrowable = next == node
+                break
+            }
+            node = next
+        }
+    }
+    b.reference_mark = reached
+    b.reference_mark_is_narrowable
+}
+
+/// The node inside `node` that is a narrowable reference exactly if `node` is one. It is `node` itself if that is one for sure, and
+/// none if it is not.
+priv fn deciding_reference<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> ast.NodeId {
+    match a.kind(node) {
+        .Identifier | .ThisKeyword | .SuperKeyword | .MetaProperty => node,
+        .PropertyAccessExpression => a.property_access_expression_expression(node),
+        .ParenthesizedExpression | .NonNullExpression => core.unwrap(a.expression(node)),
+        .ElementAccessExpression => {
+            let argument = a.element_access_expression_argument_expression(node)
+            if a.is_string_or_numeric_literal_like(argument) { return node }
+            if a.is_entity_name_expression(argument) { a.element_access_expression_expression(node) } else { ast.NodeId.NONE }
+        }
+        .BinaryExpression => {
+            let operator = a.kind(a.binary_expression_operator_token(node))
+            if operator == .CommaToken { return a.binary_expression_right(node) }
+            if ast.is_assignment_operator(operator) && a.is_left_hand_side_expression(a.binary_expression_left(node)) {
+                node
+            } else {
+                ast.NodeId.NONE
+            }
+        }
+        _ => ast.NodeId.NONE,
+    }
+}
+
+priv fn Binder.has_narrowable_argument(mut b: Binder, expr: ast.NodeId) -> bool {
+    let arguments = b.ast.arguments(expr)
+    for i in 0..arguments.count { if b.contains_narrowable_reference(b.ast.at(arguments, i)) { return true } }
+    let expression = b.ast.call_expression_expression(expr)
+    b.ast.is_property_access_expression(expression) && b.contains_narrowable_reference(b.ast.property_access_expression_expression(expression))
+}
+
+priv fn Binder.is_narrowing_binary_expression(mut b: Binder, expr: ast.NodeId) -> bool {
+    match b.ast.kind(b.ast.binary_expression_operator_token(expr)) {
+        .EqualsToken | .BarBarEqualsToken | .AmpersandAmpersandEqualsToken | .QuestionQuestionEqualsToken => {
+            b.contains_narrowable_reference(b.ast.binary_expression_left(expr))
+        }
+        .EqualsEqualsToken | .ExclamationEqualsToken | .EqualsEqualsEqualsToken | .ExclamationEqualsEqualsToken => {
+            let left = b.ast.skip_parentheses(b.ast.binary_expression_left(expr))
+            let right = b.ast.skip_parentheses(b.ast.binary_expression_right(expr))
+            b.is_narrowable_operand(left)
+                || b.is_narrowable_operand(right)
+                || b.is_narrowing_type_of_operands(right, left)
+                || b.is_narrowing_type_of_operands(left, right)
+                || b.ast.is_boolean_literal(right) && b.is_narrowing_expression(left)
+                || b.ast.is_boolean_literal(left) && b.is_narrowing_expression(right)
+        }
+        .InstanceOfKeyword => b.is_narrowable_operand(b.ast.binary_expression_left(expr)),
+        .InKeyword | .CommaToken => b.is_narrowing_expression(b.ast.binary_expression_right(expr)),
+        _ => false,
+    }
+}
+
+pub fn Binder.is_narrowable_operand(mut b: Binder, start: ast.NodeId) -> bool {
+    let expr = start
+    loop {
+        match b.ast.kind(expr) {
+            .ParenthesizedExpression => { expr = core.unwrap(b.ast.expression(expr)) }
+            .BinaryExpression => match b.ast.kind(b.ast.binary_expression_operator_token(expr)) {
+                .EqualsToken => { expr = b.ast.binary_expression_left(expr) }
+                .CommaToken => { expr = b.ast.binary_expression_right(expr) }
+                _ => { return b.contains_narrowable_reference(expr) }
+            },
+            _ => { return b.contains_narrowable_reference(expr) }
+        }
+    }
+}
+
+priv fn Binder.is_narrowing_type_of_operands(mut b: Binder, expr1: ast.NodeId, expr2: ast.NodeId) -> bool {
+    b.ast.is_type_of_expression(expr1) && b.ast.is_string_literal_like(expr2) && b.is_narrowable_operand(core.unwrap(b.ast.expression(expr1)))
+}
