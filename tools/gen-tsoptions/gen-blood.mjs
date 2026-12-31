@@ -30,15 +30,15 @@ function write(file, lines) {
 
 const str = (s) => JSON.stringify(s).replaceAll("$", "$$$$");
 const indent = (lines, by = "    ") => lines.flatMap((l) => l.split("\n")).map((l) => (l ? by + l : l));
-const table = (name, type, rows) => [`const ${name}: [${type}; ${rows.length}] = [`, ...rows.map((r) => `    ${r},`), "];", ""];
+const table = (name, type, rows) => [`const ${name}: [${type}; ${rows.length}] = [`, ...rows.map((r) => `    ${r},`), "]", ""];
 const byBytes = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
 
 // The names of the messages in blood/src/diagnostics/generated.blood, by their text.
 const messages = (() => {
     const src = fs.readFileSync(path.join(root, "blood/src/diagnostics/generated.blood"), "utf8");
     const at = src.indexOf("pub const TEXTS:");
-    const texts = [...src.slice(at, src.indexOf("\n];", at)).matchAll(/^    ("(?:[^"\\]|\\.)*"),$/gm)].map((m) => JSON.parse(m[1].replaceAll("$$", "$")));
-    return new Map([...src.matchAll(/^pub const (\w+): Message = Message \{ ix: (\d+) \};/gm)].map((m) => [texts[m[2]], m[1]]));
+    const texts = [...src.slice(at, src.indexOf("\n]", at)).matchAll(/^    ("(?:[^"\\]|\\.)*"),$/gm)].map((m) => JSON.parse(m[1].replaceAll("$$", "$")));
+    return new Map([...src.matchAll(/^pub const (\w+): Message = Message \{ ix: (\d+) \}/gm)].map((m) => [texts[m[2]], m[1]]));
 })();
 function message(m) {
     if (!messages.has(m.text)) throw new Error(`no message with the text ${m.text}`);
@@ -87,7 +87,7 @@ const stored = (name, doc, list, nilIsEmpty = false) => {
     lines.push("}", "", nilIsEmpty ? "/// Go `Equals`: a list that isn't there is like an empty one." : "/// Go `Equals`: a list that isn't there differs from an empty one.", `pub fn ${name}.equals(a: ${name}, b: ${name}) -> bool {`);
     for (const o of list) {
         const [a, b] = [`a.${field(o)}`, `b.${field(o)}`];
-        lines.push(`    if ${nilIsEmpty && o.type === "[]string" ? `!same_items(${a}, ${b})` : differ(o, a, b).replace("core.", "")} { return false; }`);
+        lines.push(`    if ${nilIsEmpty && o.type === "[]string" ? `!same_items(${a}, ${b})` : differ(o, a, b).replace("core.", "")} { return false }`);
     }
     return [...lines, "    true", "}", ""];
 };
@@ -97,7 +97,7 @@ const orderedBuildFields = model.buildOptionFieldOrder.map((name) => buildFields
 const acquisitionFields = withField(model.typeAcquisition);
 
 function genCore() {
-    const out = ["namespace core;", ""];
+    const out = ["namespace core", ""];
     out.push(...stored("CompilerOptions", "Go `CompilerOptions`, with its fields in Go's order. An empty string means that the option isn't set, as in Go. A list or a number that isn't set is `.None`.", model.compilerOptions));
     out.push(...stored("TypeAcquisition", "Go `TypeAcquisition`.", acquisitionFields, true));
     out.push(...stored("BuildOptions", "Go `BuildOptions`.", orderedBuildFields));
@@ -190,16 +190,16 @@ const maps = {
 };
 
 function genDeclarations() {
-    const out = ["namespace tsoptions;", ""];
+    const out = ["namespace tsoptions", ""];
     out.push("/// All options. Two with the same place are the same one, where Go compares pointers.", ...table("DECLARATIONS", "Declaration", declarations.map(row)));
-    const named = (name, ix, doc) => out.push(`/// Go \`${doc}\`.`, `pub const ${name}: CommandLineOption = CommandLineOption { ix: ${ix} };`, "");
+    const named = (name, ix, doc) => out.push(`/// Go \`${doc}\`.`, `pub const ${name}: CommandLineOption = CommandLineOption { ix: ${ix} }`, "");
     named("TSC_BUILD_OPTION", start.build, "TscBuildOption");
     named("COMPILER_OPTIONS_DECLARATION", placeOf("root", "compilerOptions"), "compilerOptionsDeclaration");
     named("TYPE_ACQUISITION_DECLARATION", placeOf("root", "typeAcquisition"), "typeAcquisitionDeclaration");
     named("EXTENDS_OPTION_DECLARATION", placeOf("root", "extends"), "extendsOptionDeclaration");
     named("COMPILE_ON_SAVE_COMMAND_LINE_OPTION", placeOf("root", "compileOnSave"), "compileOnSaveCommandLineOption");
     named("TSCONFIG_ROOT_OPTIONS_MAP", placeOf("root", "undefined"), "tsconfigRootOptionsMap");
-    const span = (name, first, last, doc) => out.push(`/// The places of Go's \`${doc}\`: the first one, and the one after the last.`, `const ${name}: (u32, u32) = (${first}, ${last});`, "");
+    const span = (name, first, last, doc) => out.push(`/// The places of Go's \`${doc}\`: the first one, and the one after the last.`, `const ${name}: (u32, u32) = (${first}, ${last})`, "");
     span("COMMON_OPTIONS_WITH_BUILD", start.common, start.compiler, "commonOptionsWithBuild");
     span("OPTIONS_FOR_COMPILER", start.compiler, start.build, "optionsForCompiler");
     span("OPTIONS_FOR_BUILD", start.build, start.acquisition, "OptionsForBuild");
@@ -253,7 +253,7 @@ function parseValue(o) {
     }
     return NUMERIC.has(o.type) ? `core.${o.type} { value: enum_number(value) }` : `core.${o.type}.from_i32(enum_number(value))`;
 }
-const assign = (o) => (o.type === "[]PluginImport" ? `if value.is_list() { options.${field(o)} = ${parseValue(o)}; }` : `options.${field(o)} = ${parseValue(o)};`);
+const assign = (o) => (o.type === "[]PluginImport" ? `if value.is_list() { options.${field(o)} = ${parseValue(o)} }` : `options.${field(o)} = ${parseValue(o)}`);
 
 // What Go hands on as `any`.
 function toValue(o, at) {
@@ -269,12 +269,12 @@ function toValue(o, at) {
 }
 
 function genFunctions() {
-    const out = ["namespace tsoptions;", ""];
+    const out = ["namespace tsoptions", ""];
     const fields = model.compilerOptions.flatMap((o, i) => [o.name, ...(o.parseAliases ?? [])].map((n) => [n, i])).sort(([a], [b]) => byBytes(a, b));
     out.push("/// The names of all fields of the options, sorted, and the number of the field.", ...table("FIELD_NAMES", "str", fields.map(([n]) => str(n))), ...table("FIELD_NUMBERS", "u32", fields.map(([, i]) => i)));
     const aliases = model.compilerOptions.flatMap((o) => o.parseAliases ?? []);
     out.push("/// Those of them that only reading knows. Go's merging goes by the other names.", ...table("FIELD_ALIASES", "str", aliases.map(str)));
-    out.push(`const FIELD_COUNT: u64 = ${model.compilerOptions.length};`, "");
+    out.push(`const FIELD_COUNT: u64 = ${model.compilerOptions.length}`, "");
     out.push("/// Go `parseCompilerOptions`, for the field with the number `field`.", "fn parse_field(field: u32, value: Value, mut options: core.CompilerOptions) {", "    match field {");
     model.compilerOptions.forEach((o, i) => out.push(`        ${i} => { ${assign(o)} }`));
     out.push("        _ => core.unreachable()", "    }", "}", "");
@@ -282,16 +282,16 @@ function genFunctions() {
     const defaults = model.compilerOptions.filter((o) => o.jsconfigDefault !== undefined);
     const literal = (v) => (typeof v === "boolean" ? (v ? ".True" : ".False") : typeof v === "number" ? `.Some(${v})` : `std.bytes.of_str(${str(v)})`);
     const isJsconfig = 'config_file_name.len() > 0 && tspath.base_name(config_file_name).eq("jsconfig.json")';
-    out.push("/// Go `getDefaultCompilerOptions`.", "fn get_default_compiler_options(config_file_name: [u8]) -> core.CompilerOptions {", `    if ${isJsconfig} {`, `        return core.CompilerOptions { ${defaults.map((o) => `${field(o)}: ${literal(o.jsconfigDefault)}`).join(", ")} };`, "    }", "    core.CompilerOptions {}", "}", "");
-    out.push("/// Go `getDefaultTypeAcquisition`.", "fn get_default_type_acquisition(config_file_name: [u8]) -> core.TypeAcquisition {", `    if ${isJsconfig} { return core.TypeAcquisition { ${model.typeAcquisition.filter((o) => o.jsconfigDefault !== undefined).map((o) => `${snake(o.name)}: ${literal(o.jsconfigDefault)}`).join(", ")} }; }`, "    core.TypeAcquisition {}", "}", "");
-    for (const [name, list, before] of [["TypeAcquisition", acquisitionFields, []], ["BuildOptions", buildFields, ["    let name = if OptionMap.Build.get(key) is .Some(option) { option.name() } else { core.display(key) };"]]]) {
-        out.push(`/// Go \`Parse${name}\`.`, `pub fn parse_${snake(name)}(key: [u8], value: Value, mut options: core.${name}) {`, "    if value is .Null { return; }", ...before, `    match ${before.length ? "name" : "core.display(key)"} {`, ...list.map((o) => `        ${str(o.name)} => { ${assign(o)} }`), "        _ => {}", "    }", "}", "");
+    out.push("/// Go `getDefaultCompilerOptions`.", "fn get_default_compiler_options(config_file_name: [u8]) -> core.CompilerOptions {", `    if ${isJsconfig} {`, `        return core.CompilerOptions { ${defaults.map((o) => `${field(o)}: ${literal(o.jsconfigDefault)}`).join(", ")} }`, "    }", "    core.CompilerOptions {}", "}", "");
+    out.push("/// Go `getDefaultTypeAcquisition`.", "fn get_default_type_acquisition(config_file_name: [u8]) -> core.TypeAcquisition {", `    if ${isJsconfig} { return core.TypeAcquisition { ${model.typeAcquisition.filter((o) => o.jsconfigDefault !== undefined).map((o) => `${snake(o.name)}: ${literal(o.jsconfigDefault)}`).join(", ")} } }`, "    core.TypeAcquisition {}", "}", "");
+    for (const [name, list, before] of [["TypeAcquisition", acquisitionFields, []], ["BuildOptions", buildFields, ["    let name = if OptionMap.Build.get(key) is .Some(option) { option.name() } else { core.display(key) }"]]]) {
+        out.push(`/// Go \`Parse${name}\`.`, `pub fn parse_${snake(name)}(key: [u8], value: Value, mut options: core.${name}) {`, "    if value is .Null { return }", ...before, `    match ${before.length ? "name" : "core.display(key)"} {`, ...list.map((o) => `        ${str(o.name)} => { ${assign(o)} }`), "        _ => {}", "    }", "}", "");
     }
 
     out.push("/// Go `mergeCompilerOptionFields`. `nulls` has the fields that the source sets to null.", "fn merge_compiler_option_fields(mut target: core.CompilerOptions, source: core.CompilerOptions, nulls: FieldSet) {");
     model.compilerOptions.forEach((o, i) => {
         const copy = o.type === "Tristate" || isEnum(o.type) || o.type === "*int" ? "" : ".clone()";
-        out.push(`    if nulls.has(${i}) { target.${field(o)} = ${zero(o)}; } else if ${isSet(o, `source.${field(o)}`)} { target.${field(o)} = source.${field(o)}${copy}; }`);
+        out.push(`    if nulls.has(${i}) { target.${field(o)} = ${zero(o)} } else if ${isSet(o, `source.${field(o)}`)} { target.${field(o)} = source.${field(o)}${copy} }`);
     });
     out.push("}", "");
 
@@ -299,7 +299,7 @@ function genFunctions() {
         out.push(`/// Go \`CompilerOptionsAffect${name}\`.`, `pub fn compiler_options_affect_${snake(name)}(old: core.CompilerOptions, new: core.CompilerOptions) -> bool {`);
         for (const o of model.compilerOptions.filter((o) => o.declaration?.[flag])) {
             const at = (r) => (o.declaration.strictFlag ? `${r}.get_strict_option_value(${r}.${field(o)})` : `${r}.${field(o)}`);
-            out.push(`    if ${differ(o, at("old"), at("new"))} { return true; }`);
+            out.push(`    if ${differ(o, at("old"), at("new"))} { return true }`);
             if (o.name === "paths") out.push('    if !old.get_paths_base_path("").eq(new.get_paths_base_path("")) { return true; }');
         }
         out.push("    false", "}", "");
@@ -308,7 +308,7 @@ function genFunctions() {
     out.push("/// Go `ForEachCompilerOptionAffectingBuildInfo`: the options that are set, in the order of the fields.", "pub fn for_each_compiler_option_affecting_build_info(options: core.CompilerOptions, visit: (CommandLineOption, Value) -> ()) {");
     const byName = new Map(nameIndex(maps.COMPILER));
     for (const o of model.compilerOptions.filter((o) => o.declaration?.affectsBuildInfo)) {
-        out.push(`    if ${isSet(o, `options.${field(o)}`)} { visit(CommandLineOption { ix: ${byName.get(o.name.toLowerCase())} }, ${toValue(o, `options.${field(o)}`)}); }`);
+        out.push(`    if ${isSet(o, `options.${field(o)}`)} { visit(CommandLineOption { ix: ${byName.get(o.name.toLowerCase())} }, ${toValue(o, `options.${field(o)}`)}) }`);
     }
     out.push("}", "");
 
@@ -320,19 +320,19 @@ function genFunctions() {
         const category = o.declaration?.category?.go;
         return o.showConfig !== false && o.declaration && category !== "diagnostics.Command_line_Options" && category !== "diagnostics.Output_Formatting";
     });
-    out.push("/// Go `serializeCompilerOptions`.", "fn serialize_compiler_options(options: core.CompilerOptions, config_file_path: [u8], case_sensitivity: tspath.CaseSensitivity) -> core.ByteMap<Value> {", "    let result: core.ByteMap<Value> = core.ByteMap.new();");
+    out.push("/// Go `serializeCompilerOptions`.", "fn serialize_compiler_options(options: core.CompilerOptions, config_file_path: [u8], case_sensitivity: tspath.CaseSensitivity) -> core.ByteMap<Value> {", "    let result: core.ByteMap<Value> = core.ByteMap.new()");
     for (const o of shown) {
         const at = `options.${field(o)}`;
         let value = toValue(o, at);
         if (isEnum(o.type)) {
             const number = NUMERIC.has(o.type) ? `${at}.value` : `${at}.to_i32()`;
-            out.push(`    if EnumMap${enumMap(o.name)}.name_of(${number}) is .Some(name) { result.set(${str(o.name)}, Value.String(std.bytes.of_str(name))); }`);
+            out.push(`    if EnumMap${enumMap(o.name)}.name_of(${number}) is .Some(name) { result.set(${str(o.name)}, Value.String(std.bytes.of_str(name))) }`);
             continue;
         }
         if (o.type === "string" && ["file", "directory", "fileOrDirectory"].includes(o.pathKind)) value = `Value.String(serialize_compiler_option_path(${at}, config_file_path, case_sensitivity))`;
         if (o.type === "[]string" && o.pathKind === "directory") value = `serialize_compiler_option_paths(${at}, config_file_path, case_sensitivity)`;
         if (o.type === "[]string" && model.elements[o.name]?.kind === "Enum") value = `serialize_compiler_option_enum_list(${at})`;
-        out.push(`    if ${isSet(o, at)} { result.set(${str(o.name)}, ${value}); }`);
+        out.push(`    if ${isSet(o, at)} { result.set(${str(o.name)}, ${value}) }`);
     }
     out.push("    result", "}", "");
     write("tsoptions/options_generated.blood", out);
@@ -342,14 +342,14 @@ function genFunctions() {
 
 function genOracle() {
     const print = { "[]string": "list", "[]PluginImport": "list", "*collections.OrderedMap[string, []string]": "paths", string: "text", "*int": "optional" };
-    const out = ["namespace tsoptions_oracle;", ""];
+    const out = ["namespace tsoptions_oracle", ""];
     for (const [name, title, list] of [["CompilerOptions", "option", model.compilerOptions], ["TypeAcquisition", "typeAcquisition", acquisitionFields], ["BuildOptions", "build", orderedBuildFields]]) {
         out.push(`fn Lines.${snake(name)}(mut out: Lines, options: core.${name}) {`);
         for (const o of list) {
             const at = `options.${field(o)}`;
             const call = print[o.type] ? `${print[o.type]}(` : "number(";
             const value = print[o.type] ? at : NUMERIC.has(o.type) ? `${at}.value` : o.type === "Tristate" ? `tristate_number(${at})` : `${at}.to_i32()`;
-            out.push(`    out.${call}${str(title)}, ${str(o.name)}, ${value});`);
+            out.push(`    out.${call}${str(title)}, ${str(o.name)}, ${value})`);
         }
         out.push("}", "");
     }

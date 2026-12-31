@@ -51,16 +51,16 @@ const SPAN_MAP_OBJECTS = { SpanMapSourceSegment: "Segment", SpanMapPosition: "Ma
 const SPAN_MAP_TYPES = { SpanMapKind: "Kind", SpanMapFeature: "Feature", SpanMapFidelity: "Fidelity", SpanMapTextRange: "core.TextRange" };
 
 function genSpanMap() {
-    const out = ["namespace spanmap;", ""];
+    const out = ["namespace spanmap", ""];
     out.push(...doc(definitions.SpanMapKind), "@derive(Copy, Eq)", "pub struct Kind { pub value: i32 }", "");
-    for (const m of members("SpanMapKind")) out.push(...doc(m), `pub const Kind.${screamingSnakeCase(m.title)}: Kind = Kind { value: ${m.const} };`);
+    for (const m of members("SpanMapKind")) out.push(...doc(m), `pub const Kind.${screamingSnakeCase(m.title)}: Kind = Kind { value: ${m.const} }`);
     out.push("", ...doc(definitions.SpanMapFidelity), "@derive(Copy, Eq, Show)", "pub enum Fidelity {");
     members("SpanMapFidelity").forEach((m, i) => {
         assert(m.const === i, "the numbers of SpanMapFidelity have gaps");
         out.push(...doc(m, "    "), `    ${m.title}`);
     });
     out.push("}", "", ...doc(definitions.SpanMapFeature), "@derive(Copy, Eq)", "pub struct Feature { pub bits: i32 }", "");
-    for (const m of members("SpanMapFeature")) out.push(`pub const Feature.${screamingSnakeCase(m.title)}: Feature = Feature { bits: ${m.const} };`);
+    for (const m of members("SpanMapFeature")) out.push(`pub const Feature.${screamingSnakeCase(m.title)}: Feature = Feature { bits: ${m.const} }`);
     out.push("");
     const tuple = definitions.SpanMapSegment;
     assert(tuple.minItems === 5 && tuple.maxItems === 6 && tuple.items.length === 6, "the tuple of a segment has changed");
@@ -178,18 +178,18 @@ function genResult(name) {
             ...items.flatMap(({ item, field, isOptional, type }) => [...doc(item, "    "), `    pub ${field}: ${isOptional ? `Option<${type[0]}> = .None` : `${type[0]} = ${type[1]}`}`]),
             "}", "",
             `fn read_${snake(name)}${SIGNATURE} -> ${name} ${FAILS} {`,
-            `    let v = ${name} {};`,
-            "    let count: u64 = 0;",
-            "    let more = json.open(text, mut at, '[', ']')?;",
+            `    let v = ${name} {}`,
+            "    let count: u64 = 0",
+            "    let more = json.open(text, mut at, '[', ']')?",
             "    while more {",
             "        match count {",
-            ...items.map(({ field, isOptional, type }, i) => `            ${i} => { v.${field} = ${isOptional ? `.Some(${type[2]})` : type[2]}; },`),
+            ...items.map(({ field, isOptional, type }, i) => `            ${i} => { v.${field} = ${isOptional ? `.Some(${type[2]})` : type[2]} },`),
             "            _ => fail json.SyntaxError {}",
             "        }",
-            "        count += 1;",
-            "        more = json.next_element(text, mut at, ']')?;",
+            "        count += 1",
+            "        more = json.next_element(text, mut at, ']')?",
             "    }",
-            `    if count < ${s.minItems} { fail json.SyntaxError {}; }`,
+            `    if count < ${s.minItems} { fail json.SyntaxError {} }`,
             "    v",
             "}", "",
         ];
@@ -203,25 +203,25 @@ function genResult(name) {
         ...own.flatMap(({ property, value, isPointer }) => [...doc(value.description ? value : definitions[reference(value)], "    "), `    pub ${snake(property)}: ${bloodType(value, isPointer).slice(0, 2).join(" = ")}`]),
         "}", "",
         `fn read_${snake(name)}${SIGNATURE} -> ${name} ${FAILS} {`,
-        `    let v = ${name} {};`,
-        "    let more = json.open(text, mut at, '{', '}')?;",
+        `    let v = ${name} {}`,
+        "    let more = json.open(text, mut at, '{', '}')?",
         "    while more {",
         `        match json.read_name(text, mut at, [${all.map((p) => `"${p.property}"`).join(", ")}])? {`,
     ];
     all.forEach(({ place, type }, i) => {
         const read = type[2];
         lines.push(typeof read === "string"
-            ? `            ${i} => { v.${place} = ${read}; },`
+            ? `            ${i} => { v.${place} = ${read} },`
             : `            ${i} => {
-                v.${place}.clear(); // the last of two members counts, and \`null\` is empty
-                let has_item = json.open(text, mut at, '[', ']')?;
+                v.${place}.clear() // the last of two members counts, and \`null\` is empty
+                let has_item = json.open(text, mut at, '[', ']')?
                 while has_item {
-                    v.${place}.push(${read.read});
-                    has_item = json.next_element(text, mut at, ']')?;
+                    v.${place}.push(${read.read})
+                    has_item = json.next_element(text, mut at, ']')?
                 }
             },`);
     });
-    lines.push("            _ => json.skip_value(text, mut at, 1)?", "        }", "        more = json.next_element(text, mut at, '}')?;", "    }", "    v", "}", "");
+    lines.push("            _ => json.skip_value(text, mut at, 1)?", "        }", "        more = json.next_element(text, mut at, '}')?", "    }", "    v", "}", "");
     return lines;
 }
 
@@ -236,19 +236,19 @@ function genParams(name) {
         assert(isEncodings ? reference(value.items) === "PositionEncoding" : isText || !value.type, `unsupported parameter: ${name}.${property}`);
         lines.push(...doc(value, "    "), `    pub ${field}: [${isEncodings ? "PositionEncoding" : "u8"}]${isText || isEncodings ? "" : " // JSON"}`);
         const key = `"${i > 0 && list[0].isRequired ? "," : ""}\\"${property}\\":"`;
-        const text = [`out.push_bytes(${key});`, isText ? `json.push_string(mut out, p.${field});` : isEncodings ? `push_encodings(mut out, p.${field});` : `json.push_value(mut out, p.${field});`];
-        if (isRequired) body.push(...(i > 0 && !list[0].isRequired ? [`if p.${snake(list[0].property)}.len() > 0 { out.push(','); }`] : []), ...text);
+        const text = [`out.push_bytes(${key})`, isText ? `json.push_string(mut out, p.${field})` : isEncodings ? `push_encodings(mut out, p.${field})` : `json.push_value(mut out, p.${field})`];
+        if (isRequired) body.push(...(i > 0 && !list[0].isRequired ? [`if p.${snake(list[0].property)}.len() > 0 { out.push(',') }`] : []), ...text);
         else body.push(isText || isEncodings ? `if p.${field}.len() > 0 {` : `if !json.is_empty_value(p.${field}) {`, ...text.map((l) => `    ${l}`), "}");
     });
-    return [...lines, "}", "", `pub fn ${name}.push_to(p: ${name}, mut out: Vec<u8>) {`, "    out.push('{');", ...body.map((l) => `    ${l}`), "    out.push('}');", "}", ""];
+    return [...lines, "}", "", `pub fn ${name}.push_to(p: ${name}, mut out: Vec<u8>) {`, "    out.push('{')", ...body.map((l) => `    ${l}`), "    out.push('}')", "}", ""];
 }
 
 function genProtocol() {
-    const out = ["namespace contentmapper;", "", "// The methods of the protocol."];
+    const out = ["namespace contentmapper", "", "// The methods of the protocol."];
     const params = [];
     const results = [];
     for (const [method, { params: p, result: r }] of Object.entries(schema["x-methods"])) {
-        out.push(`pub const METHOD_${screamingSnakeCase(method[0].toUpperCase() + method.slice(1))}: str = "${method}";`);
+        out.push(`pub const METHOD_${screamingSnakeCase(method[0].toUpperCase() + method.slice(1))}: str = "${method}"`);
         params.push(reference(p));
         if (r.$ref) results.push(reference(r));
         else assert(r.type === "null", `unsupported result: ${method}`);
@@ -259,14 +259,14 @@ function genProtocol() {
     out.push(...doc(encodings), "@derive(Copy, Eq, Show)", "pub enum PositionEncoding { UTF8, UTF16 }", "",
         "pub fn PositionEncoding.name(e: PositionEncoding) -> str { match e { .UTF8 => \"utf-8\", .UTF16 => \"utf-16\" } }", "",
         "fn push_encodings(mut out: Vec<u8>, list: [PositionEncoding]) {",
-        "    out.push('[');",
-        "    for i in 0..list.len() { out.push_bytes(\"${if i > 0 { \",\" } else { \"\" }}\\\"${list[i].name()}\\\"\"); }",
-        "    out.push(']');", "}", "");
+        "    out.push('[')",
+        "    for i in 0..list.len() { out.push_bytes(\"${if i > 0 { \",\" } else { \"\" }}\\\"${list[i].name()}\\\"\") }",
+        "    out.push(']')", "}", "");
     const policy = definitions.DiagnosticDirectivePolicy;
     assert(policy.enum.join() === "0,1", "the policies have changed");
     out.push(...doc(policy), "@derive(Copy, Eq)", "pub struct DiagnosticDirectivePolicy { pub value: u8 }", "",
-        "pub const DiagnosticDirectivePolicy.IGNORE: DiagnosticDirectivePolicy = DiagnosticDirectivePolicy { value: 0 };",
-        "pub const DiagnosticDirectivePolicy.EXPECT: DiagnosticDirectivePolicy = DiagnosticDirectivePolicy { value: 1 };", "");
+        "pub const DiagnosticDirectivePolicy.IGNORE: DiagnosticDirectivePolicy = DiagnosticDirectivePolicy { value: 0 }",
+        "pub const DiagnosticDirectivePolicy.EXPECT: DiagnosticDirectivePolicy = DiagnosticDirectivePolicy { value: 1 }", "");
     for (const name of params) out.push(...genParams(name));
 
     const seen = new Set();
@@ -285,12 +285,12 @@ function genProtocol() {
     for (const name of Object.keys(definitions)) if (seen.has(name)) out.push(...genResult(name));
     for (const name of results) {
         out.push(`/// Reads the whole \`text\`, which is one valid value in which no object has a name twice.`, `pub fn decode_${snake(name)}(text: [u8]) -> ${name} fails { ResultError } {`,
-            "    let at: u64 = json.skip_space(text, 0);",
+            "    let at: u64 = json.skip_space(text, 0)",
             `    try { read_${snake(name)}(text, mut at)? } catch { json.SyntaxError {} => fail ResultError.new(text, ${numbers.get(`contentmapper.${name}`)}) }`,
             "}", "");
     }
-    out.push("/// What Go decodes the results into, for the text of an error.", `const GO_TYPES: [json.GoType; ${types.length}] = [`, ...types.map((t) => `    json.${t},`), "];", "",
-        `const GO_FIELDS: [json.GoField; ${fields.length}] = [`, ...fields.map((f) => `    json.${f},`), "];", "");
+    out.push("/// What Go decodes the results into, for the text of an error.", `const GO_TYPES: [json.GoType; ${types.length}] = [`, ...types.map((t) => `    json.${t},`), "]", "",
+        `const GO_FIELDS: [json.GoField; ${fields.length}] = [`, ...fields.map((f) => `    json.${f},`), "]", "");
     write("contentmapper/protocol_generated.blood", out);
 }
 
@@ -299,26 +299,26 @@ function genProtocol() {
 const isEnum = (type) => model.enums.some((e) => e.name === type);
 function optionValue({ name, type }) {
     const field = `o.${snake(name)}`;
-    if (type === "Tristate") return [`${field} != .Unknown`, `out.push_bytes(if ${field} == .True { "true" } else { "false" });`];
-    if (type === "string") return [`${field}.len() > 0`, `json.push_string(mut out, ${field});`];
-    if (type === "*int") return [`${field} is .Some(value)`, 'out.push_bytes("${value}");'];
-    if (type === "[]string") return [`${field} is .Some(list)`, "json.push_strings(mut out, list);"];
-    if (type === "[]PluginImport") return [`${field} is .Some(list)`, "push_plugins(mut out, list);"];
-    if (type === "*collections.OrderedMap[string, []string]") return [`${field} is .Some(paths)`, "push_paths(mut out, paths);"];
-    if (type === "ModuleKind" || type === "ScriptTarget") return [`${field}.value != 0`, `out.push_bytes("\${${field}.value}");`];
+    if (type === "Tristate") return [`${field} != .Unknown`, `out.push_bytes(if ${field} == .True { "true" } else { "false" })`];
+    if (type === "string") return [`${field}.len() > 0`, `json.push_string(mut out, ${field})`];
+    if (type === "*int") return [`${field} is .Some(value)`, 'out.push_bytes("${value}")'];
+    if (type === "[]string") return [`${field} is .Some(list)`, "json.push_strings(mut out, list)"];
+    if (type === "[]PluginImport") return [`${field} is .Some(list)`, "push_plugins(mut out, list)"];
+    if (type === "*collections.OrderedMap[string, []string]") return [`${field} is .Some(paths)`, "push_paths(mut out, paths)"];
+    if (type === "ModuleKind" || type === "ScriptTarget") return [`${field}.value != 0`, `out.push_bytes("\${${field}.value}")`];
     assert(isEnum(type), `unsupported option type: ${type}`);
-    return [`${field}.to_i32() != 0`, `out.push_bytes("\${${field}.to_i32()}");`];
+    return [`${field}.to_i32() != 0`, `out.push_bytes("\${${field}.to_i32()}")`];
 }
 
 function genOptions() {
     const list = model.compilerOptions;
-    const out = ["namespace contentmapper;", "", "/// The options as Go writes `core.CompilerOptions`: those that are set, in the order of its fields.", "pub fn push_compiler_options(mut out: Vec<u8>, o: core.CompilerOptions) {",
-        "    out.push('{');", "    let start = out.len();"];
+    const out = ["namespace contentmapper", "", "/// The options as Go writes `core.CompilerOptions`: those that are set, in the order of its fields.", "pub fn push_compiler_options(mut out: Vec<u8>, o: core.CompilerOptions) {",
+        "    out.push('{')", "    let start = out.len()"];
     list.forEach((option) => {
         const [condition, value] = optionValue(option);
-        out.push(`    if ${condition} {`, `        push_key(mut out, start, "${option.name}");`, `        ${value}`, "    }");
+        out.push(`    if ${condition} {`, `        push_key(mut out, start, "${option.name}")`, `        ${value}`, "    }");
     });
-    out.push("    out.push('}');", "}", "", "/// Appends the value of one option. Returns false if it isn't set, or if there is no such option.", "fn push_option(mut out: Vec<u8>, o: core.CompilerOptions, name: [u8]) -> bool {");
+    out.push("    out.push('}')", "}", "", "/// Appends the value of one option. Returns false if it isn't set, or if there is no such option.", "fn push_option(mut out: Vec<u8>, o: core.CompilerOptions, name: [u8]) -> bool {");
     const byLength = new Map();
     for (const option of list) byLength.set(option.name.length, [...(byLength.get(option.name.length) ?? []), option]);
     out.push("    match name.len() {");
@@ -326,7 +326,7 @@ function genOptions() {
         out.push(`        ${length} => {`);
         for (const option of options) {
             const [condition, value] = optionValue(option);
-            out.push(`            if name.eq("${option.name}") {`, `                if ${condition} {`, `                    ${value}`, "                    return true;", "                }", "                return false;", "            }");
+            out.push(`            if name.eq("${option.name}") {`, `                if ${condition} {`, `                    ${value}`, "                    return true", "                }", "                return false", "            }");
         }
         out.push("        },");
     }
@@ -373,7 +373,7 @@ function genPrintable() {
         if (line.length + item.length > 140) rows.push(line), (line = "");
         line += `${line ? " " : "    "}${item}`;
     }
-    write("json/printable_generated.blood", ["namespace json;", "", "/// The first and the last character of each range that Go's `strconv.IsPrint` accepts.", `const PRINTABLE: [(u32, u32); ${ranges.length}] = [`, ...rows, line, "];"]);
+    write("json/printable_generated.blood", ["namespace json", "", "/// The first and the last character of each range that Go's `strconv.IsPrint` accepts.", `const PRINTABLE: [(u32, u32); ${ranges.length}] = [`, ...rows, line, "]"]);
 }
 
 genSpanMap();
