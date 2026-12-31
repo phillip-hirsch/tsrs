@@ -1,4 +1,4 @@
-// What no comparison with Go reaches: threads that change and print the same trees at once, and functions that only the language service calls.
+// What no comparison with Go reaches: threads that change and print the same trees at once.
 namespace printer;
 
 struct Program {
@@ -12,7 +12,8 @@ linear struct Job {
     index: u64
 }
 
-/// A transformer: it puts a call around each number, renames `a`, and adds a statement of another file.
+/// A transformer: it puts a call around each number, renames `a`, and adds a copy of a statement of another file.
+@derive(Copy)
 struct Wrap {
     helper: Option<ast.NodeId>
     borrowed: ast.NodeId
@@ -39,7 +40,6 @@ impl NodeVisitor<Wrap> for Visit {
                 let end_of_file = a.source_file_end_of_file_token(node);
                 let statements = core.unwrap(e.visit_nodes(v, mut s, f, .Some(a.source_file_statements(node))));
                 let nodes = e.at(f).copy_nodes(e.at(f).nodes_of(statements));
-                nodes.push(s.borrowed);
                 nodes.push(e.deep_clone_node(f, s.borrowed));
                 let list = e.new_node_list(nodes);
                 .Some(e.update_source_file(f, node, list, end_of_file))
@@ -61,6 +61,7 @@ fn change_and_print(move job: Job) -> Vec<str> {
             lines.clear();
             for root in program.roots {
                 e.reset();
+                p.reset(PrinterOptions.DEFAULT);
                 let borrowed = f.reader().at(f.reader().nodes_of(f.reader().source_file_statements(last)), 0);
                 let changed = core.unwrap(e.visit_node(Visit {}, mut Wrap { helper: .None, borrowed }, f, .Some(root)));
                 lines.push(core.display(p.emit_source_file_text(mut e, f, changed)));
@@ -72,8 +73,6 @@ fn change_and_print(move job: Job) -> Vec<str> {
     std.sync.Shared.release(move program);
     lines
 }
-
-
 
 fn parse_and_bind(name: str, text: str, range: ast.IdRange) -> (ast.Ast, ast.NodeId) {
     let p = parser.Parser.new_in(range);
@@ -87,11 +86,19 @@ test "four threads change and print the same files at the same time" {
     provide { std.sys.Threads.Live } { print_on_four_threads(); }
 }
 
+/// What Go prints for the same changes.
+priv const EXPECTED: [str; 4] = [
+    "// One\nvar a_1 = wrap_1(1); /* two */\nf(a_2, wrap_1(2));\nlet wrap_1 = \"\\u00E9\" + 3;\n",
+    "// One\nvar a = 1; /* two */\nf(a, 2);\n",
+    "let wrap_1 = \"\\u00e9\" + wrap_2(3); // three\nlet wrap_1 = \"\\u00E9\" + 3;\n",
+    "let wrap_1 = \"\\u00e9\" + 3; // three\n",
+];
+
 fn print_on_four_threads() needs { std.sys.Threads } {
     let ids = ast.IdSpace.new();
     let trees: Vec<ast.Ast> = [];
     let roots: Vec<ast.NodeId> = [];
-    for (name, text) in [("/a.ts", "// One\nvar a = 1; /* two */\nf(a, 2);"), ("/b.ts", "let wrap_1 = \"\\u00e9\"; // three")] {
+    for (name, text) in [("/a.ts", "// One\nvar a = 1; /* two */\nf(a, 2);"), ("/b.ts", "let wrap_1 = \"\\u00e9\" + 3; // three")] {
         let (tree, root) = parse_and_bind(name, text, core.unwrap(ids.take(1000)));
         trees.push(tree);
         roots.push(root);
@@ -112,17 +119,7 @@ fn print_on_four_threads() needs { std.sys.Threads } {
     std.sync.Shared.release(move program);
     while threads.len() > 0 {
         let lines = std.sys.Thread.join(threads.pop_linear() ?? core.unreachable());
-        assert lines == ["x"];
+        assert lines == EXPECTED;
     }
     Vec.drain_with(move threads, { move t => let _ = std.sys.Thread.join(move t); });
-}
-
-test "a file made for a printed fragment has its lines" {
-    let ids = ast.IdSpace.new();
-    let e = EmitContext.new(core.unwrap(ids.take(100)));
-    let root = e.create_synthetic_source_file("a\r\nb\n", "/f.ts", ast.ExternalModuleIndicatorOptions.NONE);
-    let info = e.own.file(root);
-    assert e.own.source(info).eq("a\r\nb\n") && e.own.file_name(info).eq("/f.ts");
-    assert e.own.end(root) == 5 && e.own.pos(e.own.source_file_end_of_file_token(root)) == 5;
-    assert e.own.nodes_of(e.own.source_file_statements(root)).count == 0;
 }

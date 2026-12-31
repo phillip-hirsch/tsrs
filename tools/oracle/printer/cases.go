@@ -269,6 +269,9 @@ func printPositions(mode string, file *ast.SourceFile) string {
 		sb.WriteString(text)
 		sb.WriteString("\n---\n")
 		log.VisitNode(positioned)
+		fragment := printer.CreateSyntheticSourceFile(ec.Factory.AsNodeFactory(), text, ast.SourceFileParseOptions{FileName: "/fragment.ts"})
+		log.VisitNode(fragment.AsNode())
+		fmt.Fprintf(&sb, "%s %s %d\n", fragment.FileName(), fragment.Text(), len(fragment.ECMALineMap()))
 	}
 	return sb.String()
 }
