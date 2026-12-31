@@ -56,7 +56,7 @@ priv fn Parser.parse_json_text(mut p: Parser) -> ast.FileInfo {
     let list = p.new_node_list(core.new_text_range(pos, end), statements)
     let node = p.ast.new_source_file(list, eof)
     p.finish_node(node, pos)
-    if statements.len() != 0 {
+    if !statements.is_empty() {
         let value = p.ast.expression_statement_expression(statements[0])
         p.validate_json_value(.Some(value))
     }
@@ -98,7 +98,8 @@ priv fn Parser.parse_source_file_worker(mut p: Parser, is_declaration_file: bool
     let eof = p.parse_token_node()
     p.with_jsdoc(eof, end_jsdoc)
     assert(p.ast.kind(eof) == .EndOfFile)
-    for n in std.mem.take(mut p.reparse_list) { p.node_stack.push(n) }
+    p.node_stack.append_copy(p.reparse_list)
+    p.reparse_list.clear()
     let statements = p.finish_node_list(start, core.new_text_range(pos, end))
     let node = p.ast.new_source_file(statements, eof)
     p.finish_node(node, pos)
@@ -117,7 +118,7 @@ priv fn Parser.parse_source_file_worker(mut p: Parser, is_declaration_file: bool
     collect_external_module_references(mut p.ast, mut file)
     p.move_diagnostics(mut file)
     if p.ast.is_in_js_file(file.root) {
-        move_all(mut p.ast.store.lists.js_diagnostics, mut p.js_diagnostics)
+        p.ast.store.lists.js_diagnostics.append_move(std.mem.take(mut p.js_diagnostics))
         file.js_diagnostics.close(p.ast.store.lists.js_diagnostics)
     }
     file
@@ -130,16 +131,10 @@ priv const NO_OPTIONS: ast.SourceFileParseOptions = ast.SourceFileParseOptions {
 
 /// Moves the diagnostics of the parser to the file, once a reparse can no longer change them.
 priv fn Parser.move_diagnostics(mut p: Parser, mut file: ast.FileInfo) {
-    move_all(mut p.ast.store.lists.diagnostics, mut p.diagnostics)
+    p.ast.store.lists.diagnostics.append_move(std.mem.take(mut p.diagnostics))
     file.diagnostics.close(p.ast.store.lists.diagnostics)
-    move_all(mut p.ast.store.lists.jsdoc_diagnostics, mut p.jsdoc_diagnostics)
+    p.ast.store.lists.jsdoc_diagnostics.append_move(std.mem.take(mut p.jsdoc_diagnostics))
     file.jsdoc_diagnostics.close(p.ast.store.lists.jsdoc_diagnostics)
-}
-
-priv fn move_all(mut to: Vec<ast.Diagnostic>, mut from: Vec<ast.Diagnostic>) {
-    if from.is_empty() { return }
-    if to.is_empty() { return std.mem.swap(mut to, mut from) }
-    for diagnostic in move std.mem.take(mut from) { to.push(diagnostic) }
 }
 
 /// Runs a second time after a reparse of top-level awaits, so it leaves the parser's own state in place.
@@ -150,7 +145,7 @@ priv fn Parser.finish_source_file(mut p: Parser, mut file: ast.FileInfo, is_decl
     let pragmas = get_comment_pragmas(p.source_text())
     p.process_pragmas_into_fields(mut file, pragmas)
     p.ast.store.lists.pragmas.truncate(file.pragmas.start.to_u64())
-    for pragma in move pragmas { p.ast.store.lists.pragmas.push(pragma) }
+    p.ast.store.lists.pragmas.append_move(move pragmas)
     file.pragmas.close(p.ast.store.lists.pragmas)
     file.is_declaration_file = is_declaration_file
     file.language_variant = p.language_variant
@@ -165,10 +160,10 @@ priv fn Parser.finish_source_file(mut p: Parser, mut file: ast.FileInfo, is_decl
     for info in p.jsdoc_infos { p.ast.store.lists.jsdoc_cache.insert(info.parent.ix, info.js_docs) }
     p.ast.store.lists.reparsed_clones.truncate(file.reparsed_clones.start.to_u64())
     if !p.reparsed_clones.is_empty() {
-        let clones: Vec<PlacedNode> = []
-        for node in p.reparsed_clones {
-            clones.push(PlacedNode { node, place: p.ast.pos(node).wrapping_add(1).to_u64() << 32 | p.ast.end(node).wrapping_add(1).to_u64() })
-        }
+        let clones = [
+            PlacedNode { node, place: p.ast.pos(node).wrapping_add(1).to_u64() << 32 | p.ast.end(node).wrapping_add(1).to_u64() }
+            for node in p.reparsed_clones
+        ]
         core.sort_func(mut clones, { a, b => a.place.cmp(b.place) })
         for clone in clones { p.ast.store.lists.reparsed_clones.push(clone.node) }
     }
@@ -187,7 +182,8 @@ priv fn Parser.finish_source_file(mut p: Parser, mut file: ast.FileInfo, is_decl
     file.common_js_module_indicator = p.common_js_module_indicator
 }
 
-/// A node and what Go's `CompareNodePositions` compares: its start, then its end.
+/// A node and what Go's `CompareNodePositions` compares: its start in the high half, then its end. Both are one higher,
+/// so that `NO_POS` (Go's -1) comes first.
 @derive(Copy)
 priv struct PlacedNode { pub node: ast.NodeId, pub place: u64 }
 
@@ -198,11 +194,10 @@ priv fn find_common_js_module_indicator<S: ast.TreeStore>(a: ast.Ast<S>, root: a
 /// Copies the saved diagnostics from the first one at or after `pos` up to the first one after it that is at or
 /// after `end`.
 priv fn Parser.keep_diagnostics(mut p: Parser, saved: [ast.Diagnostic], pos: u32, end: u32) {
-    let i: u64 = 0
-    while i < saved.len() && saved[i].loc.pos < pos { i += 1 }
-    while i < saved.len() && saved[i].loc.pos < end {
-        p.diagnostics.push(saved[i].clone())
-        i += 1
+    let .Some(from) = saved.find_index({ d => d.loc.pos >= pos }) else { return }
+    for diagnostic in saved[from..] {
+        if diagnostic.loc.pos >= end { return }
+        p.diagnostics.push(diagnostic.clone())
     }
 }
 
@@ -285,10 +280,11 @@ priv fn Parser.reparse_top_level_await(mut p: Parser, source_file: ast.NodeId) -
 pub fn Parser.jsdoc_of(mut p: Parser, root: ast.NodeId, node: ast.NodeId) -> ast.Nodes {
     if p.ast.flags(node) & ast.NodeFlags.HasJSDoc == 0 { return ast.Nodes.EMPTY }
     if p.ast.store.lists.jsdoc_cache.lookup(node.ix) is .Some(jsdoc) { return jsdoc }
-    let file = p.ast.file(root).clone()
+    let file = p.ast.file(root)
     if !file.has_lazy_jsdoc { return ast.Nodes.EMPTY }
     if p.jsdoc_file != .Some(root) {
-        p.initialize_state(file.parse_options, file.text, file.script_kind)
+        let (options, text, script_kind) = (file.parse_options, file.text, file.script_kind)
+        p.initialize_state(options, text, script_kind)
         p.jsdoc_file = .Some(root)
     }
     let ranges = get_jsdoc_comment_ranges(p.ast, node, p.source_text())
@@ -319,8 +315,7 @@ pub fn Parser.jsdoc_of_shared<S: ast.TreeStore>(mut p: Parser, mut own: ast.Ast,
         let text = p.shared_texts.lookup(root.ix) ?? p.ast.add_source(source_text)
         p.shared_texts.insert(root.ix, text)
         // The name is a text of the other `Ast`, and a comment needs none.
-        let options = ast.SourceFileParseOptions { file_name: core.Text.EMPTY, external_module_indicator_options: ast.ExternalModuleIndicatorOptions {} }
-        p.initialize_state(options, text, file.script_kind)
+        p.initialize_state(NO_OPTIONS, text, file.script_kind)
         p.jsdoc_file = .Some(root)
     }
     p.ast.set_adopts(true)
@@ -336,7 +331,7 @@ pub fn Parser.jsdoc_of_shared<S: ast.TreeStore>(mut p: Parser, mut own: ast.Ast,
 pub fn is_isolated_entity_name(text: [u8]) -> bool {
     let p = Parser.new()
     let source = p.ast.add_source(text)
-    p.initialize_state(ast.SourceFileParseOptions { file_name: core.Text.EMPTY, external_module_indicator_options: ast.ExternalModuleIndicatorOptions {} }, source, .JS)
+    p.initialize_state(NO_OPTIONS, source, .JS)
     p.next_token()
     p.parse_entity_name(.{ allow_reserved_words: true }, .None)
     p.token == .EndOfFile && p.diagnostics.is_empty()

@@ -8,7 +8,7 @@ priv enum JsdocState {
     SavingBackticks
 }
 
-/// A flag set.
+/// Go `propertyLikeParse`, a flag set: which tags `parse_child_parameter_or_property_tag` accepts.
 @derive(Copy)
 pub struct PropertyLikeParse {}
 
@@ -126,7 +126,7 @@ priv fn Parser.parse_jsdoc_comment(mut p: Parser, start: u32, end: u32, full_sta
     let comment = p.parse_jsdoc_comment_worker(start, end, full_start, initial_indent)
     // move jsdoc diagnostics to jsdocDiagnostics -- for JS files only
     if p.context_flags & ast.NodeFlags.JavaScriptFile != 0 {
-        for i in save_diagnostics_length..p.diagnostics.len() { p.jsdoc_diagnostics.push(p.diagnostics[i].clone()) }
+        for diagnostic in p.diagnostics[save_diagnostics_length..] { p.jsdoc_diagnostics.push(diagnostic.clone()) }
     }
     p.diagnostics.truncate(save_diagnostics_length)
 
@@ -181,13 +181,8 @@ priv fn Parser.parse_jsdoc_comment_worker(
         match p.token {
             .AtToken => {
                 if in_fenced_code_block || !p.scanner.can_follow_jsdoc_at(p.ast.padded_source(p.file_text)) {
-                    if in_fenced_code_block {
-                        state = .SavingBackticks
-                    } else {
-                        state = .SavingComments
-                    }
-                    if margin.is_none() { margin = .Some(indent) }
-                    indent += push_comment(mut comments, p.scanner.token_text())
+                    state = if in_fenced_code_block { .SavingBackticks } else { .SavingComments }
+                    push_comment(mut comments, mut margin, mut indent, p.scanner.token_text())
                 } else {
                     p.remove_trailing_whitespace(mut comments)
                     if comments_pos.is_none() { comments_pos = .Some(p.node_pos()) }
@@ -212,8 +207,7 @@ priv fn Parser.parse_jsdoc_comment_worker(
                 if state == .SawAsterisk {
                     // If we've already seen an asterisk, then we can no longer parse a tag on this line
                     state = .SavingComments
-                    if margin.is_none() { margin = .Some(indent) }
-                    indent += push_comment(mut comments, asterisk)
+                    push_comment(mut comments, mut margin, mut indent, asterisk)
                 } else {
                     assert(state == .BeginningOfLine)
                     // Ignore the first asterisk on a line
@@ -222,8 +216,7 @@ priv fn Parser.parse_jsdoc_comment_worker(
                 }
             }
             .WhitespaceTrivia => {
-                assert(!(state == .SavingComments
-                        || state == .SavingBackticks))
+                assert(!(state is .SavingComments | .SavingBackticks))
                 // only collect whitespace if we're already saving comments or have just crossed the comment indent margin
                 let whitespace = p.scanner.token_text()
                 let whitespace_len = whitespace.count
@@ -237,39 +230,27 @@ priv fn Parser.parse_jsdoc_comment_worker(
                 }
                 indent += whitespace_len
             }
-            .EndOfFile => { break }
+            .EndOfFile => break,
             .JSDocCommentTextToken => {
                 if state != .SavingBackticks {
-                    if in_fenced_code_block {
-                        state = .SavingBackticks
-                    } else {
-                        state = .SavingComments
-                    }
+                    state = if in_fenced_code_block { .SavingBackticks } else { .SavingComments }
                 }
-                if margin.is_none() { margin = .Some(indent) }
-                indent += push_comment(mut comments, p.token_value())
+                push_comment(mut comments, mut margin, mut indent, p.token_value())
             }
             .BacktickToken => {
                 backtick_count += 1
-                if state == .SavingBackticks {
-                    state = .SavingComments
-                } else {
-                    state = .SavingBackticks
-                }
-                if margin.is_none() { margin = .Some(indent) }
-                indent += push_comment(mut comments, p.scanner.token_text())
+                state = if state == .SavingBackticks { .SavingComments } else { .SavingBackticks }
+                push_comment(mut comments, mut margin, mut indent, p.scanner.token_text())
             }
             .OpenBraceToken => {
                 if in_fenced_code_block {
                     state = .SavingBackticks
-                    if margin.is_none() { margin = .Some(indent) }
-                    indent += push_comment(mut comments, p.scanner.token_text())
+                    push_comment(mut comments, mut margin, mut indent, p.scanner.token_text())
                 } else {
                     state = .SavingComments
                     let comment_end = p.scanner.token_full_start()
                     let link_start = p.scanner.token_end() - 1
-                    let link = p.parse_jsdoc_link(link_start)
-                    if link is .Some(link) {
+                    if p.parse_jsdoc_link(link_start) is .Some(link) {
                         if link_end == start { p.remove_leading_newlines(mut comments) }
                         let text = p.ast.new_jsdoc_text(p.ast.new_texts(comments))
                         let jsdoc_text = p.finish_node_with_end(text, link_end, comment_end)
@@ -289,16 +270,11 @@ priv fn Parser.parse_jsdoc_comment_worker(
             // wasn't a tag, we can no longer parse a tag on this line until we hit the next
             // line break.
             if state != .SavingBackticks {
-                if in_fenced_code_block {
-                    state = .SavingBackticks
-                } else {
-                    state = .SavingComments
-                }
+                state = if in_fenced_code_block { .SavingBackticks } else { .SavingComments }
             }
-            if margin.is_none() { margin = .Some(indent) }
-            indent += push_comment(mut comments, p.scanner.token_text())
+            push_comment(mut comments, mut margin, mut indent, p.scanner.token_text())
         }
-        if state == .SavingComments || state == .SavingBackticks {
+        if state is .SavingComments | .SavingBackticks {
             let _ = p.next_jsdoc_comment_text_token(state == .SavingBackticks)
         } else {
             let _ = p.next_token_jsdoc()
@@ -336,22 +312,22 @@ priv fn Parser.is_next_nonwhitespace_token_end_of_file(mut p: Parser) -> bool {
     loop {
         p.next_token_jsdoc()
         if p.token == .EndOfFile { return true }
-        if !(p.token == .WhitespaceTrivia || p.token == .NewLineTrivia) { return false }
+        if !(p.token is .WhitespaceTrivia | .NewLineTrivia) { return false }
     }
 }
 
 pub fn Parser.skip_whitespace(mut p: Parser) {
-    if (p.token == .WhitespaceTrivia || p.token == .NewLineTrivia) && p.is_only_white_space_left() {
-        return
+    if p.token is .WhitespaceTrivia | .NewLineTrivia && p.is_only_white_space_left() {
         // Don't skip whitespace prior to EoF (or end of comment) - that shouldn't be included in any node's range
+        return
     }
-    while p.token == .WhitespaceTrivia || p.token == .NewLineTrivia { p.next_token_jsdoc() }
+    while p.token is .WhitespaceTrivia | .NewLineTrivia { p.next_token_jsdoc() }
 }
 
 pub fn Parser.skip_whitespace_or_asterisk(mut p: Parser) -> core.Text {
-    if (p.token == .WhitespaceTrivia || p.token == .NewLineTrivia) && p.is_only_white_space_left() {
-        return core.Text.EMPTY
+    if p.token is .WhitespaceTrivia | .NewLineTrivia && p.is_only_white_space_left() {
         // Don't skip whitespace prior to EoF (or end of comment) - that shouldn't be included in any node's range
+        return core.Text.EMPTY
     }
 
     let preceding_line_break = p.scanner.has_preceding_line_break()
@@ -360,10 +336,7 @@ pub fn Parser.skip_whitespace_or_asterisk(mut p: Parser) -> core.Text {
     // tokens), so the indent is one slice of it, not a list of token texts joined at the end.
     let indent_start: Option<u32> = .None
     let indent_end: u32 = 0
-    while (preceding_line_break && p.token == .AsteriskToken)
-        || p.token == .WhitespaceTrivia
-        || p.token == .NewLineTrivia
-    {
+    while preceding_line_break && p.token == .AsteriskToken || p.token is .WhitespaceTrivia | .NewLineTrivia {
         if p.token == .NewLineTrivia {
             preceding_line_break = true
             seen_line_break = true
@@ -397,8 +370,7 @@ pub fn Parser.parse_tag_comments(
     if initial_margin is .Some(given) {
         // jump straight to saving comments if there is some initial indentation
         if !given.is_empty() {
-            if margin.is_none() { margin = .Some(indent) }
-            indent += push_comment(mut comments, given)
+            push_comment(mut comments, mut margin, mut indent, given)
         }
         state = .SawAsterisk
     }
@@ -424,44 +396,32 @@ pub fn Parser.parse_tag_comments(
                     p.scanner.reset_pos(pos)
                     break
                 }
-                if in_fenced_code_block {
-                    state = .SavingBackticks
-                } else {
-                    state = .SavingComments
-                }
-                if margin.is_none() { margin = .Some(indent) }
-                indent += push_comment(mut comments, p.scanner.token_text())
+                state = if in_fenced_code_block { .SavingBackticks } else { .SavingComments }
+                push_comment(mut comments, mut margin, mut indent, p.scanner.token_text())
             }
             .EndOfFile => {
                 // Done
                 break
             }
             .WhitespaceTrivia => {
-                assert(!(state == .SavingComments
-                        || state == .SavingBackticks))
+                assert(!(state is .SavingComments | .SavingBackticks))
                 let whitespace = p.scanner.token_text()
                 let whitespace_len = whitespace.count
                 if margin is .Some(margin) && indent + whitespace_len > margin {
                     comments.push(slice_jsdoc_indentation(whitespace, margin.saturating_sub(indent)))
-                    if in_fenced_code_block {
-                        state = .SavingBackticks
-                    } else {
-                        state = .SavingComments
-                    }
+                    state = if in_fenced_code_block { .SavingBackticks } else { .SavingComments }
                 }
                 indent += whitespace_len
             }
             .OpenBraceToken => {
                 if in_fenced_code_block {
                     state = .SavingBackticks
-                    if margin.is_none() { margin = .Some(indent) }
-                    indent += push_comment(mut comments, p.scanner.token_text())
+                    push_comment(mut comments, mut margin, mut indent, p.scanner.token_text())
                 } else {
                     state = .SavingComments
                     let comment_end = p.scanner.token_full_start()
                     let link_start = p.scanner.token_end() - 1
-                    let link = p.parse_jsdoc_link(link_start)
-                    if link is .Some(link) {
+                    if p.parse_jsdoc_link(link_start) is .Some(link) {
                         let comment_start = link_end ?? comments_pos
                         let text = p.ast.new_jsdoc_text(p.ast.new_texts(comments))
                         let text = p.finish_node_with_end(text, comment_start, comment_end)
@@ -470,32 +430,21 @@ pub fn Parser.parse_tag_comments(
                         comments.clear()
                         link_end = .Some(p.scanner.token_end())
                     } else {
-                        if margin.is_none() { margin = .Some(indent) }
-                        indent += push_comment(mut comments, p.scanner.token_text())
+                        push_comment(mut comments, mut margin, mut indent, p.scanner.token_text())
                     }
                 }
             }
             .BacktickToken => {
                 backtick_count += 1
-                if state == .SavingBackticks {
-                    state = .SavingComments
-                } else {
-                    state = .SavingBackticks
-                }
-                if margin.is_none() { margin = .Some(indent) }
-                indent += push_comment(mut comments, p.scanner.token_text())
+                state = if state == .SavingBackticks { .SavingComments } else { .SavingBackticks }
+                push_comment(mut comments, mut margin, mut indent, p.scanner.token_text())
             }
             .JSDocCommentTextToken => {
                 if state != .SavingBackticks {
-                    if in_fenced_code_block {
-                        state = .SavingBackticks
-                    } else {
-                        state = .SavingComments
-                    }
+                    state = if in_fenced_code_block { .SavingBackticks } else { .SavingComments }
                     // leading identifiers start recording as well
                 }
-                if margin.is_none() { margin = .Some(indent) }
-                indent += push_comment(mut comments, p.token_value())
+                push_comment(mut comments, mut margin, mut indent, p.token_value())
             }
             .AsteriskToken => {
                 if state == .BeginningOfLine {
@@ -511,20 +460,15 @@ pub fn Parser.parse_tag_comments(
         }
         if is_default {
             if state != .SavingBackticks {
-                if in_fenced_code_block {
-                    state = .SavingBackticks
-                } else {
-                    state = .SavingComments
-                }
+                state = if in_fenced_code_block { .SavingBackticks } else { .SavingComments }
                 // leading identifiers start recording as well
             }
-            if margin.is_none() { margin = .Some(indent) }
-            indent += push_comment(mut comments, p.scanner.token_text())
+            push_comment(mut comments, mut margin, mut indent, p.scanner.token_text())
         }
-        if state == .SavingComments || state == .SavingBackticks {
-            tok = p.next_jsdoc_comment_text_token(state == .SavingBackticks)
+        tok = if state is .SavingComments | .SavingBackticks {
+            p.next_jsdoc_comment_text_token(state == .SavingBackticks)
         } else {
-            tok = p.next_token_jsdoc()
+            p.next_token_jsdoc()
         }
     }
 
@@ -537,13 +481,9 @@ pub fn Parser.parse_tag_comments(
         parts.push(text)
     }
 
-    let result = if parts.is_empty() {
-        .None
-    } else {
-        let end = p.scanner.token_end()
-        .Some(p.new_node_list(core.new_text_range(comments_pos, end), parts))
-    }
-    result
+    if parts.is_empty() { return .None }
+    let end = p.scanner.token_end()
+    .Some(p.new_node_list(core.new_text_range(comments_pos, end), parts))
 }
 
 priv fn Parser.parse_jsdoc_link(mut p: Parser, start: u32) -> Option<ast.NodeId> {
@@ -557,7 +497,7 @@ priv fn Parser.parse_jsdoc_link(mut p: Parser, start: u32) -> Option<ast.NodeId>
     p.skip_whitespace()
     let name = p.parse_jsdoc_link_name()
     let link_text: Vec<core.Text> = []
-    while p.token != .CloseBraceToken && p.token != .NewLineTrivia && p.token != .EndOfFile {
+    while !(p.token is .CloseBraceToken | .NewLineTrivia | .EndOfFile) {
         link_text.push(p.scanner.token_text())
         p.next_token_jsdoc() // Couldn't this be nextTokenCommentJSDoc?
     }
@@ -665,17 +605,17 @@ priv fn slice_jsdoc_indentation(text: core.Text, start: u32) -> core.Text {
     core.Text { at: text.at + start, count: text.count - start }
 }
 
-/// Go `pushComment`, without its first statement: a margin that is not set yet becomes the indent.
-priv fn push_comment(mut comments: Vec<core.Text>, text: core.Text) -> u32 {
+/// Go `pushComment`: a margin that is not set yet becomes the indent.
+priv fn push_comment(mut comments: Vec<core.Text>, mut margin: Option<u32>, mut indent: u32, text: core.Text) {
+    if margin.is_none() { margin = .Some(indent) }
     comments.push(text)
-    text.count
+    indent += text.count
 }
 
 priv fn Parser.remove_leading_newlines(p: Parser, mut comments: Vec<core.Text>) {
     let i: u64 = 0
-    while i < comments.len() && p.ast.raw_bytes(comments[i]).all({ b => b == '\r' || b == '\n' }) { i += 1 }
-    for k in i..comments.len() { comments[k - i] = comments[k] }
-    comments.truncate(comments.len() - i)
+    while i < comments.len() && p.ast.raw_bytes(comments[i]).all({ b => b is '\r' | '\n' }) { i += 1 }
+    comments.drop_front(i)
 }
 
 priv fn Parser.trim_right(p: Parser, text: core.Text, is_trimmed: u32 -> bool) -> core.Text {
@@ -690,7 +630,7 @@ priv fn Parser.trim_right(p: Parser, text: core.Text, is_trimmed: u32 -> bool) -
 }
 
 priv fn Parser.remove_trailing_whitespace(p: Parser, mut comments: Vec<core.Text>) {
-    while comments.len() > 0 {
+    while !comments.is_empty() {
         let last = comments.len() - 1
         let trimmed = p.trim_right(comments[last], stringutil.is_white_space_like)
         if !trimmed.is_empty() {
@@ -720,10 +660,10 @@ priv fn get_jsdoc_comment_ranges<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.Node
         ranges = trailing
     }
     // Keep if the comment starts with '/**' but not if it is '/**/'
-    ranges.retain({ r =>
+    ranges.retain { r =>
         let start = r.pos.to_u64()
         r.end <= end && r.end - r.pos >= 4 && text[start + 1] == '*' && text[start + 2] == '*' && text[start + 3] != '/'
-    })
+    }
     ranges
 }
 
