@@ -18,7 +18,7 @@ const check = process.argv.includes("--check");
 let stale = 0;
 
 function write(file, lines) {
-    const full = path.join(ROOT, "blood/src", file);
+    const full = path.join(ROOT, "blood", file);
     const text = [HEADER, ...lines].join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
     if (fs.existsSync(full) && fs.readFileSync(full, "utf8") === text) return;
     if (check) {

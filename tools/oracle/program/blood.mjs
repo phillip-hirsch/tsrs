@@ -139,7 +139,7 @@ if (isMain(import.meta.url))
         SHOWN = Number(options.shown);
         writeSmallLibs();
         const go = buildGo("program", ["main.go", "mapper.go", "../contentmapper/spawn.go"]);
-        const blood = buildBlood("tsrs-blood-program", "program_oracle");
+        const blood = buildBlood("tsrs-blood-program", "oracle.program");
         let different = 0;
         const check = async (name, scenarios) => (different += await compare(name, go, blood, scenarios, Number(options.rounds)));
         if (options.files.length) for (const file of options.files) await check(path.basename(file, ".jsonl"), parse(fs.readFileSync(file, "utf8")));

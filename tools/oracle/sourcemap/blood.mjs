@@ -211,7 +211,7 @@ const CHECKS = {
 /// `nodebuilder/types.go` has a constant for each bit of the node builder, which nothing here asks. So their names and values are compared as text.
 function compareFlags() {
     const go = [...read(path.join(ROOT, "ts-ref/tsc/internal/nodebuilder/types.go")).matchAll(/^\t((?:Internal)?Flags)(\w+)\s+\1 = (.*)$/gm)].map(([, type, name, value]) => `${type}.${name} = ${value.replaceAll(/\bFlags(?=[A-Z])/g, "Flags.")}`);
-    const blood = [...read(path.join(ROOT, "blood/src/nodebuilder/types.blood")).matchAll(/^pub const (\w+\.\w+): u32 = (.*(?:\n +\|.*|(?<=\|)\n.*)*)$/gm)].map(([, name, value]) => `${name} = ${value.replaceAll(/\s+/g, " ")}`);
+    const blood = [...read(path.join(ROOT, "blood/nodebuilder/types.blood")).matchAll(/^pub const (\w+\.\w+): u32 = (.*(?:\n +\|.*|(?<=\|)\n.*)*)$/gm)].map(([, name, value]) => `${name} = ${value.replaceAll(/\s+/g, " ")}`);
     const wrong = go.filter((line, i) => line !== blood[i]);
     console.log(`flags: ${go.length - wrong.length}/${go.length} identical`);
     requireValue(go.length > 0 && go.length === blood.length && wrong.length === 0, `the flags of the node builder differ from Go: ${wrong[0]}`);
@@ -246,7 +246,7 @@ const NAN = Buffer.from("NaN").toString("hex");
 main(() => {
     const { count, seed, only } = args("Compares source maps and constant expressions in the Blood version with Go.", { count: 20000, seed: 1, only: null });
     const go = buildGo("sourcemap", ["main.go"]);
-    const blood = buildBlood("tsrs-blood-sourcemap", "sourcemap_oracle");
+    const blood = buildBlood("tsrs-blood-sourcemap", "oracle.sourcemap");
     const isFused = run(["go", "env", "GOARCH"]).stdout.trim() === "arm64";
     let different = 0;
     compareFlags();

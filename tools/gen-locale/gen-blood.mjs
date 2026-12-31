@@ -86,7 +86,7 @@ for (const [name, list] of Object.entries(tags)) {
 }
 out.push("/// In Go's order.", `const VARIANTS: [str; ${variants.length}] = [`, ...rows(variants.map(([v]) => `"${v}"`), 140), "]", "");
 
-const file = path.join(ROOT, "blood/src/locale/generated.blood");
+const file = path.join(ROOT, "blood/locale/generated.blood");
 const text = out.join("\n").trimEnd() + "\n";
 if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== text) {
     if (process.argv.includes("--check")) {

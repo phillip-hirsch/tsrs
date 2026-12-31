@@ -72,7 +72,7 @@ One namespace per Go package, one file per Go file where the size allows it: `co
 `tspath`, `diagnostics`, `json`, `glob`, `semver`, `nativepath`, `vfs`, `vfsmatch`, `packagejson`, `contentmapper`, `module`, `ast`, `scanner`, `parser`, `binder`, `locale`, `outputpaths`, `tsoptions`,
 `bundled`, `symlinks`, `spanmap`, `jsonrpc`, `ipc`, `xxh3`, `program`, `sourcemap`, `evaluator`, `nodebuilder`, `printer`. Go's package `compiler` is `program` here, because Blood keeps the name `compiler` for itself.
 `vfs` has `osvfs`, `cachedvfs`, `iovfs`, `vfstest`, `internal` and `walkdir` of Go in one namespace, because they are the variants of one enum. The programs `oracle`,
-`binder_oracle`, `module_oracle`, `tsoptions_oracle`, `program_oracle`, `contentmapper_oracle`, `sourcemap_oracle` and `printer_oracle` print what the comparisons need. `module_oracle`, `tsoptions_oracle`, `program_oracle` and `printer_oracle` also measure (see their `main.blood`). So does `binder_oracle`: it takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit`, `climb` or `containers`),
+`oracle.binder`, `oracle.module`, `oracle.tsoptions`, `oracle.program`, `oracle.contentmapper`, `oracle.sourcemap` and `oracle.printer` print what the comparisons need. `oracle.module`, `oracle.tsoptions`, `oracle.program` and `oracle.printer` also measure (see their `main.blood`). So does `oracle.binder`: it takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit`, `climb` or `containers`),
 rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the same work in Rust.
 
 ## Tree
@@ -160,7 +160,7 @@ All nodes, symbols, flow nodes and texts of a program are named by one kind of a
 fills and that all threads read later.
 
 1. `IdSpace.take(words)` gives each `Ast` an aligned range of ids whose size is a power of two. A range costs no memory. All ranges of a
-   program share 2^32 ids. The range of an `Ast` cannot grow later. `binder_oracle.main` gives each parser thread 2^28 ids and each reader 2^22.
+   program share 2^32 ids. The range of an `Ast` cannot grow later. `oracle.binder.main` gives each parser thread 2^28 ids and each reader 2^22.
    No range has the first 2^20 ids, because id 0 and the internal names mean the same in every `Ast`.
 2. A parser thread parses into its `Ast` and then binds it with one `Binder`. No other thread sees it meanwhile.
 3. `Forest.new(trees)` takes all of them. From then on nobody can change them: `Forest` has no function that does, and a thread gets it through
@@ -391,8 +391,8 @@ The time and the instructions are for one round over the list. The memory is the
 - A thread entry can use only services that threads may share, such as `std.sys.Fs` and `std.sys.Threads`. Write `needs { std.sys.Fs }` on the entry function
   and on the function that starts the thread. `provide` works only in `main` and in tests.
 - Start a thread with `std.sys.Thread.spawn(job, .{ stack_bytes: .Some(512 << 20) }, entry)`. The stack takes memory only where the thread touches it.
-  Its argument and result must be `std.Portable`. `binder_oracle.main` has the whole pattern, with `std.sync.Shared` and a counter for the next file.
-- Read each file on the thread that parses it, as `read_source` in `binder_oracle.main` does: open it, ask the open file for its size, read onto the
+  Its argument and result must be `std.Portable`. `oracle.binder.main` has the whole pattern, with `std.sync.Shared` and a counter for the next file.
+- Read each file on the thread that parses it, as `read_source` in `oracle.binder.main` does: open it, ask the open file for its size, read onto the
   end of the vector that `Ast.take_source` gives, put it back with `Ast.put_source`, and call `parse_added_source_file`. So no text is copied.
   Asking for the size by path walks the path once more, which costs about 15,000 instructions per file.
 - Call `Ast.reserve` once per thread before the first file, for more source than you expect (`UNKNOWN_SOURCE` is 16 MB, which reserves 512 MB of addresses).
@@ -673,7 +673,7 @@ A file through a mapper that answers at once, Rust / Blood. Medians of 7 runs th
 
 ## Speed
 
-- Compare with `blood build binder_oracle.main --release --lto full` and `cargo build --release --example binder_oracle -p tsrs_binder`.
+- Compare with `blood build oracle.binder.main --release --lto full` and `cargo build --release --example binder_oracle -p tsrs_binder`.
 - For PGO build with `--pgo generate=DIR`, run it, merge with `xcrun llvm-profdata merge`, and build with `--pgo use=FILE`. Blood 0.0.28 writes the
   format of Apple's `llvm-profdata`; the Rust toolchain needs that of LLVM 23.
 - A small function that is called for each node pays for its frame and its checks. What helped: `@inline(always)` on accessors, `@cold` on the rare
@@ -681,7 +681,7 @@ A file through a mapper that answers at once, Rust / Blood. Medians of 7 runs th
 - A `match` on the kind before other branches helps the processor to predict those. The generated `for_each_child` has one arm for the kinds with the
   same children, and a walk over a shared tree takes 35% less time with it than with a loop over a table of slots.
 - A program that parses many times in one process gets used memory back from the allocator, which then has to clear all that `Ast.reserve` asks for. The repeated rounds
-  of `binder_oracle` pay for that and a normal run does not, so compare whole runs with one round too. A language server that parses one file again must
+  of `oracle.binder` pay for that and a normal run does not, so compare whole runs with one round too. A language server that parses one file again must
   reserve for that file only.
 - `load` with one round is what a user gets: each thread reads its files into its tree. All other modes read the files first and keep them,
   so the text is in memory twice.

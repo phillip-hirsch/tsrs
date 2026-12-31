@@ -1,0 +1,265 @@
+namespace oracle.tsoptions
+
+fn category_name(m: diagnostics.Message) -> str {
+    match m.category() {
+        .Warning => "CategoryWarning"
+        .Error => "CategoryError"
+        .Suggestion => "CategorySuggestion"
+        .Message => "CategoryMessage"
+    }
+}
+
+/// The strings of a scenario, whose characters may stand for bytes.
+@derive(Copy)
+struct Reader { latin1: bool }
+
+fn Reader.bytes(r: Reader, s: str) -> Vec<u8> {
+    let text = std.bytes.of_str(s)
+    if !r.latin1 { return text }
+    let result: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] < 0x80 {
+            result.push(text[i])
+            i += 1
+        } else {
+            result.push((text[i] & 3) << 6 | (text[i + 1] & 0x3f))
+            i += 2
+        }
+    }
+    result
+}
+
+fn Reader.text(r: Reader, n: std.json.DocNode, key: str) -> Vec<u8> {
+    if n.get(key) is .Some(v) && v.as_str() is .Some(s) { return r.bytes(s) }
+    []
+}
+
+fn Reader.list(r: Reader, n: std.json.DocNode, key: str) -> Option<Vec<Vec<u8>>> {
+    let list = n.get(key)?
+    if list.is_null() { return .None }
+    .Some([r.bytes(list.at(i)?.as_str()?) for i in 0..list.len()])
+}
+
+fn value_of(n: std.json.DocNode) -> tsoptions.Value {
+    if n.as_str() is .Some(s) { return .String(std.bytes.of_str(s)) }
+    if n.as_bool() is .Some(b) { return .Bool(b) }
+    if n.as_f64() is .Some(number) { return .Number(number) }
+    if n.is_array() { return .Array([value_of(core.unwrap(n.at(i))) for i in 0..n.len()]) }
+    if !n.is_object() { return .Null }
+    let map: core.ByteMap<tsoptions.Value> = core.ByteMap.new()
+    let fields = n.fields()
+    while fields.next(n) is .Some(field) { map.set(std.bytes.of_str(field.key_str()), value_of(field.value)) }
+    .Object(map)
+}
+
+fn flag(n: std.json.DocNode, key: str) -> bool { n.get(key) is .Some(v) && v.as_bool() == .Some(true) }
+
+fn Reader.files(r: Reader, n: std.json.DocNode, key: str, mut files: Vec<vfs.MapFile>) {
+    let .Some(object) = n.get(key) else { return }
+    let fields = object.fields()
+    while fields.next(object) is .Some(field) {
+        let path = std.bytes.of_str(field.key_str())
+        files.retain { f => f.path != path }
+        if field.value.as_str() is .Some(s) { files.push(vfs.MapFile { path, text: r.bytes(s) }) }
+        else { files.push(vfs.MapFile { path, text: r.text(field.value, "symlink"), is_link: true }) }
+    }
+}
+
+fn Scenario.new(n: std.json.DocNode, threads: u64) -> Scenario needs { std.os.Libc, std.sys.Process } fails { std.sys.IoError } {
+    let r = Reader { latin1: flag(n, "latin1") }
+    let cwd = r.text(n, "cwd")
+    if cwd.is_empty() { cwd.push('/') }
+    let case_sensitivity: tspath.CaseSensitivity = if flag(n, "caseSensitive") { .CaseSensitive } else { .CaseInsensitive }
+    let files: Vec<vfs.MapFile> = []
+    r.files(n, "files", mut files)
+    let fs = if flag(n, "disk") { vfs.FS.os()? } else { vfs.FS.from_map(files.clone(), case_sensitivity) }
+    let more = files.clone()
+    r.files(n, "later", mut more)
+    let later: Option<vfs.FS> = if n.get("later").is_some() && threads == 0 { .Some(vfs.FS.from_map(more, case_sensitivity)) } else { .None }
+    if threads > 0 { fs = vfs.FS.cached(move fs) }
+    Scenario {
+        kind: show(r.text(n, "kind")),
+        fs,
+        later,
+        args: r.list(n, "args") ?? [],
+        others: r.list(n, "others") ?? [],
+        configs: [tspath.to_rooted_path(c, cwd) for c in r.list(n, "configs") ?? []],
+        text: r.text(n, "text"),
+        texts: r.list(n, "texts") ?? [],
+        base: r.text(n, "base"),
+        workspace: if r.list(n, "workspace") is .Some(list) { .Some([tspath.to_rooted_path(c, cwd) for c in list]) } else { .None },
+        probes: r.list(n, "probes") ?? [],
+        cwd,
+    }
+}
+
+/// The options that a config gets from the command line, and as they were written.
+fn Scenario.given(s: Scenario, args: [Vec<u8>]) -> (core.CompilerOptions, tsoptions.Value) needs { std.os.Libc } {
+    if args.is_empty() { return (core.CompilerOptions {}, .Null) }
+    let command_line = tsoptions.parse_command_line(args, s.fs, s.cwd)
+    let raw: core.ByteMap<tsoptions.Value> = core.ByteMap.new()
+    raw.set("compilerOptions", command_line.raw.clone())
+    (command_line.compiler_options.clone(), .Object(raw))
+}
+
+fn Scenario.host(s: Scenario) -> tsoptions.ParseConfigHost { tsoptions.ParseConfigHost { fs: s.fs, workspace: if s.workspace is .Some(list) { .Some(list.view_of()) } else { .None } } }
+
+/// What the config `i` gives, or `.None` if it can't be read.
+fn Scenario.config(s: Scenario, i: u64, mut out: Lines, cache: Option<view tsoptions.ExtendedConfigCache>) -> Option<tsoptions.ParsedCommandLine> needs { std.os.Libc, std.tasks.Tasks } {
+    out.add("config", [show(s.configs[i])])
+    let (options, raw) = s.given(s.args)
+    match tsoptions.get_parsed_command_line_of_config_file(s.configs[i], options, raw, s.host(), cache) {
+        .Err(error) => {
+            out.diagnostic("error", error)
+            .None
+        }
+        .Ok(p) => {
+            out.command_line(s, p)
+            .Some(p)
+        }
+    }
+}
+
+fn Scenario.run(s: Scenario, mut out: Lines) needs { std.os.Libc, std.tasks.Tasks } {
+    if s.kind == "command" {
+        out.command_line(s, tsoptions.parse_command_line(s.args, s.fs, s.cwd))
+    } else if s.kind == "build" {
+        let p = tsoptions.parse_build_command_line(s.args, s.fs, s.cwd)
+        out.build_options(p.build_options)
+        out.compiler_options(p.compiler_options)
+        out.add("raw", [json_text(p.raw)])
+        for project in p.projects { out.add("project", [show(project)]) }
+        for path in p.resolved_project_paths() { out.add("project path", [show(path)]) }
+        out.diagnostics("error", p.errors)
+    } else if s.kind == "config" {
+        let parsed: Vec<tsoptions.ParsedCommandLine> = []
+        for i in 0..s.configs.len() { if s.config(i, mut out, .None) is .Some(p) { parsed.push(p) } }
+        for i in 0..parsed.len() { for j in 0..i { out.add("equal", [yes(parsed[i].has_equal_options(parsed[j]))]) } }
+        if s.later is .Some(later) {
+            for i in 0..parsed.len() {
+                parsed[i].reload_file_names(later)
+                for file in parsed[i].file_names { out.add("later", [show(file)]) }
+                out.add("later literal", ["${parsed[i].literal_file_names().len()}"])
+            }
+        }
+    } else if s.kind == "source" || s.kind == "json" {
+        let base = tspath.to_rooted_path(if s.base.len() > 0 { s.base.view_of() } else { "." }, s.cwd)
+        let (options, raw) = s.given(s.args)
+        if s.kind == "source" {
+            out.command_line(s, tsoptions.parse_json_source_file_config_file_content(tsoptions.ConfigSource.parse(s.configs[0], s.text), s.host(), base, options, raw, .None))
+            return
+        }
+        let (value, errors) = tsoptions.parse_config_file_text_to_json(s.configs[0], s.text, s.fs)
+        out.add("json", [json_text(value)])
+        out.diagnostics("json error", errors)
+        let name: Vec<u8> = if s.base.len() > 0 { [] } else { s.configs[0].clone() }
+        out.command_line(s, tsoptions.parse_json_config_file_content(value, s.host(), base, options, name, .None))
+    } else if s.kind == "edits" {
+        let base = tspath.get_directory_path(s.configs[0])
+        let parsed = [tsoptions.parse_json_source_file_config_file_content(tsoptions.ConfigSource.parse(s.configs[0], text), s.host(), base, core.CompilerOptions {}, .Null, .None) for text in s.texts]
+        for i in 0..parsed.len() {
+            out.command_line(s, parsed[i])
+            for j in 0..i { out.add("equal", [yes(parsed[i].has_equal_options(parsed[j]))]) }
+        }
+    } else if s.kind == "raw" {
+        let doc = try { std.json.Doc.parse_bytes(s.text)? } catch { std.json.Bad { .. } => core.unreachable() }
+        out.compiler_options(tsoptions.finalize_raw_compiler_options(value_of(doc.root()), s.cwd))
+    } else if s.kind == "affects" {
+        let (a, _) = s.given(s.args)
+        let (b, _) = s.given(s.others)
+        out.add("affects", [
+            yes(tsoptions.compiler_options_affect_semantic_diagnostics(a, b)), yes(tsoptions.compiler_options_affect_declaration_path(a, b)), yes(tsoptions.compiler_options_affect_emit(a, b)), yes(a.equals(b)),
+        ])
+        tsoptions.for_each_compiler_option_affecting_build_info(a, { option, value => out.add("build info", [option.name(), json_text(value)]) })
+    } else {
+        assert(s.kind == "locale")
+        for text in s.args { out.add("locale", [show(text), yes(locale.is_valid(text))]) }
+    }
+}
+
+struct Shared {
+    scenario: Scenario
+    cache: tsoptions.ExtendedConfigCache
+}
+
+fn Shared.release(move s: Shared) {
+    let Shared { scenario, cache } = move s
+    scenario.release()
+    cache.release()
+}
+
+struct Job {
+    shared: std.sync.Shared<Shared>
+    start: u64
+}
+
+/// Reads every config twice, in an order that depends on the thread, and returns the lines of each.
+fn read_all(move job: Job) -> Vec<Vec<str>> needs { std.os.Libc, std.tasks.Tasks } {
+    let Job { shared, start } = move job
+    let told = std.sync.Shared.with(shared, { s =>
+        let count = s.scenario.configs.len()
+        let told: Vec<Vec<str>> = [[] for _ in 0..2 * count]
+        for i in 0..2 * count {
+            let at = (start * 7 + (if start % 2 == 0 { i % count } else { count - 1 - i % count })) % count
+            let out = Lines {}
+            let _ = s.scenario.config(at, mut out, .Some(s.cache))
+            told[i / count * count + at] = out.list
+        }
+        told
+    })
+    std.sync.Shared.release_with(move shared, { move s => s.release() })
+    told
+}
+
+fn run_file(file: str, threads: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let input = std.sys.Fs.read(file)?
+    let at: u64 = 0
+    while at < input.len() {
+        let end = input.view_of().find_byte(at, input.len(), '\n')
+        let doc = std.json.Doc.parse_bytes(input.view_of()[at..end])?
+        at = end + 1
+        let scenario = Scenario.new(doc.root(), threads)?
+        let out = Lines {}
+        if threads == 0 {
+            scenario.run(mut out)
+            scenario.release()
+        } else {
+            assert(scenario.kind == "config")
+            let count = scenario.configs.len()
+            let shared = std.sync.Shared.new(Shared { scenario, cache: tsoptions.ExtendedConfigCache.new() })
+            let told = on_threads(threads, { i => Job { shared: std.sync.Shared.share(shared), start: i } }, read_all, { move job =>
+                let Job { shared, start: _ } = move job
+                std.sync.Shared.release_with(move shared, { move s => s.release() })
+            })
+            std.sync.Shared.release_with(move shared, { move s => s.release() })
+            for i in 0..count {
+                out.list.append_cloned(told[0][i])
+                for t in told { if t[i] != told[0][i] || t[count + i] != told[0][i] { out.add("threads differ", []) } }
+            }
+        }
+        let name = if doc.root().get("name") is .Some(v) && v.as_str() is .Some(s) { s.clone() } else { "" }
+        let line = std.json.encode(Output { name, lines: out.list })
+        line.push("\n")
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+    }
+}
+
+/// Runs `entry` on `count` threads, each with the job that `new_job` makes for it.
+fn on_threads<J: ?Discard + std.Portable + std.Storable, R: std.Portable>(count: u64, new_job: u64 -> J, entry: (move J) -> R, drop_job: (move J) -> ()) -> Vec<R> needs { std.sys.Threads } {
+    let threads: Vec<std.sys.Thread<R>> = Vec.new_linear()
+    for i in 0..count {
+        match std.sys.Thread.spawn(new_job(i), .{ stack_bytes: .Some(512 << 20) }, entry) {
+            .Ok(t) => threads.push_linear(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move e
+                drop_job(move arg)
+                assert(false) // cannot start a thread
+            }
+        }
+    }
+    let results: Vec<R> = []
+    while threads.len() > 0 { results.push(std.sys.Thread.join(threads.pop_linear() ?? core.unreachable())) }
+    Vec.drain_with(move threads, { move t => let _ = std.sys.Thread.join(move t) })
+    results
+}

@@ -24,7 +24,7 @@ let stale = 0;
 const INLINE = "@inline(always)";
 
 function write(file, lines) {
-    const full = path.join(root, "blood/src", file);
+    const full = path.join(root, "blood", file);
     const text = [HEADER, ...lines].join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
     if (fs.existsSync(full) && fs.readFileSync(full, "utf8") === text) return;
     if (check) {
@@ -286,7 +286,7 @@ function writeSlots(f, v) {
 // Bases whose fields are read on any node that has them (Go's `FunctionLikeData()`, `BodyData()`, ...).
 const BASE_ACCESSORS = ["BodyBase", "CaseOrDefaultClauseBase", "ClassLikeBase", "FunctionLikeBase", "JSDocTagBase", "LiteralLikeNodeBase", "TemplateLiteralLikeNodeBase"];
 const NO_SLOT = 255;
-const HEADER_WORDS = 4; // `HEADER` in ast.blood
+const HEADER_WORDS = 4; // `HEADER` in ast/tree.blood
 
 const emitted = new Set();
 function fn(out, name, lines) {
@@ -555,7 +555,7 @@ function genForEachChild(children) {
 
 // The same fields in the same order as tools/oracle/ast/gen-fields.ts gives the Go and Rust dumpers.
 function genOracleFields() {
-    const out = ["namespace oracle", "", "/// Prints the fields of `n` that are not single child nodes.", "pub fn Dumper.fields(mut d: Dumper, n: ast.NodeId) {", "    match ast.tag_of(d.p.ast.kind(n)) {"];
+    const out = ["namespace oracle.parser", "", "/// Prints the fields of `n` that are not single child nodes.", "pub fn Dumper.fields(mut d: Dumper, n: ast.NodeId) {", "    match ast.tag_of(d.p.ast.kind(n)) {"];
     for (const n of nodes) {
         const calls = [];
         for (const m of n.members) {
@@ -570,7 +570,7 @@ function genOracleFields() {
         if (calls.length) out.push(`        .${n.name} => {`, ...calls, "        }");
     }
     out.push("        _ => {}", "    }", "}");
-    write("oracle/fields.blood", out);
+    write("oracle/parser/fields.blood", out);
 }
 
 // ── Diagnostic messages ───────────────────────────────────────────────────────
@@ -681,7 +681,7 @@ function genNodeModules() {
     for (const [name, go] of [["UNPREFIXED_NODE_CORE_MODULES", "UnprefixedNodeCoreModules"], ["EXCLUSIVELY_PREFIXED_NODE_CORE_MODULES", "ExclusivelyPrefixedNodeCoreModules"]]) {
         out.push(...table(name, "str", goStrings(src, go).map(str)));
     }
-    write("core/nodemodules.blood", out);
+    write("core/node_modules.blood", out);
 }
 
 genKinds();

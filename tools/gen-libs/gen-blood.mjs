@@ -6,7 +6,7 @@ import path from "node:path";
 import { ROOT } from "../lib/cli.mjs";
 
 const LIBS = path.join(ROOT, "ts-ref/tsc/internal/bundled/libs");
-const OUTPUT = path.join(ROOT, "blood/src/bundled/generated.blood");
+const OUTPUT = path.join(ROOT, "blood/bundled/generated.blood");
 
 const ESCAPES = { "\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t", "\0": "\\0", $: "$$" };
 const quote = (text) => `"${text.replace(/[\\"\n\r\t\0$]/g, (c) => ESCAPES[c])}"`;

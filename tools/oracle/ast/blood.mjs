@@ -6,5 +6,5 @@ import { buildBlood, buildGoAst, compareAll } from "../blood.mjs";
 
 main(() => {
     const go = buildGoAst();
-    compareAll(go, go, buildBlood("tsrs-blood", "oracle"));
+    compareAll(go, go, buildBlood("tsrs-blood", "oracle.parser"));
 });

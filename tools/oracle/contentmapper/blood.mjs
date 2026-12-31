@@ -118,7 +118,7 @@ if (isMain(import.meta.url))
         const options = args("Compare how Blood and Go talk to content mappers", { count: 4000, seed: 1, group: "", name: "", shown: 5 });
         checkSpawner();
         const go = buildGo("contentmapper", ["main.go", "spawn.go"]);
-        const blood = buildBlood("tsrs-blood-contentmapper", "contentmapper_oracle");
+        const blood = buildBlood("tsrs-blood-contentmapper", "oracle.contentmapper");
         const serve = (name) => [go, "serve", name];
         const [seed, count, shown] = [Number(options.seed), Number(options.count), Number(options.shown)];
         let different = 0;
