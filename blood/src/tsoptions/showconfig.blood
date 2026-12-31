@@ -1,0 +1,123 @@
+namespace tsoptions;
+
+/// Go `ConvertToTSConfig` and the code that writes it as JSON: what `--showConfig` prints, without the line break at the end.
+pub fn show_config(config: ParsedCommandLine, config_file_name: [u8]) -> Vec<u8> {
+    let config_file: Vec<u8> = if config_file_name.is_empty() { tspath.resolve(config.base_directory(), "tsconfig.json") } else { config_file_name.to_vec() };
+    let case_sensitivity = config.case_sensitivity();
+    let options = config.compiler_options;
+    let serialized = serialize_compiler_options(options, config_file, case_sensitivity);
+    let kept: core.ByteMap<Value> = core.ByteMap.new();
+    for i in 0..serialized.len() {
+        let key = serialized.key_at(i);
+        if !["showConfig", "configFile", "configFilePath", "help", "init", "listFilesOnly", "listEmittedFiles", "project", "build", "version"].any({ name => key.eq(name) }) { kept.set(key, serialized.value_at(i).to_owned()); }
+    }
+    add_implied_options(mut kept, options);
+
+    let result: core.ByteMap<Value> = core.ByteMap.new();
+    result.set("compilerOptions", .Object(kept));
+    if config.project_references is .Some(references) && references.len() > 0 { result.set("references", .Array([reference_value(r) for r in references])); }
+    if config.file_names.len() > 0 { result.set("files", .Array([Value.String(serialize_compiler_option_path(f, config_file, case_sensitivity)) for f in config.file_names])); }
+    if config.specs is .Some(specs) {
+        let include: [Vec<u8>] = specs.validated_include_specs;
+        if include.len() > 0 && !(include.len() == 1 && include[0].view_of().eq(DEFAULT_INCLUDE_SPEC)) { result.set("include", .Array([Value.String(s.clone()) for s in include])); }
+        if specs.validated_exclude_specs.len() > 0 { result.set("exclude", .Array([Value.String(s.clone()) for s in specs.validated_exclude_specs])); }
+    }
+    if config.compile_on_save == .Some(true) { result.set("compileOnSave", .Bool(true)); }
+    let out: Vec<u8> = [];
+    let is_valid = push_json(mut out, .Object(result), .Some("    "), 0);
+    assert is_valid;
+    out
+}
+
+fn reference_value(reference: core.ProjectReference) -> Value {
+    let map: core.ByteMap<Value> = core.ByteMap.new();
+    map.set("path", .String(reference.original_path.clone()));
+    if reference.circular { map.set("circular", .Bool(true)); }
+    .Object(map)
+}
+
+fn number_value(n: Option<i64>) -> Value { if n is .Some(n) { .Int(n) } else { .Null } }
+fn strings_value(list: Option<Vec<Vec<u8>>>) -> Value { if list is .Some(list) { .Array([Value.String(s.clone()) for s in list]) } else { .Null } }
+
+fn paths_value(paths: Option<core.PathMappings>) -> Value {
+    let .Some(paths) = paths else { return .Null };
+    let map: core.ByteMap<Value> = core.ByteMap.new();
+    for i in 0..paths.len() { map.set(paths.key_at(i), .Array([Value.String(s.clone()) for s in paths.substitutions_at(i)])); }
+    .Object(map)
+}
+
+fn plugins_value(plugins: Option<Vec<Vec<u8>>>) -> Value {
+    let .Some(plugins) = plugins else { return .Null };
+    let list: Vec<Value> = [];
+    for name in plugins {
+        let map: core.ByteMap<Value> = core.ByteMap.new();
+        map.set("name", .String(name.clone()));
+        list.push(.Object(map));
+    }
+    .Array(list)
+}
+
+/// Go `serializeCompilerOptionPath`: the path from the config file.
+fn serialize_compiler_option_path(value: [u8], config_file_path: [u8], case_sensitivity: tspath.CaseSensitivity) -> Vec<u8> {
+    if case_sensitivity.relative_path_from_directory(tspath.directory(config_file_path), value) is .Some(path) { tspath.ensure_path_is_non_module_name(path) } else { value.to_vec() }
+}
+
+fn serialize_compiler_option_paths(values: Option<Vec<Vec<u8>>>, config_file_path: [u8], case_sensitivity: tspath.CaseSensitivity) -> Value {
+    if values is .Some(list) { .Array([Value.String(serialize_compiler_option_path(v, config_file_path, case_sensitivity)) for v in list]) } else { .Null }
+}
+
+/// Go `serializeCompilerOptionEnumList`: libraries by their names.
+fn serialize_compiler_option_enum_list(values: Option<Vec<Vec<u8>>>) -> Value {
+    let .Some(list) = values else { return .Null };
+    .Array([Value.String(if name_of_lib(v) is .Some(name) { std.bytes.of_str(name) } else { v.clone() }) for v in list])
+}
+
+/// Go `impliedOption`: an option that others decide if it isn't given.
+struct ImpliedOption {
+    name: str
+    dependencies: Vec<str>
+    compute: fn(core.CompilerOptions) -> Implied
+}
+
+@derive(Copy, Eq)
+enum Implied { Bool(bool), Enum(i32) }
+
+fn implied_options() -> Vec<ImpliedOption> {
+    [
+        ImpliedOption { name: "module", dependencies: ["target"], compute: { o => .Enum(o.get_emit_module_kind().value) } },
+        ImpliedOption { name: "moduleResolution", dependencies: ["module", "target"], compute: { o => .Enum(o.get_module_resolution_kind().to_i32()) } },
+        ImpliedOption { name: "moduleDetection", dependencies: ["module", "target"], compute: { o => .Enum(o.get_emit_module_detection_kind().to_i32()) } },
+        ImpliedOption { name: "isolatedModules", dependencies: ["verbatimModuleSyntax"], compute: { o => .Bool(o.get_isolated_modules()) } },
+        ImpliedOption { name: "preserveConstEnums", dependencies: ["isolatedModules", "verbatimModuleSyntax"], compute: { o => .Bool(o.should_preserve_const_enums()) } },
+        ImpliedOption { name: "declaration", dependencies: ["composite"], compute: { o => .Bool(o.get_emit_declarations()) } },
+        ImpliedOption { name: "declarationMap", dependencies: ["declaration", "composite"], compute: { o => .Bool(o.get_are_declaration_maps_enabled()) } },
+        ImpliedOption { name: "incremental", dependencies: ["composite"], compute: { o => .Bool(o.is_incremental()) } },
+        ImpliedOption { name: "useDefineForClassFields", dependencies: ["target", "module"], compute: { o => .Bool(o.get_use_define_for_class_fields()) } },
+        ImpliedOption { name: "resolvePackageJsonExports", dependencies: ["moduleResolution", "module", "target"], compute: { o => .Bool(o.get_resolve_package_json_exports()) } },
+        ImpliedOption { name: "resolvePackageJsonImports", dependencies: ["moduleResolution", "resolvePackageJsonExports", "module", "target"], compute: { o => .Bool(o.get_resolve_package_json_imports()) } },
+        ImpliedOption { name: "resolveJsonModule", dependencies: ["moduleResolution", "module", "target"], compute: { o => .Bool(o.get_resolve_json_module()) } },
+        ImpliedOption { name: "allowJs", dependencies: ["checkJs"], compute: { o => .Bool(o.get_allow_js()) } },
+        ImpliedOption { name: "allowImportingTsExtensions", dependencies: ["rewriteRelativeImportExtensions"], compute: { o => .Bool(o.get_allow_importing_ts_extensions()) } },
+    ]
+}
+
+/// Whether an option is one of the first `given`, not an implied one.
+fn is_given(map: core.ByteMap<Value>, given: u64, name: str) -> bool { map.find(name) is .Some(i) && i < given }
+
+/// Go `addImpliedOptions`: options whose values follow from those that are given and differ from the default.
+fn add_implied_options(mut map: core.ByteMap<Value>, options: core.CompilerOptions) {
+    let default_options = core.CompilerOptions {};
+    let given = map.len();
+    for entry in implied_options() {
+        if is_given(map, given, entry.name) || !entry.dependencies.any({ name => is_given(map, given, name) }) { continue; }
+        let implied = (entry.compute)(options);
+        if implied == (entry.compute)(default_options) { continue; }
+        match implied {
+            .Bool(b) => { map.set(entry.name, .Bool(b)); }
+            .Enum(n) => {
+                let names = core.unwrap(core.unwrap(OptionMap.Compiler.get(entry.name)).enum_map());
+                if names.name_of(n) is .Some(name) { map.set(entry.name, .String(std.bytes.of_str(name))); }
+            }
+        }
+    }
+}

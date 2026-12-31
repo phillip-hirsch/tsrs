@@ -1,0 +1,233 @@
+/// Glob patterns of the language server protocol:
+/// https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#documentFilter
+/// - `*` matches one or more characters in a path segment
+/// - `?` matches one character in a path segment
+/// - `**` matches any number of path segments, including none
+/// - `{}` groups patterns into an "or" (`**/*.{ts,js}` matches all TypeScript and JavaScript files)
+/// - `[]` is a range of characters in a path segment (`example.[0-9]`), and `[!...]` matches those that are not in it
+/// - `/` matches one or more slashes, and any other character itself
+namespace glob;
+
+@derive(Eq)
+pub struct Glob {
+    elems: Vec<Element>
+}
+
+@derive(Eq)
+enum Element {
+    Slash
+    Literal(Vec<u8>)
+    Star
+    AnyChar
+    StarStar
+    Group(Vec<Glob>)
+    CharRange { negate: bool, low: u32, high: u32 }
+}
+
+const BAD_RANGE: str = "'[' patterns must be of the form [x-y]";
+
+/// The pattern, or the text of Go's error.
+pub fn parse(pattern: [u8]) -> Result<Glob, str> {
+    let at: u64 = 0;
+    parse_at(pattern, mut at, false)
+}
+
+/// Parses from `at` to the end, or if `nested` to the `}` or `,` after the member of a group.
+fn parse_at(pattern: [u8], mut at: u64, nested: bool) -> Result<Glob, str> {
+    let g = Glob { elems: [] };
+    let is_first = true;
+    let after_slash = false;
+    while at < pattern.len() {
+        let was_slash = after_slash;
+        after_slash = false;
+        match pattern[at] {
+            '/' => {
+                at += 1;
+                g.elems.push(.Slash);
+                after_slash = true;
+            }
+            '*' => {
+                at += 1;
+                if at < pattern.len() && pattern[at] == '*' {
+                    at += 1;
+                    if !is_first && !was_slash || at < pattern.len() && pattern[at] != '/' { return .Err("** may only be adjacent to '/'"); }
+                    g.elems.push(.StarStar);
+                } else {
+                    g.elems.push(.Star);
+                }
+            }
+            '?' => {
+                at += 1;
+                g.elems.push(.AnyChar);
+            }
+            '{' => {
+                let group: Vec<Glob> = [];
+                while pattern[at] != '}' {
+                    at += 1;
+                    match parse_at(pattern, mut at, true) {
+                        .Ok(member) => group.push(member)
+                        .Err(e) => return .Err(e)
+                    }
+                    if at == pattern.len() { return .Err("unmatched '{'"); }
+                }
+                at += 1;
+                g.elems.push(.Group(group));
+            }
+            '}' | ',' => {
+                if nested { return .Ok(g); }
+                g.parse_literal(pattern, mut at, false);
+            }
+            '[' => {
+                at += 1;
+                let negate = at < pattern.len() && pattern[at] == '!';
+                if negate { at += 1; }
+                let (low, error) = read_range_rune(pattern, mut at);
+                if !error.is_empty() { return .Err(error); }
+                if at == pattern.len() || pattern[at] != '-' { return .Err(BAD_RANGE); }
+                at += 1;
+                let (high, error) = read_range_rune(pattern, mut at);
+                if !error.is_empty() { return .Err(error); }
+                if at == pattern.len() || pattern[at] != ']' { return .Err(BAD_RANGE); }
+                at += 1;
+                g.elems.push(.CharRange { negate, low, high });
+            }
+            _ => g.parse_literal(pattern, mut at, nested)
+        }
+        is_first = false;
+    }
+    .Ok(g)
+}
+
+/// The rune and no error, or an error.
+fn read_range_rune(pattern: [u8], mut at: u64) -> (u32, str) {
+    let (r, size) = stringutil.decode_rune(pattern[at..]);
+    at += size;
+    (r, if r != stringutil.RUNE_ERROR || size > 1 { "" } else if size == 0 { BAD_RANGE } else { "invalid UTF-8 encoding" })
+}
+
+fn Glob.parse_literal(mut g: Glob, pattern: [u8], mut at: u64, nested: bool) {
+    let start = at;
+    while at < pattern.len() && !is_special(pattern[at], nested) { at += 1; }
+    g.elems.push(.Literal(pattern[start..at].to_vec()));
+}
+
+fn is_special(b: u8, nested: bool) -> bool {
+    b == '*' || b == '?' || b == '{' || b == '[' || b == '/' || nested && (b == '}' || b == ',')
+}
+
+pub fn Glob.to_bytes(g: Glob) -> Vec<u8> {
+    let out: Vec<u8> = [];
+    g.push_to(mut out);
+    out
+}
+
+fn Glob.push_to(g: Glob, mut out: Vec<u8>) {
+    for elem in g.elems {
+        match elem {
+            .Slash => out.push('/')
+            .Literal(text) => out.push_bytes(text)
+            .Star => out.push('*')
+            .AnyChar => out.push('?')
+            .StarStar => out.push_bytes("**")
+            .Group(members) => {
+                out.push('{');
+                for i in 0..members.len() {
+                    if i > 0 { out.push(','); }
+                    members[i].push_to(mut out);
+                }
+                out.push('}');
+            }
+            .CharRange { negate, low, high } => {
+                out.push('[');
+                if negate { out.push('!'); }
+                stringutil.push_rune(mut out, low);
+                out.push('-');
+                stringutil.push_rune(mut out, high);
+                out.push(']');
+            }
+        }
+    }
+}
+
+/// Go `Glob.Match`.
+pub fn Glob.matches(g: Glob, input: [u8]) -> bool { matches_elements(g.elems, input) }
+
+fn matches_elements(elems: [Element], input: [u8]) -> bool {
+    let i: u64 = 0;
+    let input = input;
+    while i < elems.len() {
+        let at = i;
+        i += 1;
+        match elems[at] {
+            .Slash => {
+                if !input.starts_with("/") { return false; }
+                input = skip_slashes(input);
+            }
+            .StarStar => {
+                // Special cases:
+                //  - **/a matches "a"
+                //  - **/ matches everything
+                //
+                // Note that if ** is followed by anything, it must be '/' (this is
+                // enforced by `parse`).
+                if i < elems.len() { i += 1; }
+                // A trailing ** matches anything.
+                if i == elems.len() { return true; }
+                // Backtracking: advance pattern segments until the remaining pattern
+                // elements match.
+                while input.len() > 0 {
+                    if matches_elements(elems[i..], input) { return true; }
+                    input = skip_slashes(input[input.find_byte(0, input.len(), '/')..]);
+                }
+                return false;
+            }
+            .Literal(text) => {
+                if !input.starts_with(text) { return false; }
+                input = input[text.len()..];
+            }
+            .Star => {
+                let segment = input[..input.find_byte(0, input.len(), '/')];
+                input = input[segment.len()..];
+                let start = i;
+                while i < elems.len() && !(elems[i] is .Slash) { i += 1; }
+                // A trailing * matches the entire segment.
+                if i == start { continue; }
+                // Backtracking: advance characters until remaining subpattern elements
+                // match.
+                let matched = false;
+                for j in 0..segment.len() {
+                    matched = matches_elements(elems[start..i], segment[j..]);
+                    if matched { break; }
+                }
+                if !matched { return false; }
+            }
+            .AnyChar => {
+                if input.len() == 0 || input[0] == '/' { return false; }
+                input = input[1..];
+            }
+            .Group(members) => {
+                // Append remaining pattern elements to each group member looking for a
+                // match.
+                for member in members {
+                    let branch = member.elems.clone();
+                    for elem in elems[i..] { branch.push(elem.clone()); }
+                    if matches_elements(branch, input) { return true; }
+                }
+                return false;
+            }
+            .CharRange { negate, low, high } => {
+                if input.len() == 0 || input[0] == '/' { return false; }
+                let (c, size) = stringutil.decode_rune(input);
+                if (c >= low && c <= high) == negate { return false; }
+                input = input[size..];
+            }
+        }
+    }
+    input.len() == 0
+}
+
+fn skip_slashes(input: [u8]) -> [u8] {
+    let i: u64 = 0;
+    while i < input.len() && input[i] == '/' { i += 1; }
+    input[i..]
+}

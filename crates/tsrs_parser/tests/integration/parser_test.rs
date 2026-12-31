@@ -298,3 +298,23 @@ fn test_common_js_module_indicator() {
         assert_eq!(file.common_js_module_indicator().is_some(), expected, "{file_name} {source}");
     }
 }
+
+// Not a Go test: Go panics on both files. The conflict marker becomes the token after `enum` or `if` was accepted as
+// the start of a declaration or class member.
+#[test]
+fn conflict_marker_after_unclosed_jsx_fragment() {
+    let parse_tsx = |source| {
+        parse_source_file(
+            SourceFileParseOptions { file_name: "/a.tsx".to_string(), ..Default::default() },
+            source,
+            ScriptKind::TSX,
+        )
+    };
+    let file = parse_tsx("function f<T extends ~<>{1 enum\n<<<<<<< x\nE {}");
+    assert_eq!(file.statements().nodes()[1].kind(), Kind::MissingDeclaration);
+
+    let file = parse_tsx("class C {\n  m<T extends ~<>{1 if\n<<<<<<< x\n() {}\n}");
+    let member = file.statements().nodes()[0].members()[1];
+    assert_eq!(member.kind(), Kind::PropertyDeclaration);
+    assert!(tsrs_ast::node_is_missing(member.name()));
+}

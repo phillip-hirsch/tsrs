@@ -1,0 +1,251 @@
+// Writes JSON as Go's `encoding/json/v2` does by default, and strings as Go's `strconv.Quote` does.
+namespace json;
+
+const HEX: str = "0123456789abcdef";
+
+/// Go `AppendQuote` with `AllowInvalidUTF8`: bytes that aren't UTF-8 become U+FFFD.
+pub fn push_string(mut out: Vec<u8>, s: [u8]) {
+    let is_valid = is_valid_utf8(s);
+    out.push('"');
+    let from: u64 = 0;
+    let i: u64 = 0;
+    while i < s.len() {
+        if is_valid { i = end_of_plain(s, i); }
+        if i >= s.len() { break; }
+        let c = s[i];
+        if c >= 0x80 {
+            let (r, size) = stringutil.decode_rune(s[i..]);
+            if r == 0xfffd && size == 1 {
+                out.push_bytes(s[from..i]);
+                out.push_bytes("\u{fffd}");
+                from = i + 1;
+            }
+            i += size;
+            continue;
+        }
+        i += 1;
+        if c != '"' && c != '\\' && c >= 0x20 { continue; }
+        out.push_bytes(s[from..i - 1]);
+        from = i;
+        match c {
+            '"' => out.push_bytes("\\\"")
+            '\\' => out.push_bytes("\\\\")
+            8 => out.push_bytes("\\b")
+            12 => out.push_bytes("\\f")
+            '\n' => out.push_bytes("\\n")
+            '\r' => out.push_bytes("\\r")
+            '\t' => out.push_bytes("\\t")
+            _ => {
+                out.push_bytes("\\u00");
+                out.push(HEX.byte((c >> 4).to_u64()));
+                out.push(HEX.byte((c & 15).to_u64()));
+            }
+        }
+    }
+    out.push_bytes(s[from..]);
+    out.push('"');
+}
+
+/// Appends the valid value in `text` as Go writes a `jsontext.Value`: without white space, and with strings in their shortest form.
+pub fn push_value(mut out: Vec<u8>, text: [u8]) {
+    let at = skip_space(text, 0);
+    while at < text.len() {
+        if text[at] != '"' {
+            out.push(text[at]);
+            at = skip_space(text, at + 1);
+            continue;
+        }
+        let start = at;
+        let has_escapes = try { skip_string(text, mut at)? } catch { SyntaxError {} => core.unreachable() };
+        if has_escapes {
+            let value: Vec<u8> = [];
+            try { read_string(text, mut start, mut value)?; } catch { SyntaxError {} => core.unreachable<()>() }
+            push_string(mut out, value);
+        } else {
+            out.push_bytes(text[start..at]);
+        }
+        at = skip_space(text, at);
+    }
+}
+
+/// What Go's `omitempty` leaves out: nothing, `null`, and a text, a list or an object without anything in it. `text` is a valid value.
+pub fn is_empty_value(text: [u8]) -> bool {
+    let start = skip_space(text, 0);
+    if start == text.len() || text[start] == 'n' { return true; }
+    let close: u8 = match text[start] { '"' => '"', '[' => ']', '{' => '}', _ => { return false; } };
+    let end = skip_space(text, start + 1);
+    // White space in a text is a part of it.
+    end < text.len() && text[end] == close && (close != '"' || end == start + 1)
+}
+
+/// `["a","b"]`
+pub fn push_strings(mut out: Vec<u8>, list: [Vec<u8>]) {
+    out.push('[');
+    for i in 0..list.len() {
+        if i > 0 { out.push(','); }
+        push_string(mut out, list[i]);
+    }
+    out.push(']');
+}
+
+/// Go `strconv.Quote`, which `%q` prints.
+pub fn push_quoted(mut out: Vec<u8>, s: [u8]) {
+    out.push('"');
+    let i: u64 = 0;
+    while i < s.len() {
+        let (r, size) = stringutil.decode_rune(s[i..]);
+        if r == 0xfffd && size == 1 { push_hex(mut out, "\\x", s[i].to_u32(), 2); } else { push_escaped_rune(mut out, r, '"'); }
+        i += size;
+    }
+    out.push('"');
+}
+
+pub fn quoted(s: [u8]) -> str {
+    let out: Vec<u8> = [];
+    push_quoted(mut out, s);
+    core.display(out)
+}
+
+/// Go `strconv.QuoteRune`.
+pub fn push_quoted_rune(mut out: Vec<u8>, r: u32) {
+    out.push('\'');
+    push_escaped_rune(mut out, r, '\'');
+    out.push('\'');
+}
+
+priv fn push_escaped_rune(mut out: Vec<u8>, r: u32, quote: u8) {
+    if r == quote.to_u32() || r == '\\' {
+        out.push('\\');
+        out.push(r.to_u8());
+        return;
+    }
+    if is_print(r) {
+        stringutil.push_rune(mut out, r);
+        return;
+    }
+    match r {
+        7 => out.push_bytes("\\a")
+        8 => out.push_bytes("\\b")
+        12 => out.push_bytes("\\f")
+        '\n' => out.push_bytes("\\n")
+        '\r' => out.push_bytes("\\r")
+        '\t' => out.push_bytes("\\t")
+        11 => out.push_bytes("\\v")
+        _ => if r < ' ' || r == 0x7f { push_hex(mut out, "\\x", r, 2); } else if r < 0x10000 { push_hex(mut out, "\\u", r, 4); } else { push_hex(mut out, "\\U", r, 8); }
+    }
+}
+
+fn push_hex(mut out: Vec<u8>, prefix: str, value: u32, digits: u32) {
+    out.push_bytes(prefix);
+    let i = digits;
+    while i > 0 {
+        i -= 1;
+        out.push(HEX.byte((value >> 4 * i & 15).to_u64()));
+    }
+}
+
+/// Go `strconv.IsPrint`.
+pub fn is_print(r: u32) -> bool {
+    let low: u64 = 0;
+    let high = PRINTABLE.len();
+    while low < high {
+        let middle = (low + high) / 2;
+        if r > PRINTABLE[middle].1 { low = middle + 1; } else { high = middle; }
+    }
+    low < PRINTABLE.len() && r >= PRINTABLE[low].0
+}
+
+// ── Reading into Go's types ───────────────────────────────────────────────────
+
+@derive(Copy)
+pub enum Integer {
+    Valid(i64)
+    NotAnInteger
+    OutOfRange
+}
+
+/// How Go reads a number of JSON into an integer with `bits` bits (at most 63 if it has no sign). It takes no fraction and no exponent.
+pub fn read_integer(number: [u8], bits: u32, is_signed: bool) -> Integer {
+    let is_negative = is_signed && number[0] == '-';
+    let digits = if is_negative { number[1..] } else { number };
+    let value: u64 = 0;
+    let too_long = false;
+    for c in digits {
+        if c < '0' || c > '9' { return .NotAnInteger; }
+        if value > 1_000_000_000_000_000_000 { too_long = true; } else { value = value * 10 + (c - '0').to_u64(); }
+    }
+    let limit = if is_signed { (1u64 << bits - 1) - if is_negative { 0 } else { 1 } } else { (1u64 << bits) - 1 };
+    if too_long || value > limit { return .OutOfRange; }
+    .Valid(if is_negative { 0 - value.to_i64() } else { value.to_i64() })
+}
+
+/// `skip_value` and `has_duplicate_names` in one: fails if an object in the value has the same name twice. A large text is read once less that way.
+pub fn skip_unique_value(text: [u8], mut at: u64, depth: u64) fails { SyntaxError } {
+    let kind = kind_at(text, at)?;
+    if kind != .Array && kind != .Object {
+        skip_value(text, mut at, depth)?;
+        return;
+    }
+    enter(depth)?;
+    let names: core.ByteMap<()> = core.ByteMap.new();
+    let close: u8 = if kind == .Array { ']' } else { '}' };
+    let more = first_element(text, mut at, close);
+    while more {
+        if kind == .Object {
+            let name: Vec<u8> = [];
+            read_string(text, mut at, mut name)?;
+            if names.has(name) { fail SyntaxError {}; }
+            names.set(name, ());
+            expect(text, mut at, ':')?;
+        }
+        skip_unique_value(text, mut at, depth + 1)?;
+        more = next_element(text, mut at, close)?;
+    }
+}
+
+/// Moves `at` over `null`, if that is there.
+pub fn skip_null(text: [u8], mut at: u64) -> bool fails { SyntaxError } {
+    if kind_at(text, at)? != .Null { return false; }
+    read_literal(text, mut at, "null")?;
+    true
+}
+
+/// Moves `at` over an integer. `null` is 0, as in Go.
+pub fn read_int(text: [u8], mut at: u64, bits: u32, is_signed: bool) -> i64 fails { SyntaxError } {
+    if skip_null(text, mut at)? { return 0; }
+    if kind_at(text, at)? != .Number { fail SyntaxError {}; }
+    let start = at;
+    skip_number(text, mut at)?;
+    match read_integer(text[start..at], bits, is_signed) { .Valid(value) => value, _ => fail SyntaxError {} }
+}
+
+/// Moves `at` over a string. `null` is empty, as in Go.
+pub fn read_text(text: [u8], mut at: u64) -> Vec<u8> fails { SyntaxError } {
+    let out: Vec<u8> = [];
+    if !skip_null(text, mut at)? { read_string(text, mut at, mut out)?; }
+    out
+}
+
+/// Moves `at` over the start of an array or object. Says whether there is an element. `null` has none.
+pub fn open(text: [u8], mut at: u64, first: u8, close: u8) -> bool fails { SyntaxError } {
+    if skip_null(text, mut at)? { return false; }
+    if text[at] != first { fail SyntaxError {}; }
+    first_element(text, mut at, close)
+}
+
+/// Moves `at` over the name of a member and the colon. Returns the place of the name in `names`, or the length of `names`.
+pub fn read_name(text: [u8], mut at: u64, names: [str]) -> u64 fails { SyntaxError } {
+    let start = at;
+    let has_escapes = skip_string(text, mut at)?;
+    let end = at;
+    expect(text, mut at, ':')?;
+    if !has_escapes { return place_in(names, text[start + 1..end - 1]); }
+    let name: Vec<u8> = [];
+    read_string(text, mut start, mut name)?;
+    place_in(names, name)
+}
+
+priv fn place_in(names: [str], name: [u8]) -> u64 {
+    for i in 0..names.len() { if name.eq(names[i]) { return i; } }
+    names.len()
+}

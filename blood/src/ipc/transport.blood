@@ -1,0 +1,82 @@
+namespace ipc;
+
+/// The descriptors of a connection to a child process. Go hides them behind an `io.ReadWriteCloser` and lets a goroutine wait for each. Here one thread waits for
+/// all of them (`AsyncConn.run`), so that it can be woken, and so that nobody closes one while another thread uses it.
+pub struct Transport {
+    input: std.os.Fd // the standard output of the child
+    wake: std.os.Fd // the other end of `Outgoing.wake`
+    errors: Option<std.os.Fd> // its standard error, if somebody wants that
+    error_line: Vec<u8> // what it printed after the last end of a line
+}
+
+/// Go's logger keeps a line until it ends. This one gives up on a line that has this many bytes, and starts another.
+const MAX_ERROR_LINE: u64 = 1 << 20;
+
+pub fn Transport.new(move input: std.os.Fd, move wake: std.os.Fd, move errors: Option<std.os.Fd>) -> Transport { Transport { input, wake, errors, error_line: [] } }
+
+/// Closes what is left of a transport.
+pub fn Transport.release(move t: Transport) needs { std.os.Libc } {
+    let Transport { input, wake, errors, .. } = move t;
+    std.os.close_quiet(move input);
+    std.os.close_quiet(move wake);
+    if move errors is .Some(fd) { std.os.close_quiet(move fd); }
+}
+
+/// Go `stderrLogger.Write`: reads once from the standard error of the child. Returns false at its end.
+fn Transport.read_errors(mut t: Transport, log: Log) -> bool needs { std.os.Libc } {
+    let .Some(fd) = t.errors else { return false };
+    let chunk = std.bytes.Bytes.with_capacity(16 << 10);
+    let count = try { chunk.read_from_fd_upto(fd, 16 << 10)? } catch { std.os.Errno { code } => return code == std.os.EINTR || code == std.os.EAGAIN };
+    for byte in chunk.view_of() {
+        if byte != '\n' { t.error_line.push(byte); }
+        if byte == '\n' || t.error_line.len() >= MAX_ERROR_LINE { t.log_error_line(log); }
+    }
+    count > 0
+}
+
+priv fn Transport.log_error_line(mut t: Transport, log: Log) needs { std.os.Libc } {
+    if t.error_line.view_of().ends_with("\r") { t.error_line.truncate(t.error_line.len() - 1); }
+    log.write("stderr", t.error_line);
+    t.error_line.clear();
+}
+
+fn Transport.close_errors(mut t: Transport) needs { std.os.Libc } {
+    if move std.Option.take(mut t.errors) is .Some(fd) { std.os.close_quiet(move fd); }
+}
+
+/// Takes the bytes out of the pipe that `Outgoing.wake` writes to.
+fn Transport.read_wake(t: Transport) needs { std.os.Libc } {
+    let bytes = std.bytes.Bytes.with_capacity(64);
+    let _ = try { bytes.read_from_fd_upto(t.wake, 64)? } catch { std.os.Errno { .. } => 0 };
+}
+
+/// Reads what is left of the standard error of a child that has ended: Go's `cmd.Wait` with `WaitDelay`, and then `stderrLogger.flush`. Another process can still have the pipe open,
+/// so this stops after `limit` nanoseconds.
+pub fn Transport.finish_errors(mut t: Transport, log: Log, limit: u64) needs { std.os.Libc, std.sys.Clock } {
+    let end = std.sys.Clock.now() + limit;
+    while t.errors.is_some() {
+        let now = std.sys.Clock.now();
+        if now >= end || !t.wait_for_errors((end - now) / 1_000_000 + 1) || !t.read_errors(log) { break; }
+    }
+    if t.error_line.len() > 0 { t.log_error_line(log); }
+}
+
+/// Whether there is something to read before the time is over.
+priv fn Transport.wait_for_errors(t: Transport, milliseconds: u64) -> bool needs { std.os.Libc } {
+    let .Some(fd) = t.errors else { return false };
+    let batch = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLIN);
+    try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), milliseconds.to_i32())? > 0 } catch { std.os.Errno { code } => code == std.os.EINTR }
+}
+
+/// What a connection writes to a log, under the name of its mapper. Go wraps the protocol in a `loggingProtocol`.
+pub struct Log {
+    pub logger: Logger
+    pub name: Vec<u8>
+}
+
+fn Log.write(l: Log, prefix: str, text: [u8]) needs { std.os.Libc } { l.logger.log(l.name, prefix, text); }
+
+pub fn Log.release(move l: Log) {
+    let Log { logger, .. } = move l;
+    logger.release();
+}

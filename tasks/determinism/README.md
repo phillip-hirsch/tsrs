@@ -3,7 +3,7 @@
 This Rust task checks that tsrs reports the same ordered errors and exit status as
 the matching npm Go compiler, across checker assignments, checker counts, and
 repeated runs. Every project in `bench/projects.json` is covered: currently 22
-projects and 528 comparisons. Compiler errors are valid results; compiler crashes
+projects and 528 comparisons, or 264 on a machine with 4 CPUs. Compiler errors are valid results; compiler crashes
 and incomplete runs always fail.
 
 These comparisons check parity, stability across configurations, and repeated-run stability separately.
@@ -93,7 +93,8 @@ defaults; every other row adds `--fast`:
 | `random:1`, `random:2`, `random:3` | max | 1 per seed |
 
 `max` means the available CPU parallelism, capped at the compiler limit of 256;
-the task passes its numeric value and logs it. Both labels run even if max is 4.
+the task passes its numeric value and logs it. If max is 4, the `max` rows are left out,
+because they would repeat the `4` rows.
 The compiler may further cap the actual checker count to the number of files.
 Projects and compiler invocations run sequentially in catalog and matrix order.
 CI checks the full catalog in one task invocation, sharing one tooling install

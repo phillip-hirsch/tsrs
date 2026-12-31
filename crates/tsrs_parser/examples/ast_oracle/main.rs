@@ -208,7 +208,7 @@ impl Dumper {
                 diag.pos().map_or(-1_i64, i64::from),
                 diag.len().map_or(-1_i64, i64::from)
             );
-            escape(&mut self.sb, diag.message_text());
+            escape(&mut self.sb, &diag.localize());
             let _ = write!(self.sb, " C{} R", diag.message_chain().len());
             for r in diag.related_information() {
                 let _ = write!(

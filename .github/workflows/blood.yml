@@ -1,0 +1,100 @@
+name: Blood
+
+permissions: {}
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize]
+    paths: &paths
+      - ".github/workflows/blood.yml"
+      - "blood/**"
+      - "tools/gen-ast/**"
+      - "tools/gen-libs/**"
+      - "tools/gen-contentmapper/**"
+      - "tools/gen-locale/**"
+      - "tools/gen-tsoptions/**"
+      - "tools/lib/**"
+      - "tools/oracle/**"
+      - "Cargo.toml"
+  push:
+    branches:
+      - main
+    paths: *paths
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.ref_name != 'main' }}
+
+jobs:
+  parser:
+    name: Blood parser
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BLOOD_VERSION: 0.0.28
+    steps:
+      - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
+
+      - uses: oxc-project/setup-node@f46a72f95efdc55273fcd042d61c84e723b2892c # v1.4.1
+
+      - name: Read TypeScript reference commit
+        id: ts
+        run: echo "commit=$(node npm/build.mjs --print-typescript-commit)" >> "$GITHUB_OUTPUT"
+
+      - name: Check out TypeScript source and testdata
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/TypeScript
+          ref: ${{ steps.ts.outputs.commit }}
+          path: ts-ref
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: ts-ref/tsc/go.mod
+          cache-dependency-path: ts-ref/tsc/go.sum
+
+      - name: Install Blood
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, lint and test
+        id: check
+        working-directory: blood
+        run: blood check && blood lint && blood test
+
+      - name: Check the generated files
+        run: |
+          node tools/gen-ast/gen-blood.mjs --check
+          node tools/gen-tsoptions/gen-blood.mjs --check
+          node tools/gen-locale/gen-blood.mjs --check
+          node tools/gen-libs/gen-blood.mjs --check
+          node tools/gen-contentmapper/gen-blood.mjs --check
+
+      - name: Compare with the Go parser on every conformance and library file
+        run: node tools/oracle/ast/blood.mjs
+
+      - name: Compare with the Go binder on every conformance and library file
+        run: node tools/oracle/binder/blood.mjs
+
+      - name: Compare the functions under module resolution with Go
+        run: node tools/oracle/leaf/blood.mjs
+
+      - name: Compare module resolution with Go
+        run: node tools/oracle/module/blood.mjs
+
+      - name: Compare tsconfig.json and command line parsing with Go
+        run: node tools/oracle/tsoptions/blood.mjs
+
+      # These two also run if another comparison failed, so that one difference doesn't hide the next.
+      - name: Compare the loading of programs with Go
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: node tools/oracle/program/blood.mjs
+
+      - name: Compare content mappers with Go, with real mappers
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: node tools/oracle/contentmapper/blood.mjs

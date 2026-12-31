@@ -191,7 +191,7 @@ func (d *dumper) node(n *ast.Node, depth int, parent *ast.Node, tag byte) {
 func (d *dumper) diagnostics(tag string, diags []*ast.Diagnostic) {
 	for _, diag := range diags {
 		fmt.Fprintf(&d.sb, "%s %d %d %d %d ", tag, diag.Code(), int(diag.Category()), diag.Pos(), diag.Len())
-		escape(&d.sb, diag.MessageText())
+		escape(&d.sb, diag.String())
 		fmt.Fprintf(&d.sb, " C%d R", len(diag.MessageChain()))
 		for _, r := range diag.RelatedInformation() {
 			fmt.Fprintf(&d.sb, " %d:%d:%d", r.Code(), r.Pos(), r.Len())

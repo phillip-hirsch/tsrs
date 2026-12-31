@@ -1,0 +1,165 @@
+/// Go `includeprocessor.go` and `processingDiagnostic.go`: the errors that loading found, with the reasons why the files are in the program. Go keeps each answer. Here
+/// the errors are worked out once, when the program is made.
+namespace program;
+
+/// Go `getDiagnostics`: each error once, in their order.
+fn OpenProgram.include_diagnostics(o: OpenProgram, processing: [ProcessingDiagnostic]) -> Vec<ast.FileDiagnostic> {
+    let p = o.program;
+    let result = [o.processing_diagnostic(d) for d in processing];
+    let numbers: Vec<u32> = []; // of the resolutions with an error
+    for made in p.made { numbers.append_cloned(made.with_diagnostics); }
+    if numbers.len() > 0 {
+        let used: Vec<u32> = [];
+        for file in p.files {
+            add_used(mut used, numbers, p.resolutions_of(file));
+            add_used(mut used, numbers, p.type_resolutions_of(file));
+        }
+        add_used(mut used, numbers, p.automatic_type_directive_resolutions());
+        for lib in p.libs { if lib is .Some(l) && numbers.contains(l.resolution) { used.push(l.resolution); } }
+        for number in used { p.resolver.with_result(number, { r => for d in r.resolution_diagnostics { result.push(d.in_file("")); } }); }
+    }
+    ast.compact(mut result);
+    result
+}
+
+priv fn add_used(mut used: Vec<u32>, numbers: [u32], entries: [ResolutionEntry]) { for entry in entries { if numbers.any({ n => n == entry.result }) && !used.contains(entry.result) { used.push(entry.result); } } }
+
+/// Go `explainRedirectAndImpliedFormat`.
+pub fn OpenProgram.explain_redirect_and_implied_format(o: OpenProgram, path: u32, relative_to: Option<[u8]>) -> Vec<ast.FileDiagnostic> {
+    let p = o.program;
+    let info = p.paths[path.to_u64()];
+    let result: Vec<ast.FileDiagnostic> = [];
+    if info.file == NONE && info.redirect == NONE { return result; }
+    if info.source_of_output != NONE { result.push(ast.new_compiler_diagnostic(diagnostics.FILE_IS_OUTPUT_OF_PROJECT_REFERENCE_SOURCE_0, [p.shown_name(p.name_of(info.source_of_output), relative_to)])); }
+    if info.redirect != NONE {
+        result.push(ast.new_compiler_diagnostic(diagnostics.FILE_REDIRECTS_TO_FILE_0, [p.shown_name(p.name_of(p.file_at(path).file), relative_to)]));
+        return result;
+    }
+    let file = p.file_at(path);
+    if !p.tree_of(file).is_external_or_common_js_module(file.root) { return result; }
+
+    let directory = p.package_json_directory(file);
+    let package_json = if directory.is_empty() { "" } else { p.shown_name(tspath.resolve(directory, "package.json"), relative_to) };
+    let format = o.get_implied_node_format_for_emit(file);
+    if format == core.ModuleKind.ES_NEXT {
+        if file.meta.package_json_type == .Module { result.push(ast.new_compiler_diagnostic(diagnostics.FILE_IS_ECMA_SCRIPT_MODULE_BECAUSE_0_HAS_FIELD_TYPE_WITH_VALUE_MODULE, [package_json])); }
+    } else if format == core.ModuleKind.COMMON_JS {
+        result.push(if file.meta.package_json_type != .None {
+            ast.new_compiler_diagnostic(diagnostics.FILE_IS_COMMON_JS_MODULE_BECAUSE_0_HAS_FIELD_TYPE_WHOSE_VALUE_IS_NOT_MODULE, [package_json])
+        } else if directory.len() > 0 {
+            ast.new_compiler_diagnostic(diagnostics.FILE_IS_COMMON_JS_MODULE_BECAUSE_0_DOES_NOT_HAVE_FIELD_TYPE, [package_json])
+        } else {
+            ast.new_compiler_diagnostic(diagnostics.FILE_IS_COMMON_JS_MODULE_BECAUSE_PACKAGE_JSON_WAS_NOT_FOUND, [])
+        });
+    }
+    result
+}
+
+/// Go `processingDiagnostic.toDiagnostic`.
+priv fn OpenProgram.processing_diagnostic(o: OpenProgram, d: ProcessingDiagnostic) -> ast.FileDiagnostic {
+    if d.explanation is .Some(explanation) { return o.explain_file(d, explanation); }
+    let p = o.program;
+    let r = p.reasons[d.reason.to_u64()];
+    let l = p.reference_location(r);
+    let a = p.tree_of(l.file);
+    let info: ast.FileInfo = a.file(l.file.root);
+    if r.kind == .TypeReferenceDirective {
+        let lists: view ast.FileLists = a.lists_of(info);
+        let reference = info.type_reference_directives.of(lists.type_reference_directives)[r.index.to_u64()];
+        return p.diagnostic_at(l, diagnostics.CANNOT_FIND_TYPE_DEFINITION_FILE_FOR_0, [core.display(reference.file_name)]);
+    }
+    let lists: view ast.FileLists = a.lists_of(info);
+    let reference = info.lib_reference_directives.of(lists.lib_reference_directives)[r.index.to_u64()];
+    let name = tspath.to_file_name_lower_case(reference.file_name);
+    let short = name.view_of();
+    if short.starts_with("lib.") { short = short["lib.".len()..]; }
+    if short.ends_with(".d.ts") { short = short[..short.len() - ".d.ts".len()]; }
+    if core.get_spelling_suggestion_for_strings(short, tsoptions.lib_names()) is .Some(suggestion) { return p.diagnostic_at(l, diagnostics.CANNOT_FIND_LIB_DEFINITION_FOR_0_DID_YOU_MEAN_1, [core.display(name), suggestion]); }
+    p.diagnostic_at(l, diagnostics.CANNOT_FIND_LIB_DEFINITION_FOR_0, [core.display(name)])
+}
+
+/// Go `createDiagnosticExplainingFile`: the error, with all reasons for the file below it and remarks at the places that they come from.
+priv fn OpenProgram.explain_file(o: OpenProgram, d: ProcessingDiagnostic, explanation: Explanation) -> ast.FileDiagnostic {
+    let p = o.program;
+    let reasons: Vec<u32> = [];
+    if d.file != NONE { reasons = p.reasons_of(d.file); }
+    if d.reason != NONE && !reasons.contains(d.reason) { reasons.push(d.reason); }
+    // The error goes to an import or directive: the one that caused it, or else the first.
+    let place: Option<u32> = .None;
+    let related: Vec<ast.FileDiagnostic> = [];
+    if d.reason != NONE && p.has_place(d.reason) { place = .Some(d.reason); }
+    for reason in reasons {
+        if place.is_none() && p.has_place(reason) { place = .Some(reason); } else if place != .Some(reason) {
+            if o.related_info(p.reasons[reason.to_u64()]) is .Some(info) { related.push(info); }
+        }
+    }
+    let chain: Vec<ast.FileDiagnostic> = [];
+    if place.is_none() || reasons.len() != 1 {
+        let because = ast.new_compiler_diagnostic(diagnostics.THE_FILE_IS_IN_THE_PROGRAM_BECAUSE_COLON, []);
+        because.message_chain = [o.explain_reason(p.reasons[reason.to_u64()], .None) for reason in reasons];
+        chain.push(because);
+    }
+    if d.file != NONE { for more in move o.explain_redirect_and_implied_format(d.file, .None) { chain.push(more); } }
+    let result = if place is .Some(reason) {
+        p.diagnostic_at(p.reference_location(p.reasons[reason.to_u64()]), explanation.message, explanation.args)
+    } else {
+        ast.new_compiler_diagnostic(explanation.message, explanation.args)
+    };
+    result.message_chain = chain;
+    result.related_information = related;
+    result
+}
+
+/// Whether the reason is an import or directive in the text of a file.
+priv fn Program.has_place(p: Program, reason: u32) -> bool {
+    let r = p.reasons[reason.to_u64()];
+    r.is_referenced_file() && r.synthetic == .None
+}
+
+/// The reasons why the file at a path number is in the program, in their order.
+pub fn Program.reasons_of(p: Program, path: u32) -> Vec<u32> {
+    let result: Vec<u32> = [];
+    let next = p.paths[path.to_u64()].first_reason;
+    while next != NONE {
+        result.push(next);
+        next = p.reasons[next.to_u64()].next;
+    }
+    result
+}
+
+/// Go `ExplainFiles`: the text of `--explainFiles`.
+pub fn OpenProgram.explain_files(o: OpenProgram, current_directory: [u8]) -> Vec<u8> {
+    let p = o.program;
+    let out: Vec<u8> = [];
+
+    let explained: u64 = 0;
+    let next: u64 = 0;
+    for r in p.redirects {
+        while explained < r.index.to_u64() {
+            o.push_explanation(mut out, p.files[next].path, p.files[next].file, current_directory);
+            next += 1;
+            explained += 1;
+        }
+        o.push_explanation(mut out, r.path, r.file, current_directory);
+        explained += 1;
+    }
+    for file in p.files[next..] { o.push_explanation(mut out, file.path, file.file, current_directory); }
+    out
+}
+
+priv fn OpenProgram.push_explanation(o: OpenProgram, mut out: Vec<u8>, path: u32, file: u32, current_directory: [u8]) {
+    let p = o.program;
+    let relative_to: Option<[u8]> = .Some(current_directory);
+    out.push_bytes(p.shown_name(p.name_of(file), relative_to));
+    out.push('\n');
+    for reason in p.reasons_of(path) { push_line(mut out, o.explain_reason(p.reasons[reason.to_u64()], relative_to)); }
+    // Go keeps the lines that an error about the casing of this file already has, and those have full names.
+    let is_known = p.processing_diagnostics.view_of().any({ d => d.file == path });
+    for d in o.explain_redirect_and_implied_format(path, if is_known { .None } else { relative_to }) { push_line(mut out, d); }
+}
+
+priv fn push_line(mut out: Vec<u8>, d: ast.FileDiagnostic) {
+    out.push_bytes("   ");
+    out.push_bytes(d.text());
+    out.push('\n');
+}

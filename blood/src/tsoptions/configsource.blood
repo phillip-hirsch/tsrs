@@ -1,0 +1,91 @@
+namespace tsoptions;
+
+/// The tree of a `tsconfig.json`. Go has an `ast.SourceFile` in a `TsConfigSourceFile`.
+pub struct ConfigSource {
+    pub ast: ast.Ast
+    pub root: ast.NodeId
+    pub file_name: Vec<u8>
+    pub diagnostics: Vec<ast.FileDiagnostic> // of the parser
+}
+
+/// Go `NewTsconfigSourceFileFromFilePath`.
+pub fn ConfigSource.parse(file_name: [u8], text: [u8]) -> ConfigSource {
+    let p = parser.Parser.new();
+    let root = p.parse_source_file(core.display(file_name), ast.ExternalModuleIndicatorOptions.NONE, text, .JSON);
+    p.ast.trim(); // a project can refer to hundreds of configs
+    let source = ConfigSource { ast: move p.ast, root, file_name: file_name.to_vec(), diagnostics: [] };
+    let found: Vec<ast.FileDiagnostic> = [];
+    let file = source.ast.file(root);
+    let lists: view ast.FileLists = source.ast.lists_of(file);
+    for d in file.diagnostics.of(lists.diagnostics) { found.push(parse_diagnostic(source, d)); }
+    source.diagnostics = found;
+    source
+}
+
+pub fn ConfigSource.text(s: ConfigSource) -> [u8] { s.ast.source(s.ast.file(s.root)) }
+
+/// The place of a node without the comments and spaces before it.
+fn ConfigSource.range_of(s: ConfigSource, node: ast.NodeId) -> core.TextRange {
+    core.new_text_range(scanner.skip_trivia(s.text(), s.ast.pos(node)), s.ast.end(node))
+}
+
+/// The value in the file.
+fn ConfigSource.root_expression(s: ConfigSource) -> Option<ast.NodeId> {
+    let statements = s.ast.nodes_of(s.ast.source_file_statements(s.root));
+    if statements.count == 0 { .None } else { .Some(s.ast.expression_statement_expression(s.ast.at(statements, 0))) }
+}
+
+/// Go `getTsConfigObjectLiteralExpression`.
+fn ConfigSource.object(s: ConfigSource) -> Option<ast.NodeId> {
+    let root = s.root_expression()?;
+    if s.ast.kind(root) == .ObjectLiteralExpression { .Some(root) } else { .None }
+}
+
+/// The text of a name that isn't computed. Go `TryGetTextOfPropertyName`.
+fn ConfigSource.name_text(s: ConfigSource, name: ast.NodeId) -> Option<[u8]> {
+    match s.ast.kind(name) {
+        .Identifier | .PrivateIdentifier | .StringLiteral | .NumericLiteral | .BigIntLiteral | .NoSubstitutionTemplateLiteral => .Some(s.ast.bytes(s.ast.text(name)))
+        .ComputedPropertyName => {
+            let expression = s.ast.computed_property_name_expression(name);
+            if s.ast.is_string_or_numeric_literal_like(expression) { .Some(s.ast.bytes(s.ast.text(expression))) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Go `ForEachPropertyAssignment`: the first property with this name.
+fn ConfigSource.property(s: ConfigSource, object: ast.NodeId, key: [u8]) -> Option<ast.NodeId> {
+    let properties = s.ast.properties(object);
+    for i in 0..properties.count {
+        let property = s.ast.at(properties, i);
+        if s.ast.kind(property) != .PropertyAssignment { continue; }
+        if s.name_text(s.ast.property_assignment_name(property)) is .Some(name) { if name.eq(key) { return .Some(property); } }
+    }
+    .None
+}
+
+/// The value of a property.
+fn ConfigSource.property_value(s: ConfigSource, object: ast.NodeId, key: [u8]) -> Option<ast.NodeId> { .Some(s.ast.property_assignment_initializer(s.property(object, key)?)) }
+
+/// Go `ForEachTsConfigPropArray`: the value of a property of the file.
+fn ConfigSource.config_value(s: ConfigSource, key: [u8]) -> Option<ast.NodeId> { s.property_value(s.object()?, key) }
+
+/// Go `getCompilerOptionsObjectLiteralSyntax`.
+fn ConfigSource.compiler_options_object(s: ConfigSource) -> Option<ast.NodeId> {
+    let value = s.config_value("compilerOptions")?;
+    if s.ast.kind(value) == .ObjectLiteralExpression { .Some(value) } else { .None }
+}
+
+fn ConfigSource.elements(s: ConfigSource, node: ast.NodeId) -> Option<ast.Nodes> {
+    if s.ast.kind(node) == .ArrayLiteralExpression { .Some(s.ast.elements(node)) } else { .None }
+}
+
+/// The first element of a list that is this string.
+fn ConfigSource.find_string(s: ConfigSource, list: ast.NodeId, text: [u8]) -> Option<ast.NodeId> {
+    let elements = s.elements(list)?;
+    for i in 0..elements.count {
+        let element = s.ast.at(elements, i);
+        if s.ast.kind(element) == .StringLiteral && s.ast.bytes(s.ast.text(element)).eq(text) { return .Some(element); }
+    }
+    .None
+}

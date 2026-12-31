@@ -1,0 +1,597 @@
+# Porting guide: TypeScript 7 (Go) to Blood
+
+This folder holds the Blood version of tsrs. It is being written in stages next to the Rust code, which stays the
+shipped version until the Blood version passes the same tests. `docs/PORTING.md` applies here too: the Go code at
+the pinned commit is the specification, and a port keeps its names (in snake_case), structure, order and
+diagnostics. This file covers what is different in Blood.
+
+## Stages
+
+[`PLAN.md`](PLAN.md) splits the stages into parts, one pull request each, and has the state of each part.
+
+1. Scanner and parser, with the core and AST code they need. **Done.**
+2. Binder, module resolution, config and command line parsing, loading a program (**done**), checker.
+3. JavaScript and declaration output, command line, incremental builds.
+4. Language server, API, lint.
+5. Remove the Rust code, once the Blood version passes the same tests.
+
+## Commands
+
+`package.blood` pins Blood 0.0.28. Run these in `blood/`:
+
+```sh
+blood check --all-errors
+blood lint
+blood test
+blood build --release --lto full -o ../target/tsrs-blood
+```
+
+The acceptance tests run every conformance and library file through the pinned Go code and through this one. Run them from the
+repository root:
+
+- `node tools/oracle/ast/blood.mjs` compares the trees, diagnostics and file fields of the parser.
+- `node tools/oracle/binder/blood.mjs` compares the symbols, tables, flow nodes and diagnostics of the binder, the JSDoc that a
+  checker asks for, and the answers of the name and reference resolvers. It uses one thread, and then four that read each other's files.
+  Each identifier is resolved inside its own file. So no comparison reaches what the resolvers do across files: the error for an enum member of
+  another file under `isolatedModules` (TS1281), the export of a UMD module of another file, and the hooks that only a checker fills in, such as
+  `get_element_access_expression_name`, the one for merged symbols and the cache for scope changes. Compare those with the checker.
+
+- `node tools/oracle/module/blood.mjs` compares module resolution, with its traces: the imports of every test of the test suite (2,319 scenarios), 3,000 random package trees in memory, 1,000 more
+  whose files change in between, and 150 of each kind on the disk with links, odd names and files that can't be read. Each set runs without caches and then with one set of caches on one
+  and on four threads. `--seed N` gives other random trees. `--project DIR` compares the names that the files in an installed `node_modules` import.
+  The Go program stops itself above 2 GB: a package whose `imports` lead back to themselves with a longer name made it take 136 GB once.
+- `node tools/oracle/leaf/blood.mjs` compares the functions below it on random input: paths, versions and ranges, globs, `package.json`, dynamic file names and
+  content mapper filters.
+
+- `node tools/oracle/tsoptions/blood.mjs` compares how configs and command lines are read: options, file lists and their order, wildcard directories, output paths, `--showConfig` and
+  each diagnostic with its place. It takes all 4,549 configs and command lines of the test suite and of Go's unit tests, and random ones that are often wrong. Then all configs
+  are read again with one cache for those that others extend, on one and on four threads. `--seed N` gives other random ones. `--project DIR` compares the configs of a project.
+- `node tools/oracle/program/blood.mjs` loads programs and compares the files and their order, the texts of `--explainFiles`, what each name in each file leads to, the project references, and all
+  errors that don't need a checker. It takes the scenarios of the test suite, random projects in memory and on the disk, projects with content mappers that run, and edits of one file. Each is loaded
+  with one thread and then with four, twice. `--group NAME` runs one group (`commandBaselines`, `caseScenarios`, `withRealLibs`, `edited`, `special`, `random`, `randomOnDisk`, `mappers` or `randomMappers`), `--seed N` and
+  `--count N` choose the random ones, and `--project CONFIG` loads an installed project. Go walks some maps in random order. Where Blood differs, Go runs 40 times more, and one of its answers has to match.
+- `node tools/oracle/contentmapper/blood.mjs` starts content mappers that answer, fail, are slow, send broken messages, print too much or end early, and compares each result and error. It also compares
+  random span maps, messages and frames. It takes about a minute and leaves no process behind. `--group NAME` and `--name TEXT` select scenarios.
+
+To fuzz, point `ORACLE_GO` and `ORACLE_RS` at the two binaries that a script builds in `target/blood-oracle/bin` and run
+`node tools/fuzz/parser.mjs`. Rerun a finding a few times: Go picks spelling suggestions in random order, so it
+can differ from itself.
+
+`gen-blood.mjs` in `tools/gen-ast`, `tools/gen-tsoptions`, `tools/gen-locale`, `tools/gen-libs` and `tools/gen-contentmapper` writes the generated files, which start with `Code generated`. Never edit those.
+`tools/gen-check.sh` runs all of them, too: it writes the files and fails if one has changed. With `--check` they only compare.
+
+## Layout
+
+One namespace per Go package, one file per Go file where the size allows it: `core`, `stringutil`, `jsnum`,
+`tspath`, `diagnostics`, `json`, `glob`, `semver`, `nativepath`, `vfs`, `vfsmatch`, `packagejson`, `contentmapper`, `module`, `ast`, `scanner`, `parser`, `binder`, `locale`, `outputpaths`, `tsoptions`,
+`bundled`, `symlinks`, `spanmap`, `jsonrpc`, `ipc`, `xxh3`, `program`. Go's package `compiler` is `program` here, because Blood keeps the name `compiler` for itself.
+`vfs` has `osvfs`, `cachedvfs`, `iovfs`, `vfstest`, `internal` and `walkdir` of Go in one namespace, because they are the variants of one enum. The programs `oracle`,
+`binder_oracle`, `module_oracle`, `tsoptions_oracle`, `program_oracle` and `contentmapper_oracle` print what the comparisons need. `module_oracle`, `tsoptions_oracle` and `program_oracle` also measure (see their `main.blood`). So does `binder_oracle`: it takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit`, `climb` or `containers`),
+rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the same work in Rust.
+
+## Tree
+
+- `ast.Ast` holds the trees of the files one parser read. Nodes, lists, symbols and flow nodes are runs of words in one flat
+  vector, and `NodeId`, `ListId` and the others are indexes into it plus the base of the `Ast` ("Threads and checkers"). Index 0 is
+  Go's nil. Go's `*Node` that can be nil is `Option<NodeId>`.
+- A node is a header of four words (kind and length, flags, position, parent) with its `u32` slots right after it, and then the
+  fields that the binder writes. `Ast.end` adds the length to the position; a node whose length does not fit in its bits has its end
+  in `Ast.lists`. The generator decides the slot order and writes one accessor per field: `a.binary_expression_left(n)`.
+- A list has a header of three words (count and list bits, position, end) with its nodes right after it, and after them the
+  modifier flags if it is a modifier list. It has no parent: a node in a list stores the node that has the list.
+- Functions that only read a tree are methods of `Ast<S>` with `S: TreeStore`, so the parser, the binder and the checker share
+  them. `Ast` alone is an `Ast<Trees>`, the only one that can be changed.
+- `ast.SourceFile` is the tree plus `FileInfo`, the fields of Go's `SourceFile`. Its slices (imports, diagnostics, pragmas)
+  are runs in `Ast.lists`, because most files have none.
+- JSDoc of a TypeScript file is parsed when `Parser.jsdoc_of` first asks for it, except that a comment with `@see`
+  or a `@link` tag is parsed with the file, as in Go. Ask file by file, because turning
+  to another file takes some work. A checker asks `Parser.jsdoc_of_shared` instead ("Threads and checkers").
+- A text is raw bytes, as in Go. `core.Text` points into the source, or into a pool when the scanner computed it.
+  A lone surrogate is kept as its three-byte form.
+- An `Ast` holds at most 2 GB of source, 2 GB of computed text and the words of its id range, which is at most 2^32 words (16 GB) for the whole program. At a limit an
+  `assert` stops the program: a `Text` or a `NodeId` past it would name something else. Memory comes back only when the
+  `Ast` is dropped, so a program that parses new versions of its files must start a new parser from time to time.
+
+## Where the shape differs from Go
+
+- Go's scanner calls the parser back on an error. Here it queues errors, and the parser calls `report_scan_errors`
+  after each scan, which keeps Go's order.
+- The parser passes itself as `mut` to function values, as Go does. Blood 0.0.28 rejects that for a struct with a `[u8]`
+  field, whose bytes the function could write. It also rejects a read-only `view [u8]` field, which is a bug
+  (anomalyco/blood issue 244). So the scanner has no text: each of its functions that reads one gets it as the argument `src`.
+  The parser passes `p.ast.padded_source(p.file_text)`, the text in the tree and `core.PADDING` after it. A text is in memory once.
+- The scanner builds a computed value (a string with escapes, a number) at the end of its pool. When a statement starts and the pool
+  has more than 64 kB, the parser empties it, because the tree has its own copy. It must not do so while a saved scanner state may come back:
+  code that saves a state and then parses something that can have a statement in it adds 1 to `held_states` until it is done.
+- Go makes a node and then calls `finishNode`. For the most frequent kinds the parser calls `new_finished_x` instead, which
+  takes the range and the flags too. `FINISHED` in the generator lists these kinds. Those for tokens, identifiers and
+  literals are written by hand in `ast.blood`.
+- A new node becomes the parent of its children at once, also of those in its lists. In Go `finishNode` sets the parents, and a node
+  that the factory makes around nodes of a finished tree leaves their parents alone. The parsed trees end up with the same parents. There is
+  one exception: in a JavaScript file, Go leaves the name of a decorator that follows `/** @overload */` without a parent, and code that goes up from
+  it crashes. Here it has its parent.
+  The node builder of the checker and the transformers of stage 3 reuse nodes of the source tree, so they call
+  `own.set_adopts(false)` on the `Ast` they build in.
+- Where Go tests the token with a `switch` or a chain of calls on a hot path, the parser may first look it up in a table by kind
+  (`ast.kind_table`). Such a table holds only tokens for which Go's answer needs no context and no look-ahead. The port of Go's
+  function answers for the others. These tables have 512 entries, one for each value of the 9 bits that hold a kind, so a new
+  kind needs no change there.
+- Go's `lookAhead` saves the scanner, scans and goes back. Before that, the parser asks for a glance (`p.glance`, `p.glance_at`, `p.next_is`): the kind and the
+  end of the next token, read from its bytes while the scanner stays where it is. It knows only ASCII names, keywords, `=>` and tokens of one byte, after
+  at most one space. For all others it answers `.Unknown`, and then the look ahead of Go decides. `check_glances` in the tests compares both.
+- Code that looks past a line break must know that the scanner skips the whole line of a merge conflict marker. `next_visible_byte` does.
+- After a JSX fragment without a closing tag, the token of the parser and the one of the scanner differ, in Go too. Each `rewind` of Go makes them the same again. So code
+  that answers in place of a look ahead or a `mark` and `rewind` calls `take_over_token` where Go rewinds, even if it only compares `p.token`.
+- Go walks long chains of nodes again and again: `a?.b?.c` of length n took n² steps in `containsNarrowableReference` and
+  `isNarrowableReference`. The binder marks the links it has already decided (`chain_mark`, `reference_mark`). The answers are Go's.
+- Go's `slices.SortFunc` is not stable, but where it puts equal elements is always the same and can show in the output. `core.sort_func` is a port of it.
+  Use it for `SortFunc`. `Vec.sort_by` is stable: use it for `SortStableFunc`.
+- The stack of a thread does not grow as Go's does. So on the way through nested code, the parser keeps rare branches and saved
+  states out of the frames that nest: in functions marked `@inline(never)`, or in a vector such as `arrow_tries`.
+- A view of one field can't be passed to a method of the whole parser that writes the field. It can be passed to a method of another field:
+  `take_nodes` passes a view of `p.node_stack` to `p.ast`.
+- Parameters can't be reassigned, so a function that changes one starts with `let pos = pos;`. `blood-lint.json`
+  allows `shadowed_param` for this. It allows `bool_param_flag` because Go's signatures have such parameters, and
+  `large_copy_struct` because the parser saves its state by copying it.
+
+## Symbols and flow nodes
+
+- A `SymbolId` names eight words in the `Ast` that made the symbol. The fields that few symbols have (members, exports, export symbol) are in
+  three more words that a symbol gets when it needs them. A flow node takes three words.
+- A `TableId` names a symbol table: entries of hash and symbol in the order of insertion, and an index by hash when it has
+  room for more than eight. Iteration follows insertion, as Go's `SymbolTable` of the pinned commit does.
+- A `NameId` names two words with the place of a text. The names that Go starts with `\xFE` are in the first words of every `Ast` with the
+  same ids, so `ast.NameId.DEFAULT` can be compared as a number. Two other ids may name the same text: compare them with `same_text`,
+  or look up `Ast.name_at(id)`, which has the hash. An identifier keeps the hash of its text, so `identifier_name(n)` is only a read.
+- If a table has a symbol under another name than its own, a small symbol with `SymbolFlags.NameProxy` stands in the entry. The functions
+  of `symbol.blood` hide it.
+
+## Threads and checkers
+
+### Decision
+
+All nodes, symbols, flow nodes and texts of a program are named by one kind of absolute 32-bit id. One `Ast` is the unit that one thread
+fills and that all threads read later.
+
+1. `IdSpace.take(words)` gives each `Ast` an aligned range of ids whose size is a power of two. A range costs no memory. All ranges of a
+   program share 2^32 ids. The range of an `Ast` cannot grow later. `binder_oracle.main` gives each parser thread 2^28 ids and each reader 2^22.
+   No range has the first 2^20 ids, because id 0 and the internal names mean the same in every `Ast`.
+2. A parser thread parses into its `Ast` and then binds it with one `Binder`. No other thread sees it meanwhile.
+3. `Forest.new(trees)` takes all of them. From then on nobody can change them: `Forest` has no function that does, and a thread gets it through
+   `std.sync.Shared`, which only lends it for reading. There is no lock and no copy.
+4. Each checker thread calls `forest.open()` once. The `ForestReader` has a table with the words of each block of 2^20 ids, so a read is one
+   look at the table and one at the words.
+5. A checker has its own `Ast` for the nodes, symbols and names that it makes. `own.with_forest(reader)` reads both: an id tells where it
+   belongs. So a new node can have a child from a file, and a merged symbol can point to declarations of several files.
+
+The rules that follow for the checker:
+
+- `Checker` is one struct and its functions are methods with `mut c: Checker`. The program is a second parameter, `p: ForestReader`, and not a
+  field, because Blood does not let a function change `c` while it reads through a view in `c`. `c.at(p)` makes the reader for one expression.
+- A callback that needs the checker gets it as an argument: `{ mut c, node => ... }`. Collect the children of a node first if the callback changes
+  `c`, as `checker_tests.blood` does. That test is a small checker with all of this in it.
+- A checker changes only its own `Ast`, so it copies a symbol or a table of a file before it changes it, as Go's `cloneSymbol` does. `table_set_shared`
+  puts a symbol of any `Ast` into a table of the checker. `table_set` and `table_get_or_reserve` read names in one `Ast` only: they are for the binder.
+- Go up with `climb` when only the kind decides where to stop, and otherwise with `find_ancestor`, whose callback gets the kind. Both look at
+  the table of blocks once and not at each step. `get_source_file_of_node` does not go up at all for a node of a parsed file: an `Ast` keeps where the nodes of
+  each file end (`Ast.end_part`). It goes up for nodes that a checker made and while the file is still being parsed.
+- `new_modifier_list` and `modifiers_to_flags` read the kinds of the nodes. For nodes of a file, get the flags from the reader of both and make
+  the list with `new_modifier_list_of`.
+- What a checker knows about a node or symbol is in a `core.LinkStore<V>`, found by the id. `core.IdMap` holds one number per id. A map takes
+  36 kB when it is empty, and 16 kB more for each range of 2^20 ids in which it has an entry, wherever that range is.
+  Types belong to one checker, as in Go, so put them in vectors of the checker and name them by index. Do not use a `FlowId` as a key: the
+  map keeps ids apart that differ by 4 or more, and a flow node has three words.
+- `Parser.jsdoc_of_shared` parses the JSDoc of a node into the checker's own `Ast` the first time the checker asks. Each checker that asks parses it
+  again. The range of the checker needs room for those comments, and its `Ast` keeps a copy of the text of each such file.
+- The resolvers are generic functions over a trait. A method of the trait is a hook of Go's struct, and one that Go may leave nil has a
+  default.
+- `Ast.subtree_facts` and the deep clone work on an `Ast` that can be changed. A checker that clones a node of a file needs a variant that reads
+  `Ast<Both>` and writes `own`. It is not written yet.
+
+### Numbers
+
+Measured on an Apple M3 Pro with Blood 0.0.28 against the Rust parser and binder in this repository, both as release builds. "Tests" are the 18,285
+conformance test files (7.9 MB) and "libraries" the 116 library files (3.9 MB). The PGO builds are trained on one half of the files and measured on the
+other half. Each cell is Rust, then Blood. The programs took turns, and the numbers are the median of whole runs and the least of repeated rounds.
+
+What a user gets (`load`: read, parse and bind once, the whole process):
+
+| Build, threads | Files | Time in ms | Instructions in millions | Peak memory in MB |
+| --- | --- | --- | --- | --- |
+| Plain, 1 | tests | 459 / 407 | 5,747 / 5,470 | 132.5 / 109.1 |
+| Plain, 1 | libraries | 16.5 / 13.1 | 201 / 170 | 16.9 / 14.9 |
+| Plain, 4 | tests | 150 / 141 | 5,760 / 5,484 | 135.6 / 110.1 |
+| Plain, 4 | libraries | 10.8 / 8.9 | 202 / 172 | 17.9 / 15.6 |
+| PGO, 1 | tests, half | 198 / 180 | 2,373 / 2,301 | 62.3 / 51.2 |
+| PGO, 1 | libraries, half | 10.4 / 9.1 | 117 / 107 | 12.5 / 10.9 |
+| PGO, 4 | tests, half | 68.7 / 65.0 | 2,380 / 2,307 | 63.5 / 51.8 |
+| PGO, 4 | libraries, half | 9.0 / 7.7 | 119 / 109 | 13.4 / 11.5 |
+
+The operating system opens and reads the files in most of that time. Without it, in ms:
+
+| Build, threads | Files | Parse | Parse and bind | Bind |
+| --- | --- | --- | --- | --- |
+| Plain, 1 | tests | 64.3 / 37.4 | 103.4 / 63.4 | 36.3 / 25.4 |
+| Plain, 1 | libraries | 5.98 / 3.98 | 9.94 / 6.25 | 3.73 / 2.38 |
+| Plain, 4 | tests | 17.6 / 10.0 | 28.2 / 17.8 | 10.2 / 7.24 |
+| Plain, 4 | libraries | 3.51 / 2.36 | 5.70 / 3.76 | 2.23 / 1.40 |
+| PGO, 1 | tests, half | 26.0 / 16.5 | 41.6 / 26.9 | 13.8 / 10.2 |
+| PGO, 1 | libraries, half | 3.15 / 2.16 | 5.20 / 3.57 | 1.75 / 1.25 |
+| PGO, 4 | tests, half | 7.17 / 4.46 | 11.5 / 7.71 | 4.13 / 3.13 |
+| PGO, 4 | libraries, half | 2.70 / 1.98 | 4.34 / 3.14 | 1.52 / 1.12 |
+
+Reads of shared trees as a checker does them, in ms, on all files with the plain build and on the half with PGO:
+
+| Mode | Files | Plain, 1 thread | Plain, 4 threads | PGO, 1 thread | PGO, 4 threads |
+| --- | --- | --- | --- | --- | --- |
+| `visit`: all nodes | tests | 8.37 / 8.03 | 3.64 / 2.78 | 3.93 / 3.71 | 1.69 / 1.28 |
+| | libraries | 0.70 / 0.64 | 0.44 / 0.41 | 0.49 / 0.44 | 0.42 / 0.37 |
+| `resolve`: the name of each identifier | tests | 31.5 / 27.6 | 9.57 / 8.02 | 13.0 / 12.6 | 4.04 / 3.65 |
+| | libraries | 3.50 / 2.74 | 2.16 / 1.61 | 1.94 / 1.65 | 1.63 / 1.37 |
+| `climb`: all ancestors of each identifier | tests | 10.7 / **13.6** | 4.38 / 4.11 | 5.53 / **6.36** | 2.08 / 1.95 |
+| | libraries | 0.88 / **1.17** | 0.56 / **0.71** | 0.68 / **0.79** | 0.58 / **0.68** |
+| `containers`: its file, class, `this` container and root declaration | tests | 15.3 / **20.0** | 5.37 / **5.81** | 8.30 / **9.71** | 2.73 / **2.83** |
+| | libraries | 1.21 / **1.78** | 0.75 / **1.08** | 1.00 / **1.33** | 0.87 / **1.14** |
+
+The bold numbers are the ones where Rust is faster. One step to the parent takes Blood 1.8 ns and Rust 0.8 ns. Rust follows a pointer. Here the id of the
+parent first has to become an address, with a subtraction and an addition between two loads, and each load waits for the one before. The loop has no other
+work left: other forms of it, with one check for all words, with the parent in the first word, or with a 64-bit subtraction, took the same time. The Rust checker on
+the `src` folder of VS Code (12,032 files) spends 3% of its samples in all functions that go up from a node, and 2% in the name resolver.
+`resolve` takes up to 1.2 times the instructions of Rust, in fewer cycles on the tests.
+
+The user accepted the slower walks up (`climb` and `containers`) for now, on 2026-12-30. Part 2d must measure them again in the real checker. If they cost too much
+there, two ways are left to try: a table per file with the container of each node, which takes memory and code, or raw pointers from `std.Unsafe`, which have no safety checks.
+
+85 more inputs have one kind of code each, such as decorators, long strings, deep nesting or JavaScript assignments. With the plain build Blood is faster on
+all of them that take longer than 0.01 ms, in parsing, in binding and in both together, with one thread and with four. `load` needs less memory on all of them with one thread.
+With four threads it needs more on a file of zero bytes (2.16 against 2.08 MB), on one of one byte (2.18 against 2.08 MB) and on nested calls (3.61 against 3.59 MB).
+
+With PGO on one thread, parsing is faster on all of them, and so are both steps together. Binding alone is slower on a few, by at most 0.05 ms. In six runs it took 1.06 to 1.11 times as long
+as in Rust on the conformance file `binderBinaryExpressionStressJs`, 1.04 to 1.07 times on many regular expressions, up to 1.10 times on nested arrow functions and up to 1.08 times on
+nested calls. Duplicate declarations were within 6%, with 1.41 times the instructions.
+
+The parser answers most look aheads of Go from the bytes of the next tokens: 41,000 are left of 174,000 on the tests, and 1,900 of 25,500 on the libraries. It takes
+fewer instructions than the Rust parser on the libraries and the tests. In repeated rounds with PGO it takes 1.12 times as many on the libraries (in 0.69 of the time), because each round clears
+the memory of the last one. A whole process with one round takes 0.92 times as many.
+
+### Measured and rejected
+
+- Ids relative to a file with a file number beside them: two words per reference, or a search for the file at each read.
+- 64-bit ids: every slot and every stored reference doubles.
+- Moving the ids of each `Ast` in a pass after parsing, or copying all trees into one vector: another pass over all words, and twice the memory for a moment.
+- One sparse vector of 16 GB that all parsers fill: it reads fastest, but Blood has no safe way to write to parts of it from several threads.
+- A search over the ranges for each read instead of the table of blocks: 17 instructions instead of 9.
+- A list as the stored parent of its nodes: each step up needed a second read and a test. `climb` took 24 ms instead of 10.
+- Generated copies of the utilities for shared trees, or a trait with a default method per accessor: more code and not faster than `Ast<S>`.
+- One table of pages for all ids of a map of links: 0.15 to 0.2 ns less per read, but it reached up to the highest id. A checker behind four parser
+  threads paid 21 MB and 2 ms for each map.
+- Links in a plain table of pages (28.5 bytes per link), a hash map (18 bytes, 3.7 ns per read) or a number in every node (4 bytes per node
+  for each checker, and it needs memory that checkers can write).
+- A `view` of the program inside `Checker`, or a `Shared` handle in it: Blood refuses the first, and the second needs a closure at every read.
+- Clearing the words of an `Ast` in steps of 32 kB as nodes need them, instead of asking for zero pages: up to 30% fewer instructions in repeated rounds, but 9% more time,
+  also in a process with one round.
+- Searching for the end of a comment in blocks of 64 bytes instead of 16: 2% fewer instructions on the libraries and no less time.
+
+## Files and threads
+
+- A thread entry can use only services that threads may share, such as `std.sys.Fs` and `std.sys.Threads`. Write `needs { std.sys.Fs }` on the entry function
+  and on the function that starts the thread. `provide` works only in `main` and in tests.
+- Start a thread with `std.sys.Thread.spawn(job, .{ stack_bytes: .Some(512 << 20) }, entry)`. The stack takes memory only where the thread touches it.
+  Its argument and result must be `std.Portable`. `binder_oracle.main` has the whole pattern, with `std.sync.Shared` and a counter for the next file.
+- Read each file on the thread that parses it, as `read_source` in `binder_oracle.main` does: open it, ask the open file for its size, read onto the
+  end of the vector that `Ast.take_source` gives, put it back with `Ast.put_source`, and call `parse_added_source_file`. So no text is copied.
+  Asking for the size by path walks the path once more, which costs about 15,000 instructions per file.
+- Call `Ast.reserve` once per thread before the first file, for more source than you expect (`UNKNOWN_SOURCE` is 16 MB, which reserves 512 MB of addresses).
+  Memory that is never touched costs neither time nor memory. An `Ast` that has to grow copies its words and has both copies in memory for a moment.
+
+## Files and module resolution
+
+- `vfs.FS` is an enum: the disk, a file system in memory, or a cache around one of them. Everything that may ask the system says `needs { std.os.Libc }`. An overlay for
+  the language server is one more variant.
+- `FS.cached(fs)` is Go's `cachedvfs`. Threads share it. A real path is that of the directory, which is
+  in the cache most of the time, and one `lstat`. `clear_cache` frees everything, and threads may go on while it does.
+- A file that is in a list that the cache has of its directory exists, without a question to the system. Go asks once more for each file of an "include", and this only for the first one in each directory: some can be listed and not used. In a project of 3,000 small files that was 13% of the time. After the
+  cache has removed a file, it doesn't trust its lists until `clear_cache`. If another program removes a file of an "include" just before it loads, Go reports it as not found, and here
+  the program is without it and has no error.
+- `core.SyncMap` is the map behind the shared caches: many tables with a lock each, from bytes to a number. 64 are enough for most caches. The two of a resolver that several threads use have 256: with 64, four threads that found everything there took 1.23 times as long. Never call the system inside a lock.
+- `packagejson.InfoCache` keeps each `package.json` once for all resolvers. `get` returns an `Info` that you release. `list_entries`
+  is Go's `Range` and `PackageJsonCacheEntries`, with each directory as the first caller wrote it.
+- A `module.Resolver` has no file system. Each call gets a `ResolutionHost` with the file system and the `InfoCache`, so several projects can share both.
+- Make one `module.Importer` for each file and ask for all of its names with it: it has the hash of the directory.
+- The answer is a number. The same number means the same result, for modules and for type reference directives, so a program can keep an array from this number to its file
+  and look at each result once. A result with diagnostics always has a number of its own. Read results with a `ResultReader`, one for each thread. `with_result` is for a single one: it takes
+  a lock and counts, and threads that read the same results with it wait for each other.
+- `Resolution` keeps its texts and flags in one run of bytes and has a function for each field.
+
+### Not the same as Go
+
+- Three inputs crash Go. (1) A key such as `./a*a` in `exports` with the name `./a`: the slice is out of range. Here the key doesn't match. (2) `"imports": { "#a": "#a" }`: endless
+  recursion, here too. If the name grows at each step (`"#*": "#x*"`), Go also takes all memory of the computer. (3) A type reference directive for which `typesVersions` names a JavaScript file: "expected a TypeScript file extension", and an `assert` here.
+- With the cache on, a real path starts from that of its directory in the cache. So if a link to a directory is removed or changed while the cache is on, a path through it
+  that nobody asked for before still gets the old real path. Go asks the system for each path. The Rust version does what is done here, and it saves most `lstat` calls.
+  Clear the cache after such a change. A directory that led nowhere is asked for again, as in Go. Links that are followed through the cache don't count toward the
+  limit of the system (40 on Linux). A file behind more of them isn't found here either, but its real path has an answer.
+- What a thread worked out before `clear_cache` is never stored after it. Go stores it, so a file that was removed before the clear can be there again in the cache.
+- If a `package.json` is created while two threads look for it, the one that read it uses it here. In Go it can get the "missing" of the other one and then stops at that
+  directory, once.
+- `get_entrypoints_from_package_json_info` lists directories one after another. Go reads them ahead on several threads, also some that it then skips because a link led
+  there before. The answer is the same, but Go's cache then knows directories that this one asks for later.
+- `FS.from_map` stops if a file is below a link. Go takes it, finds it and can't open it.
+- If a file grows while it is read, the text may end where the file ended before. A file of the size that `fstat` gave needs one `read` here, and Go makes a second one to see the end.
+  If files are added to a folder with more than 1,024 names while it is removed, `remove` can fail where Go lists the folder again.
+- `FS.os` looks at the case of the disk at each call, since a program has no global state. Call it once in `main` and pass the result on.
+- There is no limit on how many files are open at once. Go needs one because thousands of goroutines can read. Here each thread has a file or a few directories open, so
+  use the threads of the pool and not one for each file.
+- `change_times` fails for a name that isn't UTF-8, and so does the real path of a link with such a name on a Linux without `/proc`: `std` takes only text for these two calls.
+- A file in memory gets a count of the changes as its time, so that two runs are the same. Go takes the clock.
+- Not compared: the Windows paths on a disk, and network paths.
+
+### Numbers for module resolution
+
+Medians of 5 interleaved runs on an M-series Mac, on the names that the sources of nuxt import (18,431, of these 4,222 of packages and 108 type references), from the
+real disk. "Files cached" keeps the file system's cache between rounds, "packages" also the `package.json` files. Instructions and memory are for the whole
+run, which repeats the filled states 3 to 100 times (type references 20 times as often).
+
+| nuxt, without PGO, Rust / Blood | ns per name, 1 thread | ns, 4 threads | M instructions, 1 thread | MB, 1 thread | MB, 4 threads |
+| --- | --- | --- | --- | --- | --- |
+| all names, nothing cached | 18,372 / 14,088 | 5,435 / 4,167 | 3,341 / 2,500 | 62.7 / 56.5 | 64.4 / 57.5 |
+| all names, files cached | 7,641 / 5,923 | 2,357 / 1,785 | 7,821 / 5,988 | 126.5 / 57.8 | 129.2 / 59.8 |
+| all names, files and packages cached | 3,250 / 2,170 | 957 / 685 | 6,778 / 5,002 | 91.2 / 57.9 | 95.4 / 59.1 |
+| all names, results cached | 71 / 52 | 22 / 17 | 4,735 / 3,712 | 62.6 / 56.5 | 64.4 / 57.9 |
+| relative names, nothing cached | 7,229 / 5,752 | 2,134 / 1,717 | 946 / 772 | 29.7 / 27.6 | 32.4 / 28.7 |
+| relative names, files cached | 3,380 / 2,472 | 1,033 / 792 | 2,429 / 1,873 | 52.6 / 28 | 58.8 / 29.4 |
+| relative names, files and packages cached | 1,780 / 1,158 | 600 / 416 | 2,394 / 1,791 | 48.2 / 28.2 | 54.3 / 29.7 |
+| relative names, results cached | 69 / 52 | 20 / 16 | 1,960 / 1,708 | 29.8 / 27.7 | 32.5 / 28.8 |
+| package names, nothing cached | 47,353 / 34,502 | 14,675 / 10,240 | 2,211 / 1,538 | 36.3 / 32.6 | 39.4 / 33.3 |
+| package names, files cached | 23,646 / 18,850 | 7,406 / 5,771 | 5,493 / 4,157 | 86.1 / 33.4 | 87.7 / 34.4 |
+| package names, files and packages cached | 6,436 / 4,358 | 1,820 / 1,351 | 3,931 / 2,835 | 45.1 / 33.5 | 48.5 / 34.4 |
+| package names, results cached | 55 / 47 | 20 / 16 | 2,529 / 1,842 | 36.3 / 32.7 | 38.8 / 33.4 |
+| type references, nothing cached | 6,763 / 5,439 | 4,654 / 3,845 | 225 / 184 | 7.6 / 3.9 | 9.1 / 4.2 |
+| type references, files cached | 4,724 / 3,782 | 3,094 / 2,736 | 488 / 399 | 16.4 / 4 | 18.9 / 4.4 |
+| type references, files and packages cached | 2,323 / 2,080 | 1,284 / 1,478 | 441 / 402 | 9.6 / 3.8 | 10.5 / 4.5 |
+| type references, results cached | 74 / 41 | 27 / 15 | 307 / 230 | 3.7 / 3.7 | 4.6 / 4 |
+
+- With PGO, trained on half of nuxt's names and measured on the other half, and on mikro-orm (13,423 names) with and without PGO, Blood takes 0.59 to 0.97 of the time,
+  0.70 to 1.00 of the instructions and 0.28 to 0.98 of the memory in all other rows.
+- Slower: type references on 4 threads with files and packages cached, 1.08 to 1.17 of the time. These are 76 to 107 names in runs of 0.1 to 0.2 ms, and most of that is
+  the start of the threads. A program that keeps its threads doesn't pay it.
+- System calls for all names with nothing cached, on 1 thread, Rust / Blood: nuxt 100,174 / 69,316 (packages 78,847 / 48,537, relative 24,267 / 22,954, type references 229 / 180),
+  mikro-orm 30,230 / 28,732. Only the 76 type references of mikro-orm need more, 99 / 105: `std.sys.Process.self_path` calls `readlink` 10 times when a program
+  starts. Blood opens a `package.json` at once, where Go and Rust ask first if it is there. So it has more `open` calls that fail, and fewer calls in total.
+- Listing all files of mikro-orm with `vfsmatch` takes 6.4 ms instead of 6.6 on one thread and 4.4 instead of 5.1 on several, and nuxt's 14,314 files 361 instead of 370 to 433 ms.
+
+## Configs and the command line
+
+- `tsoptions.get_parsed_command_line_of_config_file` reads a config, and `parse_command_line` and `parse_build_command_line` read arguments. A `ParsedCommandLine` has no field that is
+  filled later, so threads can share it. The functions that go through all files (`file_paths`, `common_source_directory`, `parse_input_output_names`, `possible_matches`)
+  return their result, and the caller keeps it. Go keeps it inside.
+- Make one `ExtendedConfigCache` for all projects of a program and pass it to each call. Threads share it, no lock is held while a file is read, and the answers are those of
+  Go without a cache in any order of the threads. It keeps the text it saw first, so take a new one when a config changed.
+- An error is an `ast.FileDiagnostic` ("Loading a program"). For an error in another config the text is in `ParsedCommandLine.texts`, for the message with its lines.
+- `tsoptions.Value` is Go's `any` for JSON: `.NilArray` is the nil slice, which `raw` shows as `[]`. A nested pattern such as `x.get(k) is .Some(.Object(map))` copies
+  the map, so match in two steps.
+- `core.CompilerOptions`, `BuildOptions`, `TypeAcquisition` and all option tables are generated from the TypeScript model of the options in `ts-ref/tools/scripts/tsc`,
+  which Go's own tables come from.
+- `outputpaths.Host` is a struct of values where Go has an interface. `for_each_emitted_file` takes `outputpaths.SourceFile`, which `program/emitter.blood` fills.
+- Each config of a chain of `extends` takes 8 to 16 kB of stack. Go's stack grows. A thread with 512 MB reads a chain of 8,000, one with 8 MB between 500 and 1,000. So
+  read configs on a thread with a large stack, as for parsing, and not in a task of the pool.
+- `vfsmatch.read_directory` lists directories with up to 4 threads. More threads wait for each other in `open` on macOS. A folder with very many files doesn't hold up the others.
+
+### Not the same as Go
+
+- Go asks its cache for extended configs in the order of its threads, so with circles its errors depend on that order, and two threads in one circle can wait for each other
+  forever. Here a config isn't kept if a circle leaves it, and one that is kept isn't used inside its own circle.
+- Go panics in these cases:
+  - A command line without a config is asked for its wildcard directories or its "include". Here it has none.
+  - `[{"files": []}]` is the whole config, or broken JSON is read as such a list. Here it is an error without a place.
+  - An enum option of the API has a value that isn't a number. Here it gets the default.
+  - An "include" names the root, such as `/` or `../../..` in `/w`. Here its wildcard directory is `/`.
+  - A list of globs without a match has a number that JSON can't write, such as `1e999`. Here error 18003 names no globs.
+- Numbers without a name for an enum option of the API (`moduleDetection`, `moduleResolution`, `newLine`, `jsx`) become the default. Go keeps them.
+- A number outside the range of an `int64`, or of an `int32` for an enum option of the API, becomes the nearest one that fits, as in Rust. In Go the result depends on the processor: arm64 gives the nearest
+  one, too, but amd64 always the smallest one of the type. The comparison counts the two as the same.
+- Where capitals don't count, a content mapper can have two `outputExtensions` that differ only in capitals, and neither may be written as its extension is. Go then takes a random one. Here it is
+  the first in the order of their bytes.
+- A file whose name ends in an extension of a content mapper that isn't UTF-8 isn't found. Go finds it, where a file can have such a name.
+- Two content mappers are equal if one manifest has no `compilerOptions` and the other has an empty list.
+
+### Numbers for configs
+
+Medians of 6 runs that took turns, on an M-series Mac. "Nothing cached" is what a start of `tsc` does. "Files cached" keeps the cache of the file system, "configs" also the one of extended configs. Each
+cell is Rust, then Blood. Instructions and memory are for the whole run, which repeats the filled states 3 to 100 times. The first two rows are the public repositories of
+`bench/projects.json` with that name.
+
+| Without PGO | ms, 1 thread, nothing cached | ms, 4 threads, nothing cached | ms, 1 thread, files cached | ms, 1 thread, configs too | M instructions, nothing cached | MB, 1 thread | MB, 4 threads |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| t3code-server, 312 configs | 121.8 / 84.9 | 70.3 / 63.7 | 54.1 / 39.0 | 53.7 / 38.8 | 2,415 / 2,163 | 43.1 / 25.4 | 54.1 / 52.3 |
+| mui-docs, 67 configs | 93.2 / 52.2 | 47.6 / 39.2 | 61.8 / 27.6 | 61.2 / 27.2 | 2,055 / 1,241 | 48.4 / 29.5 | 43.8 / 35.3 |
+| 1,500 packages that extend one config | 123.4 / 114.4 | 39.2 / 37.5 | 44.4 / 36.9 | 44.8 / 36.9 | 1,788 / 1,714 | 15.4 / 6.6 | 16.8 / 7.1 |
+| 100 chains of 20 configs | 44.0 / 39.5 | 14.2 / 13.2 | 39.2 / 34.5 | 2.3 / 1.7 | 1,925 / 1,869 | 62.4 / 22.4 | 63.7 / 24.5 |
+| one config over 20,000 files in 1,000 folders | 20.3 / 13.4 | 20.6 / 13.6 | 6.9 / 4.9 | 6.9 / 4.8 | 619 / 477 | 17.5 / 12.4 | 18.0 / 12.4 |
+| 300 configs with all options | 14.7 / 10.4 | 4.2 / 3.0 | 14.7 / 10.4 | 14.7 / 10.4 | 1,210 / 1,002 | 44.3 / 3.6 | 45.5 / 4.2 |
+| 10,000 names in "files" | 4.75 / 3.85 | 4.60 / 3.70 | 4.75 / 3.80 | 4.60 / 3.80 | 2,082 / 1,738 | 53.1 / 21.0 | 53.2 / 21.5 |
+| 300 configs full of mistakes | 90.0 / 73.0 | 28.5 / 19.5 | 89.2 / 71.6 | 88.7 / 70.9 | 9,730 / 7,290 | 91.8 / 3.9 | 93.1 / 4.8 |
+
+- 1,000 command lines take 8.2 / 2.3 ms on one thread and 2.2 / 0.6 ms on four.
+- With PGO, trained on half of the inputs and measured on the others, Blood takes 0.26 to 0.96 of the time and 0.30 to 1.00 of the instructions of Rust with PGO. The memory is lower in all rows
+  but one: with 4 threads and nothing cached, t3code-server needs 52 to 55 MB in both.
+- Not in the table: Blood gives the memory of the cache back at the end, which takes 1.5 ms for 1,900 configs. The Rust version never does.
+- System calls with nothing cached, on 1 thread, Rust / Blood: 100 chains 13,813 / 11,834, mui-docs 1,985 / 3,380. The second counts `opendir` as one call in Rust and as `open`
+  and `close` in Blood. Both list the same directories.
+- On macOS every second run that starts with nothing cached takes more instructions in the kernel, whichever program it is. So runs must take turns in pairs: old, old, new, new.
+- The parser and the binder take the same instructions as before this part, and so does the resolver. Listing the sources of a project takes 0.88 of what it took.
+
+## Loading a program
+
+```blood
+let host = program.CompilerHost.new(vfs.FS.cached(vfs.FS.with_bundled(vfs.FS.os()?)), vfs.BUNDLED_LIB_PATH, content_mapper_host);
+let p = program.Program.new(program.ProgramOptions { host: move host, config: std.sync.Shared.new(parsed), threads: 4 });
+p.open({ o => ... });      // questions that need the config and the project references
+p.release();
+```
+
+- Call `Program.new` on a thread with `program.STACK_BYTES`. It returns when all files are read, parsed, bound and resolved. Nothing in the program changes after that, so checkers can read it from any thread.
+- **Two passes.** First the threads load files ahead, each into its own `Ast`. What comes of a file depends only on its name and on whether it is a library file. Then one thread goes through the tasks in
+  the order of Go with `--singleThreaded` (`filesparser.blood`) and takes what is loaded or loads what is missing. All that depends on the order happens there: the depth of JavaScript in packages, casing, copies of a package,
+  include reasons, and the failures of content mappers. So the result doesn't depend on the threads. The threads know a depth, too, but only to choose the JavaScript of packages that they load ahead: it may be too large, and then the
+  second pass loads the file. With `traceResolution` nothing is loaded ahead, because a trace shows what is in a cache.
+- A file is a `ProgramFile`: `p.tree_of(file)` has its tree and `file.root` the node in it. Names and paths are numbers (`p.name_of(file.file)`, `p.path_key_of(file)`). `p.files` starts with the library files.
+- `Program.open` gives an `OpenProgram` with the config and the project references at hand. A checker should open the program once for each thread and not for each question.
+- What a name in a file leads to is in `p.resolutions_of(file)`, in the order of the imports. `get_resolved_module` searches there. Results are numbers of the resolver.
+- **Library files** are the text constants in `bundled/generated.blood`. The alternative was a folder beside the program, as in Go's build with `noembed`. The constants need no system call and no copy: the `Ast` of a library file
+  points into the program. The program stays one file, which grows by the 4 MB of the texts. `libs` in a scenario or `default_library_path` still reads a folder.
+- Each thread has one `Ast` for bundled library files, which holds no source, and others for the rest. It starts small and gets room for all library files when the first large one comes, mostly `lib.dom.d.ts`. Room for all of them from the start
+  cost every thread 8 MB in a process that loads a second program, because `calloc` clears memory that was used before.
+- **Several programs.** `CompilerHost.share` gives another program the same file system, extended configs, `package.json` files and content mappers. Each program has its own `IdSpace`. Trees aren't shared between programs yet:
+  add a cache of parsed files to `CompilerHost` with `--build` (3c) or the project system (4b), where Go has it.
+- **An edit.** `Program.update(move p, path_key, host)` puts one new tree in the place of the old one if the file still asks for the same things, and loads everything again if not. It takes the old program, where Go keeps both. An editor needs
+  thousands of versions, so the new `Ast` takes the ids of an old version.
+- All errors outside a tree are `ast.FileDiagnostic`, which replaces 2b2's `tsoptions.Diagnostic`. It names its file where Go points to it. `Ast.file_diagnostic` makes one of a `Diagnostic` in a tree.
+- The errors of loading (`p.program_diagnostics`, `include_diagnostics` and those of content mappers) are worked out once in `Program.new`. Go does it when somebody asks.
+
+### For parts 2c and 2d
+
+- `program.go` has more that belongs to later parts. Module specifiers (2c): `collectPackageNames` and what uses it, `GetSymlinkCache` (`symlinks` itself is here). Checker (2d): the pool, `GetSemanticDiagnostics` and its neighbors,
+  `applyContentMapperDiagnosticDirectives`, and the filter for `ReportsUnnecessary` in `filterAndSortDiagnostics`. Emit (3a, 3b): `Emit`, `GetDeclarationDiagnostics`, `HandleNoEmitOptions`.
+- The lines about `@ts-ignore` and `@ts-expect-error` are ported (`Program.get_diagnostics_with_preceding_directives`), since errors about includes need them.
+- A checker shares the trees as a `Forest` ("Threads and checkers"). `p.trees` has one `Ast` or more for each thread that loaded, and one more for each edited file.
+- Files are bound already. `get_bind_diagnostics` only reads.
+- For a file of a content mapper ask `info.is_content_mapped()`. The other questions are in `ast/contentmapper.blood`. `p.owner_path_of(file)` is the path that decides which project it belongs to, and `format_name_of(file)` the name that decides
+  its module format.
+- Clients of the API (4c) can resolve modules themselves, and their errors are Go's `ModuleResolutionError`. A program with such an error must load again after an edit, so `Program.update` then needs a check for it.
+- There is no way to cancel yet (Go's `ctx`). The language server (4b) needs it in the loop of `Loader.next_request` and in `Assembly.run`.
+
+### Not the same as Go
+
+- Go loads with the order that its threads happen to have, unless `--singleThreaded` is on. Where that changes a result (which casing of a name comes first, which failures of a content mapper count, the order of traces), this is always the
+  answer of `--singleThreaded`.
+- `DuplicateSourceFiles` isn't kept. Go has it for the caches of the language server.
+- A config that refers to itself through others is parsed again, as with Go's own host. The host of Go's language server returns the same object for it, and then leaves it out.
+- If a file system has a known link twice, the faking file system for sources of referenced projects takes the one it found first. In Go the order of a map decides.
+
+- Go adds an error about files outside `rootDir` when somebody first asks for the common directory, so it can appear only after an edit. Here it is there from the start if the options are checked.
+- After an edit, a file of a content mapper asks its mapper again. If that fails, everything loads again, and the error is that of a full load.
+- An editor gets the mappers of referenced projects through `use_source_of_project_reference`, which only Go's language server sets. `tsc` uses the mappers of the root config alone, and a file of another project with a mapper then gets an
+  error, as in Go.
+
+### Numbers for loading a program
+
+One load in a new process with nothing cached is what a start of `tsc` does. "Again" loads the same program once more in the same process with the files and packages cached. Both programs stop after they have
+loaded and bound all files. Medians of 2 or 3 runs that took turns in pairs, on an Apple M3 Pro. Each cell is Rust, then Blood. The first seven rows are the public repositories of `bench/projects.json` with that
+name. The rest are `target/suite` and small projects that each repeat one kind of work.
+
+| Without PGO | ms, 1 thread | ms, 4 threads | ms again, 1 thread | ms again, 4 threads | M instructions, 1 thread | MB, 1 thread | MB, 4 threads |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| lobehub | 2,721 / 2,260 | 906 / 697 | - | - | 35,205 / 31,657 | 1,265 / 1,166 | 1,302 / 1,121 |
+| mui-docs | 797 / 732 | 267 / 240 | 621 / 546 | 210 / 172 | 10,246 / 9,985 | 283 / 248 | 328 / 254 |
+| t3code-server | 444 / 327 | 134 / 99 | 420 / 284 | 125 / 89 | 6,253 / 5,251 | 366 / 320 | 410 / 321 |
+| nuxt | 342 / 266 | 106 / 82 | 282 / 194 | 86 / 58 | 4,413 / 3,686 | 196 / 191 | 210 / 173 |
+| typeorm | 252 / 208 | 100 / 79 | 194 / 146 | 77 / 51 | 3,355 / 2,943 | 116 / 102 | 126 / 103 |
+| webpack | 202 / 157 | 60 / 45 | 186 / 141 | 54 / 40 | 2,700 / 2,406 | 157 / 136 | 165 / 139 |
+| drizzle-orm | 116 / 95 | 37 / 30 | 98 / 73 | 30 / 23 | 1,496 / 1,316 | 69 / 61 | 76 / 63 |
+| `Compiler` of the test suite | 25 / 18 | 13 / 6.98 | 25 / 17 | 13 / 7.03 | 382 / 318 | 31 / 28 | 33 / 29 |
+| `Compiler-Unions` of the test suite | 23 / 17 | 8.84 / 6.52 | 23 / 16 | 8.41 / 6.5 | 351 / 293 | 29 / 26 | 31 / 27 |
+| one small file with all libraries | 7.74 / 5.63 | 7.55 / 4.42 | 7.25 / 4.82 | 6.88 / 3.85 | 146 / 127 | 15 / 14 | 17 / 15 |
+| one file without libraries | 0.3 / 0.17 | 0.32 / 0.16 | 0.05 / 0.03 | 0.08 / 0.03 | 21 / 19 | 4.8 / 3.94 | 5.31 / 4.03 |
+| 3,000 files with 6 imports each | 118 / 89 | 38 / 29 | 110 / 83 | 34 / 27 | 1,644 / 1,349 | 66 / 56 | 76 / 59 |
+| 3,000 almost empty files | 57 / 47 | 23 / 19 | 47 / 43 | 19 / 17 | 770 / 676 | 15 / 11 | 19 / 13 |
+| 1,000 files, each imported by the one before | 24 / 20 | 23 / 21 | 21 / 18 | 20 / 18 | 349 / 314 | 16 / 13 | 17 / 13 |
+| 1,000 JavaScript files in 200 packages | 53 / 45 | 24 / 20 | 40 / 30 | 16 / 9.9 | 730 / 655 | 26 / 22 | 28 / 24 |
+| 500 TSX files | 12 / 9.6 | 5.21 / 4.2 | 11 / 8.67 | 4.29 / 3.19 | 197 / 166 | 12 / 9.27 | 14 / 10 |
+| 60 referenced projects | 6.79 / 5.82 | 5.84 / 2.6 | 3.36 / 2.62 | 3.01 / 1.27 | 107 / 100 | 6.78 / 6.58 | 8.15 / 7.59 |
+| one file with 100 type references | 3.9 / 3.52 | 3.17 / 2.81 | 2.97 / 1.47 | 2.3 / 0.8 | 72 / 67 | 5.61 / 4.75 | 6.69 / 5.22 |
+| 100 files with 5 type references each | 2.38 / 1.89 | 1.72 / 1.31 | 1.82 / 1.51 | 1.06 / 0.75 | 51 / 45 | 5.91 / 4.89 | 7.56 / 5.38 |
+| 300 files with 2 library references each | 7.1 / 5.77 | 3.64 / 2.78 | 5.64 / 4.71 | 2.89 / 2.25 | 115 / 100 | 8.53 / 6.88 | 10 / 7.8 |
+
+- Blood takes 0.44 to 0.92 of the time of Rust for one load and 0.35 to 0.91 for the same again, and 0.82 to 0.97 of the instructions for one load. No row is slower. With PGO it is 0.44 to 0.99 and 0.35 to 0.92 of the
+  time, and 0.81 to 1.00 of the instructions. The PGO builds of both are trained on six of the inputs.
+- One row takes more instructions: a program of one file without libraries, loaded 300 times in one process on one thread with new caches each time, takes 1.11 times as many in 0.87 of the time. A single load of it takes 0.90.
+- The peak of resident memory is 0.69 to 0.98 of that of Rust for one load. The footprint that macOS counts is lower, too, but for the 60 referenced projects on one thread, where it is 4.13 against 4.11 MB. Rust never frees
+  a program, so after several loads the difference is larger.
+- The one slow row of module resolution (type references, 4 threads, files and packages cached) is not slow inside a load. With 4 threads the two rows about type
+  references take 0.35 and 0.71 of the time then, and 0.76 to 0.90 with nothing cached.
+- System calls with nothing cached, on 1 thread, Rust / Blood: 3,000 almost empty files 18,186 / 12,304, `Compiler` 277 / 259.
+- A new tree must ask for room for its source once, and for the largest amount first. `realloc` copies what a `Vec` could hold, not what it holds, and so a second request made 2 to 4 MB of memory dirty.
+- Parser, binder, resolver and configs take the same time as before this part, and 0.99 to 1.01 of the instructions.
+
+## Content mappers
+
+- `contentmapper.Host` runs the mappers of a process and is shared by threads. `share` gives another handle, and the last one that is released closes the host. It starts no thread and no process until a file needs a mapper. Make one for each
+  process if `runExternalCode` is on, and pass it to `CompilerHost.new`. The program makes the projects and closes them.
+- `spanmap` is Go's package. `jsonrpc` and `ipc` have what the host uses. Requests from the other side, notifications and named pipes come with the API (4c).
+- One thread for each mapper process (`run_process`) owns its output, its standard error and its process id. It waits in one `poll` for all of them and for a pipe that wakes it. Only this thread kills and reaps the child, once,
+  so no other process can get the signal.
+- Nothing writes to a mapper with a call that waits. The thread that asks writes what the pipe takes, and tries again in steps of at most 20 ms, so it sees when its call is over.
+- At the end the host closes the input of the mapper, kills it, reaps it and reads the rest of its standard error for at most 1 second (Go's `WaitDelay`). A process that the mapper started can't delay it, and isn't killed, as in Go.
+- `spawn` makes the pipes "close on exec" while it holds `std.sys.WatchedSpawn`, so no other child gets them. `posix_spawnp` returns its error and doesn't set `errno`. If the result is thrown away, a failed start looks like process 0, and
+  `kill(0)` reaches the whole process group. Asserts guard against that.
+- A mapper is its place in `ProjectSpec.mappers`, where Go passes an address. Errors are the enum `contentmapper.Error`: `message()` gives Go's text and the `as_*` functions stand for `errors.As`.
+- `json.explain` finds the text of Go's JSON errors. It runs only after the fast reader refused a text.
+
+### Not the same as Go
+
+- Limits of time that Go doesn't have: 600 seconds for `openProject` and `transform`, 10 seconds for `closeProject`. After that the call fails and the mapper is stopped. `initialize` has Go's 5 seconds.
+- Limits of size that Go doesn't have: 16 MB of answers that wait for a mapper that asks and never reads, 1 MB for a line of a header or of standard error, 2 GB for a message. In Go a larger `Content-Length` ends the program.
+- `Host.close` ends at once. In Go it waits until a mapper has read all that threads are writing to it, which can take forever.
+- A mapper that ends before it answers `initialize` always gives "exited with code N". In Go chance decides between that and a closed connection, and with a logger the code is never known.
+- A mapper that answers `initialize` with something that is no message always gives the error of the reader. In Go one goroutine then kills the mapper while another asks for its exit code, so now and then the error is
+  "exited with code -1". Where an answer differs, the comparison asks Go up to 40 times more and wants Blood's answer once in full.
+- The locale must be the text of Go's `Locale.String()`. Nothing here makes that text yet: `zh-cn` goes out as it is, and Go sends `zh-CN`. The command line (3c) needs it.
+- A diagnostic of a mapper may have an empty text. Go panics when it writes one.
+- The same mapper twice in one spec counts as two. In Go one reference to its process is never given back.
+- In the log, `error.data` keeps its numbers and the order of its members.
+- Paths and environment entries that aren't UTF-8 can't be passed. glibc before 2.29 can't start a child in another directory with `posix_spawn`.
+- Ctrl+C isn't handled here. Go's handler belongs to the command line.
+
+### Numbers for content mappers
+
+A file through a mapper that answers at once, Rust / Blood. Medians of 7 runs that took turns, on an M-series Mac. The memory is that of the host without the mapper.
+
+| Text | µs per file, 1 thread | µs, 4 threads | Instructions per file, 1 thread | MB, 1 thread | MB, 4 threads |
+| --- | --- | --- | --- | --- | --- |
+| 200 bytes | 14.0 / 13.0 | 6.0 / 4.5 | 127,000 / 76,000 | 8.0 / 3.1 | 8.2 / 3.7 |
+| 20 kB | 70 / 54 | 42 / 20 | 1.39 M / 0.65 M | 4.1 / 3.3 | 4.4 / 4.0 |
+| 1 MB | 2,580 / 2,160 | 1,750 / 820 | 63.2 M / 28.3 M | 8.2 / 7.5 | 19.9 / 16.1 |
+
+- Large requests are written by the threads that ask. When the thread of the process did it, it couldn't feed the mapper while it checked the last answer.
+- `json.skip_unique_value` checks the syntax and looks for names that are there twice in one go. That saves about 20% of the instructions.
+- Without gain: to read or write again some times before the next `poll`.
+
+## Speed
+
+- Compare with `blood build binder_oracle.main --release --lto full` and `cargo build --release --example binder_oracle -p tsrs_binder`.
+- For PGO build with `--pgo generate=DIR`, run it, merge with `xcrun llvm-profdata merge`, and build with `--pgo use=FILE`. Blood 0.0.28 writes the
+  format of Apple's `llvm-profdata`; the Rust toolchain needs that of LLVM 23.
+- A small function that is called for each node pays for its frame and its checks. What helped: `@inline(always)` on accessors, `@cold` on the rare
+  branch, one slice for several words of a node, and `@overflow(wrap)` where a bounds check follows anyway.
+- A `match` on the kind before other branches helps the processor to predict those. The generated `for_each_child` has one arm for the kinds with the
+  same children, and a walk over a shared tree takes 35% less time with it than with a loop over a table of slots.
+- A program that parses many times in one process gets used memory back from the allocator, which then has to clear all that `Ast.reserve` asks for. The repeated rounds
+  of `binder_oracle` pay for that and a normal run does not, so compare whole runs with one round too. A language server that parses one file again must
+  reserve for that file only.
+- `load` with one round is what a user gets: each thread reads its files into its tree. All other modes read the files first and keep them,
+  so the text is in memory twice.
+
+## Limits of Blood 0.0.28
+
+- A method that takes `mut p` can get a view of a field of `p` only if it never writes that field. Else use a loop over indexes.
+- A function with `@inline` can call its callback in one place only, and `@overflow(wrap)` on it must match the caller. `for_each_child` is
+  therefore no `@inline` function.
+- The length of an array must be written as a number.
+- A type that goes into `std.sync.Shared` must not say `linear struct`, even if it is linear by its fields.
+- `std.sync.Mutex.with` can't lend what is inside to the closure of a caller. Take a `Shared` out and lend that.
+- There is no lock for many readers and no cell that is written once. A thread that reads shared things often keeps its own handles, as `ResultReader` does.
+- `std.hash.wyhash` reads 8 bytes in each step. `core.hash_bytes` reads 48 in three lanes and takes less than half the time on a path.
+- A struct with a `[u8]` or `view [u8]` field can't be passed on as `mut` ("Where the shape differs from Go").
+- A view from `std.json.DocNode` borrows the local it was read from, so a helper can't return a list of them.
+- `std.sys.spawn_io` hides the process id and can't take a directory, wait for several pipes at once or keep the pipes from other children. `contentmapper/process.blood` calls `std.sys.ProcSys` for that reason.
+- `let x = if c { a.big } else { b.big }` and a `match` whose arms are lists copy the whole list, also deep in a tree. Return a view from a function (`made_by` in `fileloader.blood`), or index inside each arm. Find such copies with
+  `blood profile NAMESPACE.main --release --alloc -- ARGS`.
+- `f(g(x).list)`, where `g` returns a view of a struct, copies the list with all that is in it before `f` borrows it. Give the view a name with its type first: `let v: view T = g(x);`, then `f(v.list)`. For the lists of a file (`Ast.lists_of`)
+  this cost more than all other work on a file with type references.
+- `std.bytes.Bytes.from_vec` forgets the spare room of a vector. `resize_u8` first and `truncate` afterwards.
+- A local closure can't capture anything. Write a function, or pass the closure straight into the call.
+- A `str` constant is static, and so is a `Vec<u8>` made with `std.bytes.of_str` up to about 600 kB. A long `b"..."` compiles in quadratic time.
+- Some views pass `blood check` and fail in `blood build`. Build once before you go on.
+- A name has at most 128 bytes, so the names of long diagnostics are cut and end in their code.
+- The namespace `compiler` is taken.
