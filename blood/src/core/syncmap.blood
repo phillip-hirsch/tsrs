@@ -1,44 +1,90 @@
 namespace core;
 
 /// Go `collections.SyncMap` for byte-string keys and numbers: threads share one, and each key belongs to one of 256 tables with a lock
-/// of its own. A lookup costs three cache misses at most: the lock, the slot and the bytes of the key.
+/// of its own. A lookup costs four cache misses at most: the lock, the slot, the chunk and the bytes of the key.
 pub struct SyncMap { priv shards: Vec<std.sync.CachePadded<std.sync.Mutex<Shard>>> }
 
 priv struct Shard {
-    keys: Vec<u8> // of all entries, one after another
+    /// The keys of all entries, one after another. A chunk is never moved once it is full, so a map that grows leaves no freed copies behind.
+    chunks: Vec<Vec<u8>>
     slots: Vec<Slot>
     len: u64
 }
 
 @derive(Copy)
 priv struct Slot {
-    hash: u32 // the high half; the low one chooses the slot
+    hash: u32 // the low half, whose own low bits choose the slot
     count: u32 // of bytes in the key
-    at: u32 // where the key starts, and one more; zero is a free slot
+    at: u32 // the place of the key, and one more; zero is a free slot
     value: u32
 }
 
 const SHARD_BITS: u64 = 8;
 
-/// The slot comes from the low bits of the hash and is compared by the high half. These bits are in between.
-@inline(always)
-fn shard_of(hash: u64) -> u64 { hash >> 32 - SHARD_BITS & (1 << SHARD_BITS) - 1 }
+/// A place is the number of a chunk, and in the low bits the offset in it.
+const CHUNK_BITS: u64 = 11;
+const CHUNK_SIZE: u64 = 2048;
 
-fn Shard.new() -> Shard { Shard { keys: [], slots: [], len: 0 } }
+/// The slot has the low half of the hash.
+@inline(always)
+fn shard_of(hash: u64) -> u64 { hash >> 32 & (1 << SHARD_BITS) - 1 }
+
+/// A key in two parts, so that a lookup needs no buffer. `head` must tell where the first part ends.
+@derive(Copy)
+pub struct PairKey {
+    head: u64
+    first: [u8]
+    second: [u8]
+    second_hash: u64 // its `hash_bytes`, for callers with many keys that end the same
+}
+
+pub fn PairKey.new(head: u64, first: [u8], second: [u8], second_hash: u64) -> PairKey { PairKey { head, first, second, second_hash } }
+pub fn PairKey.hash(k: PairKey) -> u64 { hash_with_seed(k.first, k.second_hash ^ std.hash.wymix(k.head ^ SECRET_2, SECRET_3)) }
+
+fn PairKey.to_bytes(k: PairKey) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(8 + k.first.len() + k.second.len());
+    for shift in [0u64, 8, 16, 24, 32, 40, 48, 56] { bytes.push((k.head >> shift & 0xff).to_u8()); }
+    bytes.push_bytes(k.first);
+    bytes.push_bytes(k.second);
+    bytes
+}
+
+fn Shard.new() -> Shard { Shard { chunks: [], slots: [], len: 0 } }
+
+@inline(always)
+fn Shard.bytes(shard: Shard, place: u64, count: u64) -> [u8] {
+    let offset = place & CHUNK_SIZE - 1;
+    shard.chunks[place >> CHUNK_BITS][offset..offset + count]
+}
+
+/// The place for `count` more bytes, which the caller appends to the last chunk. More than a chunk get one of their own.
+fn Shard.place(mut shard: Shard, count: u64) -> u64 {
+    let last = shard.chunks.len();
+    if last == 0 || shard.chunks[last - 1].len() + count > CHUNK_SIZE {
+        // The first chunk grows as needed, for the many small maps.
+        shard.chunks.push(if last == 0 { [] } else { Vec.with_capacity(max(count, CHUNK_SIZE)) });
+        return last << CHUNK_BITS;
+    }
+    last - 1 << CHUNK_BITS | shard.chunks[last - 1].len()
+}
+
+fn Shard.append(mut shard: Shard, bytes: [u8]) {
+    let last = shard.chunks.len() - 1;
+    shard.chunks[last].push_bytes(bytes);
+}
 
 /// The slot of the key, or the free one where it belongs.
 @inline(always)
 fn Shard.find(shard: Shard, hash: u64, key: [u8]) -> u64 {
     let mask = shard.slots.len() - 1;
     let slot = hash & mask;
-    let half = (hash >> 32).to_u32();
+    let half = (hash & 0xffff_ffff).to_u32();
     let count = key.len().to_u32();
     loop {
         let s: view Slot = shard.slots[slot];
         if s.at == 0 { return slot; }
         if s.hash == half && s.count == count {
-            let at = s.at.to_u64() - 1;
-            if shard.keys[at..at + key.len()].eq(key) { return slot; }
+            if shard.bytes(s.at.to_u64() - 1, key.len()).eq(key) { return slot; }
         }
         slot = slot + 1 & mask;
     }
@@ -50,6 +96,24 @@ fn Shard.load(shard: Shard, hash: u64, key: [u8]) -> Option<u32> {
     if shard.slots[slot].at == 0 { .None } else { .Some(shard.slots[slot].value) }
 }
 
+fn Shard.load_pair(shard: Shard, hash: u64, key: PairKey) -> Option<u32> {
+    if shard.len == 0 { return .None; }
+    let mask = shard.slots.len() - 1;
+    let slot = hash & mask;
+    let half = (hash & 0xffff_ffff).to_u32();
+    let (first, second) = (key.first.len(), key.second.len());
+    let count = (8 + first + second).to_u32();
+    loop {
+        let s: view Slot = shard.slots[slot];
+        if s.at == 0 { return .None; }
+        if s.hash == half && s.count == count {
+            let bytes = shard.bytes(s.at.to_u64() - 1, count.to_u64());
+            if std.bytes.load_u64_le(bytes, 0) == key.head && bytes[8..8 + first].eq(key.first) && bytes[8 + first..].eq(key.second) { return .Some(s.value); }
+        }
+        slot = slot + 1 & mask;
+    }
+}
+
 /// Go's `overwrite` is `Store` and the other one `LoadOrStore`. Returns the value that the map then has.
 fn Shard.store(mut shard: Shard, hash: u64, key: [u8], value: u32, overwrite: bool) -> u32 {
     if (shard.len + 1) * 4 > shard.slots.len() * 3 { shard.grow(); }
@@ -58,8 +122,9 @@ fn Shard.store(mut shard: Shard, hash: u64, key: [u8], value: u32, overwrite: bo
         if overwrite { shard.slots[slot].value = value; }
         return shard.slots[slot].value;
     }
-    shard.slots[slot] = Slot { hash: (hash >> 32).to_u32(), count: key.len().to_u32(), at: (shard.keys.len() + 1).to_u32(), value };
-    shard.keys.push_bytes(key);
+    let at = shard.place(key.len());
+    shard.append(key);
+    shard.slots[slot] = Slot { hash: (hash & 0xffff_ffff).to_u32(), count: key.len().to_u32(), at: (at + 1).to_u32(), value };
     shard.len += 1;
     value
 }
@@ -71,8 +136,7 @@ fn Shard.grow(mut shard: Shard) {
     for i in 0..shard.slots.len() {
         let s = shard.slots[i];
         if s.at == 0 { continue; }
-        let at = s.at.to_u64() - 1;
-        let slot = hash_bytes(shard.keys[at..at + s.count.to_u64()]) & mask;
+        let slot = s.hash.to_u64() & mask;
         while slots[slot].at != 0 { slot = slot + 1 & mask; }
         slots[slot] = s;
     }
@@ -94,6 +158,19 @@ pub fn SyncMap.release(move m: SyncMap) {
 pub fn SyncMap.load(m: SyncMap, hash: u64, key: [u8]) -> Option<u32> {
     let shards = m.shards.view_linear();
     std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.load(hash, key) })
+}
+
+/// `load` for a key in two parts.
+pub fn SyncMap.load_pair(m: SyncMap, hash: u64, key: PairKey) -> Option<u32> {
+    let shards = m.shards.view_linear();
+    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.load_pair(hash, key) })
+}
+
+/// `store` or `load_or_store` for a key in two parts. `hash` is that of the `PairKey`.
+pub fn SyncMap.store_pair(m: SyncMap, hash: u64, key: PairKey, value: u32, overwrite: bool) -> u32 {
+    let bytes = key.to_bytes();
+    let shards = m.shards.view_linear();
+    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.store(hash, bytes, value, overwrite) })
 }
 
 pub fn SyncMap.store(m: SyncMap, hash: u64, key: [u8], value: u32) {
@@ -121,15 +198,15 @@ pub fn SyncMap.store_bytes(m: SyncMap, hash: u64, key: [u8], value: Option<[u8]>
     std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.store_bytes(hash, key, value) });
 }
 
-/// The bytes of a value are among those of the keys, after four with their count. The number of the entry is where they start.
+/// The bytes of a value are among those of the keys, after four with their count. The number of the entry is their place, and one more.
 fn Shard.load_bytes(shard: Shard, hash: u64, key: [u8]) -> Option<Option<Vec<u8>>> {
     match shard.load(hash, key) {
         .None => .None
         .Some(SAME) => .Some(.Some(key.to_vec()))
         .Some(NONE) => .Some(Option<Vec<u8>>.None)
         .Some(at) => {
-            let at = at.to_u64();
-            .Some(.Some(shard.keys[at..at + std.bytes.load_u32_le(shard.keys, at - 4).to_u64()].to_vec()))
+            let count = std.bytes.load_u32_le(shard.bytes(at.to_u64() - 1, 4), 0).to_u64();
+            .Some(.Some(shard.bytes(at.to_u64() - 1, 4 + count)[4..].to_vec()))
         }
     }
 }
@@ -139,9 +216,9 @@ fn Shard.store_bytes(mut shard: Shard, hash: u64, key: [u8], value: Option<[u8]>
     if value is .Some(bytes) {
         at = SAME;
         if !bytes.eq(key) {
-            for i in 0u32..4 { shard.keys.push((bytes.len() >> (i * 8).to_u64() & 0xff).to_u8()); }
-            at = shard.keys.len().to_u32();
-            shard.keys.push_bytes(bytes);
+            at = (shard.place(4 + bytes.len()) + 1).to_u32();
+            for shift in [0u64, 8, 16, 24] { shard.append([(bytes.len() >> shift & 0xff).to_u8()]); }
+            shard.append(bytes);
         }
     }
     let _ = shard.store(hash, key, at, true);

@@ -8,8 +8,16 @@ fn Request.containing_directory_path(r: Request) -> Vec<u8> {
     r.containing_directory.to_vec()
 }
 
+fn Request.has_directory(r: Request, mut s: State, directory: [u8]) -> bool needs { std.os.Libc } {
+    if s.known_directory.view_of().eq(directory) { return s.known_directory_exists; }
+    s.known_directory_exists = r.fs.directory_exists(directory);
+    s.known_directory.clear();
+    s.known_directory.push_bytes(directory);
+    s.known_directory_exists
+}
+
 fn Request.directory_exists(r: Request, mut s: State, directory: [u8]) -> bool needs { std.os.Libc } {
-    if r.fs.directory_exists(directory) { return true; }
+    if r.has_directory(mut s, directory) { return true; }
     s.tracer.write1(diagnostics.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, directory);
     false
 }
@@ -519,7 +527,7 @@ fn Request.load_module_from_specific_node_modules_directory(r: Request, mut s: S
     let (package_name, rest) = parse_package_name(module_name);
     let package_directory = if package_name.len() == 0 { candidate.as_directory_path().to_vec() } else { tspath.resolve(node_modules, path_for_dynamic_resolution(node_modules, package_name, true)) };
     if r.resolve_package_directory_only {
-        return if r.fs.directory_exists(package_directory) { .Some(Resolved { path: package_directory }) } else { .None };
+        return if r.has_directory(mut s, package_directory) { .Some(Resolved { path: package_directory }) } else { .None };
     }
     let p = PackageRequest { candidate, package_directory, rest };
 
@@ -759,7 +767,7 @@ fn Request.node_load_module_by_relative_name(r: Request, mut s: State, extension
             return .Some(f);
         }
     }
-    if !r.fs.directory_exists(candidate.as_directory_path()) {
+    if !r.has_directory(mut s, candidate.as_directory_path()) {
         if s.tracer.on { s.tracer.write1(diagnostics.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, candidate.to_bytes()); }
         return .None;
     }
@@ -805,7 +813,7 @@ const TRY_FOR_TSX: [(u32, str); 5] = [(TYPE_SCRIPT, ".tsx"), (TYPE_SCRIPT, ".ts"
 const TRY_FOR_TS: [(u32, str); 5] = [(TYPE_SCRIPT, ".ts"), (TYPE_SCRIPT, ".tsx"), (DECLARATION, ".d.ts"), (JAVA_SCRIPT, ".js"), (JAVA_SCRIPT, ".jsx")];
 
 fn Request.try_adding_extensions(r: Request, mut s: State, extensionless: [u8], directory: [u8], extensions: u32, original: [u8]) -> Option<Resolved> needs { std.os.Libc } {
-    if directory.len() > 0 && !r.fs.directory_exists(directory) { return .None; }
+    if directory.len() > 0 && !r.has_directory(mut s, directory) { return .None; }
     if tspath.is_one_of(original, [".mjs", ".mts", ".d.mts"]) { return r.try_extensions(mut s, TRY_FOR_MTS, extensionless, extensions, !original.eq(".mjs")); }
     if tspath.is_one_of(original, [".cjs", ".cts", ".d.cts"]) { return r.try_extensions(mut s, TRY_FOR_CTS, extensionless, extensions, !original.eq(".cjs")); }
     if original.eq(".json") { return r.try_extensions(mut s, TRY_FOR_JSON, extensionless, extensions, false); }
@@ -939,7 +947,7 @@ fn Request.load_node_module_from_directory_worker(r: Request, mut s: State, exte
         if found.is_some() { return found; }
     }
     // An ES module finds no `index`.
-    if s.esm_mode || !r.fs.directory_exists(candidate) { return .None; }
+    if s.esm_mode || !r.has_directory(mut s, candidate) { return .None; }
     r.load_module_from_file(mut s, extensions, r.index_path(candidate))
 }
 
@@ -1025,11 +1033,14 @@ fn Request.get_package_json_info(r: Request, mut s: State, directory: [u8]) -> p
         }
         return known;
     }
-    if !r.fs.directory_exists(directory) { return r.packages.set(s.key, packagejson.Info.new(false, .None)); }
+    if !r.has_directory(mut s, directory) { return r.packages.set(s.key, packagejson.Info.new(false, .None)); }
     let file_name = tspath.resolve(directory, "package.json");
     // A file that can't be read is there, and has no contents.
-    let text = r.fs.read_file(file_name);
-    if text.is_none() && r.fs.file_exists(file_name) { text = .Some([]); }
+    let text = match r.fs.try_read_file(file_name) {
+        .Text(t) => Option<Vec<u8>>.Some(t)
+        .Missing => Option<Vec<u8>>.None
+        .Failed => if r.fs.file_exists(file_name) { Option<Vec<u8>>.Some([]) } else { Option<Vec<u8>>.None }
+    };
     let .Some(t) = text else {
         s.tracer.write1(diagnostics.FILE_0_DOES_NOT_EXIST, file_name);
         return r.packages.set(s.key, packagejson.Info.new(true, .None));

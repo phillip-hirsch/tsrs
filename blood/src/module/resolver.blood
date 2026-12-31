@@ -93,6 +93,9 @@ struct State {
     /// The first file that was skipped because no content mapper includes it.
     unclaimed_candidate: Vec<u8> = []
     key: Vec<u8> = [] // for lookups in caches
+    /// The last answer about a directory. A request asks about the same one several times in a row.
+    known_directory: Vec<u8> = []
+    known_directory_exists: bool = false
 }
 
 /// Go `resolved`. `.None` in its place means that the search goes on, and an empty path that it ended without a file.
@@ -153,43 +156,49 @@ fn ResolutionOptions.state(o: ResolutionOptions, is_type_reference_directive: bo
     }
 }
 
-fn Resolver.new_tracer(r: Resolver) -> diagnostics.Tracer { diagnostics.Tracer { on: r.options.compiler_options.trace_resolution.is_true() } }
+fn Resolver.traces(r: Resolver) -> bool { r.options.compiler_options.trace_resolution.is_true() }
 
 /// Go `traceResolutionUsingProjectReference`.
 fn Resolver.trace_project_reference(r: Resolver, mut tracer: diagnostics.Tracer, redirect: Option<u64>) {
     if redirect is .Some(index) { tracer.write1(diagnostics.USING_COMPILER_OPTIONS_OF_PROJECT_REFERENCE_REDIRECT_0, r.project_references[index].config_name); }
 }
 
-/// The bytes for Go's cache keys. No path has a zero byte, so the end of the directory is clear, and all after the name has a fixed length.
-fn cache_key(containing_directory: [u8], name: [u8], mode: core.ModuleKind, redirect: Option<u64>, from_inferred_types_containing_file: bool) -> Vec<u8> {
-    let key: Vec<u8> = Vec.with_capacity(containing_directory.len() + name.len() + 5);
-    key.push_bytes(containing_directory);
-    key.push(0);
-    key.push_bytes(name);
-    let project = if redirect is .Some(index) { index + 1 } else { 0 };
-    key.push((project & 0xff).to_u8());
-    key.push((project >> 8 & 0xff).to_u8());
-    key.push((project >> 16).to_u8());
-    key.push((mode.value & 0xff).to_u8() | (if from_inferred_types_containing_file { 0x80u8 } else { 0u8 }));
-    key
+/// What all requests of one file have in common. A program makes one for each file and then asks for all of its names.
+@derive(Copy)
+pub struct Importer {
+    containing_file: [u8]
+    containing_directory: [u8]
+    directory_hash: u64
+    redirect: Option<u64>
+}
+
+pub fn Importer.new(containing_file: [u8], redirect: Option<u64>) -> Importer {
+    let containing_directory = tspath.directory(containing_file);
+    Importer { containing_file, containing_directory, directory_hash: core.hash_bytes(containing_directory), redirect }
+}
+
+/// For Go `ResolveModuleNameFromDirectory`.
+pub fn Importer.from_directory(directory: [u8]) -> Importer {
+    Importer { containing_file: directory, containing_directory: directory, directory_hash: core.hash_bytes(directory), redirect: .None }
+}
+
+/// Go's cache keys.
+fn Importer.cache_key(i: Importer, name: [u8], mode: core.ModuleKind, from_inferred_types_containing_file: bool) -> core.PairKey {
+    let project = if i.redirect is .Some(index) { index + 1 } else { 0 };
+    assert project < 1 << 24;
+    let head = name.len() << 32 | project << 8 | (mode.value & 0x7f).to_u64() | (if from_inferred_types_containing_file { 0x80u64 } else { 0u64 });
+    core.PairKey.new(head, name, i.containing_directory, i.directory_hash)
 }
 
 /// Go `ResolveTypeReferenceDirective`. Returns the number of the result, and the trace if the options ask for one.
-pub fn Resolver.resolve_type_reference_directive(
-    r: Resolver,
-    host: ResolutionHost,
-    name: [u8],
-    containing_file: [u8],
-    mode: core.ModuleKind,
-    redirect: Option<u64>,
-) -> (u32, Vec<diagnostics.Trace>) needs { std.os.Libc } {
-    let containing_directory = tspath.directory(containing_file);
-    let from_inferred_types_containing_file = tspath.base_name(containing_file).eq(INFERRED_TYPES_CONTAINING_FILE);
-    let key = cache_key(containing_directory, name, mode, redirect, from_inferred_types_containing_file);
-    let hash = core.hash_bytes(key);
-    let tracer = r.new_tracer();
-    if !tracer.on && r.type_ref_directive_resolution_cache.load(hash, key) is .Some(known) { return (known, []); }
+pub fn Resolver.resolve_type_reference_directive(r: Resolver, host: ResolutionHost, importer: Importer, name: [u8], mode: core.ModuleKind) -> (u32, Vec<diagnostics.Trace>) needs { std.os.Libc } {
+    let from_inferred_types_containing_file = tspath.base_name(importer.containing_file).eq(INFERRED_TYPES_CONTAINING_FILE);
+    let key = importer.cache_key(name, mode, from_inferred_types_containing_file);
+    let hash = key.hash();
+    if !r.traces() && r.type_ref_directive_resolution_cache.load_pair(hash, key) is .Some(known) { return (known, []); }
 
+    let (containing_file, containing_directory, redirect) = (importer.containing_file, importer.containing_directory, importer.redirect);
+    let tracer = diagnostics.Tracer { on: r.traces() };
     let request = r.request(host, name, containing_directory, mode, redirect);
     let (type_roots, from_config) = request.options.get_effective_type_roots(r.base_directory);
     if tracer.on {
@@ -200,47 +209,18 @@ pub fn Resolver.resolve_type_reference_directive(
     let result = request.resolve_type_reference_directive(mut state, type_roots, from_config, from_inferred_types_containing_file);
     if state.tracer.on { trace_type_reference_directive_result(mut state.tracer, name, result); }
     let number = r.add_result(move result);
-    r.type_ref_directive_resolution_cache.store(hash, key, number);
+    let _ = r.type_ref_directive_resolution_cache.store_pair(hash, key, number, true);
     (number, move state.tracer.traces)
 }
 
-/// Go `ResolveModuleName`. Returns the number of the result, and the trace if the options ask for one.
-pub fn Resolver.resolve_module_name(
-    r: Resolver,
-    host: ResolutionHost,
-    name: [u8],
-    containing_file: [u8],
-    mode: core.ModuleKind,
-    redirect: Option<u64>,
-) -> (u32, Vec<diagnostics.Trace>) needs { std.os.Libc } {
-    r.resolve_module_name_worker(host, name, containing_file, tspath.directory(containing_file), mode, redirect)
-}
+/// Go `ResolveModuleName` and `ResolveModuleNameFromDirectory`. Returns the number of the result, and the trace if the options ask for one.
+pub fn Resolver.resolve_module_name(r: Resolver, host: ResolutionHost, importer: Importer, name: [u8], mode: core.ModuleKind) -> (u32, Vec<diagnostics.Trace>) needs { std.os.Libc } {
+    let key = importer.cache_key(name, mode, false);
+    let hash = key.hash();
+    if !r.traces() && r.module_resolution_cache.load_pair(hash, key) is .Some(known) { return (known, []); }
 
-pub fn Resolver.resolve_module_name_from_directory(
-    r: Resolver,
-    host: ResolutionHost,
-    name: [u8],
-    containing_directory: [u8],
-    mode: core.ModuleKind,
-) -> (u32, Vec<diagnostics.Trace>) needs { std.os.Libc } {
-    r.resolve_module_name_worker(host, name, containing_directory, containing_directory, mode, .None)
-}
-
-/// Go `resolveModuleName`.
-fn Resolver.resolve_module_name_worker(
-    r: Resolver,
-    host: ResolutionHost,
-    name: [u8],
-    containing_file: [u8],
-    containing_directory: [u8],
-    mode: core.ModuleKind,
-    redirect: Option<u64>,
-) -> (u32, Vec<diagnostics.Trace>) needs { std.os.Libc } {
-    let key = cache_key(containing_directory, name, mode, redirect, false);
-    let hash = core.hash_bytes(key);
-    let tracer = r.new_tracer();
-    if !tracer.on && r.module_resolution_cache.load(hash, key) is .Some(known) { return (known, []); }
-
+    let (containing_file, containing_directory, redirect) = (importer.containing_file, importer.containing_directory, importer.redirect);
+    let tracer = diagnostics.Tracer { on: r.traces() };
     let options: view ResolutionOptions = r.options_for(redirect);
     if tracer.on {
         tracer.write2(diagnostics.RESOLVING_MODULE_0_FROM_1, name, containing_file);
@@ -263,7 +243,7 @@ fn Resolver.resolve_module_name_worker(
     }
     let final_result = r.try_resolve_from_typings_location(host, name, containing_directory, move result, mut state.tracer);
     let number = r.add_result(move final_result);
-    (r.module_resolution_cache.load_or_store(hash, key, number), move state.tracer.traces)
+    (r.module_resolution_cache.store_pair(hash, key, number, false), move state.tracer.traces)
 }
 
 fn Resolver.add_result(r: Resolver, move d: Draft) -> u32 {
