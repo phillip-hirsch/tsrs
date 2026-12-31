@@ -341,26 +341,26 @@ The time and the instructions are for one round over the list. The memory is the
 
 | List | Work | ms, 1 thread | ms, 4 threads | Million instructions | MB, 1 thread | MB, 4 threads |
 | --- | --- | --- | --- | --- | --- | --- |
-| Small tests | comments | 17 / 8.88 | 7.78 / 3.69 | 276 / 183 | 56 / 11 | 59 / 12 |
-| Small tests | plain | 11 / 5.36 | 5.14 / 2.29 | 169 / 106 | 56 / 11 | 58 / 12 |
-| Small tests | maps | 27 / 16 | 12 / 6.59 | 466 / 348 | 61 / 12 | 66 / 13 |
-| Small tests | clone | 17 / 13 | 7.4 / 5.32 | 275 / 232 | 17 / 13 | 23 / 15 |
-| Small tests | update | 31 / 24 | 13 / 9.69 | 530 / 452 | 19 / 14 | 26 / 15 |
-| Tests with much code | comments | 38 / 20 | 20 / 10 | 612 / 407 | 57 / 18 | 61 / 20 |
-| Tests with much code | plain | 26 / 12 | 13 / 5.94 | 371 / 236 | 56 / 18 | 61 / 20 |
-| Tests with much code | maps | 52 / 33 | 27 / 17 | 936 / 705 | 67 / 19 | 69 / 21 |
-| Tests with much code | clone | 37 / 26 | 20 / 14 | 587 / 483 | 29 / 22 | 41 / 27 |
-| Tests with much code | update | 57 / 47 | 30 / 25 | 1,039 / 918 | 32 / 23 | 48 / 27 |
-| Library files | comments | 5.74 / 3.98 | 4.07 / 2.66 | 102 / 80 | 11 / 6.81 | 15 / 7.95 |
-| Library files | plain | 3.17 / 1.94 | 2.23 / 1.23 | 56 / 40 | 11 / 6.74 | 13 / 7.88 |
-| Library files | maps | 8.58 / 6.55 | 6.89 / 4.61 | 164 / 139 | 15 / 7.09 | 19 / 8.56 |
-| Library files | clone | 5.13 / 3.9 | 3.94 / 3.03 | 90 / 76 | 11 / 8.56 | 16 / 10 |
-| Library files | update | 9.84 / 8.52 | 7.29 / 6.38 | 180 / 171 | 14 / 9.68 | 21 / 11 |
-| Large files | comments | 211 / 109 | 94 / 53 | 4,282 / 2,767 | 160 / 119 | 176 / 126 |
-| Large files | plain | 141 / 63 | 66 / 30 | 2,648 / 1,613 | 160 / 118 | 172 / 126 |
-| Large files | maps | 301 / 188 | 139 / 89 | 6,638 / 4,841 | 222 / 133 | 219 / 151 |
-| Large files | clone | 233 / 169 | 121 / 85 | 4,305 / 3,735 | 190 / 154 | 268 / 211 |
-| Large files | update | 375 / 273 | 198 / 132 | 7,540 / 6,393 | 237 / 165 | 292 / 212 |
+| Small tests | comments | 17 / 9 | 7.64 / 3.73 | 274 / 187 | 56 / 11 | 59 / 12 |
+| Small tests | plain | 12 / 5.35 | 5.13 / 2.29 | 167 / 107 | 56 / 11 | 58 / 12 |
+| Small tests | maps | 27 / 17 | 11 / 6.73 | 464 / 349 | 61 / 12 | 66 / 13 |
+| Small tests | clone | 17 / 13 | 7.38 / 5.36 | 272 / 236 | 17 / 13 | 23 / 14 |
+| Small tests | update | 31 / 24 | 13 / 9.83 | 528 / 454 | 19 / 14 | 26 / 15 |
+| Tests with much code | comments | 38 / 20 | 19 / 10 | 613 / 408 | 57 / 18 | 62 / 20 |
+| Tests with much code | plain | 26 / 12 | 13 / 6.04 | 371 / 237 | 56 / 18 | 61 / 20 |
+| Tests with much code | maps | 52 / 33 | 27 / 17 | 936 / 707 | 67 / 19 | 69 / 21 |
+| Tests with much code | clone | 38 / 27 | 20 / 14 | 587 / 489 | 29 / 21 | 41 / 26 |
+| Tests with much code | update | 58 / 47 | 30 / 24 | 1,040 / 921 | 32 / 23 | 48 / 28 |
+| Library files | comments | 5.74 / 3.99 | 4.03 / 2.68 | 102 / 80 | 11 / 6.88 | 15 / 7.94 |
+| Library files | plain | 3.2 / 1.95 | 2.25 / 1.22 | 56 / 40 | 11 / 6.82 | 13 / 7.85 |
+| Library files | maps | 8.6 / 6.66 | 6.02 / 4.64 | 163 / 140 | 15 / 7.3 | 19 / 8.59 |
+| Library files | clone | 5.11 / 3.89 | 3.77 / 2.86 | 90 / 77 | 11 / 8.63 | 16 / 10 |
+| Library files | update | 9.8 / 8.53 | 6.88 / 5.9 | 180 / 171 | 14 / 9.7 | 21 / 12 |
+| Large files | comments | 211 / 111 | 86 / 47 | 4,281 / 2,774 | 163 / 119 | 174 / 126 |
+| Large files | plain | 140 / 63 | 56 / 27 | 2,647 / 1,621 | 160 / 118 | 176 / 125 |
+| Large files | maps | 302 / 196 | 131 / 87 | 6,637 / 4,860 | 222 / 133 | 220 / 149 |
+| Large files | clone | 236 / 171 | 112 / 81 | 4,304 / 3,786 | 190 / 154 | 279 / 211 |
+| Large files | update | 377 / 283 | 174 / 130 | 7,540 / 6,412 | 251 / 165 | 307 / 211 |
 
 - "Comments" and "plain" print with and without comments, "maps" with a source map too, "clone" copies the whole tree first, and "update" changes each name and prints the new tree with a source map.
 - With profiles of the other half of the files (PGO), Blood takes 0.40 to 0.90 of the time of Rust with its own profile, and 0.59 to 0.99 of the instructions. The closest is "update" on library files.
