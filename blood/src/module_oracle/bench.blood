@@ -17,13 +17,12 @@ struct Bench {
     fs: std.sync.Shared<vfs.FS>
     packages: std.sync.Shared<packagejson.InfoCache>
     resolver: std.sync.Shared<module.Resolver>
-    files: std.sync.Shared<Vec<BenchFile>>
+    files: std.sync.Shared<Vec<Vec<BenchFile>>> // for each thread its own
 }
 
 struct BenchJob {
     bench: Bench
     thread: u64
-    threads: u64
     rounds: u64
 }
 
@@ -46,31 +45,24 @@ fn BenchJob.release(move job: BenchJob) {
 
 /// Resolves the requests of one thread, and returns how many led to a file and the length of all their names.
 fn BenchJob.run(move job: BenchJob) -> (u64, u64) needs { std.os.Libc } {
-    let (thread, threads, rounds) = (job.thread, job.threads, job.rounds);
+    let (thread, rounds) = (job.thread, job.rounds);
     let answer = std.sync.Shared.with(job.bench.fs, { fs => std.sync.Shared.with(job.bench.packages, { packages => std.sync.Shared.with(job.bench.resolver, { resolver => std.sync.Shared.with(job.bench.files, { files =>
         let host = module.ResolutionHost { fs, package_json_info_cache: packages };
         let (found, bytes): (u64, u64) = (0, 0);
         let reader = module.ResultReader.new();
-        let seen: u64 = 0;
         let traces: Vec<diagnostics.Trace> = [];
-        for turn in 0..rounds * files.len() {
-            let i = turn % files.len();
-            if i == 0 { seen = 0; }
-            let file: view BenchFile = files[i];
-            let first = seen;
-            seen += file.requests.len();
-            let mine = false;
-            for part in first >> 4..=seen - 1 >> 4 { mine = mine || part % threads == thread; }
-            if !mine { continue; }
-            let importer = module.Importer.new(file.name, .None);
-            for k in 0..file.requests.len() {
-                // Runs of 16 requests, so that each thread gets the same number.
-                if (first + k >> 4) % threads != thread { continue; }
-                let r: view BenchRequest = file.requests[k];
-                let number = if r.is_module { resolver.resolve_module_name(host, importer, r.name, r.mode, mut traces) } else { resolver.resolve_type_reference_directive(host, importer, r.name, r.mode, mut traces) };
-                let length = reader.with(resolver, number, { m => m.resolved_file_name().len() });
-                if length > 0 { found += 1; }
-                bytes += length;
+        let mine: view Vec<BenchFile> = files[thread];
+        for _ in 0..rounds {
+            for i in 0..mine.len() {
+                let file: view BenchFile = mine[i];
+                let importer = module.Importer.new(file.name, .None);
+                for k in 0..file.requests.len() {
+                    let r: view BenchRequest = file.requests[k];
+                    let number = if r.is_module { resolver.resolve_module_name(host, importer, r.name, r.mode, mut traces) } else { resolver.resolve_type_reference_directive(host, importer, r.name, r.mode, mut traces) };
+                    let length = reader.with(resolver, number, { m => m.resolved_file_name().len() });
+                    if length > 0 { found += 1; }
+                    bytes += length;
+                }
             }
         }
         reader.release();
@@ -81,7 +73,7 @@ fn BenchJob.run(move job: BenchJob) -> (u64, u64) needs { std.os.Libc } {
 }
 
 fn Bench.run(b: Bench, threads: u64, rounds: u64) -> (u64, u64) needs { std.sys.Threads, std.os.Libc } {
-    let results = on_threads(threads, { i => BenchJob { bench: b.share(), thread: i, threads, rounds } }, { move job => job.run() }, { move job => job.release() });
+    let results = on_threads(threads, { i => BenchJob { bench: b.share(), thread: i, rounds } }, { move job => job.run() }, { move job => job.release() });
     let (found, bytes): (u64, u64) = (0, 0);
     for (a, b) in results {
         found += a;
@@ -105,7 +97,7 @@ fn new_fs(computer: vfs.OsFS) -> std.sync.Shared<vfs.FS> { std.sync.Shared.new(v
 fn bench(file: str, threads: u64, rounds: u64, kind: str) needs { std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
     let text = std.sys.Fs.read(file)?;
     let directory: Vec<u8> = [];
-    let list: Vec<BenchFile> = [];
+    let lists: Vec<Vec<BenchFile>> = [[] for _ in 0..threads];
     let count: u64 = 0;
     let at: u64 = 0;
     while at < text.len() {
@@ -117,15 +109,17 @@ fn bench(file: str, threads: u64, rounds: u64, kind: str) needs { std.sys.Thread
             at = next + 1;
         }
         if directory.is_empty() { directory = words[0].clone(); continue; }
-        if list.len() == 0 || list[list.len() - 1].name != words[2] { list.push(BenchFile { name: words[2].clone(), requests: [] }); }
-        let last = list.len() - 1;
-        list[last].requests.push(BenchRequest { is_module: words[0].view_of().eq("module"), name: words[1].clone(), mode: if words[3].view_of().eq("99") { core.ModuleKind.ES_NEXT } else { core.ModuleKind.COMMON_JS } });
+        // Runs of 16 requests, so that each thread gets the same number.
+        let thread = (count >> 4) % threads;
+        let last = lists[thread].len();
+        if last == 0 || lists[thread][last - 1].name != words[2] { lists[thread].push(BenchFile { name: words[2].clone(), requests: [] }); } else { last -= 1; }
+        lists[thread][last].requests.push(BenchRequest { is_module: words[0].view_of().eq("module"), name: words[1].clone(), mode: if words[3].view_of().eq("99") { core.ModuleKind.ES_NEXT } else { core.ModuleKind.COMMON_JS } });
         count += 1;
     }
     let system = vfs.FS.os()?;
     let computer = vfs.OsFS { case_sensitivity: system.case_sensitivity() };
     system.release();
-    let bench = Bench { fs: new_fs(computer), packages: new_packages(), resolver: new_resolver(directory), files: std.sync.Shared.new(move list) };
+    let bench = Bench { fs: new_fs(computer), packages: new_packages(), resolver: new_resolver(directory), files: std.sync.Shared.new(move lists) };
     if kind != "cold" { let _ = bench.run(threads, 1); }
     let result: (u64, u64) = (0, 0);
     let started = std.sys.Clock.now();
