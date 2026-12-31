@@ -9,12 +9,13 @@ struct Change {}
 struct Changer {
     c: Choices
     mask: u32
+    file_end: u32
     last: ast.NodeId // the node that was visited before
     name: Option<ast.NodeId> // a generated name
 }
 
 fn Session.print_changed(mut s: Session, f: ast.ForestReader, root: ast.NodeId, mask: u32, seed: u32, mut out: Vec<u8>) {
-    let t = Changer { c: Choices.of(f, root, seed), mask, last: root, name: .None };
+    let t = Changer { c: Choices.of(f, root, seed), mask, file_end: f.reader().end(root), last: root, name: .None };
     let changed = core.unwrap(s.e.visit_node(Change {}, mut t, f, .Some(root)));
     let helpers = s.e.read_emit_helpers();
     s.e.add_emit_helper(changed, helpers);
@@ -25,6 +26,23 @@ fn Session.print_changed(mut s: Session, f: ast.ForestReader, root: ast.NodeId, 
         o.never_ascii_escape = true;
     }
     s.print_with_map(f, root, changed, o, mut out);
+    let info = s.e.at(f).file(changed);
+    out.push_bytes("${info.is_bound} ${info.identifier_count} ${info.node_count} ${info.text_count} ${info.diagnostics.count} ${info.bind_diagnostics.count} ${info.symbol_count}\n");
+    s.describe(f, changed, mut out);
+}
+
+/// The whole tree. Emit reads the flags and the originals of a changed tree.
+fn Session.describe(mut s: Session, f: ast.ForestReader, node: ast.NodeId, mut out: Vec<u8>) {
+    let a = s.e.at(f);
+    out.push_bytes("${a.kind(node).to_u32()} ${a.flags(node)}");
+    push_position(mut out, a.pos(node));
+    push_position(mut out, a.end(node));
+    if s.e.parse_node(f, node) is .Some(parsed) {
+        out.push_bytes(" of ${a.kind(parsed).to_u32()}");
+        push_position(mut out, a.pos(parsed));
+    }
+    out.push('\n');
+    for child in a.children_of(node) { s.describe(f, child, mut out); }
 }
 
 fn is_in_statement_list(a: ast.Ast<ast.Both>, node: ast.NodeId) -> bool {
@@ -34,6 +52,7 @@ fn is_in_statement_list(a: ast.Ast<ast.Both>, node: ast.NodeId) -> bool {
 
 impl printer.NodeVisitor<Changer> for Change {
     fn visit(v: Self, mut s: Changer, mut e: printer.EmitContext, f: ast.ForestReader, node: ast.NodeId) -> Option<ast.NodeId> {
+        if s.mask & 8 != 0 { return .Some(s.move_node(mut e, f, node)); }
         if s.mask & 2 != 0 && s.generate_name(mut e, f, node) is .Some(name) { return .Some(name); }
         if s.mask & 1 == 0 { return .Some(s.visit_children(mut e, f, node)); }
         match e.at(f).kind(node) {
@@ -143,6 +162,42 @@ impl printer.NodeVisitor<Changer> for Change {
 fn Changer.visit_children(mut t: Changer, mut e: printer.EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
     let visited = e.visit_each_child(Change {}, mut t, f, node);
     t.annotate(mut e, f, visited)
+}
+
+/// Gives a copy of the node the place of the node before it, as if it came from there, or any other place, or sets type arguments for display.
+fn Changer.move_node(mut t: Changer, mut e: printer.EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
+    let last = t.last;
+    t.last = node;
+    let visited = e.visit_each_child(Change {}, mut t, f, node);
+    let kind = e.at(f).kind(node);
+    if kind == .Identifier && t.c.below(20) == 0 {
+        match t.c.below(3) {
+            0 => e.set_display_type_arguments(node, .None)
+            1 => {
+                let argument_name = e.new_identifier("T");
+                let argument = e.own.new_type_reference_node(argument_name, .None);
+                let list = e.own.new_list(core.TextRange.UNDEFINED, [argument]);
+                e.set_display_type_arguments(node, .Some(list));
+            }
+            _ => {}
+        }
+        let name = e.new_identifier("shown");
+        let first = e.own.new_keyword_type_node(.AnyKeyword);
+        let second = e.own.new_type_reference_node(node, .None);
+        let list = e.own.new_list(core.TextRange.UNDEFINED, [first, second]);
+        e.set_display_type_arguments(name, .Some(list));
+        e.set_original(name, node);
+        return name;
+    }
+    if kind == .SourceFile || t.c.below(8) != 0 { return visited; }
+    let moved = if visited == node { e.clone_node(f, node) } else { visited };
+    e.own.set_loc(moved, e.at(f).loc(last));
+    if t.c.below(3) == 0 {
+        // Anywhere, also inside a comment.
+        let end = t.c.below(t.file_end + 1);
+        e.own.set_loc(moved, core.new_text_range(t.c.below(end + 1), end));
+    }
+    moved
 }
 
 /// Whether the printer takes any expression in place of `node`.

@@ -329,7 +329,7 @@ function genFactory(out, n) {
             before.push(`    assert(tag_of(kind) == .${n.name});`);
         } else if (isNodeFlags(m)) {
             params.push(`${p}: u32`);
-            after.push(m.bitmask ? `    a.add_flags(n, ${p} & ${m.bitmask.replace("NodeFlags", "NodeFlags.")});` : `    a.add_flags(n, ${p});`);
+            after.push(m.bitmask ? `    a.add_flags(n, ${p} & ${m.bitmask.replace("NodeFlags", "NodeFlags.")});` : `    a.set_flags(n, ${p});`);
         } else {
             const f = l.byName.get(m.name);
             params.push(`${p}: ${fieldType(f)}`);

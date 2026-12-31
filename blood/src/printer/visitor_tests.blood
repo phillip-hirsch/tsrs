@@ -68,3 +68,50 @@ test "a changed tree has the modifier flags, hashes, ends and children of its ne
     assert [core.display(a.bytes(a.text(n))) for n in a.copy_nodes(a.syntax_list_children(updated))] == ["a", "b"];
     assert a.at(a.syntax_list_children(updated), 1) != arguments[1];
 }
+
+fn print_statement(mut e: EmitContext, mut p: Printer, f: ast.ForestReader, node: ast.NodeId) -> str {
+    let w = new_text_writer(.LF, 0);
+    p.write(mut e, f, node, .None, mut w);
+    core.display(w.string())
+}
+
+/// What a checker does with its cache of nodes for types: some texts put a node in it and the others don't.
+test "kept nodes outlive the texts after them" {
+    let ids = ast.IdSpace.new();
+    let (tree, root) = parse_and_bind("/a.ts", "class Cached { a = 1; b = 2 }\nlet other = [1, 2, 3];", core.unwrap(ids.take(1 << 16)));
+    let forest = ast.Forest.new([tree]);
+    let f = forest.open();
+    let e = EmitContext.new(core.unwrap(ids.take(1 << 16)));
+    let p = Printer.new(PrinterOptions.DEFAULT);
+    let a = f.reader();
+    let statements = a.copy_nodes(a.nodes_of(a.source_file_statements(root)));
+    let cache: Vec<(ast.NodeId, str)> = [];
+    let kept = e.mark();
+    for i in 0..200u32 {
+        // Every text tells something about nodes of the file, new nodes and new names.
+        let source = statements[(i % 2).to_u64()];
+        let node = e.deep_clone_node(f, source);
+        // The first text was kept, with what it said about the first statement. Nothing is left of the last text.
+        assert e.emit_flags(source) == if i == 0 || i % 2 == 1 { EmitFlags.None } else { EmitFlags.NoComments };
+        assert e.get_synthetic_leading_comments(node).is_empty();
+        e.set_emit_flags(source, EmitFlags.NoComments);
+        e.set_emit_flags(node, if i % 3 == 0 { EmitFlags.SingleLine } else { EmitFlags.None });
+        e.add_synthetic_leading_comment(node, .MultiLineCommentTrivia, "text $i", true);
+        let name = e.new_unique_name("name$i");
+        let assignment = e.own.new_expression_statement(name);
+        let text = print_statement(mut e, mut p, f, node);
+        assert text.starts_with("/*text $i*/\n");
+        assert print_statement(mut e, mut p, f, assignment) == "name${i}_1;";
+        if i % 10 == 0 {
+            cache.push((node, text));
+            kept = e.mark();
+        }
+        e.reset_to(kept);
+        assert e.own.mark().used == kept.own.used;
+        for (kept, expected) in cache {
+            assert print_statement(mut e, mut p, f, kept) == expected;
+            assert e.original(kept) == .Some(if expected.ends_with("];") { statements[1] } else { statements[0] });
+        }
+    }
+    assert cache.len() == 20;
+}

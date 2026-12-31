@@ -50,6 +50,7 @@ pub struct TextWriter {
     line_start: bool
     has_trailing_comment: bool
     last_is_empty: bool // Go's `lastWritten` is empty. If not, it ends as `text` ends.
+    last_start: u64 // where it starts, for text that may start inside a character
     defers_semicolon: bool
     has_pending_semicolon: bool
     is_simple: bool // text that does not start a line and has no line break can go straight to `text`
@@ -84,13 +85,14 @@ pub fn TextWriter.new(mode: WriterMode, new_line: core.NewLineKind, indent_size:
         parts: [],
         records_parts: false,
         new_line,
-        indent_size: if indent_size == 0 { DEFAULT_INDENT_SIZE } else { indent_size },
+        indent_size,
         indent: 0,
         line_count: 0,
         line_pos: 0,
         line_start: mode != .SingleLine,
         has_trailing_comment: false,
         last_is_empty: true,
+        last_start: 0,
         defers_semicolon: false,
         has_pending_semicolon: false,
         is_simple: false,
@@ -104,15 +106,18 @@ pub fn TextWriter.new(mode: WriterMode, new_line: core.NewLineKind, indent_size:
 }
 
 /// Go `NewTextWriter`.
-pub fn new_text_writer(new_line: core.NewLineKind, indent_size: u32) -> TextWriter { TextWriter.new(.Text, new_line, indent_size) }
+pub fn new_text_writer(new_line: core.NewLineKind, indent_size: u32) -> TextWriter {
+    TextWriter.new(.Text, new_line, if indent_size == 0 { DEFAULT_INDENT_SIZE } else { indent_size })
+}
 
 /// Go `GetSingleLineStringWriter`. Keep it and `clear` it to use it again.
 pub fn new_single_line_string_writer() -> TextWriter { TextWriter.new(.SingleLine, .LF, 0) }
 
-/// Go `NewChangeTrackerWriter`.
+/// Go `NewChangeTrackerWriter`. Here 0 stands for no indentation. Where Go gives -1, give `get_default_indent_size()`. It knows the nodes by their ids, so
+/// make a new one after `EmitContext.reset`.
 pub fn new_change_tracker_writer(new_line: core.NewLineKind, indent_size: u32) -> TextWriter { TextWriter.new(.ChangeTracker, new_line, indent_size) }
 
-/// Drops the text and keeps its memory.
+/// Drops the text and keeps its memory. As in Go, a change tracker keeps the positions of nodes.
 pub fn TextWriter.clear(mut w: TextWriter) {
     w.text.clear();
     w.parts.clear();
@@ -122,6 +127,7 @@ pub fn TextWriter.clear(mut w: TextWriter) {
     w.line_start = w.mode != .SingleLine;
     w.has_trailing_comment = false;
     w.last_is_empty = true;
+    w.last_start = 0;
     w.has_pending_semicolon = false;
     w.is_simple = false;
     w.column_at = 0;
@@ -165,6 +171,11 @@ pub fn TextWriter.get_column(mut w: TextWriter) -> u32 {
     if count == 0 { return w.column; }
     // Most often a few bytes were written since the last call. Here one load finds that they are ASCII.
     let is_short_ascii = count <= 8 && len >= 8 && std.bytes.load_u64_le(w.text, len - 8) >> (64 - count * 8) & 0x8080_8080_8080_8080 == 0;
+    if !is_short_ascii && w.text[w.column_at] & 0xC0 == 0x80 {
+        // The new text may complete a character, whose first bytes were counted one by one.
+        w.column_at = w.line_pos;
+        w.column = 0;
+    }
     w.column += if is_short_ascii { count.to_u32() } else { core.utf16_len(w.text[w.column_at..len]) };
     w.column_at = len;
     w.column
@@ -176,7 +187,8 @@ pub fn TextWriter.has_trailing_comment(w: TextWriter) -> bool { w.has_trailing_c
 
 pub fn TextWriter.has_trailing_whitespace(w: TextWriter) -> bool {
     if w.text.is_empty() || w.last_is_empty { return false; }
-    let (ch, _) = stringutil.decode_last_rune(w.text);
+    let (ch, size) = stringutil.decode_last_rune(w.text);
+    if w.text.len() - size < w.last_start { return false; } // Go sees only a part of the character
     ch != stringutil.RUNE_ERROR && stringutil.is_white_space_like(ch)
 }
 
@@ -214,9 +226,9 @@ pub fn TextWriter.write(mut w: TextWriter, s: [u8], kind: WriteKind) {
 
 pub fn TextWriter.write_symbol(mut w: TextWriter, s: [u8], symbol: ast.SymbolId) { w.write_any(s, .Symbol, symbol); }
 
-/// Whether `s` has a byte that a line break has.
+/// Whether `s` has a byte that a line break has, or is not ASCII.
 priv fn may_have_line_break(s: [u8]) -> bool {
-    for b in s { if b == '\n' || b == '\r' || b == 0xE2 { return true; } }
+    for b in s { if b == '\n' || b == '\r' || b >= 0x80 { return true; } }
     false
 }
 
@@ -226,12 +238,14 @@ priv fn TextWriter.write_any(mut w: TextWriter, s: [u8], kind: WriteKind, symbol
     let start = w.text.len();
     if w.mode == .SingleLine {
         w.last_is_empty = s.is_empty();
+        w.last_start = start;
         w.text.push_bytes(s);
     } else if s.len() > 0 {
         if w.line_start {
             push_spaces(mut w.text, w.indent.to_u64() * w.indent_size.to_u64());
             start = w.text.len();
         }
+        w.last_start = start;
         w.text.push_bytes(s);
         w.last_is_empty = false;
         w.has_trailing_comment = kind == .Comment;
@@ -246,7 +260,7 @@ priv fn TextWriter.write_any(mut w: TextWriter, s: [u8], kind: WriteKind, symbol
 
 @inline(always)
 priv fn TextWriter.set_simple(mut w: TextWriter) {
-    w.is_simple = w.mode == .Text && !w.line_start && !w.has_pending_semicolon && !w.has_trailing_comment && !w.records_parts;
+    w.is_simple = w.mode == .Text && !w.line_start && !w.last_is_empty && !w.has_pending_semicolon && !w.has_trailing_comment && !w.records_parts;
 }
 
 priv fn TextWriter.record(mut w: TextWriter, kind: WriteKind, start: u64, symbol: ast.SymbolId) {
@@ -258,6 +272,7 @@ pub fn TextWriter.raw_write(mut w: TextWriter, s: [u8]) {
     w.commit_semicolon();
     let start = w.text.len();
     w.text.push_bytes(s);
+    if w.mode == .SingleLine || s.len() > 0 { w.last_start = start; }
     if w.mode == .SingleLine {
         w.last_is_empty = s.is_empty();
     } else {

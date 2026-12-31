@@ -8,9 +8,12 @@
 //	nodes                             the first 400 nodes, each one on its own, some without the file, with the symbols of the names
 //	position, position-clone          PrintAndPositionNode of each top-level statement, and of a clone without a file
 //	change:MASK:SEED                  a visitor changes the tree by chance: 1 replaces, drops and adds nodes, 2 puts in generated names, 4 sets
-//	                                  what an EmitContext knows of a node. Printed with a source map.
+//	                                  what an EmitContext knows of a node, 8 gives nodes the place of others, and type arguments for display.
+//	                                  Printed with a source map, and then the whole tree with flags, positions and originals.
+//	writer:SEED                       pieces of the text go to the three writers, cut inside characters too
 //	mapped:SEED                       with the source map of a file that a content mapper made, as the declaration emitter prints one
 //	factory:SEED                      calls of the functions of NodeFactory with nodes of the file, and the helpers that they ask for
+//	kept:SEED                         texts of clones and new names. Some of the nodes go to a cache, are used again, and the others are let go
 //	all                               all of these and those of main.go, one after the other
 package main
 
@@ -31,6 +34,7 @@ import (
 var allModes = []string{
 	"default", "nocomments", "omitsemi", "preserve", "synth", "synthflags", "synthmulti", "maps", "maps-plain", "maps-preserve", "jsdocstyle",
 	"parts", "position", "position-clone", "change:1:1", "change:2:1", "change:4:1", "change:7:2", "change:0:1", "factory:1", "mapped:1", "nodes",
+	"change:8:1", "change:8:2", "writer:1", "kept:1",
 }
 
 func isCase(mode string) bool {
@@ -38,7 +42,7 @@ func isCase(mode string) bool {
 	case "maps", "maps-plain", "maps-preserve", "jsdocstyle", "parts", "nodes", "position", "position-clone", "all":
 		return true
 	}
-	return strings.HasPrefix(mode, "change:") || strings.HasPrefix(mode, "factory:") || strings.HasPrefix(mode, "mapped:")
+	return strings.HasPrefix(mode, "change:") || strings.HasPrefix(mode, "factory:") || strings.HasPrefix(mode, "mapped:") || strings.HasPrefix(mode, "writer:") || strings.HasPrefix(mode, "kept:")
 }
 
 // The same pseudo-random numbers as on the other side.
@@ -55,6 +59,7 @@ func (c *choices) below(n uint32) uint32 {
 func printCase(mode string, file *ast.SourceFile) string {
 	switch {
 	case mode == "all":
+		binder.BindSourceFile(file) // some of them need it, and the flags of the nodes show it
 		var sb strings.Builder
 		for _, m := range allModes {
 			sb.WriteString("\n=== " + m + "\n")
@@ -86,6 +91,10 @@ func printCase(mode string, file *ast.SourceFile) string {
 		return printChanged(file, atoi(mask), uint32(atoi(seed)))
 	case strings.HasPrefix(mode, "mapped:"):
 		return printContentMapped(file, uint32(atoi(strings.TrimPrefix(mode, "mapped:"))))
+	case strings.HasPrefix(mode, "writer:"):
+		return printWriter(file, uint32(atoi(strings.TrimPrefix(mode, "writer:"))))
+	case strings.HasPrefix(mode, "kept:"):
+		return printKept(file, uint32(atoi(strings.TrimPrefix(mode, "kept:"))))
 	default:
 		_, seed, _ := strings.Cut(mode, ":")
 		return printFactory(file, uint32(atoi(seed)))
@@ -259,6 +268,7 @@ func printPositions(mode string, file *ast.SourceFile) string {
 		},
 	})
 	ec := printer.NewEmitContext()
+	shared := printer.NewChangeTrackerWriter("\n", 0)
 	for _, statement := range file.Statements.Nodes {
 		source := file
 		if mode == "position-clone" {
@@ -272,6 +282,14 @@ func printPositions(mode string, file *ast.SourceFile) string {
 		fragment := printer.CreateSyntheticSourceFile(ec.Factory.AsNodeFactory(), text, ast.SourceFileParseOptions{FileName: "/fragment.ts"})
 		log.VisitNode(fragment.AsNode())
 		fmt.Fprintf(&sb, "%s %s %d\n", fragment.FileName(), fragment.Text(), len(fragment.ECMALineMap()))
+		if mode == "position-clone" {
+			if ast.GetSourceFileOfNode(statement) != nil {
+				sb.WriteString("a file has the clone\n")
+			}
+			printer.NewPrinter(printer.PrinterOptions{}, shared.GetPrintHandlers(), ec).Write(statement, nil, shared, nil)
+			sb.WriteString(shared.String())
+			log.VisitNode(shared.AssignPositionsToNode(statement, ec.Factory.AsNodeFactory()))
+		}
 	}
 	return sb.String()
 }
@@ -365,10 +383,30 @@ func printChanged(file *ast.SourceFile, mask int, seed uint32) string {
 		o.PreserveSourceNewlines = true
 		o.NeverAsciiEscape = true
 	}
-	return printWithMap(file, changed, o, t.ec)
+	return printWithMap(file, changed, o, t.ec) + describe(t.ec, changed)
+}
+
+// The whole tree. Emit reads the flags and the originals of a changed tree.
+func describe(ec *printer.EmitContext, file *ast.SourceFile) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%t %d %d %d %d %d %d\n", file.IsBound(), file.IdentifierCount, file.NodeCount, file.TextCount, len(file.Diagnostics()), len(file.BindDiagnostics()), file.SymbolCount)
+	var visit func(node *ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		fmt.Fprintf(&sb, "%d %d %d %d", node.Kind, node.Flags, node.Pos(), node.End())
+		if parsed := ec.ParseNode(node); parsed != nil {
+			fmt.Fprintf(&sb, " of %d %d", parsed.Kind, parsed.Pos())
+		}
+		sb.WriteString("\n")
+		return node.ForEachChild(visit)
+	}
+	visit(file.AsNode())
+	return sb.String()
 }
 
 func (t *changer) visit(node *ast.Node) *ast.Node {
+	if t.mask&8 != 0 {
+		return t.move(node)
+	}
 	if t.mask&2 != 0 {
 		if name := t.generateName(node); name != nil {
 			return name
@@ -450,6 +488,123 @@ func (t *changer) visit(node *ast.Node) *ast.Node {
 		return t.f.NewSyntaxList(nil)
 	}
 	return t.annotate(t.visitor.VisitEachChild(node))
+}
+
+// Gives a copy of the node the place of the node before it, as if it came from there, or any other place, or sets type arguments for display.
+func (t *changer) move(node *ast.Node) *ast.Node {
+	last := t.last
+	t.last = node
+	visited := t.visitor.VisitEachChild(node)
+	if node.Kind == ast.KindIdentifier && t.c.below(20) == 0 {
+		switch t.c.below(3) {
+		case 0:
+			t.ec.SetDisplayTypeArguments(node, nil)
+		case 1:
+			t.ec.SetDisplayTypeArguments(node, t.f.NewNodeList([]*ast.Node{t.f.NewTypeReferenceNode(t.f.NewIdentifier("T"), nil)}))
+		}
+		name := t.f.NewIdentifier("shown")
+		t.ec.SetDisplayTypeArguments(name, t.f.NewNodeList([]*ast.Node{t.f.NewKeywordTypeNode(ast.KindAnyKeyword), t.f.NewTypeReferenceNode(node, nil)}))
+		t.ec.SetOriginal(name, node)
+		return name
+	}
+	if node.Kind == ast.KindSourceFile || t.c.below(8) != 0 {
+		return visited
+	}
+	if visited == node {
+		visited = node.Clone(t.f)
+	}
+	visited.Loc = last.Loc
+	if t.c.below(3) == 0 {
+		// Anywhere, also inside a comment.
+		end := t.c.below(uint32(t.file.End()) + 1)
+		visited.Loc = core.NewTextRange(int(t.c.below(end+1)), int(end))
+	}
+	return visited
+}
+
+// Makes texts as the node builder does for diagnostics.
+func printKept(file *ast.SourceFile, seed uint32) string {
+	var sb strings.Builder
+	ec := printer.NewEmitContext()
+	p := printer.NewPrinter(printer.PrinterOptions{}, printer.PrintHandlers{}, ec)
+	c := choicesOf(file, seed)
+	print := func(node *ast.Node) {
+		w := printer.NewTextWriter("\n", 0)
+		p.Write(node, nil, w, nil)
+		sb.WriteString(w.String() + "\n---\n")
+	}
+	var cache []*ast.Node
+	for i, statement := range file.Statements.Nodes[:min(len(file.Statements.Nodes), 60)] {
+		node := ec.Factory.DeepCloneNode(statement)
+		if c.below(2) == 0 {
+			ec.AddEmitFlags(node, printer.EFSingleLine)
+			ec.AddSyntheticLeadingComment(node, ast.KindMultiLineCommentTrivia, fmt.Sprintf("text %d", i), true)
+		}
+		name := ec.Factory.NewUniqueName("name")
+		ec.SetDisplayTypeArguments(name, ec.Factory.NewNodeList([]*ast.Node{ec.Factory.NewKeywordTypeNode(ast.KindAnyKeyword)}))
+		named := ec.Factory.NewExpressionStatement(name)
+		print(node)
+		print(named)
+		for _, cached := range cache {
+			if c.below(4) == 0 {
+				print(cached)
+				print(ec.Factory.DeepCloneNode(cached))
+			}
+		}
+		ec.ClearDisplayTypeArguments()
+		if c.below(3) == 0 {
+			cache = append(cache, node, named)
+		}
+		ec.Factory.ReleaseArenas()
+	}
+	return sb.String()
+}
+
+var writeKinds = []func(w printer.EmitTextWriter, s string){
+	printer.EmitTextWriter.Write, printer.EmitTextWriter.WriteComment, printer.EmitTextWriter.WriteKeyword, printer.EmitTextWriter.WriteLiteral,
+	printer.EmitTextWriter.WriteStringLiteral, printer.EmitTextWriter.WriteSpace, printer.EmitTextWriter.WriteTrailingSemicolon,
+}
+
+func printWriter(file *ast.SourceFile, seed uint32) string {
+	var sb strings.Builder
+	line, done := printer.GetSingleLineStringWriter()
+	defer done()
+	for i, w := range []printer.EmitTextWriter{printer.NewTextWriter("\n", 2), line, printer.NewChangeTrackerWriter("\r\n", 0)} {
+		c := choicesOf(file, seed+uint32(i))
+		text := file.Text()
+		text = text[:min(len(text), 3000)]
+		for pos := 0; pos < len(text); {
+			end := min(pos+int(c.below(12)), len(text))
+			piece := text[pos:end]
+			pos = end
+			switch c.below(20) {
+			case 0, 1, 2, 3, 4:
+				w.RawWrite(piece)
+			case 5:
+				w.WriteLine()
+			case 6:
+				w.WriteLineForce(c.below(2) == 0)
+			case 7:
+				w.IncreaseIndent()
+			case 8:
+				if w.GetIndent() > 0 {
+					w.DecreaseIndent()
+				}
+			case 9:
+				if c.below(8) == 0 {
+					sb.WriteString(w.String() + "\n---\n")
+					w.Clear()
+				}
+			default:
+				writeKinds[c.below(uint32(len(writeKinds)))](w, piece)
+			}
+			if c.below(3) == 0 {
+				fmt.Fprintf(&sb, "%d %d %d %d %t %t %t\n", w.GetColumn(), w.GetLine(), w.GetTextPos(), w.GetIndent(), w.IsAtStartOfLine(), w.HasTrailingComment(), w.HasTrailingWhitespace())
+			}
+		}
+		sb.WriteString(w.String() + "\n===\n")
+	}
+	return sb.String()
 }
 
 // Whether the printer takes any expression in place of node.

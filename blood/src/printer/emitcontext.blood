@@ -15,11 +15,23 @@ pub struct EmitContext {
     emit_helpers: Vec<EmitHelper>
     identifiers: core.ByteMap<bool> // Go's `SourceFile.identifiers` of the file `identifiers_of`
     identifiers_of: ast.NodeId
+    displayed: Vec<u64> // the places in `links` that have type arguments for display
+    start: Mark
+}
+
+/// How much there was at some time, for `reset_to`.
+@derive(Copy)
+pub struct Mark {
+    own: ast.Mark
+    links: u64
+    auto_generate: u64
+    extras: u64
 }
 
 /// Go has a map from nodes for each of the fields. One look finds all of them here. 0 stands for none.
 @derive(Copy)
 struct NodeLinks {
+    node: u32 // whose links these are
     original: u32 // only of a node that is not of `own`
     text_source: u32
     display: u32
@@ -36,6 +48,7 @@ struct NodeLinks {
 }
 
 priv const NodeLinks.NONE: NodeLinks = NodeLinks {
+    node: 0,
     original: 0,
     text_source: 0,
     display: 0,
@@ -54,6 +67,7 @@ priv const NodeLinks.NONE: NodeLinks = NodeLinks {
 const HAS_COMMENT_RANGE: u32 = 1 << 0;
 const HAS_SOURCE_MAP_RANGE: u32 = 1 << 1;
 priv const HAS_EMIT_NODE: u32 = 1 << 2; // Go has an `emitNode`, even if nothing is in it
+priv const HAS_DISPLAY: u32 = 1 << 3; // Go has an entry in `display`, even if it is nil
 
 /// The fields of Go's `emitNode` that few nodes have.
 struct EmitExtra {
@@ -129,6 +143,7 @@ pub fn EmitContext.new(range: ast.IdRange) -> EmitContext {
     let own = ast.Ast.new_in(range);
     own.set_adopts(false);
     let _ = own.set_new_flags(ast.NodeFlags.Synthesized); // Go's `onCreate`
+    let start = Mark { own: own.mark(), links: 1, auto_generate: 1, extras: 1 };
     EmitContext {
         own,
         originals: [],
@@ -141,20 +156,36 @@ pub fn EmitContext.new(range: ast.IdRange) -> EmitContext {
         emit_helpers: [],
         identifiers: core.ByteMap.new(),
         identifiers_of: ast.NodeId.NONE,
+        displayed: [],
+        start,
     }
 }
 
 /// Drops all nodes and what is known about nodes, and keeps the memory for the next file.
-pub fn EmitContext.reset(mut e: EmitContext) {
-    e.own.drop_all();
-    e.originals.clear();
-    e.links.clear();
-    e.auto_generate.truncate(1);
-    e.extras.truncate(1);
+pub fn EmitContext.reset(mut e: EmitContext) { e.reset_to(e.start); }
+
+/// Drops the nodes since `kept`, and what became known about any node since then. The nodes before it must not have changed. So a cache can keep nodes,
+/// as the one of the checker for types.
+pub fn EmitContext.reset_to(mut e: EmitContext, kept: Mark) {
+    e.own.drop_to(kept.own);
+    e.originals.truncate(core.min(e.originals.len(), kept.own.used.to_u64() / 4));
+    if kept.links == 1 {
+        e.links.clear();
+    } else {
+        for i in kept.links..e.links.values.len() { e.links.remove_place(e.links.values[i].node); }
+        e.links.values.truncate(kept.links);
+    }
+    e.displayed = [i for i in e.displayed if i < kept.links];
+    e.auto_generate.truncate(kept.auto_generate);
+    e.extras.truncate(kept.extras);
     e.var_scopes.clear();
     e.let_scopes.clear();
     e.emit_helpers.clear();
     e.identifiers_of = ast.NodeId.NONE;
+}
+
+pub fn EmitContext.mark(e: EmitContext) -> Mark {
+    Mark { own: e.own.mark(), links: e.links.values.len(), auto_generate: e.auto_generate.len(), extras: e.extras.len() }
 }
 
 /// The nodes of the files and the new ones.
@@ -163,7 +194,11 @@ pub fn EmitContext.at(e: EmitContext, f: ast.ForestReader) -> ast.Ast<ast.Both> 
 
 /// The links of `n`, to change them.
 @inline
-priv fn EmitContext.link(mut e: EmitContext, n: ast.NodeId) -> u64 { e.links.get(n.ix) }
+priv fn EmitContext.link(mut e: EmitContext, n: ast.NodeId) -> u64 {
+    let i = e.links.get(n.ix);
+    e.links.values[i].node = n.ix;
+    i
+}
 
 /// Go's `emitNodes.Get`.
 priv fn EmitContext.emit_node(mut e: EmitContext, n: ast.NodeId) -> u64 {
@@ -517,12 +552,14 @@ pub fn EmitContext.set_original_ex(mut e: EmitContext, node: ast.NodeId, origina
     e.write_original(node, original.ix);
     if existing.is_some() || e.has_no_links() { return; }
     let from = e.links_of(original);
-    if from.display == 0 && from.flags & HAS_EMIT_NODE == 0 { return; }
+    if from.flags & (HAS_DISPLAY | HAS_EMIT_NODE) == 0 { return; }
     let i = e.link(node);
-    if from.display != 0 { e.links.values[i].display = from.display; }
+    if from.flags & HAS_DISPLAY != 0 {
+        e.set_display(i, from.display);
+    }
     if from.flags & HAS_EMIT_NODE == 0 { return; }
     // Go `emitNode.copyFrom`. It leaves out the comments and the type node.
-    e.links.values[i].flags = from.flags;
+    e.links.values[i].flags = from.flags | e.links.values[i].flags & HAS_DISPLAY;
     e.links.values[i].emit_flags = from.emit_flags;
     e.links.values[i].comment_range = from.comment_range;
     e.links.values[i].source_map_range = from.source_map_range;
@@ -607,12 +644,24 @@ pub fn EmitContext.display_type_arguments(e: EmitContext, node: ast.NodeId) -> O
 
 pub fn EmitContext.set_display_type_arguments(mut e: EmitContext, node: ast.NodeId, type_arguments: Option<ast.ListId>) {
     let i = e.link(node);
-    e.links.values[i].display = ast.ListId.to_slot(type_arguments);
+    e.set_display(i, ast.ListId.to_slot(type_arguments));
+}
+
+priv fn EmitContext.set_display(mut e: EmitContext, i: u64, display: u32) {
+    e.links.values[i].display = display;
+    if e.links.values[i].flags & HAS_DISPLAY == 0 { e.displayed.push(i); }
+    e.links.values[i].flags |= HAS_DISPLAY;
 }
 
 /// ClearDisplayTypeArguments removes all display type arguments, so they are
 /// not retained once their nodes have been printed.
-pub fn EmitContext.clear_display_type_arguments(mut e: EmitContext) { for i in 0..e.links.values.len() { e.links.values[i].display = 0; } }
+pub fn EmitContext.clear_display_type_arguments(mut e: EmitContext) {
+    for i in e.displayed {
+        e.links.values[i].display = 0;
+        e.links.values[i].flags &= ~HAS_DISPLAY;
+    }
+    e.displayed.clear();
+}
 
 pub fn EmitContext.emit_flags(e: EmitContext, node: ast.NodeId) -> u32 { e.links_of(node).emit_flags }
 

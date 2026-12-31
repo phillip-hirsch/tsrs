@@ -219,20 +219,21 @@ const decode = (word) => word.replace(/=(\S*)/, (_, list) => `=${list.split(",")
 
 /// Go fuses `a * b + c` on arm64 and not on amd64, so `**` can end in other bits there. Blood gives the answer of arm64 on every processor. So on
 /// another one the last bits of `**` may differ (by 4 at most in 500,000 questions), and nothing else. For a base below 2^-1022, Go's logarithm for
-/// amd64 is wrong, so there the answer can be anything.
+/// amd64 is wrong, so there the answer can be another number. Go asks for it only if the exponent has a fraction and is not 0.5 or -0.5.
 function isSame(question, go, blood) {
     const name = "exponentiate=";
     const [a, b] = [go, blood ?? ""].map((line) => line.split(" "));
     const bits = (hex) => BigInt(`0x${Buffer.from(hex, "hex")}`);
     const isClose = (x, y) => {
         if (!x.startsWith(name) || !y.startsWith(name)) return false;
-        const base = bits(question.split(" ")[1]) & 0x7fffffffffffffffn;
-        if (base > 0n && base < 1n << 52n) return true;
         const [p, q] = [x, y].map((word) => word.slice(name.length)).map((hex) => (hex === NAN ? -100n : bits(hex)));
+        const [base, exponent] = question.split(" ").slice(1, 3).map((hex) => toNumber(bits(hex)));
+        if (base > 0 && base < 2 ** -1022 && !Number.isInteger(exponent) && Math.abs(exponent) !== 0.5) return p >= 0n && q >= 0n;
         return p - q <= 8n && q - p <= 8n;
     };
     return a.length === b.length && a.every((word, i) => word === b[i] || isClose(word, b[i]));
 }
+const toNumber = (bits) => new Float64Array(BigUint64Array.of(bits).buffer)[0];
 const NAN = Buffer.from("NaN").toString("hex");
 
 main(() => {

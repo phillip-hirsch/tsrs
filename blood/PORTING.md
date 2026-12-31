@@ -289,16 +289,21 @@ The checker, the transformers and the language service make nodes that don't com
   `e.update_x(f, node, ...)` returns `node` if no child is another one, and otherwise a new node with its range, its flags and `node` as its original. `gen-blood.mjs` writes both.
 - A transformer is a type with `impl NodeVisitor<State>`. The type is a small value that says which visitor it is, and the state is a parameter, because Go's transformers have several visitors with one state. `e.visit_each_child(VISITOR, mut state, f, node)` works from the
   tables of the generator. The hooks have the names of Go's `NodeVisitorHooks`. `has_scopes` chooses between Go's two constructors.
-- `e.reset()` between files drops the nodes and the tables and keeps the memory. All ids of nodes of `own` mean something else afterwards. Do not keep one, also not as a key of a table.
+- `e.reset()` between files drops the nodes and the tables and keeps the memory. All ids of nodes of `own` mean something else afterwards. Do not keep one, neither as a key of a table nor as a value, and make a new
+  writer for the change tracker, which knows nodes by their ids.
+- `let kept = e.mark()` and later `e.reset_to(kept)` drop only what came after `mark`. The nodes before it must not change in between, but they can be printed and cloned.
 - `e.deep_clone_node(f, node)` is Go's `DeepCloneNode`, `e.clone_node(f, node)` its `node.Clone`. The second one costs little: it copies the words.
 
 What a checker (2d) must do:
 
-- Go's node builder makes its nodes in an `EmitContext` that its caller passes, or in a new one. Do the same: `mut e: EmitContext` is a parameter of the node builder. The checker owns one for texts in diagnostics and calls `reset` after each text. For the declarations of
+- Go's node builder makes its nodes in an `EmitContext` that its caller passes, or in a new one. Do the same: `mut e: EmitContext` is a parameter of the node builder. The checker owns one for texts in diagnostics. For the declarations of
   a file, the transformer passes its own, because the nodes end up in its tree.
+- Go's `getNodeBuilder` lets go of the memory of the nodes after each text, and the garbage collector keeps those that `serializedTypes` still has. A cached type isn't always what a new run would give (`symbolDepth` cuts a deep one), so the cache
+  can't be dropped. After the outermost text, and never after a nested one, whose nodes the outer text still needs: call `e.clear_display_type_arguments()`, and
+  then `kept = e.mark()` if this text put a node in the cache, and `e.reset_to(kept)` if not. The mode `kept` of the comparison does the same.
 - The nodes and symbols that live as long as the checker belong in the `Ast` of the checker, and not in an `EmitContext`. A reader has room for two trees, a forest and one own `Ast`. If the node builder needs to read synthetic nodes of both at once, add a third view to `ast.Both`
   and measure it: its test for "not in the forest" is the slow way already.
-- If a table of the checker has a node of an `EmitContext` as a key (`links` of Go's node builder), clear it together with the context.
+- If a table of the checker has a node of an `EmitContext` as a key or a value, clear it together with the context, or keep the nodes with a mark. `links` of Go's node builder has both: its keys are mostly nodes of files, and its values have the cached nodes.
 - Keep one `Printer` for each set of options and call `reset(options)`. Go makes a new one each time. `Printer.new` is cheap too, but starts without memory for texts.
 - `p.set_symbol(identifier, symbol)` is Go's `IdToSymbol`. With `w.record_parts()` the `TextWriter` writes down each piece with its kind and symbol. That stands for the writers that Go's language service and baselines implement themselves.
 - Go's interfaces `EmitResolver` and `EmitHost` have no counterpart: code that uses them can name the checker and the program. Their result types are in `emitresolver.blood`, and the `SymbolTracker` is a trait in `nodebuilder`.
@@ -316,10 +321,66 @@ What a checker (2d) must do:
 
 ### Not the same as Go
 
+- `visit_each_child` calls the hooks for nodes, tokens, lists and modifiers only for a child that is there. In Go, a hook gets nil for an absent one and could put something in its place. All hooks of Go (`emitcontext.go`, `changetrackerwriter.go`,
+  `deepclone.go`, `nodecopy.go`, `tokens.go`, `span.go`, `selectionranges.go`, `encoder.go`) give nil back and do nothing else. The hooks with another purpose (`hook_parameters`, `hook_function_body` and so on) are called as in Go.
+- `**` of the evaluator gives the bits that Go gives on arm64, on every processor, as in Rust. On amd64 the last bits of Go's answer can be others, and for a base below 2^-1022 its logarithm is wrong. `tools/oracle/sourcemap/blood.mjs` has the rule
+  for the comparison there.
 - The printer does not check that a name belongs to the current file (`emitIdentifierText`). That would be a walk to the root for each name.
 - Go makes a token for the dot of a property access without one. No one can see it, so it isn't made.
 - Go adds `NoSourceMap` to the emit flags of a function body while it prints. Here the printer passes that on without a change of the context.
 - As in Go, some files stop the printer: a `JSImportDeclaration` (`emitStatement` has no case for it), JSDoc nodes, and some incomplete files with `preserveSourceNewlines`. Emit must take JavaScript imports out first.
+
+### Numbers for the printer
+
+Rust / Blood, medians of runs that took turns, on an M-series Mac. The first three lists have files that nothing was tuned on; the large files are generated.
+The time and the instructions are for one round over the list. The memory is the peak of the process with the trees of the files.
+
+| List | Work | ms, 1 thread | ms, 4 threads | Million instructions | MB, 1 thread | MB, 4 threads |
+| --- | --- | --- | --- | --- | --- | --- |
+| Small tests | comments | 17 / 8.88 | 7.78 / 3.69 | 276 / 183 | 56 / 11 | 59 / 12 |
+| Small tests | plain | 11 / 5.36 | 5.14 / 2.29 | 169 / 106 | 56 / 11 | 58 / 12 |
+| Small tests | maps | 27 / 16 | 12 / 6.59 | 466 / 348 | 61 / 12 | 66 / 13 |
+| Small tests | clone | 17 / 13 | 7.4 / 5.32 | 275 / 232 | 17 / 13 | 23 / 15 |
+| Small tests | update | 31 / 24 | 13 / 9.69 | 530 / 452 | 19 / 14 | 26 / 15 |
+| Tests with much code | comments | 38 / 20 | 20 / 10 | 612 / 407 | 57 / 18 | 61 / 20 |
+| Tests with much code | plain | 26 / 12 | 13 / 5.94 | 371 / 236 | 56 / 18 | 61 / 20 |
+| Tests with much code | maps | 52 / 33 | 27 / 17 | 936 / 705 | 67 / 19 | 69 / 21 |
+| Tests with much code | clone | 37 / 26 | 20 / 14 | 587 / 483 | 29 / 22 | 41 / 27 |
+| Tests with much code | update | 57 / 47 | 30 / 25 | 1,039 / 918 | 32 / 23 | 48 / 27 |
+| Library files | comments | 5.74 / 3.98 | 4.07 / 2.66 | 102 / 80 | 11 / 6.81 | 15 / 7.95 |
+| Library files | plain | 3.17 / 1.94 | 2.23 / 1.23 | 56 / 40 | 11 / 6.74 | 13 / 7.88 |
+| Library files | maps | 8.58 / 6.55 | 6.89 / 4.61 | 164 / 139 | 15 / 7.09 | 19 / 8.56 |
+| Library files | clone | 5.13 / 3.9 | 3.94 / 3.03 | 90 / 76 | 11 / 8.56 | 16 / 10 |
+| Library files | update | 9.84 / 8.52 | 7.29 / 6.38 | 180 / 171 | 14 / 9.68 | 21 / 11 |
+| Large files | comments | 211 / 109 | 94 / 53 | 4,282 / 2,767 | 160 / 119 | 176 / 126 |
+| Large files | plain | 141 / 63 | 66 / 30 | 2,648 / 1,613 | 160 / 118 | 172 / 126 |
+| Large files | maps | 301 / 188 | 139 / 89 | 6,638 / 4,841 | 222 / 133 | 219 / 151 |
+| Large files | clone | 233 / 169 | 121 / 85 | 4,305 / 3,735 | 190 / 154 | 268 / 211 |
+| Large files | update | 375 / 273 | 198 / 132 | 7,540 / 6,393 | 237 / 165 | 292 / 212 |
+
+- "Comments" and "plain" print with and without comments, "maps" with a source map too, "clone" copies the whole tree first, and "update" changes each name and prints the new tree with a source map.
+- With profiles of the other half of the files (PGO), Blood takes 0.40 to 0.90 of the time of Rust with its own profile, and 0.59 to 0.99 of the instructions. The closest is "update" on library files.
+- What helped most: one look for all that is known about a node, no copy of a text on its way to the output, places on a line counted from the place before, and copies of a node as words.
+- A walk that changes nothing pays for the search for children. `CHILD_VISITS` of the generator says for each child which hook it needs, so that there is one loop and no `match` on the kind.
+- Without gain: to copy the children of a node out before the visit. A view of the words of a node of a file stays valid while `own` grows, and is faster.
+
+### Numbers for source maps and constant expressions
+
+| Work | ms | Million instructions | MB |
+| --- | --- | --- | --- |
+| Write a map with 10 mappings, 300,000 times | 230 / 130 | 4,692 / 3,199 | 2.5 / 1.9 |
+| Write a map with 200,000 mappings, 100 times | 200 / 160 | 5,544 / 4,677 | 9.4 / 4.2 |
+| The same with names and source texts, 60 times | 340 / 300 | 6,921 / 5,523 | 21.2 / 12.4 |
+| Write a large map as a data URL, 60 times | 470 / 330 | 10,626 / 5,719 | 21.2 / 15.9 |
+| Read 10 mappings, 2,000,000 times | 310 / 110 | 6,448 / 2,987 | 2.4 / 1.9 |
+| Read 200,000 mappings, 100 times | 280 / 110 | 6,207 / 2,928 | 5.8 / 4.1 |
+| Map 50,000 positions, 30 times | 370 / 180 | 5,613 / 2,038 | 13.4 / 8.5 |
+| Map 5,000 positions on one line, 5 times | 550 / under 10 | 11,407 / 48 | 4.1 / 2.8 |
+| 5,000 expressions, 4,000 times | 200 / 150 | 3,712 / 3,407 | 3.8 / 3.2 |
+| The same with numbers only, 2,000 times | 490 / 380 | 9,633 / 9,401 | 5.4 / 4.2 |
+| The same with strings, 1,200 times | 360 / 310 | 7,041 / 6,955 | 45.7 / 4.1 |
+
+"One line" has all mappings on one line. Rust searches from its start for each position, so its time grows with the square of the length.
 
 ## Files and threads
 

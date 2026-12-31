@@ -64,7 +64,7 @@ fn options(mode: str) -> printer.PrinterOptions {
 }
 
 const MODES: [str; 13] = ["default", "nocomments", "omitsemi", "preserve", "synth", "synthflags", "synthmulti", "maps", "maps-plain", "maps-preserve", "jsdocstyle", "parts", "position"];
-const MORE_MODES: [str; 9] = ["position-clone", "change:1:1", "change:2:1", "change:4:1", "change:7:2", "change:0:1", "factory:1", "mapped:1", "nodes"];
+const MORE_MODES: [str; 13] = ["position-clone", "change:1:1", "change:2:1", "change:4:1", "change:7:2", "change:0:1", "factory:1", "mapped:1", "nodes", "change:8:1", "change:8:2", "writer:1", "kept:1"];
 
 fn is_case(mode: str) -> bool { !(mode is "default" | "nocomments" | "omitsemi" | "preserve" | "synth" | "synthflags" | "synthmulti") }
 
@@ -104,6 +104,8 @@ fn Session.print_file(mut s: Session, f: ast.ForestReader, root: ast.NodeId, mod
                 return s.write_with_map(f, root, root, o, mut out);
             }
             if mode.starts_with("factory:") { return s.print_factory(f, root, number(mode["factory:".len()..]), mut out); }
+            if mode.starts_with("kept:") { return s.print_kept(f, root, number(mode["kept:".len()..]), mut out); }
+            if mode.starts_with("writer:") { return print_writer(f, root, number(mode["writer:".len()..]), mut out); }
             assert(mode.starts_with("change:"));
             // The mask has one digit.
             let at = "change:".len();
@@ -244,8 +246,11 @@ fn Session.print_synthesized(mut s: Session, f: ast.ForestReader, root: ast.Node
 @derive(Copy)
 struct Log {}
 
+/// Go has -1 for no position and -2 for a comma after the last node of a list.
+fn push_position(mut out: Vec<u8>, pos: u32) { out.push_bytes(if pos >= 0xFFFF_FFFE { " -${0xFFFF_FFFF - pos + 1}" } else { " $pos" }); }
+
 priv fn push_range(mut out: Vec<u8>, loc: core.TextRange) {
-    for pos in [loc.pos, loc.end] { out.push_bytes(if pos == core.NO_POS { " -1" } else { " $pos" }); }
+    for pos in [loc.pos, loc.end] { push_position(mut out, pos); }
     out.push('\n');
 }
 
@@ -279,6 +284,7 @@ impl printer.NodeVisitor<Vec<u8>> for Log {
 }
 
 fn Session.print_positions(mut s: Session, f: ast.ForestReader, root: ast.NodeId, mode: str, mut out: Vec<u8>) {
+    let shared = printer.new_change_tracker_writer(.LF, 0);
     for statement in statements_of(f, root) {
         let clones = mode == "position-clone";
         let node = if clones { s.e.deep_clone_node(f, statement) } else { statement };
@@ -294,6 +300,59 @@ fn Session.print_positions(mut s: Session, f: ast.ForestReader, root: ast.NodeId
         out.push(' ');
         out.push_bytes(s.e.own.source(info));
         out.push_bytes(" ${core.compute_ecma_line_starts(s.e.own.source(info)).len()}\n");
+        if clones {
+            if s.e.at(f).get_source_file_of_node(node).is_some() { out.push_bytes("a file has the clone\n"); }
+            s.p.reset(printer.PrinterOptions.DEFAULT);
+            s.p.write(mut s.e, f, node, .None, mut shared);
+            out.push_bytes(shared.string());
+            let again = shared.assign_positions_to_node(mut s.e, f, node);
+            let _ = s.e.visit_node(Log {}, mut out, f, .Some(again));
+        }
+    }
+}
+
+priv fn Session.print_text(mut s: Session, f: ast.ForestReader, node: ast.NodeId, mut out: Vec<u8>) {
+    let w = printer.new_text_writer(.LF, 0);
+    s.p.write(mut s.e, f, node, .None, mut w);
+    out.push_bytes(w.string());
+    out.push_bytes("\n---\n");
+}
+
+/// Makes texts as the node builder does for diagnostics.
+fn Session.print_kept(mut s: Session, f: ast.ForestReader, root: ast.NodeId, seed: u32, mut out: Vec<u8>) {
+    s.p.reset(printer.PrinterOptions.DEFAULT);
+    let c = Choices.of(f, root, seed);
+    let cache: Vec<ast.NodeId> = [];
+    let kept = s.e.mark();
+    let statements = statements_of(f, root);
+    for i in 0..core.min(statements.len(), 60) {
+        let node = s.e.deep_clone_node(f, statements[i]);
+        if c.coin() {
+            s.e.add_emit_flags(node, printer.EmitFlags.SingleLine);
+            s.e.add_synthetic_leading_comment(node, .MultiLineCommentTrivia, "text $i", true);
+        }
+        let name = s.e.new_unique_name("name");
+        let argument = s.e.own.new_keyword_type_node(.AnyKeyword);
+        let arguments = s.e.own.new_list(core.TextRange.UNDEFINED, [argument]);
+        s.e.set_display_type_arguments(name, .Some(arguments));
+        let named = s.e.own.new_expression_statement(name);
+        s.print_text(f, node, mut out);
+        s.print_text(f, named, mut out);
+        for cached in cache {
+            if c.below(4) == 0 {
+                s.print_text(f, cached, mut out);
+                let clone = s.e.deep_clone_node(f, cached);
+                s.print_text(f, clone, mut out);
+            }
+        }
+        s.e.clear_display_type_arguments();
+        if c.below(3) == 0 {
+            cache.push(node);
+            cache.push(named);
+            kept = s.e.mark();
+        } else {
+            s.e.reset_to(kept);
+        }
     }
 }
 

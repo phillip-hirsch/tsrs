@@ -17,7 +17,8 @@ const OUT = path.join(ROOT, "target/blood-oracle");
 async function compare(go, blood, name, lines, mode, diffs, isDetail = false) {
     const [before, after] = [await hashAll(go, lines, JOBS, mode), await hashAll(blood, lines, JOBS, mode)];
     const file = (line) => line.split("\t")[0];
-    const different = lines.filter((line) => before[file(line)] !== after[file(line)] && before[file(line)] !== "PANIC");
+    // A program that says nothing about a file has ended or did not find it.
+    const different = lines.filter((line) => (before[file(line)] !== after[file(line)] && before[file(line)] !== "PANIC") || before[file(line)] === "CRASH");
     const panics = lines.filter((line) => before[file(line)] === "PANIC");
     if (different.length || !isDetail) console.log(`${name} [${mode}]: ${lines.length - different.length - panics.length}/${lines.length} identical, Go panics on ${panics.length}`);
     for (const line of different.slice(0, diffs)) {
@@ -41,6 +42,7 @@ main(async () => {
     const failed = [];
     for (const [name, text] of Object.entries(lists)) {
         const lines = text.split("\n").filter(Boolean);
+        requireValue(lines.length, `${name}: no files to compare`);
         const { different, panics } = await compare(go, blood, name, lines, a.mode, a.diffs);
         // Other changes and nodes for each seed.
         if (a.mode === "all" && name === "random")
