@@ -220,7 +220,7 @@ fn World.resolve(w: World, i: u64) -> (u32, Vec<diagnostics.Trace>) needs { std.
     (0, traces)
 }
 
-fn World.answer(w: World, mut reader: module.ResultReader, i: u64, result: u32, traces: [diagnostics.Trace]) -> Answer needs { std.os.Libc, std.tasks.Tasks } {
+fn World.answer(w: World, mut reader: module.ResultReader, i: u64, result: u32, traces: [diagnostics.Trace]) -> Answer needs { std.os.Libc } {
     let r: view Request = w.requests[i];
     let a = Answer { kind: r.kind.clone(), name: r.name.clone(), file: r.file.clone(), mode: r.mode.value.to_i64() };
     for t in traces {
@@ -277,7 +277,7 @@ fn conditions_text(set: [Vec<u8>]) -> str {
 }
 
 /// Go's `answer`.
-fn World.answer_list(w: World, mut a: Answer, r: Request) needs { std.os.Libc, std.tasks.Tasks } {
+fn World.answer_list(w: World, mut a: Answer, r: Request) needs { std.os.Libc } {
     let host = module.ResolutionHost { fs: w.fs, package_json_info_cache: w.packages };
     if r.kind == "entrypoints" {
         let directory = tspath.resolve(r.path, "node_modules/${r.name}");
@@ -294,8 +294,7 @@ fn World.answer_list(w: World, mut a: Answer, r: Request) needs { std.os.Libc, s
             a.list.push("${text(e.original_file_name)}|${text(e.resolved_file_name)}|${text(e.module_specifier)}|${ending}|${conditions_text(e.include_conditions)}|${conditions_text(e.exclude_conditions)}");
         }
     } else if r.kind == "glob" {
-        a.list = [text(f) for f in vfsmatch.read_directory(w.fs, r.path, r.search.clone())];
-        assert(a.list == [text(f) for f in vfsmatch.read_directory_single_threaded(w.fs, r.path, r.search.clone())]);
+        a.list = [text(f) for f in vfsmatch.read_directory_single_threaded(w.fs, r.path, r.search.clone())];
     } else if r.kind == "walk" {
         w.fs.walk_dir(r.path, { entry =>
             if entry.kind == .Missing {
@@ -335,6 +334,12 @@ fn World.answer_list(w: World, mut a: Answer, r: Request) needs { std.os.Libc, s
     }
 }
 
+/// Whether the glob on several threads gives the list of `answer`.
+fn World.reads_the_same_on_threads(w: World, i: u64, answer: Answer) -> bool needs { std.os.Libc, std.tasks.Tasks } {
+    let r: view Request = w.requests[i];
+    r.kind != "glob" || answer.list == [text(f) for f in vfsmatch.read_directory(w.fs, r.path, r.search.clone())]
+}
+
 fn diagnostic_text(d: ast.Diagnostic) -> str { "${d.message.code()}:${d.text()}" }
 
 struct ResolveJob {
@@ -342,27 +347,36 @@ struct ResolveJob {
     start: u64
 }
 
-/// Resolves every request twice, in an order that depends on the thread, and returns the numbers of the results.
-fn resolve_all(move job: ResolveJob) -> Vec<u32> needs { std.os.Libc } {
+/// What a thread was told: for each request in both rounds the number of the result, or the answer itself if it has no number.
+struct Told {
+    numbers: Vec<u32>
+    answers: Vec<str>
+}
+
+fn Request.has_number(r: Request) -> bool { r.kind == "module" || r.kind == "type" }
+
+/// Asks for every request twice, in an order that depends on the thread.
+fn resolve_all(move job: ResolveJob) -> Told needs { std.os.Libc } {
     let ResolveJob { world, start } = move job;
-    let numbers = std.sync.Shared.with(world, { w =>
+    let told = std.sync.Shared.with(world, { w =>
         let count = w.requests.len();
-        let numbers = Vec.filled(count, 0u32);
+        let numbers = Vec.filled(2 * count, 0u32);
+        let answers = Vec.filled(2 * count, "");
+        let reader = module.ResultReader.new();
         for i in 0..2 * count {
             // A cache may be cleared or switched off at any time.
             if start == 0 && i == count { w.fs.clear_cache(); }
             if start == 1 && i == count / 2 { w.fs.disable_and_clear_cache(); }
             if start == 1 && i == count { w.fs.enable_cache(); }
             let at = (start * 7 + (if start % 2 == 0 { i % count } else { count - 1 - i % count })) % count;
-            let (number, _) = w.resolve(at);
-            // The same answer from the cache, or that of another thread if it has diagnostics.
-            assert(i < count || numbers[at] == number || w.resolver.with_result(number, { m => m.resolution_diagnostics.len() > 0 }));
-            numbers[at] = number;
+            let place = i / count * count + at;
+            if w.requests[at].has_number() { numbers[place] = w.resolve(at).0; } else { answers[place] = std.json.encode(w.answer(mut reader, at, 0, [])); }
         }
-        numbers
+        reader.release();
+        Told { numbers, answers }
     });
     std.sync.Shared.release_with(move world, { move w => w.release() });
-    numbers
+    told
 }
 
 /// Prints the answers to the scenarios in `file`, one on each line. Without threads there is a trace, and no cache is read. With them, there is
@@ -376,6 +390,7 @@ fn resolve_file(file: str, threads: u64) needs { std.os.Libc, std.sys.Fs, std.sy
         let doc = std.json.Doc.parse_bytes(input.view_of()[at..end])?;
         at = end + 1;
         let world = new_world(doc.root(), threads == 0)?;
+        let globs_agree = true;
         // The threads have no order in which files could change.
         for r in world.requests { assert(threads == 0 || r.kind != "write" && r.kind != "append" && r.kind != "remove" && r.kind != "times" && r.kind != "cache"); }
         let results: Vec<Answer> = [];
@@ -387,6 +402,7 @@ fn resolve_file(file: str, threads: u64) needs { std.os.Libc, std.sys.Fs, std.sy
             for i in 0..world.requests.len() {
                 let (number, traces) = world.resolve(i);
                 results.push(world.answer(mut reader, i, number, traces));
+                globs_agree = globs_agree && world.reads_the_same_on_threads(i, results[i]);
             }
             reader.release();
             automatic_types = world.automatic_types();
@@ -394,7 +410,7 @@ fn resolve_file(file: str, threads: u64) needs { std.os.Libc, std.sys.Fs, std.sy
             world.release();
         } else {
             let shared = std.sync.Shared.new(move world);
-            let numbers = on_threads(threads, { i => ResolveJob { world: std.sync.Shared.share(shared), start: i } }, resolve_all, { move job =>
+            let told = on_threads(threads, { i => ResolveJob { world: std.sync.Shared.share(shared), start: i } }, resolve_all, { move job =>
                 let ResolveJob { world, start: _ } = move job;
                 std.sync.Shared.release_with(move world, { move w => w.release() });
             });
@@ -402,11 +418,16 @@ fn resolve_file(file: str, threads: u64) needs { std.os.Libc, std.sys.Fs, std.sy
                 let results: Vec<Answer> = [];
                 let reader = module.ResultReader.new();
                 for i in 0..w.requests.len() {
-                    let answer = w.answer(mut reader, i, numbers[0][i], []);
-                    // The same number, or another one for the same answer, which only happens if it has diagnostics.
-                    for others in numbers {
-                        if others[i] == numbers[0][i] { continue; }
-                        assert(answer.diagnostics.len() > 0 && std.json.encode(w.answer(mut reader, i, others[i], [])) == std.json.encode(answer));
+                    let first = told[0].numbers[i];
+                    let answer = w.answer(mut reader, i, first, []);
+                    let line = std.json.encode(answer);
+                    for t in told {
+                        for place in [i, w.requests.len() + i] {
+                            if !w.requests[i].has_number() { assert(t.answers[place] == line); } else if t.numbers[place] != first {
+                                // Another number for the same answer, which only happens if it has diagnostics.
+                                assert(answer.diagnostics.len() > 0 && std.json.encode(w.answer(mut reader, i, t.numbers[place], [])) == line);
+                            }
+                        }
                     }
                     results.push(answer);
                 }
@@ -417,6 +438,7 @@ fn resolve_file(file: str, threads: u64) needs { std.os.Libc, std.sys.Fs, std.sy
             });
             std.sync.Shared.release_with(move shared, { move w => w.release() });
         }
+        assert(globs_agree);
         out.push_str(std.json.encode(Output { name, results, automatic_types_in_order: automatic_types, package_jsons }));
         out.push_byte('\n');
     }

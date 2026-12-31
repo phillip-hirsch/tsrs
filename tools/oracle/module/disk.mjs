@@ -68,6 +68,15 @@ function diskScenario(seed, root, writes) {
         add("link", `${folder}/${pick(["index.ts", "a.ts", "lib.ts"])}`, pick(["d:/a.ts", "x://a/b.ts", "./d:/a.ts", "d:"]));
         add("link", `${other}/${pick(["missing\\..\\a.ts", "lib\\a.ts", "..\\index.ts", "a\\"])}`, pick([pick(known), "a.ts", "nowhere"]));
     }
+    if (!writes && chance(0.2)) {
+        // A link through a name that isn't UTF-8, which only Linux has. Elsewhere it leads nowhere. It is outside of
+        // the tree, because no answer in JSON can have it.
+        const [folder, link] = [pick(folders), `${pick(folders)}/node_modules/raw`];
+        steps.push(["raw", link, folder, `${root}-raw-`]);
+        known.push(link);
+        for (const kind of ["stat", "list"]) scenario.requests.push({ kind, name: "", file: link, mode: 0 });
+        for (const name of ["raw", "raw/index.ts"]) scenario.requests.push({ kind: "module", name, file: `${path.posix.dirname(path.posix.dirname(link))}/x.ts`, mode: 0 });
+    }
     if (chance(0.1)) add("pipe", `${pick(folders)}/pipe.ts`);
     times(3, () => steps.push(chance(0.5) ? ["mode", pick(known), pick([0, 0, 0o200, 0o444])] : ["mode", pick(folders), pick([0, 0o111, 0o444, 0o555])]));
 
@@ -96,14 +105,14 @@ function diskScenario(seed, root, writes) {
             // `remove` takes everything under a folder with it.
             if (!file.startsWith(root + "/") || /pipe/i.test(file)) continue;
             // Blood takes the real path of a directory from the cache, where Go asks again: see "Not the same as Go" in blood/PORTING.md.
-            if (scenario.cached && kind === "remove" && links.some((link) => `${link}/`.startsWith(`${file.toLowerCase()}/`))) continue;
+            if (scenario.cached && kind === "remove" && links.some((link) => `${link}/`.startsWith(`${file.toLowerCase().replace(/\/$/, "")}/`))) continue;
             scenario.requests.push({ kind, name: "", file, mode: below(9) - 4, text: pick(["", "text", "é\u{1F600}"]) }, { kind: "stat", name: "", file, mode: 0 }, { kind: "read", name: "", file, mode: 0 });
         }
     return { scenario: { ...scenario, name: `disk/${seed}`, disk: true }, steps };
 }
 
 function make(steps) {
-    for (const [operation, file, argument] of steps) {
+    for (const [operation, file, argument, start] of steps) {
         try {
             if (operation === "mode") {
                 if (!fs.lstatSync(file).isSymbolicLink()) fs.chmodSync(file, argument);
@@ -112,6 +121,11 @@ function make(steps) {
             fs.mkdirSync(path.dirname(file), { recursive: true });
             if (operation === "file") fs.writeFileSync(file, argument, { flag: "wx" });
             else if (operation === "link") fs.symlinkSync(argument, file);
+            else if (operation === "raw") {
+                const between = Buffer.concat([Buffer.from(start), Buffer.from([0xff])]);
+                fs.symlinkSync(between, file);
+                fs.symlinkSync(argument, between);
+            }
             else execFileSync("mkfifo", [file]);
         } catch {
             // Something is in the way, such as the same name in another case. The next program gets the same tree.
