@@ -116,7 +116,27 @@ function packageJson(r) {
     return made;
 }
 
+const ESCAPES = ["~ts-uri-escape~", "~ts-uri-spec~", "~ts-uri-no-path~", "~ts-uri-escape~612f62~.ts", "~ts-uri-escape~2e2e~", "~ts-uri-spec~612f62~", "~ts-uri-spec~61~.d.ts", "~ts-uri-escape~6~", "~ts-uri-escape~ff~", "~ts-uri-escape~6100ff~", "~ts-uri-escape~C3A9~"]
+    .concat(["~ts-uri-no-path~61~", "~ts-uri-no-path~", "~ts-uri-escape~~", "~ts-uri-escape~610062~.ts", "~ts-uri-escape~zz~", "~"]);
+const DYNAMIC_ROOTS = ["", "", "", "/", "^/", "^/~ts-uri~/", "^/~ts-uri~/", "^/~ts-uri~", "^/~ts-uri~/untitled/", "./", "../", "c:/", "\\"];
+const dynamicPath = (r) => bytes(r.pick(DYNAMIC_ROOTS), ...many(r, 4, () => bytes(r.pick(r.chance(0.5) ? ESCAPES : NAMES), r.pick(["/", "/", "/", "", "\\", "//"]))), r.chance(0.5) ? r.pick(ESCAPES) : "");
+
+const SPECS = ["**", "**/*", "*", "*.*", "a", "b", "a*", "?", "??.ts", "*.ts", "*.min.js", "*.js", "node_modules", ".", "..", "", ".hidden", ".*", "a.min.js", "é", "A", "**a", "a?b", "*a*b*"];
+const spec = (r) => `${r.chance(0.15) ? r.pick(["/", "/w/", "./", "../", "c:/"]) : ""}${[r.pick(SPECS), ...many(r, 3, () => r.pick(SPECS))].join("/")}${r.chance(0.1) ? "/" : ""}`;
+const PLACES = ["a", "b", "ab.ts", "a.ts", "a.min.js", "x.js", ".hidden", "node_modules", "bower_components", "é", "A", "B.TS", "axb", "abab", "\u{1F600}", "x.vue", "a.x.vue", "K.vue"];
+const MAPPED = [".vue", ".x.vue", ".VUE", ".css", ".ts", "vue", ""];
+
 const CHECKS = {
+    dynamic: (r) => [dynamicPath(r), r.pick(["", "a", ".ts", "?q", "#é", "\0"])],
+    spec: (r) => {
+        const specs = [spec(r), ...many(r, 2, () => spec(r))];
+        const inputs = many(r, 6, () => (r.chance(0.4) ? "/w/" + filled(r, r.pick(specs).replaceAll("**", r.pick(["", "a", "a/b", ".hidden", "node_modules"])), () => "a") : `/w/${many(r, 3, () => r.pick(PLACES) + "/").join("")}${r.pick(PLACES)}`));
+        return [String(r.below(4)), String(specs.length), ...specs, ...inputs];
+    },
+    // The file, a specifier, an extension, and for each mapper its extensions and "include" ("-" if it has none), each separated by "|".
+    mapper: (r) => [`/w/${many(r, 2, () => r.pick(PLACES) + "/").join("")}${r.pick(PLACES)}`, r.pick(["./x.vue", "../a.x.vue", "./b/K.VUE", "a/x.vue", "./a.d.ts", "./a.ts", "./a.css", "./a", "."]), r.pick(MAPPED)]
+        .concat(many(r, 3, () => [many(r, 2, () => r.pick(MAPPED)).join("|"), r.chance(0.5) ? "-" : many(r, 2, () => spec(r)).join("|")]).flat()),
+
     path: (r) => {
         const a = anyPath(r);
         return [a, near(r, a)];

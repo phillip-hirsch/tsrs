@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"testing/fstest"
+	"time"
 
 	"github.com/microsoft/TypeScript/tsc/internal/collections"
 	"github.com/microsoft/TypeScript/tsc/internal/contentmapper"
@@ -339,6 +340,12 @@ func answer(req request, h *host, resolver *module.DefaultResolver) (list []stri
 		say("%v", h.fs.WriteFile(path, req.Text) == nil)
 	case "append":
 		say("%v", h.fs.AppendFile(path, req.Text) == nil)
+	case "times":
+		modified := time.Unix(0, int64(req.Mode)*500_000_000)
+		say("%v", h.fs.Chtimes(path.AsPath(), time.Unix(1, 0), modified) == nil)
+		if info := h.fs.Stat(path.AsPath()); info != nil {
+			say("%v", info.ModTime().Equal(modified))
+		}
 	case "remove":
 		say("%v", h.fs.Remove(path.AsPath()) == nil)
 	default:

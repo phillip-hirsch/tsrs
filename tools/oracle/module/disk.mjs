@@ -1,5 +1,6 @@
 // Scenarios for the real file system: the random trees of trees.mjs, with what a tree in memory doesn't have. That is, names with other characters,
-// files and folders that can't be read, pipes, links in a circle, other encodings, and requests that change files.
+// files and folders that can't be read, pipes, links in a circle, other encodings, and requests that change files. Also scenarios for a project
+// that is on the disk already.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -69,11 +70,11 @@ function diskScenario(seed, root, writes) {
     ask("walk");
     if (writes)
         for (let i = 0; i < 10; i++) {
-            const kind = pick(["write", "write", "append", "remove"]);
+            const kind = pick(["write", "write", "append", "remove", "times"]);
             const file = path.posix.normalize(chance(0.5) ? place() : `${pick(folders)}/${pick(["new", "a", "é"])}/${pick(["new/a.ts", "a.ts", "b"])}`);
             // `remove` takes everything under a folder with it.
             if (!file.startsWith(root + "/") || /pipe/i.test(file)) continue;
-            scenario.requests.push({ kind, name: "", file, mode: 0, text: pick(["", "text", "é\u{1F600}"]) }, { kind: "stat", name: "", file, mode: 0 }, { kind: "read", name: "", file, mode: 0 });
+            scenario.requests.push({ kind, name: "", file, mode: below(9) - 4, text: pick(["", "text", "é\u{1F600}"]) }, { kind: "stat", name: "", file, mode: 0 }, { kind: "read", name: "", file, mode: 0 });
         }
     return { scenario: { ...scenario, name: `disk/${seed}`, disk: true }, steps };
 }
@@ -132,4 +133,45 @@ export function diskScenarios(folder, seed, count, writes) {
         for (const { steps } of made) make(steps);
     };
     return { text: made.map(({ scenario }) => JSON.stringify(scenario)).join("\n") + "\n", reset };
+}
+
+const SPECIFIER = /(?:\bfrom|\bimport|\brequire|\bimport\s*\(|\brequire\s*\()\s*(["'])([^"'\n]+)\1|<reference\s+types=(["'])([^"'\n]+)\3/g;
+
+/// The names that the source files under `folder`, those of its packages included, ask for: [kind, name, file]. It takes `count` of them.
+export function projectNames(folder, count, seed) {
+    const files = [];
+    const visit = (directory) => {
+        for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+            if (entry.isDirectory() && entry.name !== ".git") visit(path.join(directory, entry.name));
+            else if (entry.isFile() && /\.([cm]?[jt]sx?|vue)$/.test(entry.name) && !entry.name.endsWith(".min.js")) files.push(path.join(directory, entry.name));
+        }
+    };
+    visit(fs.realpathSync(folder));
+    random(seed).shuffle(files);
+    const names = new Map();
+    for (const file of files) {
+        if (names.size >= count) break;
+        for (const [, , module, , type] of fs.readFileSync(file, "utf8").slice(0, 200_000).matchAll(SPECIFIER)) {
+            const kind = module ? "module" : "type";
+            names.set(`${kind}|${module ?? type}|${path.dirname(file)}`, [kind, module ?? type, file]);
+        }
+    }
+    return [...names.values()];
+}
+
+/// Scenarios with these names in some modes of resolution.
+export function projectScenarios(folder, count, seed) {
+    const names = projectNames(folder, count, seed);
+    const settings = [
+        { module: 99, moduleResolution: 100 },
+        { module: 199, moduleResolution: 99, allowJs: true },
+        { module: 1, moduleResolution: 100, resolveJsonModule: true, customConditions: ["development", "source"] },
+        { module: 100, moduleResolution: 3, preserveSymlinks: true },
+    ];
+    const lines = [];
+    for (let at = 0; at < names.length; at += 2000) {
+        const requests = names.slice(at, at + 2000).map(([kind, name, file], i) => ({ kind, name, file, mode: i % 3 ? 99 : 1 }));
+        lines.push(JSON.stringify({ name: `project/${lines.length}`, cwd: path.resolve(folder), disk: true, files: {}, options: settings[lines.length % settings.length], requests }));
+    }
+    return lines.join("\n") + "\n";
 }

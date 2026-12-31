@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/internal/collections"
+	"github.com/microsoft/TypeScript/tsc/internal/contentmapper"
 	"github.com/microsoft/TypeScript/tsc/internal/diagnostics"
 	"github.com/microsoft/TypeScript/tsc/internal/glob"
 	"github.com/microsoft/TypeScript/tsc/internal/module"
@@ -22,6 +23,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/semver"
 	"github.com/microsoft/TypeScript/tsc/internal/stringutil"
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
+	"github.com/microsoft/TypeScript/tsc/internal/vfs/vfsmatch"
 )
 
 var out = bufio.NewWriterSize(os.Stdout, 1<<20)
@@ -323,6 +325,74 @@ func packageJson(text string) {
 	}
 }
 
+func dynamic(a string, suffix string) {
+	put("encoded", b(tspath.IsEncodedDynamicFileName(a)))
+	put("encode", tspath.EncodeDynamicURIPath(a), tspath.EncodeDynamicURIPathWithSuffix(a, suffix), tspath.EncodeDynamicURIDirectoryPath(a))
+	put("encodeRelative", tspath.EncodeDynamicRelativeURIPath(a), tspath.EncodeDynamicRelativeURIDirectoryPath(a))
+	put("force", tspath.ForceEncodeDynamicURIPathSegment(a, true), tspath.ForceEncodeDynamicURIPathSegment(a, false))
+	put("specifier", tspath.EncodeDynamicModuleSpecifier(a), tspath.EncodeDynamicDirectorySpecifier(a))
+	put("toSpecifier", tspath.DynamicURIPathToModuleSpecifier(a), tspath.EncodeDynamicLogicalModuleSpecifier(a))
+	put("noPath", tspath.EncodeDynamicURINoPath(suffix), opt(tspath.DecodeDynamicURINoPath(a)))
+	put("decode", tspath.DecodeDynamicURIPath(a), opt(tspath.TryDecodeDynamicURIPath(a)), opt(tspath.DecodeDynamicURIPathForDisk(a)))
+	put("decodeSegment", tspath.DecodeDynamicURIPathSegment(a), opt(tspath.TryDecodeDynamicURIPathSegment(a)))
+}
+
+func specs(usage string, count string, args []string) {
+	n, _ := strconv.Atoi(count)
+	u, _ := strconv.Atoi(usage)
+	put("implicit", b(vfsmatch.IsImplicitGlob(args[0])))
+	for _, s := range sensitivities {
+		matcher := vfsmatch.NewSpecMatcher(args[:n], tspath.ToRootedDirectoryPath("/w", "/"), vfsmatch.Usage(u), s)
+		put("matcher", b(matcher != nil))
+		if matcher == nil {
+			continue
+		}
+		for _, input := range args[n:] {
+			put("match", strconv.Itoa(matcher.MatchIndex(input)), b(matcher.MatchString(input)))
+		}
+	}
+}
+
+func split(text string) []string {
+	if text == "" {
+		return []string{}
+	}
+	return strings.Split(text, "|")
+}
+
+func mapper(name string, specifier string, extension string, args []string) {
+	file := tspath.ToRootedFilePath(name, "/")
+	for _, s := range sensitivities {
+		var mappers []*contentmapper.Mapper
+		var rewrites []tspath.ExtensionRewrite
+		for i := 0; i < len(args); i += 2 {
+			m := &contentmapper.Mapper{Definition: contentmapper.Definition{Extensions: split(args[i])}}
+			if args[i+1] != "-" {
+				m.Include = split(args[i+1])
+			}
+			mappers = append(mappers, m)
+			for j, source := range m.Extensions {
+				rewrites = append(rewrites, tspath.ExtensionRewrite{Source: source, Target: []string{".js", source}[(i/2+j)%2], Runtime: j == 0})
+			}
+		}
+		m := contentmapper.NewFileMatcher(mappers, tspath.ToRootedDirectoryPath("/w", "/"), s)
+		put("mapper", strconv.Itoa(slices.Index(mappers, m.GetMapperForFileName(file))), m.ExtensionForFileName(file), b(m.HasRegisteredExtension(file)), b(m.IsUnclaimed(file)))
+		sources := func(name string, list []tspath.ExtensionRewrite) {
+			values := []string{}
+			for _, r := range list {
+				values = append(values, r.Source, r.Target)
+			}
+			put(name, values...)
+		}
+		sources("filter", contentmapper.FilterExtensionRewrites(rewrites, extension, s))
+		sources("import", contentmapper.RewritesForImport(rewrites, file, tspath.ToModuleSpecifier(specifier), m.ExtensionForFileName, s))
+		rewritten, ok := file.RewriteExtension(rewrites, s)
+		put("rewrite", opt(rewritten.AsString(), ok), b(tspath.HasRuntimeExtensionRewrites(rewrites)))
+		again, ok := tspath.ToModuleSpecifier(specifier).RewriteExtension(rewrites, s)
+		put("rewriteSpecifier", opt(again.AsString(), ok), b(tspath.ToModuleSpecifier(specifier).ShouldRewriteExtension(rewrites, s)))
+	}
+}
+
 func main() {
 	defer out.Flush()
 	in := bufio.NewScanner(os.Stdin)
@@ -358,6 +428,12 @@ func main() {
 			patterns(args[0], args[1:])
 		case "json":
 			packageJson(args[0])
+		case "dynamic":
+			dynamic(args[0], args[1])
+		case "spec":
+			specs(args[0], args[1], args[2:])
+		case "mapper":
+			mapper(args[0], args[1], args[2], args[3:])
 		default:
 			panic(words[0])
 		}

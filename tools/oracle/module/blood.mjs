@@ -5,12 +5,13 @@
 // same results. Needs `blood`, `go` and `ts-ref`; writes only to target/blood-oracle.
 //
 //   node tools/oracle/module/blood.mjs [--count 3000] [--disk 150] [--seed 1] [--files FILE.jsonl ...]     --files: only the scenarios in these
+//   node tools/oracle/module/blood.mjs --project DIR [--names 20000]     what the sources under DIR import, with all their packages
 import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { args, isMain, main, requireValue, ROOT, run, write } from "../../lib/cli.mjs";
 import { buildBlood, buildGo } from "../blood.mjs";
-import { clear, diskScenarios, snapshot } from "./disk.mjs";
+import { clear, diskScenarios, projectScenarios, snapshot } from "./disk.mjs";
 import { randomScenarios } from "./trees.mjs";
 
 const OUT = path.join(ROOT, "target/blood-oracle/module");
@@ -95,13 +96,14 @@ export function compareScenarios(name, go, blood, text, { reset = () => {}, writ
 
 if (isMain(import.meta.url))
     main(() => {
-        const options = args("Compare module resolution in Blood with Go", { count: 3000, disk: 150, seed: 1, files: [] });
+        const options = args("Compare module resolution in Blood with Go", { count: 3000, disk: 150, seed: 1, files: [], project: null, names: 20_000 });
         const [count, disk, seed] = [options.count, options.disk, options.seed].map(Number);
         const go = buildGo("module", ["main.go"]);
         const blood = buildBlood("tsrs-blood-module", "module_oracle");
         let different = 0;
         const check = (...input) => (different += compareScenarios(input[0], go, blood, ...input.slice(1)));
         if (options.files.length) for (const file of options.files) check(path.basename(file, ".jsonl"), fs.readFileSync(file, "utf8"));
+        else if (options.project) check("project", projectScenarios(options.project, Number(options.names), seed));
         else {
             check("testdata", run(["node", path.join(ROOT, "tools/oracle/module/gen.mjs")]).stdout);
             if (count) check("random", randomScenarios(seed, count));
