@@ -151,17 +151,18 @@ priv fn CachedFS.read_entries(c: CachedFS, path: [u8]) -> std.sync.Shared<Entrie
 fn CachedFS.realpath(c: CachedFS, path: [u8]) -> Vec<u8> needs { std.os.Libc } {
     if !c.is_enabled() { return c.fs.realpath(path); }
     if nativepath.is_network_path(path) { return path.to_vec(); }
-    let .Some(real) = c.try_realpath(path, 0) else { return path.to_vec() };
+    let .Some(real) = c.try_realpath(path, 0, true) else { return path.to_vec() };
     if real.view_of().count_byte('\\') > 0 { tspath.rooted_path_from_absolute(real) } else { real }
 }
 
 /// As the system knows it: a name may have a `\` in it, which would be a `/` in a path of TypeScript. `.None` for a path that leads nowhere;
-/// Go answers with the path itself.
-priv fn CachedFS.try_realpath(c: CachedFS, path: [u8], links: u32) -> Option<Vec<u8>> needs { std.os.Libc } {
+/// Go answers with the path itself. If the caller did not ask for this path but for one that goes through it (`is_asked` is false), that it leads
+/// nowhere is neither taken from the cache nor stored: something may be there by now, and Go would see it.
+priv fn CachedFS.try_realpath(c: CachedFS, path: [u8], links: u32, is_asked: bool) -> Option<Vec<u8>> needs { std.os.Libc } {
     let hash = core.hash_bytes(path);
-    if c.realpaths.load_bytes(hash, path) is .Some(found) { return found; }
+    if c.realpaths.load_bytes(hash, path) is .Some(found) && (is_asked || found.is_some()) { return found; }
     let result = if c.fs is .Os(_) { c.realpath_by_directory(path, links) } else { .Some(c.fs.realpath(path)) };
-    if c.is_enabled() { c.realpaths.store_bytes(hash, path, if result is .Some(real) { .Some(real.view_of()) } else { .None }); }
+    if (is_asked || result.is_some()) && c.is_enabled() { c.realpaths.store_bytes(hash, path, if result is .Some(real) { .Some(real.view_of()) } else { .None }); }
     result
 }
 
@@ -172,7 +173,7 @@ priv fn CachedFS.realpath_by_directory(c: CachedFS, path: [u8], links: u32) -> O
     let name = path[core.min(slash + 1, path.len())..];
     if path.len() < 2 || path[0] != '/' || name.is_empty() || name.eq(".") || name.eq("..") || path.count_byte('\\') > 0 || links > 32 { return nativepath.realpath(path); }
     let real = if slash == 0 { b"/".to_vec() } else {
-        let .Some(directory) = c.try_realpath(path[..slash], links) else { return .None };
+        let .Some(directory) = c.try_realpath(path[..slash], links, false) else { return .None };
         directory
     };
     let directory_len = real.len();
@@ -183,7 +184,7 @@ priv fn CachedFS.realpath_by_directory(c: CachedFS, path: [u8], links: u32) -> O
     let .Some(target) = nativepath.read_link(real) else { return .None };
     if !is_simple_target(target) || real.view_of().count_byte('\\') > 0 { return nativepath.realpath(real); }
     let next = if target[0] == '/' { target } else { tspath.combine_paths(real[..directory_len], target) };
-    c.try_realpath(tspath.normalize_path(next), links + 1)
+    c.try_realpath(tspath.normalize_path(next), links + 1, false)
 }
 
 /// Whether the names of a link's target can be put after a real path: `..` only at the start, where no link can come before it.
