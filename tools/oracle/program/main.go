@@ -515,7 +515,10 @@ func main() {
 			o.run(&s)
 		}()
 		hash := fnv.New64a()
-		for _, line := range o.Lines {
+		for i, line := range o.Lines {
+			// json/v2 chooses one of the two for each process, so that nobody relies on the text.
+			line = strings.ReplaceAll(line, "json: unable to ", "json: cannot ")
+			o.Lines[i] = line
 			hash.Write([]byte(line))
 			hash.Write([]byte{'\n'})
 		}
