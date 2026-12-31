@@ -1,0 +1,584 @@
+/// Go `filesparser.go`: which files belong to the program, and in what order.
+///
+/// In Go the threads load files and put them into the program at the same time, and some of the result (which import came first, which casing won) depends on who was
+/// faster. Here the threads only load ahead. One thread then goes through the tasks in the order of Go's `--singleThreaded` and takes what is loaded, so the result is
+/// always that one.
+namespace program;
+
+/// Go `FileIncludeReason`. Its number is its identity.
+@derive(Copy)
+pub struct IncludeReason {
+    pub kind: FileIncludeKind
+    pub synthetic: SyntheticImportKind = .None
+    pub is_default_lib: bool = false
+    pub index: u32 = 0 // of the root file, the library in the options, the type directive, or the import or directive in `file`
+    pub file: u32 = NONE // the path number of the file with the import
+    next: u32 = NONE // the next reason of the same file
+}
+
+/// Go `processingDiagnostic`. An unknown reference has no explanation.
+pub struct ProcessingDiagnostic {
+    pub file: u32 = NONE // a path number
+    pub reason: u32 = NONE
+    pub explanation: Option<Explanation>
+}
+
+/// Go `parseTask`: one mention of a file.
+@derive(Copy)
+struct Task {
+    file: u32
+    reason: u32 // `NONE` for the automatic types
+    state: u32 = NONE // of its file, once the task has run
+    lib: u32 = NONE
+    package: u32 = NONE
+    depth: u32 = 0 // of the file with the import; what the task runs with
+    increase_depth: bool = false
+    elide_on_depth: bool = false
+    path_is_known: bool = false // when it was queued
+    preloaded: u32 = NONE // in `Assembly.loaded`, for a supplemental file of a content mapper
+    failed_lookup: bool = false // see `Assembly.failed_lookups`
+    is_for_automatic_type_directive: bool = false
+}
+
+/// The part of Go's `parseTask` that only the first task for a name has.
+@derive(Copy)
+struct FileState {
+    task: u32 // the first one
+    loaded: u32 = NONE // in `Assembly.loaded`
+    tasks: ast.Run = ast.Run.EMPTY // Go `subTasks`
+    started_sub_tasks: bool = false
+    next: u32 = NONE // the state for another casing of the same path
+}
+
+/// Go `parseTaskData`.
+@derive(Copy)
+struct PathState {
+    first: u32 = NONE // a state; `NONE` if no task was queued for the path
+    last: u32 = NONE
+    lowest_depth: u32 = NONE
+    package: u32 = NONE // a resolution
+    started_sub_tasks: bool = false
+    walked: u32 = NONE // the state that `collect_files` took
+    first_reason: u32 = NONE
+    last_reason: u32 = NONE
+}
+
+/// Runs the tasks and collects the files.
+struct Assembly {
+    tasks: Vec<Task> = []
+    reasons: Vec<IncludeReason> = []
+    states: Vec<FileState> = []
+    paths: Vec<PathState> = []
+    waiting: Vec<u32> = [] // Go's work group with one thread takes the last one first
+    loaded: Vec<Loaded> = []
+    loaded_by_file: Vec<u32> = [] // two for each name, as in `Board.claimed`
+    path_of_file: Vec<u32> = []
+    failed_lookups: Vec<(u32, Explanation)> = [] // the root tasks without a file
+    directives: u32 = NONE // what was loaded for the automatic type directives
+    mappers: MapperCounts = MapperCounts {}
+}
+
+fn Session.path_number(s: Session, mut a: Assembly, file: u32) -> u32 {
+    if file.to_u64() >= a.path_of_file.len() {
+        std.sync.Mutex.with(s.loader.board, { mut b => for i in a.path_of_file.len()..b.names.files.len() { a.path_of_file.push(b.names.path_of(i.to_u32())); } });
+    }
+    a.path_of_file[file.to_u64()]
+}
+
+/// Go `filesParser.start`. The tasks are the ones of `run`.
+fn Assembly.start(mut a: Assembly, s: Session, run: ast.Run, depth: u32) {
+    for task in run.start..run.start + run.count {
+        let path = s.path_number(mut a, a.tasks[task.to_u64()].file).to_u64();
+        while a.paths.len() <= path { a.paths.push(PathState {}); }
+        let path_is_known = a.paths[path].first != NONE;
+        a.tasks[task.to_u64()].depth = depth;
+        a.tasks[task.to_u64()].path_is_known = path_is_known;
+        if !path_is_known { a.add_state(path, task); }
+        a.waiting.push(task);
+    }
+}
+
+priv fn Assembly.add_state(mut a: Assembly, path: u64, task: u32) -> u32 {
+    let state = a.states.len().to_u32();
+    a.states.push(FileState { task });
+    a.tasks[task.to_u64()].state = state;
+    if a.paths[path].first == NONE { a.paths[path].first = state; } else { a.states[a.paths[path].last.to_u64()].next = state; }
+    a.paths[path].last = state;
+    state
+}
+
+/// Go's work group with one thread.
+fn Assembly.run(mut a: Assembly, s: Session, mut w: Worker, others: [Made]) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } {
+    while a.waiting.len() > 0 {
+        let task = a.waiting[a.waiting.len() - 1];
+        a.waiting.truncate(a.waiting.len() - 1);
+        a.run_task(s, mut w, others, task);
+    }
+}
+
+/// The function that Go's `start` queues.
+priv fn Assembly.run_task(mut a: Assembly, s: Session, mut w: Worker, others: [Made], number: u32) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } {
+    let task = a.tasks[number.to_u64()];
+    let path = a.path_of_file[task.file.to_u64()].to_u64();
+    let start_subtasks = false;
+    if task.path_is_known {
+        let state = a.paths[path].first;
+        while state != NONE && a.tasks[a.states[state.to_u64()].task.to_u64()].file != task.file { state = a.states[state.to_u64()].next; }
+        if state != NONE {
+            a.tasks[number.to_u64()].state = state;
+        } else {
+            let _ = a.add_state(path, number);
+            // This is a new casing of the name, so load the subtasks if those of another casing were loaded.
+            start_subtasks = a.paths[path].started_sub_tasks;
+        }
+    }
+    if a.paths[path].package == NONE { a.paths[path].package = task.package; }
+    let depth = if task.increase_depth { task.depth + 1 } else { task.depth };
+    let lowered = depth < a.paths[path].lowest_depth;
+    if lowered {
+        // The file is at a lower depth than before, so go through its subtasks again to load those that were too deep.
+        a.paths[path].lowest_depth = depth;
+        a.paths[path].started_sub_tasks = true;
+        start_subtasks = true;
+    }
+    if task.elide_on_depth && depth > s.loader.max_depth { return; }
+    let state = a.paths[path].first;
+    while state != NONE {
+        let at = state.to_u64();
+        let load_sub_tasks = start_subtasks;
+        if a.states[at].loaded == NONE {
+            a.load(s, mut w, others, state);
+            if a.loaded[a.states[at].loaded.to_u64()].outcome == .Redirected {
+                // Always load what it is redirected to.
+                load_sub_tasks = true;
+                a.paths[path].started_sub_tasks = true;
+            }
+        }
+        if load_sub_tasks && (lowered || !a.states[at].started_sub_tasks) {
+            a.states[at].started_sub_tasks = true;
+            a.start(s, a.states[at].tasks, a.paths[path].lowest_depth);
+        }
+        state = a.states[at].next;
+    }
+}
+
+/// Takes what another thread has loaded, or loads it now, and makes the subtasks.
+priv fn Assembly.load(mut a: Assembly, s: Session, mut w: Worker, others: [Made], number: u32) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } {
+    let state = a.states[number.to_u64()];
+    let task = a.tasks[state.task.to_u64()];
+    let loaded = NONE;
+    if task.failed_lookup {
+        loaded = a.add_loaded(w.out.made.begin());
+        a.loaded[loaded.to_u64()].outcome = .Refused;
+    } else if task.is_for_automatic_type_directive {
+        loaded = if a.directives != NONE { a.directives } else { a.add_loaded(w.out.resolve_automatic_type_directives(s)) };
+    } else if task.preloaded != NONE {
+        loaded = task.preloaded;
+    } else {
+        let is_lib = task.lib != NONE;
+        let at = (task.file * 2 + if is_lib { 1 } else { 0 }).to_u64();
+        if at < a.loaded_by_file.len() { loaded = a.loaded_by_file[at]; }
+        if loaded != NONE {
+            // A thread may have asked a content mapper that can't be used any more in this order.
+            let known = a.loaded[loaded.to_u64()];
+            if known.mapper != NONE && !known.is_unasked && w.unusable_mappers[known.mapper.to_u64()] { loaded = NONE; }
+        }
+        if loaded == NONE {
+            let name = std.sync.Mutex.with(s.loader.board, { mut b => b.names.files.key_at(task.file.to_u64()).to_vec() });
+            loaded = a.add_loaded(w.load(s, name, is_lib));
+        }
+    }
+    a.states[number.to_u64()].loaded = loaded;
+    let start = a.tasks.len().to_u32();
+    let l = a.loaded[loaded.to_u64()];
+    if l.outcome == .Redirected {
+        // The depth is not copied, or it would count twice.
+        a.tasks.push(Task { file: l.redirect, reason: task.reason, lib: task.lib });
+    } else {
+        let path = a.path_of_file[task.file.to_u64()];
+        let made: view Made = made_by(w.out.made, others, l.worker); // an `if` with both as its values would copy all trees
+        if l.failure != NONE && a.mappers.add(made.failures[l.failure.to_u64()], l.mapper, s.loader.mappers[l.mapper.to_u64()].label) { w.unusable_mappers[l.mapper.to_u64()] = true; }
+        for r in l.references.of(made.references) {
+            let reason = a.reasons.len().to_u32();
+            a.reasons.push(IncludeReason { kind: r.kind, synthetic: r.synthetic, index: r.index, file: path });
+            a.tasks.push(Task { file: r.file, reason, lib: r.lib, package: r.package, increase_depth: r.increase_depth, elide_on_depth: r.elide_on_depth });
+        }
+        for (file, extra) in l.supplementals.of(made.supplementals) {
+            let reason = a.reasons.len().to_u32();
+            a.reasons.push(IncludeReason { kind: .ContentMapperSupplemental, file: path });
+            a.tasks.push(Task { file, reason, preloaded: a.add_loaded(extra) });
+        }
+    }
+    a.states[number.to_u64()].tasks = ast.Run { start, count: a.tasks.len().to_u32() - start };
+}
+
+fn Assembly.add_loaded(mut a: Assembly, loaded: Loaded) -> u32 {
+    a.loaded.push(loaded);
+    a.loaded.len().to_u32() - 1
+}
+
+/// Makes what a thread loaded ahead known.
+fn Assembly.add_results(mut a: Assembly, results: [(u32, bool, Loaded)]) {
+    for (file, is_lib, loaded) in results {
+        let at = file.to_u64() * 2 + if is_lib { 1 } else { 0 };
+        while a.loaded_by_file.len() <= at { a.loaded_by_file.push(NONE); }
+        a.loaded_by_file[at] = a.add_loaded(loaded);
+    }
+}
+
+/// A file that is the same as another one, because it comes from another copy of the same version of a package. Go `redirectsFile`.
+@derive(Copy)
+pub struct RedirectsFile {
+    pub index: u32 // where it would be among the files
+    pub file: u32 // the number of its name
+    pub path: u32
+    pub target: u32 // a path number
+}
+
+/// Go `ast.SourceFile` and what `processedFiles` has about it in maps.
+@derive(Copy)
+pub struct ProgramFile {
+    pub root: ast.NodeId
+    pub tree: u32 // in `Program.trees`
+    pub file: u32 // the number of its name
+    pub path: u32
+    pub meta: ast.SourceFileMetaData
+    worker: u32 // whose lists have the resolutions
+    resolutions: ast.Run
+    type_resolutions: ast.Run
+    pub import_helpers: ast.NodeId
+    pub jsx_runtime: ast.NodeId
+    pub lib: u32 // the place in `bundled.LIB_NAMES`, or `NONE`
+    owner: u32 // for a supplemental file of a content mapper: the path number of the file that it was made from, or else `NONE`
+}
+
+/// What the program knows about a path.
+@derive(Copy)
+pub struct PathInfo {
+    pub file: u32 = NONE // in `Program.files`; for a file that is redirected, the target
+    pub redirect: u32 = NONE // in `Program.redirects`
+    pub first_reason: u32 = NONE
+    pub is_missing: bool = false
+    pub was_found_searching_node_modules: bool = false
+    pub source_of_output: u32 = NONE // for the output of a referenced project that was loaded in place of a source: the number of the name of that source
+}
+
+/// Go `processedFiles`.
+struct ProcessedFiles {
+    files: Vec<ProgramFile> = []
+    lib_files: Vec<ProgramFile> = []
+    paths: Vec<PathInfo> = []
+    redirects: Vec<RedirectsFile> = []
+    processing_diagnostics: Vec<ProcessingDiagnostic> = []
+    traces: Vec<diagnostics.Trace> = []
+    type_directives: ast.Run = ast.Run.EMPTY // resolutions in the lists of `directives_worker`
+    directives_worker: u32 = NONE // stays so if nobody asks for them, or if the file whose name they take exists
+    file_by_package: core.ByteMap<u32> = core.ByteMap.new<u32>() // to a path number
+    state_by_lower_case: core.ByteMap<u32> = core.ByteMap.new<u32>()
+}
+
+/// A list of tasks that `collect_files` is at, and the state whose subtasks they are.
+@derive(Copy)
+struct Level { next: u32, end: u32, state: u32 }
+
+/// Go `getProcessedFiles` up to the order of the library files. Go calls `collectFiles` for the subtasks of a task; this keeps the levels itself, since chains of
+/// imports are long.
+fn Assembly.collect_files(mut a: Assembly, s: Session, names: Names, mut reader: module.ResultReader, w: Made, others: [Made], roots: ast.Run) -> ProcessedFiles {
+    let p = ProcessedFiles { paths: Vec.filled(names.paths.len(), PathInfo {}) };
+    while a.paths.len() < names.paths.len() { a.paths.push(PathState {}); }
+    let levels: Vec<Level> = [Level { next: roots.start, end: roots.start + roots.count, state: NONE }];
+    while levels.len() > 0 {
+        let top = levels.len() - 1;
+        let level = levels[top];
+        if level.next == level.end {
+            levels.truncate(top);
+            if level.state != NONE { a.finish_state(s, mut p, w, others, level.state); }
+            continue;
+        }
+        levels[top].next += 1;
+        if a.enter_task(s, mut p, names, mut reader, w, others, level.next) is .Some(state) {
+            let tasks = a.states[state.to_u64()].tasks;
+            levels.push(Level { next: tasks.start, end: tasks.start + tasks.count, state });
+        }
+    }
+    for i in 0..a.paths.len() { p.paths[i].first_reason = a.paths[i].first_reason; }
+    p
+}
+
+/// The state whose subtasks come next, if this is the first time that the walk meets its path.
+priv fn Assembly.enter_task(mut a: Assembly, s: Session, mut p: ProcessedFiles, names: Names, mut reader: module.ResultReader, w: Made, others: [Made], number: u32) -> Option<u32> {
+    let task = a.tasks[number.to_u64()];
+    // As in Go, JavaScript that was too deep and then loaded at the same depth for another reason doesn't bring in its own imports.
+    if task.state == NONE { return .None; }
+    let state = a.states[task.state.to_u64()];
+    let outcome = if state.loaded == NONE { Outcome.Missing } else { a.loaded[state.loaded.to_u64()].outcome };
+    let is_first = state.task == number;
+    // The task for automatic types has the name of a file that may exist, and then that file is loaded.
+    if !task.is_for_automatic_type_directive && !(is_first && outcome == .Redirected) { a.add_include_reason(task.state, task.reason); }
+    if state.loaded == NONE { return .None; }
+
+    let path = a.path_of_file[a.tasks[state.task.to_u64()].file.to_u64()];
+    let options = s.config.compiler_options;
+    let file = names.files.key_at(task.file.to_u64());
+    if a.paths[path.to_u64()].walked != NONE {
+        let checked = a.tasks[a.states[a.paths[path.to_u64()].walked.to_u64()].task.to_u64()].file;
+        if checked != task.file && options.force_consistent_casing_in_file_names != .False {
+            let checked_name = names.files.key_at(checked.to_u64());
+            // A difference only in the drive letter is no error.
+            let (_, a_rest) = tspath.root_and_relative_path(checked_name);
+            let (_, b_rest) = tspath.root_and_relative_path(file);
+            if !a_rest.eq(b_rest) { a.add_processing_diagnostics_for_file_casing(mut p, path, checked_name, file, task.reason); }
+        }
+        return .None;
+    }
+    a.paths[path.to_u64()].walked = task.state;
+
+    if s.loader.case_sensitivity == .CaseSensitive {
+        let key = tspath.case_insensitive_key(names.paths.key_at(path.to_u64()));
+        let hash = core.hash_bytes(key);
+        if p.state_by_lower_case.get_hashed(hash, key) is .Some(other) {
+            let other_file = a.tasks[a.states[other.to_u64()].task.to_u64()].file;
+            a.add_processing_diagnostics_for_file_casing(mut p, a.path_of_file[other_file.to_u64()], names.files.key_at(other_file.to_u64()), file, task.reason);
+        } else {
+            let _ = p.state_by_lower_case.add_hashed(hash, key, task.state);
+        }
+    }
+
+    let loaded = a.loaded[state.loaded.to_u64()];
+    if loaded.traces.count > 0 { for trace in loaded.traces.of(made_by(w, others, loaded.worker).traces) { p.traces.push(trace.clone()); } }
+
+    let package = a.paths[path.to_u64()].package;
+    if package != NONE && options.deduplicate_packages != .False {
+        let key = reader.with(s.loader.resolver, package, { r =>
+            let key: Vec<u8> = [];
+            for part in [r.package_name(), r.package_sub_module_name(), r.package_version(), r.package_peer_dependencies()] {
+                key.push_bytes(part);
+                key.push(0);
+            }
+            key
+        });
+        let hash = core.hash_bytes(key);
+        if p.file_by_package.get_hashed(hash, key) is .Some(target) {
+            p.paths[path.to_u64()].redirect = p.redirects.len().to_u32();
+            p.redirects.push(RedirectsFile { index: (p.files.len() + p.redirects.len()).to_u32(), file: task.file, path, target });
+            if a.paths[path.to_u64()].lowest_depth > 0 { p.paths[path.to_u64()].was_found_searching_node_modules = true; }
+            return .None;
+        }
+        if loaded.outcome == .File { let _ = p.file_by_package.add_hashed(hash, key, path); }
+    }
+    .Some(task.state)
+}
+
+/// What Go does with a task after its subtasks.
+priv fn Assembly.finish_state(mut a: Assembly, s: Session, mut p: ProcessedFiles, w: Made, others: [Made], number: u32) {
+    let state = a.states[number.to_u64()];
+    let task = a.tasks[state.task.to_u64()];
+    let path = a.path_of_file[task.file.to_u64()];
+    let loaded = a.loaded[state.loaded.to_u64()];
+    let made = made_by(w, others, loaded.worker);
+    if loaded.outcome == .Redirected {
+        if !s.mapper.use_source_of_project_reference { p.paths[a.path_of_file[loaded.redirect.to_u64()].to_u64()].source_of_output = task.file; }
+        return;
+    }
+    if task.failed_lookup {
+        for (owner, explanation) in a.failed_lookups { if owner == state.task { p.processing_diagnostics.push(ProcessingDiagnostic { reason: task.reason, explanation: .Some(explanation.clone()) }); } }
+    }
+    for d in loaded.diagnostics.of(made.diagnostics) {
+        let reason = task.reason;
+        if !d.own_reason {
+            // Only the diagnostic has this reason.
+            reason = a.reasons.len().to_u32();
+            a.reasons.push(IncludeReason { kind: d.kind, index: d.index, file: path });
+        }
+        p.processing_diagnostics.push(ProcessingDiagnostic { reason, explanation: d.explanation.clone() });
+    }
+    if loaded.outcome == .Directives {
+        p.type_directives = loaded.type_resolutions;
+        p.directives_worker = loaded.worker;
+        return;
+    }
+    if loaded.outcome != .File {
+        p.paths[path.to_u64()].is_missing = true;
+        return;
+    }
+    let file = ProgramFile {
+        root: loaded.root,
+        tree: loaded.tree,
+        file: task.file,
+        path,
+        meta: loaded.meta,
+        worker: loaded.worker,
+        resolutions: loaded.resolutions,
+        type_resolutions: loaded.type_resolutions,
+        import_helpers: loaded.import_helpers,
+        jsx_runtime: loaded.jsx_runtime,
+        lib: task.lib,
+        owner: if loaded.owner == NONE { NONE } else { a.path_of_file[loaded.owner.to_u64()] },
+    };
+    if task.lib != NONE { p.lib_files.push(file); } else { p.files.push(file); }
+    if a.paths[path.to_u64()].lowest_depth > 0 { p.paths[path.to_u64()].was_found_searching_node_modules = true; }
+}
+
+fn made_by(w: Made, others: [Made], number: u32) -> view Made { if number == w.number { w } else { others[number.to_u64() - 1] } }
+
+/// Go `addIncludeReason`.
+priv fn Assembly.add_include_reason(mut a: Assembly, state: u32, reason: u32) {
+    let at = state;
+    loop {
+        let found = a.states[at.to_u64()];
+        if found.loaded == NONE { return; }
+        if a.loaded[found.loaded.to_u64()].outcome != .Redirected { break; }
+        let next = a.tasks[found.tasks.start.to_u64()];
+        // As in Go, only the task that loads the other file takes in reasons.
+        if a.states[next.state.to_u64()].task != found.tasks.start { return; }
+        at = next.state;
+    }
+    let path = a.path_of_file[a.tasks[a.states[at.to_u64()].task.to_u64()].file.to_u64()].to_u64();
+    let last = a.paths[path].last_reason;
+    if last == NONE { a.paths[path].first_reason = reason; } else { a.reasons[last.to_u64()].next = reason; }
+    a.paths[path].last_reason = reason;
+}
+
+fn IncludeReason.is_referenced_file(r: IncludeReason) -> bool { r.kind == .Import || r.kind == .ReferenceFile || r.kind == .TypeReferenceDirective || r.kind == .LibReferenceDirective }
+
+priv fn Assembly.add_processing_diagnostics_for_file_casing(a: Assembly, mut p: ProcessedFiles, file: u32, existing_casing: [u8], current_casing: [u8], reason: u32) {
+    let is_referenced = reason != NONE && a.reasons[reason.to_u64()].is_referenced_file();
+    let has_reference = false;
+    let next = a.paths[file.to_u64()].first_reason;
+    while next != NONE && !has_reference {
+        has_reference = a.reasons[next.to_u64()].is_referenced_file();
+        next = a.reasons[next.to_u64()].next;
+    }
+    let explanation = if !is_referenced && has_reference {
+        Explanation { message: diagnostics.ALREADY_INCLUDED_FILE_NAME_0_DIFFERS_FROM_FILE_NAME_1_ONLY_IN_CASING, args: [core.display(existing_casing), core.display(current_casing)] }
+    } else {
+        Explanation { message: diagnostics.FILE_NAME_0_DIFFERS_FROM_ALREADY_INCLUDED_FILE_NAME_1_ONLY_IN_CASING, args: [core.display(current_casing), core.display(existing_casing)] }
+    };
+    p.processing_diagnostics.push(ProcessingDiagnostic { file, reason, explanation: .Some(explanation) });
+}
+
+/// Go `sortLibs`.
+fn sort_libs(mut files: Vec<ProgramFile>, names: Names, default_library_path: [u8]) {
+    let ordered: Vec<(u64, u64)> = [];
+    for i in 0..files.len() { ordered.push((get_default_lib_file_priority(names.files.key_at(files[i].file.to_u64()), default_library_path), i)); }
+    core.sort_func(mut ordered, { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) });
+    files = [files[i] for (_, i) in ordered];
+}
+
+priv fn get_default_lib_file_priority(file_name: [u8], default_library_path: [u8]) -> u64 {
+    let last = tsoptions.lib_count() + 2;
+    let .Some(relative) = tspath.relative_to(file_name, default_library_path) else { return last };
+    if relative.is_empty() { return last; }
+    let name = tspath.base_name(relative);
+    if name.eq("lib.d.ts") || name.eq("lib.es6.d.ts") { return 0; }
+    if name.starts_with("lib.") { name = name["lib.".len()..]; }
+    if name.ends_with(".d.ts") { name = name[..name.len() - ".d.ts".len()]; }
+    if tsoptions.lib_index(name) is .Some(index) { index + 1 } else { last }
+}
+
+// ── Loading ahead ─────────────────────────────────────────────────────────────
+
+/// The next file to load, or `.None` if there will be no more. Waits if other threads may still find some.
+fn Loader.next_request(l: Loader) -> Option<Request> {
+    loop {
+        let sleeps = false;
+        let result = std.sync.Mutex.with(l.board, { mut b =>
+            if b.next < b.waiting.len() {
+                let request = Request { file: b.waiting[b.next].file, is_lib: b.waiting[b.next].is_lib, name: std.mem.take(mut b.waiting[b.next].name) };
+                b.next += 1;
+                return Option<Request>.Some(request);
+            }
+            b.busy -= 1;
+            if b.busy == 0 { l.wake.release(std.mem.replace(mut b.asleep, 0).to_u64()); } else {
+                b.asleep += 1;
+                sleeps = true;
+            }
+            Option<Request>.None
+        });
+        if result.is_some() || !sleeps { return result; }
+        l.wake.acquire(1);
+        // Whoever woke this thread has counted it as busy, or everything is done.
+        if std.sync.Mutex.with(l.board, { mut b => b.busy == 0 }) { return .None; }
+    }
+}
+
+/// Puts the files that a file asks for on the list. `place` is where `Board.claimed` has the depth of that file. If a file turns out to be less deep after it was
+/// loaded, the second pass loads the JavaScript that was too deep before.
+fn Loader.claim_references(l: Loader, references: [Reference], place: Option<u64>) {
+    if references.is_empty() { return; }
+    std.sync.Mutex.with(l.board, { mut b =>
+        let before = b.waiting.len();
+        let depth = if place is .Some(at) { b.claimed[at] } else { 0 };
+        for r in references {
+            let own = if r.increase_depth { depth + 1 } else { depth };
+            if !r.elide_on_depth || own <= l.max_depth { b.claim(r.file, r.lib != NONE, own); }
+        }
+        let count = core.min((b.waiting.len() - before).to_u32(), b.asleep);
+        if count > 0 {
+            b.asleep -= count;
+            b.busy += count;
+            l.wake.release(count.to_u64());
+        }
+    });
+}
+
+fn Loader.has_several_waiting(l: Loader) -> bool { std.sync.Mutex.with(l.board, { mut b => b.waiting.len() - b.next >= 2 }) }
+
+fn Worker.load_request(mut w: Worker, s: Session, request: Request) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } {
+    let loaded = w.load(s, request.name, request.is_lib);
+    if loaded.outcome == .Postponed { return; }
+    w.out.made.results.push((request.file, request.is_lib, loaded));
+    if loaded.outcome == .Redirected {
+        std.sync.Mutex.with(s.loader.board, { mut b =>
+            let depth = b.claimed[claim_place(request.file, request.is_lib)];
+            b.claim(loaded.redirect, request.is_lib, depth);
+        });
+    } else {
+        let place: Option<u64> = .Some(claim_place(request.file, request.is_lib));
+        s.loader.claim_references(loaded.references.of(w.out.made.references), place);
+        for (_, extra) in loaded.supplementals.of(w.out.made.supplementals) { s.loader.claim_references(extra.references.of(w.out.made.references), place); }
+    }
+}
+
+linear struct HelperJob {
+    loader: std.sync.Shared<Loader>
+    number: u32
+}
+
+/// A thread beside the first one. It loads files until there are no more.
+fn help(move job: HelperJob) -> Made needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } {
+    let HelperJob { loader, number } = move job;
+    let made = std.sync.Shared.with(loader, { l =>
+        let w = Worker.new(l, number);
+        l.with_session({ s => while l.next_request() is .Some(request) { w.load_request(s, request); } });
+        w.finish()
+    });
+    std.sync.Shared.release_with(move loader, { move l => l.release(); });
+    made
+}
+
+/// The parser goes down one level of calls for each level of the syntax, so its threads need much more than the usual stack: as much address space as in Go and Rust.
+pub const STACK_BYTES: u64 = 512 << 20;
+
+fn start_helpers(loader: std.sync.Shared<Loader>, count: u32, mut threads: Vec<std.sys.Thread<Made>>) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } {
+    std.sync.Shared.with(loader, { l => std.sync.Mutex.with(l.board, { mut b => b.busy += count; }) });
+    for i in 0..count {
+        match std.sys.Thread.spawn(HelperJob { loader: std.sync.Shared.share(loader), number: i + 1 }, .{ stack_bytes: .Some(STACK_BYTES) }, help) {
+            .Ok(t) => threads.push_linear(move t)
+            .Err(e) => {
+                // The others do its work.
+                let std.sys.Thread.SpawnError { arg, error: _ } = move e;
+                let HelperJob { loader: own, number: _ } = move arg;
+                std.sync.Shared.release_with(move own, { move l => l.release(); });
+                std.sync.Shared.with(loader, { l => std.sync.Mutex.with(l.board, { mut b => b.busy -= count - i; }) });
+                return;
+            }
+        }
+    }
+}
+
+fn join_helpers(move threads: Vec<std.sys.Thread<Made>>) -> Vec<Made> {
+    let result: Vec<Made> = [];
+    threads.drain_with({ move t => result.push(std.sys.Thread.join(move t)); });
+    result
+}

@@ -1,0 +1,106 @@
+/// Go `projectreferencedtsfakinghost.go`.
+namespace program;
+
+/// The file system that the resolver sees if a program loads the sources of referenced projects: their declaration files are there even if nobody built them. Put a
+/// cache around it, as Go does.
+pub struct ProjectReferenceDtsFakingFS {
+    fs: std.sync.Shared<vfs.FS>
+    mapper: std.sync.Shared<ProjectReferenceFileMapper>
+    known_symlinks: std.sync.Mutex<symlinks.KnownSymlinks>
+}
+
+fn ProjectReferenceDtsFakingFS.new(fs: std.sync.Shared<vfs.FS>, mapper: std.sync.Shared<ProjectReferenceFileMapper>) -> vfs.FS {
+    let case_sensitivity = std.sync.Shared.with(fs, { f => f.case_sensitivity() });
+    .ProjectReferences(Box.new(ProjectReferenceDtsFakingFS {
+        fs: std.sync.Shared.share(fs),
+        mapper: std.sync.Shared.share(mapper),
+        known_symlinks: std.sync.Mutex.new(symlinks.KnownSymlinks.new(case_sensitivity)),
+    }))
+}
+
+fn ProjectReferenceDtsFakingFS.release(move f: ProjectReferenceDtsFakingFS) {
+    let ProjectReferenceDtsFakingFS { fs, mapper, known_symlinks } = move f;
+    std.sync.Shared.release_with(move fs, { move f => f.release(); });
+    std.sync.Shared.release_with(move mapper, { move m => m.release(); });
+    let _ = std.sync.Mutex.into_inner(move known_symlinks);
+}
+
+fn ProjectReferenceDtsFakingFS.case_sensitivity(f: ProjectReferenceDtsFakingFS) -> tspath.CaseSensitivity { std.sync.Shared.with(f.fs, { fs => fs.case_sensitivity() }) }
+
+fn ProjectReferenceDtsFakingFS.try_read_file(f: ProjectReferenceDtsFakingFS, path: [u8]) -> vfs.Read needs { std.os.Libc } { std.sync.Shared.with(f.fs, { fs => fs.try_read_file(path) }) }
+
+fn ProjectReferenceDtsFakingFS.file_exists(f: ProjectReferenceDtsFakingFS, path: [u8]) -> bool needs { std.os.Libc } {
+    if std.sync.Shared.with(f.fs, { fs => fs.file_exists(path) }) { return true; }
+    tspath.is_declaration_file_name(path) && f.exists_using_source(path, true)
+}
+
+fn ProjectReferenceDtsFakingFS.directory_exists(f: ProjectReferenceDtsFakingFS, path: [u8]) -> bool needs { std.os.Libc } {
+    if std.sync.Shared.with(f.fs, { fs => fs.directory_exists(path) }) {
+        f.handle_directory_could_be_symlink(path);
+        return true;
+    }
+    f.exists_using_source(path, false)
+}
+
+fn ProjectReferenceDtsFakingFS.realpath(f: ProjectReferenceDtsFakingFS, path: [u8]) -> Vec<u8> needs { std.os.Libc } {
+    let key = f.case_sensitivity().path_key(path);
+    let known = std.sync.Mutex.with(f.known_symlinks, { mut known => if known.files.find(key) is .Some(i) { Option<Vec<u8>>.Some(known.files.value_at(i).to_owned()) } else { Option<Vec<u8>>.None } });
+    known ?? std.sync.Shared.with(f.fs, { fs => fs.realpath(path) })
+}
+
+priv fn ProjectReferenceDtsFakingFS.handle_directory_could_be_symlink(f: ProjectReferenceDtsFakingFS, directory: [u8]) needs { std.os.Libc } {
+    if tspath.contains_ignored_path(directory) || !tspath.is_in_node_modules(directory) { return; }
+    let c = f.case_sensitivity();
+    let key = c.path_key(directory);
+    if std.sync.Mutex.with(f.known_symlinks, { mut known => known.has_directory(key) }) { return; }
+    let real = f.realpath(directory);
+    if real.view_of().eq(directory) { return; }
+    let real_path = c.path_key(real);
+    if real_path == key { return; }
+    std.sync.Mutex.with(f.known_symlinks, { mut known => known.set_directory(directory, key, real, real_path); });
+}
+
+/// Go `fileOrDirectoryExistsUsingSource`.
+priv fn ProjectReferenceDtsFakingFS.exists_using_source(f: ProjectReferenceDtsFakingFS, path: [u8], is_file: bool) -> bool needs { std.os.Libc } {
+    if f.is_made_from_source(path, is_file) is .Some(exists) { return exists; }
+    let c = f.case_sensitivity();
+    let key = c.path_key(path);
+    if !tspath.is_in_node_modules(key) { return false; }
+    // The package may be a link.
+    let package_root = if is_file { module.node_module_package_root_for_file(path) } else { module.node_module_package_root_for_directory(path) };
+    if package_root.len() > 0 { f.handle_directory_could_be_symlink(package_root); }
+    // No system call inside the lock, so the places come first. Go's order of the links is random.
+    let (is_known, places) = std.sync.Mutex.with(f.known_symlinks, { mut known =>
+        let places: Vec<Vec<u8>> = [];
+        let is_known = is_file && known.directories.len() > 0 && known.files.has(key);
+        if !is_known {
+            for i in 0..known.directories.len() {
+                let directory = known.directories.key_at(i);
+                if directory.eq(key) || !tspath.path_key_contains(directory, key) { continue; }
+                if known.directories.value_at(i) is .Some(link) { places.push(core.unwrap(link.resolve_file_path(path, c))); }
+            }
+        }
+        (is_known, places)
+    });
+    if is_known { return true; }
+    for place in places {
+        if f.is_made_from_source(place, is_file) == .Some(true) {
+            if is_file { std.sync.Mutex.with(f.known_symlinks, { mut known => known.set_file(path, key, place); }); }
+            return true;
+        }
+    }
+    false
+}
+
+/// Go `fileExistsIfProjectReferenceDts` and `directoryExistsIfProjectReferenceDeclDir`. `.None` if no referenced project writes there.
+priv fn ProjectReferenceDtsFakingFS.is_made_from_source(f: ProjectReferenceDtsFakingFS, path: [u8], is_file: bool) -> Option<bool> needs { std.os.Libc } {
+    let key = f.case_sensitivity().path_key(path);
+    std.sync.Shared.with(f.mapper, { m =>
+        if !is_file {
+            return if m.dts_directories.any({ directory => tspath.path_key_contains(key, directory) || tspath.path_key_contains(directory, key) }) { Option<bool>.Some(true) } else { Option<bool>.None };
+        }
+        if m.get_project_reference_from_output_dts(key) is .Some(source) {
+            Option<bool>.Some(std.sync.Shared.with(f.fs, { fs => fs.file_exists(m.sources[source.to_u64()].output.source) }))
+        } else { Option<bool>.None }
+    })
+}

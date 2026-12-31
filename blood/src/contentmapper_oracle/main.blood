@@ -1,0 +1,203 @@
+/// Compares the content mappers with Go. Reads the scenarios of tools/oracle/contentmapper/blood.mjs and prints what main.go there prints:
+///
+///     tsrs-blood-contentmapper FILE [THREADS]
+///     tsrs-blood-contentmapper bench ROUNDS THREADS BYTES COMMAND...      time for a file through a mapper
+namespace contentmapper_oracle;
+
+pub fn main() needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+    let args = std.os.args();
+    if args.len() > 4 && args[0] == "bench" { provide { std.tasks.PoolTasks } { return bench(std.text.parse_u64(args[1])?, std.text.parse_u64(args[2])?, std.text.parse_u64(args[3])?, args[4..]); } }
+    if args.len() == 1 || args.len() == 2 {
+        let threads = if args.len() == 2 { std.text.parse_u64(args[1])? } else { 1 };
+        provide { std.tasks.PoolTasks } { return run_file(args[0], threads)?; }
+    }
+    std.sys.Stdio.eprintln("usage: tsrs-blood-contentmapper FILE [THREADS] | bench ROUNDS THREADS BYTES COMMAND...");
+}
+
+/// What Go prints about a scenario.
+struct Lines { list: Vec<str> = [] }
+
+@derive(std.Json)
+struct Output {
+    name: str
+    lines: Vec<str>
+}
+
+/// Bytes that aren't UTF-8 are written in a way that JSON keeps, as in main.go.
+fn show(v: [u8]) -> str {
+    let text = core.display(v);
+    if v.eq(text) { return text; }
+    let result: Vec<u8> = [];
+    let i: u64 = 0;
+    while i < v.len() {
+        let (r, size) = stringutil.decode_rune(v[i..]);
+        if r == 0xfffd && size == 1 {
+            let digits = std.bytes.of_str("0123456789abcdef");
+            result.append_cloned([92, 'x', digits[(v[i] >> 4).to_u64()], digits[(v[i] & 15).to_u64()]]);
+        } else { for b in v[i..i + size] { result.push(b); } }
+        i += size;
+    }
+    core.display(result)
+}
+
+fn yes(v: bool) -> str { if v { "true" } else { "false" } }
+
+fn Lines.add(mut out: Lines, name: str, values: [str]) {
+    let line = name.clone();
+    for value in values {
+        line.push("|");
+        line.push(value);
+    }
+    out.list.push(line);
+}
+
+fn hex(value: u64) -> str {
+    let digits = std.bytes.of_str("0123456789abcdef");
+    let text: Vec<u8> = [];
+    for i in 0..16 { text.push(digits[(value >> (60 - 4 * i) & 15)]); }
+    core.display(text)
+}
+
+/// A long text by its length and a hash.
+fn short(text: [u8]) -> str {
+    if text.len() <= 500 { return show(text); }
+    let hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text { hash = (hash ^ b.to_u64()).wrapping_mul(0x100_0000_01b3); }
+    "${text.len()} bytes ${hex(hash)}"
+}
+
+fn short_text(text: str) -> str { short(std.bytes.of_str(text)) }
+
+// ── The members of a scenario ─────────────────────────────────────────────────
+
+fn text(n: std.json.DocNode, key: str) -> Vec<u8> {
+    if n.get(key) is .Some(v) && v.as_str() is .Some(s) { return std.bytes.of_str(s); }
+    []
+}
+
+fn number(n: std.json.DocNode, key: str) -> u64 {
+    if n.get(key) is .Some(v) && v.as_f64() is .Some(value) { return value.to_u64(); }
+    0
+}
+
+fn flag(n: std.json.DocNode, key: str) -> bool { n.get(key) is .Some(v) && v.as_bool() == .Some(true) }
+
+fn texts(n: std.json.DocNode, key: str) -> Vec<Vec<u8>> {
+    let .Some(all) = n.get(key) else { return [] };
+    [if core.unwrap(all.at(i)).as_str() is .Some(s) { std.bytes.of_str(s) } else { [] } for i in 0..all.len()]
+}
+
+fn numbers(n: std.json.DocNode, key: str) -> Vec<i64> {
+    let .Some(all) = n.get(key) else { return [] };
+    [if core.unwrap(all.at(i)).as_f64() is .Some(value) { value.to_i64() } else { 0 } for i in 0..all.len()]
+}
+
+/// The mappers of a scenario.
+fn mappers_of(n: std.json.DocNode) -> Vec<contentmapper.Mapper> {
+    let .Some(all) = n.get("mappers") else { return [] };
+    [mapper_of(core.unwrap(all.at(i))) for i in 0..all.len()]
+}
+
+/// Every character of `text` stands for a byte.
+fn latin1(text: [u8]) -> Vec<u8> {
+    let result: Vec<u8> = [];
+    let i: u64 = 0;
+    while i < text.len() {
+        if text[i] < 0x80 {
+            result.push(text[i]);
+            i += 1;
+        } else {
+            result.push((text[i] & 3) << 6 | (text[i + 1] & 0x3f));
+            i += 2;
+        }
+    }
+    result
+}
+
+fn mapper_of(n: std.json.DocNode) -> contentmapper.Mapper {
+    let options = text(n, "options");
+    let extensions: Vec<(Vec<u8>, Vec<u8>)> = [];
+    let has_extensions = false;
+    if n.get("outputExtensions") is .Some(object) && object.is_object() {
+        has_extensions = true;
+        let fields = object.fields();
+        while fields.next(object) is .Some(field) { extensions.push((std.bytes.of_str(field.key_str()), if field.value.as_str() is .Some(s) { std.bytes.of_str(s) } else { [] })); }
+        extensions.sort_by { a, b => std.bytes.cmp(a.0, b.0) };
+    }
+    contentmapper.Mapper {
+        package: text(n, "package"),
+        include: if n.get("include") is .Some(v) && v.is_array() { .Some(texts(n, "include")) } else { .None },
+        output_extensions: if has_extensions { .Some(extensions) } else { .None },
+        options: if options.len() > 0 { .Some(options) } else { .None },
+        manifest: contentmapper.Manifest {
+            name: text(n, "name"),
+            version: text(n, "version"),
+            exec: texts(n, "exec"),
+            compiler_options: texts(n, "declared"),
+            dynamic_config: flag(n, "dynamic"),
+        },
+        package_directory: text(n, "dir"),
+        contribution_id: text(n, "contribution"),
+    }
+}
+
+fn compiler_options(options: [u8]) -> core.CompilerOptions needs { std.os.Libc, std.tasks.Tasks } {
+    if options.is_empty() { return core.CompilerOptions {}; }
+    let config: Vec<u8> = [];
+    config.push_bytes("{\"files\":[\"a.ts\"],\"compilerOptions\":");
+    config.push_bytes(options);
+    config.push('}');
+    let name: Vec<u8> = b"/p/tsconfig.json".to_vec();
+    let fs = vfs.FS.from_map([vfs.MapFile { path: name.clone(), text: config.clone() }], .CaseSensitive);
+    let (value, _) = tsoptions.parse_config_file_text_to_json(name, config, fs);
+    let result = tsoptions.parse_json_config_file_content(value, tsoptions.ParseConfigHost { fs, workspace: .None }, "/p", core.CompilerOptions {}, name, .None).compiler_options.clone();
+    fs.release();
+    result
+}
+
+fn run_file(file: str, threads: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let input = std.sys.Fs.read(file)?;
+    let at: u64 = 0;
+    while at < input.len() {
+        let end = input.view_of().find_byte(at, input.len(), '\n');
+        let doc = std.json.Doc.parse_bytes(input.view_of()[at..end])?;
+        at = end + 1;
+        let n = doc.root();
+        let out = Lines {};
+        let kind = core.display(text(n, "kind"));
+        if kind == "host" {
+            run_host(n, mut out, threads);
+            check_leaks(mut out);
+        } else if kind == "spanmap" { span_map(n, mut out); }
+        else if kind == "framing" { framing(n, mut out); }
+        else if kind == "message" { for t in texts(n, "texts") { message(mut out, latin1(t)); } }
+        else if kind == "results" { for t in texts(n, "texts") { results(mut out, latin1(t)); } }
+        else if kind == "text" { for t in texts(n, "texts") { about_text(mut out, latin1(t)); } }
+        else {
+            assert(kind == "identity");
+            identity(n, mut out);
+        }
+        let line = std.json.encode(Output { name: core.display(text(n, "name")), lines: out.list });
+        line.push("\n");
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?;
+    }
+}
+
+/// Says so if a child or a descriptor is left after a host was closed. Go never prints this.
+fn check_leaks(mut out: Lines) needs { std.os.Libc, std.sys.Clock, std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 };
+    // 0 is a child that still runs. macOS has one for a moment after a start that failed.
+    let child: i32 = 0;
+    for _ in 0..200 {
+        child = try { std.sys.ProcSys.wait(-1, mut status, std.sys.WNOHANG)? } catch { std.os.Errno { .. } => -1 };
+        if child != 0 { break; }
+        sleep(5);
+    }
+    if child >= 0 { out.add("LEFT a child", ["$child"]); }
+    for n in 3..1000 {
+        let fd = n.to_i32();
+        let stat = std.sys.zero_stat();
+        let is_pipe = try { let _ = std.os.Libc.fstat(fd, mut stat)?; std.sys.stat_meta(stat).mode.to_u32() & 0xf000 == 0x1000 } catch { std.os.Errno { .. } => false };
+        if is_pipe { out.add("LEFT a pipe", ["$fd"]); }
+    }
+}
