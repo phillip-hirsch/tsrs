@@ -450,6 +450,15 @@ impl Program {
         self.project_reference_file_mapper.range_resolved_project_reference(f)
     }
 
+    /// tsrs-only: whether `config` is the program's own config or the one it resolved the reference at `path` to.
+    pub fn uses_config(&self, path: &Path, config: P<ParsedCommandLine>) -> bool {
+        let mapper = self.project_reference_file_mapper;
+        let same = |c: P<ParsedCommandLine>| c.addr() == config.addr();
+        same(self.command_line())
+            || same(mapper.config)
+            || mapper.config_to_project_reference.get(path).copied().flatten().is_some_and(same)
+    }
+
     // program.go:243
     pub fn range_resolved_project_reference_in_child_config(
         &self,
@@ -3925,12 +3934,16 @@ impl Program {
         if let Some(&k) = self.known_symlinks.get() {
             return k;
         }
-        // `UpdateProgram` hands the cache to the next program version, which shares `processed`: in the language
-        // server it lives in the region that owns `processed` (the full build's), not in this version's.
-        let _region = tsrs_core::arena::enter_owner(std::ptr::from_ref::<ProcessedFiles>(
-            self.processed,
-        ) as usize);
         *self.known_symlinks.get_or_init(|| {
+            // `UpdateProgram` hands the cache to the next program version, so it must not go to a region of this
+            // version. The versions share the full build's loader regions (`opts.regions`), which are freed after the
+            // last of them.
+            let _region =
+                crate::programregions::enter(self.opts.regions.as_deref()).or_else(|| {
+                    tsrs_core::arena::enter_owner(std::ptr::from_ref::<ProcessedFiles>(
+                        self.processed,
+                    ) as usize)
+                });
             let resolver = self.new_resolver();
             let known_symlinks = symlinks::new_known_symlink(
                 self.get_current_directory(),
