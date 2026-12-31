@@ -88,6 +88,14 @@ impl printer.NodeVisitor<Changer> for Change {
                 }
                 return .Some(s.annotate(mut e, f, node));
             }
+            .ParenthesizedExpression | .ParenthesizedType => {
+                // The printer has to put them back where they are needed.
+                if s.c.below(3) != 0 {
+                    let a = e.at(f);
+                    let inner = if a.kind(node) == .ParenthesizedExpression { a.parenthesized_expression_expression(node) } else { a.parenthesized_type_node_type(node) };
+                    return e.visit_node(v, mut s, f, .Some(inner));
+                }
+            }
             _ => {}
         }
         if !is_in_statement_list(e.at(f), node) { return .Some(s.visit_children(mut e, f, node)); }
@@ -102,10 +110,12 @@ impl printer.NodeVisitor<Changer> for Change {
             2 => return .Some(e.new_not_emitted_statement(f, node))
             3 => {
                 let name = e.new_identifier("hoisted");
+                e.own.set_loc(name, e.at(f).loc(node));
                 e.add_variable_declaration(name);
             }
             4 => {
                 let name = e.new_identifier("lexical");
+                e.own.set_loc(name, e.at(f).loc(node));
                 e.add_lexical_declaration(name);
             }
             5 => {
@@ -266,9 +276,40 @@ fn Changer.annotate(mut t: Changer, mut e: printer.EmitContext, f: ast.ForestRea
             e.add_emit_helper(node, helpers);
         }
         20 | 21 | 22 | 23 | 24 => if e.at(f).kind(node) == .EmptyStatement { e.set_snippet_element(node, printer.SnippetElement { kind: .TabStop, order: t.c.below(3) }); }
+        25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 => return t.wrap(mut e, f, node)
         _ => {}
     }
     node
+}
+
+/// Puts a partially emitted expression around the expression of a statement, with a comment that may break the line.
+fn Changer.wrap(mut t: Changer, mut e: printer.EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
+    let a = e.at(f);
+    let kind = a.kind(node);
+    if !(kind is .ReturnStatement | .ThrowStatement | .YieldExpression | .ExpressionStatement) { return node; }
+    let .Some(expression) = a.expression(node) else { return node };
+    let (loc, expression_loc) = (a.loc(node), a.loc(expression));
+    let outer = e.own.new_partially_emitted_expression(expression);
+    match t.c.below(3) {
+        0 => e.own.set_loc(outer, expression_loc)
+        1 => e.own.set_loc(outer, loc)
+        _ => {}
+    }
+    if t.c.coin() { e.set_original(outer, expression); }
+    if t.c.coin() {
+        let at = if t.c.coin() { outer } else { expression };
+        let comment: ast.Kind = if t.c.coin() { .SingleLineCommentTrivia } else { .MultiLineCommentTrivia };
+        e.add_synthetic_leading_comment(at, comment, " w ", t.c.coin());
+    }
+    match kind {
+        .ReturnStatement => e.update_return_statement(f, node, .Some(outer))
+        .ThrowStatement => e.update_throw_statement(f, node, outer)
+        .YieldExpression => {
+            let asterisk = e.at(f).yield_expression_asterisk_token(node);
+            e.update_yield_expression(f, node, asterisk, .Some(outer))
+        }
+        _ => e.update_expression_statement(f, node, outer)
+    }
 }
 
 /// The nodes of the file that the calls of the factory get.
@@ -427,7 +468,12 @@ fn call_factory(choice: u32, mut s: Found, mut e: printer.EmitContext, f: ast.Fo
             e.new_external_module_export(name)
         }
         40 => e.new_assign_helper(s.some())
-        41 => e.new_await_helper(s.x())
+        41 => {
+            let call = e.new_await_helper(s.x());
+            let is_helper = e.is_call_to_helper(f, call, "__await") && !e.is_call_to_helper(f, call, "__rest") && !e.is_call_to_helper(f, s.x(), "__await");
+            if !is_helper { return .None; }
+            call
+        }
         42 => {
             let (asterisk, parameters) = (e.own.new_token(.AsteriskToken), e.new_node_list([]));
             let body = s.block(mut e);
@@ -465,7 +511,13 @@ fn call_factory(choice: u32, mut s: Found, mut e: printer.EmitContext, f: ast.Fo
             let name = e.new_identifier("name");
             e.new_assignment_target_wrapper(name, s.x())
         }
-        57 => e.new_rewrite_relative_import_extensions_helper(s.x(), s.c.coin(), [], .CaseSensitive)
+        57 => {
+            let rewrites = [tspath.ExtensionRewrite { source: [b for b in std.bytes.of_str(".vue")], target: [b for b in std.bytes.of_str(".js")], runtime: false }, tspath.ExtensionRewrite { source: [b for b in std.bytes.of_str(".a\"b")], target: [b for b in std.bytes.of_str(".js")], runtime: true }];
+            let (first, preserve_jsx) = (s.x(), s.c.coin());
+            let count = s.c.below(3).to_u64();
+            let case_sensitivity: tspath.CaseSensitivity = if s.c.coin() { .CaseSensitive } else { .CaseInsensitive };
+            e.new_rewrite_relative_import_extensions_helper(first, preserve_jsx, rewrites[..count], case_sensitivity)
+        }
         58 => {
             let elements: Vec<ast.NodeId> = [];
             let x = s.x();

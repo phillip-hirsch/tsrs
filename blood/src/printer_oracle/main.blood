@@ -63,7 +63,7 @@ fn options(mode: str) -> printer.PrinterOptions {
 }
 
 const MODES: [str; 13] = ["default", "nocomments", "omitsemi", "preserve", "synth", "synthflags", "synthmulti", "maps", "maps-plain", "maps-preserve", "jsdocstyle", "parts", "position"];
-const MORE_MODES: [str; 7] = ["position-clone", "change:1:1", "change:2:1", "change:4:1", "change:7:2", "change:0:1", "factory:1"];
+const MORE_MODES: [str; 9] = ["position-clone", "change:1:1", "change:2:1", "change:4:1", "change:7:2", "change:0:1", "factory:1", "mapped:1", "nodes"];
 
 fn is_case(mode: str) -> bool { !(mode is "default" | "nocomments" | "omitsemi" | "preserve" | "synth" | "synthflags" | "synthmulti") }
 
@@ -88,16 +88,20 @@ fn Session.print_file(mut s: Session, f: ast.ForestReader, root: ast.NodeId, mod
             let w = printer.new_text_writer(.LF, 2);
             w.record_parts();
             s.p.write(mut s.e, f, root, file, mut w);
-            let last = printer.WriteKind.Line;
-            for part in w.parts {
-                if part.kind == .Line { continue; } // no text came from the printer
-                if part.kind != .Raw || last != .Raw { out.push_bytes("\n${kind_name(part.kind)} "); }
-                out.push_bytes(w.string()[part.start.to_u64()..part.end.to_u64()]);
-                last = part.kind;
-            }
+            push_parts(s.e.at(f), w, mut out);
         }
+        "nodes" => s.print_nodes(f, root, mut out)
         "position" | "position-clone" => s.print_positions(f, root, mode, mut out)
         _ => {
+            if mode.starts_with("mapped:") {
+                let o = printer.PrinterOptions.DEFAULT;
+                o.source_map = true;
+                o.inline_sources = true;
+                o.omit_brace_source_map_positions = true;
+                s.p.reset(o);
+                s.p.map_positions_of(root);
+                return s.write_with_map(f, root, root, o, mut out);
+            }
             if mode.starts_with("factory:") { return s.print_factory(f, root, number(mode["factory:".len()..]), mut out); }
             assert(mode.starts_with("change:"));
             // The mask has one digit.
@@ -116,6 +120,58 @@ fn number(s: str) -> u32 {
 fn Session.print_titled(mut s: Session, f: ast.ForestReader, root: ast.NodeId, mode: str, mut out: Vec<u8>) {
     out.push_bytes("\n=== $mode\n");
     s.print_file(f, root, mode, mut out);
+}
+
+fn push_parts(a: ast.Ast<ast.Both>, w: printer.TextWriter, mut out: Vec<u8>) {
+    let last = printer.WriteKind.Line;
+    for part in w.parts {
+        if part.kind != .Raw || last != .Raw { out.push_bytes("\n${kind_name(part.kind)} "); }
+        out.push_bytes(if part.kind == .Line { "-" } else { w.string()[part.start.to_u64()..part.end.to_u64()] });
+        if part.kind == .Symbol {
+            out.push_bytes(" of ");
+            out.push_bytes(a.bytes(a.symbol_name(part.symbol)));
+        }
+        last = part.kind;
+    }
+}
+
+/// All nodes under `node`, each one before its children, as `ForEachChild` gives them.
+fn push_nodes(a: ast.Ast<ast.Both>, node: ast.NodeId, mut nodes: Vec<ast.NodeId>) {
+    for child in a.children_of(node) {
+        nodes.push(child);
+        push_nodes(a, child, mut nodes);
+    }
+}
+
+fn Session.print_nodes(mut s: Session, f: ast.ForestReader, root: ast.NodeId, mut out: Vec<u8>) {
+    let a = f.reader();
+    let nodes: Vec<ast.NodeId> = [];
+    push_nodes(s.e.at(f), root, mut nodes);
+    let symbols: Vec<(ast.NodeId, ast.SymbolId)> = [];
+    let count: u32 = 0;
+    for node in nodes {
+        if count == 400 { return; }
+        let symbol = a.symbol(node);
+        if symbol != ast.SymbolId.NONE && a.name(node) is .Some(name) && a.is_identifier(name) { symbols.push((name, symbol)); }
+        if a.kind(node) is .EndOfFile | .JSImportDeclaration | .TemplateLiteralTypeSpan || ast.is_jsdoc_node_kind(a.kind(node)) || a.kind(node) == .Block && !a.is_statement(node) { continue; }
+        let owner: Option<ast.NodeId> = if count % 2 == 0 { .None } else { .Some(root) };
+        let o = printer.PrinterOptions.DEFAULT;
+        o.preserve_source_newlines = count % 3 == 0;
+        s.p.reset(o);
+        out.push_bytes("\n===");
+        if count % 8 == 1 {
+            let w = printer.new_single_line_string_writer();
+            s.p.write(mut s.e, f, node, owner, mut w);
+            out.push_bytes(w.string());
+        } else {
+            for (name, symbol) in symbols { s.p.set_symbol(name, symbol); }
+            let w = printer.new_text_writer(.LF, 2);
+            w.record_parts();
+            s.p.write(mut s.e, f, node, owner, mut w);
+            push_parts(s.e.at(f), w, mut out);
+        }
+        count += 1;
+    }
 }
 
 fn kind_name(kind: printer.WriteKind) -> str {
@@ -139,10 +195,14 @@ fn kind_name(kind: printer.WriteKind) -> str {
 
 /// `file` is the file to print, made from `original`.
 fn Session.print_with_map(mut s: Session, f: ast.ForestReader, original: ast.NodeId, file: ast.NodeId, options: printer.PrinterOptions, mut out: Vec<u8>) {
+    s.p.reset(options);
+    s.write_with_map(f, original, file, options, mut out);
+}
+
+fn Session.write_with_map(mut s: Session, f: ast.ForestReader, original: ast.NodeId, file: ast.NodeId, options: printer.PrinterOptions, mut out: Vec<u8>) {
     let a = f.reader();
     let directory = tspath.get_directory_path(a.text_near(original, a.file(original).parse_options.file_name));
     let generator = sourcemap.Generator.new("out.js", "", directory, .CaseSensitive);
-    s.p.reset(options);
     let w = printer.new_text_writer(options.new_line, 0);
     s.p.write_with_source_map(mut s.e, f, file, .Some(file), mut w, mut generator);
     out.push_bytes(w.string());
@@ -229,6 +289,44 @@ fn Session.print_positions(mut s: Session, f: ast.ForestReader, root: ast.NodeId
     }
 }
 
+/// `printContentMapped` of the Go program: cuts the text into pieces and makes the text that they come from.
+fn map_content(mut a: ast.Ast, root: ast.NodeId, seed: u32) {
+    let c = Choices.new(a.end(root), seed);
+    let text = a.source(a.file(root)).to_vec();
+    let original: Vec<u8> = [];
+    let segments: Vec<spanmap.Segment> = [];
+    let pos = 0;
+    while pos < text.len() {
+        let start = pos;
+        pos = core.min(start + 1 + c.below(60).to_u64(), text.len());
+        while pos < text.len() && text[pos] & 0xc0 == 0x80 { pos += 1; }
+        let choice = c.below(8);
+        if choice == 0 { continue; }
+        if choice is 2 | 3 { original.push_bytes("\u{e9}\n"); }
+        let original_start = original.len().to_i32();
+        original.push_bytes(text[start..pos]);
+        segments.push(spanmap.Segment {
+            virtual_start: start.to_i32(),
+            virtual_end: pos.to_i32(),
+            original_start,
+            original_end: original.len().to_i32(),
+            kind: if choice == 1 { spanmap.Kind.ATOM } else { spanmap.Kind.VERBATIM },
+            features: spanmap.Feature.ALL,
+        });
+    }
+    let original_text = a.add_source(original);
+    let parse_options = a.file(root).parse_options;
+    a.set_content_mapper_info(root, ast.ContentMapperSourceFileInfo {
+        content_mapper: ['m'],
+        transform_identity: [],
+        parse_options,
+        virtual_file_name: [],
+        original_text,
+        has_span_map: true,
+        span_map: spanmap.SpanMap.new(segments),
+    });
+}
+
 /// Binds the files for the modes with generated names, which look at the symbols.
 fn parse(mut p: parser.Parser, job: Job) -> Vec<Option<ast.NodeId>> needs { std.sys.Fs } {
     let roots: Vec<Option<ast.NodeId>> = [];
@@ -239,8 +337,10 @@ fn parse(mut p: parser.Parser, job: Job) -> Vec<Option<ast.NodeId>> needs { std.
         if is_there { root = .Some(oracle.parse(mut p, job.paths[i], job.flags[i], oracle.decode_bytes(bytes))); }
         roots.push(root);
     }
+    let seed: Option<u32> = if job.mode == "all" { .Some(1) } else if job.mode.starts_with("mapped:") { .Some(number(job.mode["mapped:".len()..])) } else { .None };
+    if seed is .Some(seed) { for root in roots { if root is .Some(root) { map_content(mut p.ast, root, seed); } } }
     // As the Go program does it. The binder of Go panics on some broken files.
-    let is_bound = job.mode == "all" || job.mode.starts_with("change:") && number(job.mode["change:".len().."change:".len() + 1]) & 2 != 0;
+    let is_bound = job.mode is "all" | "nodes" || job.mode.starts_with("change:") && number(job.mode["change:".len().."change:".len() + 1]) & 2 != 0;
     if !is_bound { return roots; }
     let all: Vec<ast.NodeId> = [];
     for root in roots { if root is .Some(root) { all.push(root); } }
@@ -278,7 +378,9 @@ struct Choices { state: u32 }
 
 /// Each file gets other numbers.
 @overflow(wrap)
-fn Choices.of(f: ast.ForestReader, root: ast.NodeId, seed: u32) -> Choices { Choices { state: seed + f.reader().end(root) * 7919 } }
+fn Choices.new(end: u32, seed: u32) -> Choices { Choices { state: seed + end * 7919 } }
+
+fn Choices.of(f: ast.ForestReader, root: ast.NodeId, seed: u32) -> Choices { Choices.new(f.reader().end(root), seed) }
 
 @overflow(wrap)
 fn Choices.below(mut c: Choices, n: u32) -> u32 {

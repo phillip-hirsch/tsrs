@@ -1,0 +1,128 @@
+// What no comparison with Go reaches: threads that change and print the same trees at once, and functions that only the language service calls.
+namespace printer;
+
+struct Program {
+    forest: ast.Forest
+    roots: Vec<ast.NodeId>
+    ranges: Vec<ast.IdRange> // for each thread
+}
+
+linear struct Job {
+    program: std.sync.Shared<Program>
+    index: u64
+}
+
+/// A transformer: it puts a call around each number, renames `a`, and adds a statement of another file.
+struct Wrap {
+    helper: Option<ast.NodeId>
+    borrowed: ast.NodeId
+}
+
+@derive(Copy)
+struct Visit {}
+
+impl NodeVisitor<Wrap> for Visit {
+    fn visit(v: Self, mut s: Wrap, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> Option<ast.NodeId> {
+        let a = e.at(f);
+        match a.kind(node) {
+            .NumericLiteral => {
+                let helper = s.helper ?? e.new_unique_name("wrap");
+                s.helper = .Some(helper);
+                let list = e.new_node_list([node]);
+                .Some(e.own.new_call_expression(helper, .None, .None, list, ast.NodeFlags.None))
+            }
+            .Identifier if a.bytes(a.text(node)).eq("a") => {
+                let name = e.new_generated_name_for_node(f, node);
+                .Some(name)
+            }
+            .SourceFile => {
+                let end_of_file = a.source_file_end_of_file_token(node);
+                let statements = core.unwrap(e.visit_nodes(v, mut s, f, .Some(a.source_file_statements(node))));
+                let nodes = e.at(f).copy_nodes(e.at(f).nodes_of(statements));
+                nodes.push(s.borrowed);
+                nodes.push(e.deep_clone_node(f, s.borrowed));
+                let list = e.new_node_list(nodes);
+                .Some(e.update_source_file(f, node, list, end_of_file))
+            }
+            _ => .Some(e.visit_each_child(v, mut s, f, node))
+        }
+    }
+}
+
+fn change_and_print(move job: Job) -> Vec<str> {
+    let Job { program, index } = move job;
+    let lines = std.sync.Shared.with(program, { program =>
+        let f = program.forest.open();
+        let e = EmitContext.new(program.ranges[index]);
+        let p = Printer.new(PrinterOptions.DEFAULT);
+        let lines: Vec<str> = [];
+        let last = program.roots[program.roots.len() - 1];
+        for _ in 0..50 {
+            lines.clear();
+            for root in program.roots {
+                e.reset();
+                let borrowed = f.reader().at(f.reader().nodes_of(f.reader().source_file_statements(last)), 0);
+                let changed = core.unwrap(e.visit_node(Visit {}, mut Wrap { helper: .None, borrowed }, f, .Some(root)));
+                lines.push(core.display(p.emit_source_file_text(mut e, f, changed)));
+                lines.push(core.display(p.emit_source_file_text(mut e, f, root)));
+            }
+        }
+        lines
+    });
+    std.sync.Shared.release(move program);
+    lines
+}
+
+
+
+fn parse_and_bind(name: str, text: str, range: ast.IdRange) -> (ast.Ast, ast.NodeId) {
+    let p = parser.Parser.new_in(range);
+    let root = p.parse_source_file(name, ast.ExternalModuleIndicatorOptions.NONE, text, .TS);
+    let b = binder.Binder.new();
+    b.bind_source_files(mut p.ast, [root]);
+    (std.mem.replace(mut p.ast, ast.Ast.new()), root)
+}
+
+test "four threads change and print the same files at the same time" {
+    provide { std.sys.Threads.Live } { print_on_four_threads(); }
+}
+
+fn print_on_four_threads() needs { std.sys.Threads } {
+    let ids = ast.IdSpace.new();
+    let trees: Vec<ast.Ast> = [];
+    let roots: Vec<ast.NodeId> = [];
+    for (name, text) in [("/a.ts", "// One\nvar a = 1; /* two */\nf(a, 2);"), ("/b.ts", "let wrap_1 = \"\\u00e9\"; // three")] {
+        let (tree, root) = parse_and_bind(name, text, core.unwrap(ids.take(1000)));
+        trees.push(tree);
+        roots.push(root);
+    }
+    let program = std.sync.Shared.new(Program { forest: ast.Forest.new(trees), roots, ranges: [core.unwrap(ids.take(1000)) for _ in 0..4] });
+    let threads: Vec<std.sys.Thread<Vec<str>>> = Vec.new_linear();
+    for index in 0u64..4 {
+        match std.sys.Thread.spawn(Job { program: program.share(), index }, .{ stack_bytes: .Some(512 << 20) }, change_and_print) {
+            .Ok(t) => threads.push_linear(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move e;
+                let Job { program, index: _ } = move arg;
+                std.sync.Shared.release(move program);
+                assert false;
+            }
+        }
+    }
+    std.sync.Shared.release(move program);
+    while threads.len() > 0 {
+        let lines = std.sys.Thread.join(threads.pop_linear() ?? core.unreachable());
+        assert lines == ["x"];
+    }
+    Vec.drain_with(move threads, { move t => let _ = std.sys.Thread.join(move t); });
+}
+
+test "a file made for a printed fragment has its lines" {
+    let ids = ast.IdSpace.new();
+    let e = EmitContext.new(core.unwrap(ids.take(100)));
+    let root = e.create_synthetic_source_file("a\r\nb\n", "/f.ts", ast.ExternalModuleIndicatorOptions.NONE);
+    let info = e.own.file(root);
+    assert e.own.source(info).eq("a\r\nb\n") && e.own.file_name(info).eq("/f.ts");
+    assert e.own.end(root) == 5 && e.own.pos(e.own.source_file_end_of_file_token(root)) == 5;
+    assert e.own.nodes_of(e.own.source_file_statements(root)).count == 0;
+}

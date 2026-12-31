@@ -5,9 +5,11 @@
 //	maps, maps-plain, maps-preserve   the text and the source map
 //	jsdocstyle                        OnlyPrintJSDocStyle, with a source map
 //	parts                             each call of the text writer
+//	nodes                             the first 400 nodes, each one on its own, some without the file, with the symbols of the names
 //	position, position-clone          PrintAndPositionNode of each top-level statement, and of a clone without a file
 //	change:MASK:SEED                  a visitor changes the tree by chance: 1 replaces, drops and adds nodes, 2 puts in generated names, 4 sets
 //	                                  what an EmitContext knows of a node. Printed with a source map.
+//	mapped:SEED                       with the source map of a file that a content mapper made, as the declaration emitter prints one
 //	factory:SEED                      calls of the functions of NodeFactory with nodes of the file, and the helpers that they ask for
 //	all                               all of these and those of main.go, one after the other
 package main
@@ -22,20 +24,21 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/core"
 	"github.com/microsoft/TypeScript/tsc/internal/printer"
 	"github.com/microsoft/TypeScript/tsc/internal/sourcemap"
+	"github.com/microsoft/TypeScript/tsc/internal/spanmap"
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
 )
 
 var allModes = []string{
 	"default", "nocomments", "omitsemi", "preserve", "synth", "synthflags", "synthmulti", "maps", "maps-plain", "maps-preserve", "jsdocstyle",
-	"parts", "position", "position-clone", "change:1:1", "change:2:1", "change:4:1", "change:7:2", "change:0:1", "factory:1",
+	"parts", "position", "position-clone", "change:1:1", "change:2:1", "change:4:1", "change:7:2", "change:0:1", "factory:1", "mapped:1", "nodes",
 }
 
 func isCase(mode string) bool {
 	switch mode {
-	case "maps", "maps-plain", "maps-preserve", "jsdocstyle", "parts", "position", "position-clone", "all":
+	case "maps", "maps-plain", "maps-preserve", "jsdocstyle", "parts", "nodes", "position", "position-clone", "all":
 		return true
 	}
-	return strings.HasPrefix(mode, "change:") || strings.HasPrefix(mode, "factory:")
+	return strings.HasPrefix(mode, "change:") || strings.HasPrefix(mode, "factory:") || strings.HasPrefix(mode, "mapped:")
 }
 
 // The same pseudo-random numbers as on the other side.
@@ -73,12 +76,16 @@ func printCase(mode string, file *ast.SourceFile) string {
 		w := &partWriter{EmitTextWriter: printer.NewTextWriter("\n", 2)}
 		printer.NewPrinter(printer.PrinterOptions{}, printer.PrintHandlers{}, nil).Write(file.AsNode(), file, w, nil)
 		return w.log.String()
+	case mode == "nodes":
+		return printNodes(file)
 	case mode == "position", mode == "position-clone":
 		return printPositions(mode, file)
 	case strings.HasPrefix(mode, "change:"):
 		_, rest, _ := strings.Cut(mode, ":")
 		mask, seed, _ := strings.Cut(rest, ":")
 		return printChanged(file, atoi(mask), uint32(atoi(seed)))
+	case strings.HasPrefix(mode, "mapped:"):
+		return printContentMapped(file, uint32(atoi(strings.TrimPrefix(mode, "mapped:"))))
 	default:
 		_, seed, _ := strings.Cut(mode, ":")
 		return printFactory(file, uint32(atoi(seed)))
@@ -104,10 +111,14 @@ func printAny(mode string, file *ast.SourceFile) string {
 }
 
 func printWithMap(original *ast.SourceFile, file *ast.SourceFile, o printer.PrinterOptions, ec *printer.EmitContext) string {
+	return printMapped(original, file, o, printer.PrintHandlers{}, ec)
+}
+
+func printMapped(original *ast.SourceFile, file *ast.SourceFile, o printer.PrinterOptions, handlers printer.PrintHandlers, ec *printer.EmitContext) string {
 	path := original.FileName()
 	generator := sourcemap.NewGenerator("out.js", "", path.Directory(), tspath.CaseSensitive)
 	w := printer.NewTextWriter(o.NewLine.GetNewLineCharacter(), 0)
-	printer.NewPrinter(o, printer.PrintHandlers{}, ec).Write(file.AsNode(), file, w, generator)
+	printer.NewPrinter(o, handlers, ec).Write(file.AsNode(), file, w, generator)
 	return w.String() + "\n//map " + generator.String() + "\n"
 }
 
@@ -151,11 +162,69 @@ func (w *partWriter) WriteParameter(s string) {
 }
 func (w *partWriter) WriteProperty(s string) { w.add("Property", s); w.EmitTextWriter.WriteProperty(s) }
 func (w *partWriter) WriteSymbol(s string, symbol *ast.Symbol) {
-	w.add("Symbol", s)
+	if s != "" {
+		w.add("Symbol", s+" of "+symbol.Name())
+	}
 	w.EmitTextWriter.WriteSymbol(s, symbol)
+}
+func (w *partWriter) WriteLine() {
+	before := w.GetTextPos()
+	w.EmitTextWriter.WriteLine()
+	if w.GetTextPos() > before {
+		w.add("Line", "-")
+	}
+}
+func (w *partWriter) WriteLineForce(force bool) {
+	before := w.GetTextPos()
+	w.EmitTextWriter.WriteLineForce(force)
+	if w.GetTextPos() > before {
+		w.add("Line", "-")
+	}
 }
 func (w *partWriter) RawWrite(s string)     { w.add("Raw", s); w.EmitTextWriter.RawWrite(s) }
 func (w *partWriter) WriteLiteral(s string) { w.add("Literal", s); w.EmitTextWriter.WriteLiteral(s) }
+
+func printNodes(file *ast.SourceFile) string {
+	binder.BindSourceFile(file)
+	var sb strings.Builder
+	ec := printer.NewEmitContext()
+	symbols := map[*ast.IdentifierNode]*ast.Symbol{}
+	count := 0
+	var visit func(node *ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if count == 400 {
+			return true
+		}
+		if node.Symbol() != nil && node.Name() != nil && ast.IsIdentifier(node.Name()) {
+			symbols[node.Name()] = node.Symbol()
+		}
+		switch {
+		case ast.IsJSDocKind(node.Kind), node.Kind == ast.KindEndOfFile, node.Kind == ast.KindJSImportDeclaration, node.Kind == ast.KindTemplateLiteralTypeSpan, node.Kind == ast.KindBlock && !ast.IsStatement(node): // `Write` does not know them
+		default:
+			owner := file
+			if count%2 == 0 {
+				owner = nil
+			}
+			o := printer.PrinterOptions{PreserveSourceNewlines: count%3 == 0}
+			if count%8 == 1 {
+				w, done := printer.GetSingleLineStringWriter()
+				printer.NewPrinter(o, printer.PrintHandlers{}, ec).Write(node, owner, w, nil)
+				sb.WriteString("\n===" + w.String())
+				done()
+			} else {
+				w := &partWriter{EmitTextWriter: printer.NewTextWriter("\n", 2)}
+				p := printer.NewPrinter(o, printer.PrintHandlers{}, ec)
+				p.IdToSymbol = symbols
+				p.Write(node, owner, w, nil)
+				sb.WriteString("\n===" + w.log.String())
+			}
+			count++
+		}
+		return node.ForEachChild(visit)
+	}
+	file.AsNode().ForEachChild(visit)
+	return sb.String()
+}
 
 func printPositions(mode string, file *ast.SourceFile) string {
 	var sb strings.Builder
@@ -213,6 +282,58 @@ func inStatementList(node *ast.Node) bool {
 		return true
 	}
 	return false
+}
+
+// As `declarationMapSource` of the emitter.
+type originalSource struct {
+	fileName tspath.RootedFilePath
+	text     string
+	lineMap  []core.TextPos
+}
+
+func (s *originalSource) FileName() tspath.RootedFilePath { return s.fileName }
+func (s *originalSource) Text() string                    { return s.text }
+func (s *originalSource) ECMALineMap() []core.TextPos     { return s.lineMap }
+
+// Cuts the text of the file into pieces and makes the text that they come from. Some pieces come from nowhere.
+func printContentMapped(file *ast.SourceFile, seed uint32) string {
+	c := choicesOf(file, seed)
+	text := file.Text()
+	var original strings.Builder
+	var segments []spanmap.Segment
+	for pos := 0; pos < len(text); {
+		end := min(pos+1+int(c.below(60)), len(text))
+		for end < len(text) && text[end]&0xc0 == 0x80 {
+			end++
+		}
+		kind := spanmap.KindVerbatim
+		switch c.below(8) {
+		case 0:
+			pos = end
+			continue
+		case 1:
+			kind = spanmap.KindAtom
+		case 2, 3:
+			original.WriteString("\u00e9\n")
+		}
+		start := core.TextPos(original.Len())
+		original.WriteString(text[pos:end])
+		segments = append(segments, spanmap.Segment{VirtualStart: core.TextPos(pos), VirtualEnd: core.TextPos(end), OriginalStart: start, OriginalEnd: core.TextPos(original.Len()), Kind: kind, Features: spanmap.FeatureAll})
+		pos = end
+	}
+	spanMap := spanmap.New(segments)
+	source := &originalSource{file.FileName(), original.String(), core.ComputeECMALineStarts(original.String())}
+	handlers := printer.PrintHandlers{MapSourcePosition: func(s sourcemap.Source, pos int) (sourcemap.Source, int, bool) {
+		if s.FileName() != file.FileName() {
+			return s, pos, true
+		}
+		mapped, ok := spanMap.VirtualToOriginalPositionExact(core.TextPos(pos))
+		if !ok {
+			return nil, 0, false
+		}
+		return source, int(mapped), true
+	}}
+	return printMapped(file, file, printer.PrinterOptions{SourceMap: true, InlineSources: true, OmitBraceSourceMapPositions: true}, handlers, printer.NewEmitContext())
 }
 
 // A changer is a transformer without a purpose.
@@ -285,6 +406,15 @@ func (t *changer) visit(node *ast.Node) *ast.Node {
 			return t.f.NewStringLiteralFromNode(node)
 		}
 		return t.annotate(node)
+	case ast.KindParenthesizedExpression, ast.KindParenthesizedType:
+		// The printer has to put them back where they are needed.
+		if t.c.below(3) != 0 {
+			inner := node.Type()
+			if node.Kind == ast.KindParenthesizedExpression {
+				inner = node.Expression()
+			}
+			return t.visitor.VisitNode(inner)
+		}
 	}
 	if !inStatementList(node) {
 		return t.annotate(t.visitor.VisitEachChild(node))
@@ -298,9 +428,13 @@ func (t *changer) visit(node *ast.Node) *ast.Node {
 	case 2:
 		return t.ec.NewNotEmittedStatement(node)
 	case 3:
-		t.ec.AddVariableDeclaration(t.f.NewIdentifier("hoisted"))
+		name := t.f.NewIdentifier("hoisted")
+		name.Loc = node.Loc
+		t.ec.AddVariableDeclaration(name)
 	case 4:
-		t.ec.AddLexicalDeclaration(t.f.NewIdentifier("lexical"))
+		name := t.f.NewIdentifier("lexical")
+		name.Loc = node.Loc
+		t.ec.AddLexicalDeclaration(name)
 	case 5:
 		t.ec.AddInitializationStatement(t.f.NewExpressionStatement(t.f.NewVoidZeroExpression()))
 	case 6:
@@ -456,9 +590,50 @@ func (t *changer) annotate(node *ast.Node) *ast.Node {
 		if node.Kind == ast.KindEmptyStatement {
 			t.ec.SetSnippetElement(node, printer.SnippetElement{Kind: printer.SnippetKindTabStop, Order: int(t.c.below(3))})
 		}
+	case 25, 26, 27, 28, 29, 30, 31, 32:
+		return t.wrap(node)
 	}
 	return node
 }
+
+// Puts a partially emitted expression around the expression of a statement, with a comment that may break the line.
+func (t *changer) wrap(node *ast.Node) *ast.Node {
+	switch node.Kind {
+	case ast.KindReturnStatement, ast.KindThrowStatement, ast.KindYieldExpression, ast.KindExpressionStatement:
+	default:
+		return node
+	}
+	expression := node.Expression()
+	if expression == nil {
+		return node
+	}
+	outer := t.f.NewPartiallyEmittedExpression(expression)
+	switch t.c.below(3) {
+	case 0:
+		outer.Loc = expression.Loc
+	case 1:
+		outer.Loc = node.Loc
+	}
+	if t.c.below(2) == 0 {
+		t.ec.SetOriginal(outer, expression)
+	}
+	kinds := []ast.Kind{ast.KindSingleLineCommentTrivia, ast.KindMultiLineCommentTrivia}
+	if t.c.below(2) == 0 {
+		at := []*ast.Node{outer, expression}[t.c.below(2)]
+		t.ec.AddSyntheticLeadingComment(at, kinds[t.c.below(2)], " w ", t.c.below(2) == 0)
+	}
+	switch node.Kind {
+	case ast.KindReturnStatement:
+		return t.f.UpdateReturnStatement(node.AsReturnStatement(), outer)
+	case ast.KindThrowStatement:
+		return t.f.UpdateThrowStatement(node.AsThrowStatement(), outer)
+	case ast.KindYieldExpression:
+		return t.f.UpdateYieldExpression(node.AsYieldExpression(), node.AsYieldExpression().AsteriskToken, outer)
+	}
+	return t.f.UpdateExpressionStatement(node.AsExpressionStatement(), outer)
+}
+
+var rewrites = []tspath.ExtensionRewrite{{Source: ".vue", Target: ".js"}, {Source: ".a\"b", Target: ".js", Runtime: true}}
 
 // Calls most functions of the factory.
 func printFactory(file *ast.SourceFile, seed uint32) string {
@@ -612,7 +787,10 @@ func printFactory(file *ast.SourceFile, seed uint32) string {
 		case 40:
 			add(f.NewAssignHelper(some(), core.ScriptTargetES2015))
 		case 41:
-			add(f.NewAwaitHelper(x()))
+			call := f.NewAwaitHelper(x())
+			if ec.IsCallToHelper(call, "__await") && !ec.IsCallToHelper(call, "__rest") && !ec.IsCallToHelper(x(), "__await") {
+				add(call)
+			}
 		case 42:
 			add(f.NewAsyncGeneratorHelper(f.NewFunctionExpression(nil, f.NewToken(ast.KindAsteriskToken), nil, nil, f.NewNodeList(nil), nil, nil, block()), coin()))
 		case 43:
@@ -649,7 +827,7 @@ func printFactory(file *ast.SourceFile, seed uint32) string {
 		case 56:
 			add(f.NewAssignmentTargetWrapper(name(), x()))
 		case 57:
-			add(f.NewRewriteRelativeImportExtensionsHelper(x(), coin(), nil, tspath.CaseSensitive))
+			add(f.NewRewriteRelativeImportExtensionsHelper(x(), coin(), rewrites[:c.below(3)], []tspath.CaseSensitivity{tspath.CaseSensitive, tspath.CaseInsensitive}[c.below(2)]))
 		case 58:
 			var elements []*ast.Node
 			value := x()
