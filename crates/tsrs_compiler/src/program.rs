@@ -109,6 +109,9 @@ pub struct ProgramOptions {
     /// one after another, most of a few hundred files, and waking every worker for each small round cost more than
     /// it gained.
     pub size_load_pool: bool,
+    /// tsrs-only: drop checker slots in parallel on the shared worker pool when the program is freed. Used by
+    /// `tsrs-lint`; `tsc -b` and watch mode keep serial background drops so they do not compete with parsing.
+    pub parallel_pool_drop: bool,
 }
 
 impl ProgramOptions {
@@ -135,6 +138,7 @@ impl ProgramOptions {
             build_checkers: false,
             work_stealing: true,
             size_load_pool: false,
+            parallel_pool_drop: false,
         }
     }
 
@@ -167,6 +171,7 @@ impl ProgramOptions {
             build_checkers: false,
             work_stealing: true,
             size_load_pool: config.size_load_pool,
+            parallel_pool_drop: false,
         }
     }
 
@@ -303,6 +308,8 @@ pub struct Program {
     pub(crate) build_checkers: bool,
     // tsrs-only: `ProgramOptions::work_stealing`.
     pub(crate) work_stealing: bool,
+    // tsrs-only: `ProgramOptions::parallel_pool_drop`.
+    pub(crate) parallel_pool_drop: bool,
     // tsrs-only: the file loader's synthetic imports of the files `reuse_program` replaced since the full build
     // (parented to the full build's versions), to the ones made for this program's versions
     // (`replace_synthetic_imports`).
@@ -441,6 +448,15 @@ impl Program {
         f: impl FnMut(&Path, Option<P<ParsedCommandLine>>, P<ParsedCommandLine>, usize) -> bool,
     ) -> bool {
         self.project_reference_file_mapper.range_resolved_project_reference(f)
+    }
+
+    /// tsrs-only: whether `config` is the program's own config or the one it resolved the reference at `path` to.
+    pub fn uses_config(&self, path: &Path, config: P<ParsedCommandLine>) -> bool {
+        let mapper = self.project_reference_file_mapper;
+        let same = |c: P<ParsedCommandLine>| c.addr() == config.addr();
+        same(self.command_line())
+            || same(mapper.config)
+            || mapper.config_to_project_reference.get(path).copied().flatten().is_some_and(same)
     }
 
     // program.go:243
@@ -651,6 +667,7 @@ pub fn new_program(ctx: &Context, opts: ProgramOptions) -> Result<&'static Progr
         checker_diagnostic_regions: opts.checker_diagnostic_regions,
         build_checkers: opts.build_checkers,
         work_stealing: opts.work_stealing,
+        parallel_pool_drop: opts.parallel_pool_drop,
         replaced_synthetic_imports: FxHashMap::default(),
         reused_from: 0,
         own_region: None,
@@ -936,6 +953,7 @@ impl Program {
             checker_diagnostic_regions: self.checker_diagnostic_regions,
             build_checkers: self.build_checkers,
             work_stealing: self.work_stealing,
+            parallel_pool_drop: self.parallel_pool_drop,
             replaced_synthetic_imports: self.replaced_synthetic_imports.clone(),
             reused_from: std::ptr::from_ref(self) as usize,
             own_region,
@@ -1334,6 +1352,13 @@ impl Program {
         }
     }
 
+    /// Initializes the built-in checker pool (including parallel `fileregions::prepare`) ahead of leaf classification.
+    pub fn prepare_checker_pool(&self) {
+        if let Some(pool) = self.compiler_checker_pool() {
+            let _ = pool.state();
+        }
+    }
+
     /// Runs `cb` for every file of `files` with the file's checker, one task per checker, each visiting its files in
     /// the order of `files` under one lock acquisition (`checkerPool::for_each_checker_group_do`). False, without
     /// calling `cb`, when the program has no checker pool of its own.
@@ -1348,6 +1373,42 @@ impl Program {
         };
         pool.for_each_checker_group_do(ctx, files, self.single_threaded(), cb);
         true
+    }
+
+    /// Runs `cb` for every file of `files` on the program's checker pool, optionally with work stealing and split
+    /// declaration checks, then runs `after_checker` on each active checker thread with the `(index, file)` pairs
+    /// that checker processed before releasing its lock. False when the program has no checker pool of its own.
+    pub fn for_each_checker_group_with_post(
+        &self,
+        ctx: &Context,
+        files: &[P<SourceFile>],
+        allow_steal: bool,
+        split_declarations: bool,
+        cb: impl Fn(&mut Checker, usize, P<SourceFile>) + Sync,
+        after_checker: impl Fn(&mut Checker, &[(usize, P<SourceFile>)]) + Sync,
+    ) -> bool {
+        let Some(pool) = self.compiler_checker_pool() else {
+            return false;
+        };
+        pool.for_each_checker_group_do_with_post(
+            ctx,
+            files,
+            self.single_threaded(),
+            allow_steal,
+            (allow_steal && split_declarations).then_some(ctx),
+            cb,
+            after_checker,
+        );
+        true
+    }
+
+    /// tsrs-only: gives `files` fresh checkers. What a checker reports for a file can depend on what it was asked before,
+    /// so one that has printed declarations does not always check a file as a new one does. Nothing may refer to a type,
+    /// symbol or diagnostic of the old checkers.
+    pub fn renew_checkers(&self, files: &[P<SourceFile>]) {
+        if let Some(pool) = self.compiler_checker_pool() {
+            pool.renew_checkers(files);
+        }
     }
 
     // program.go:615
@@ -3873,12 +3934,16 @@ impl Program {
         if let Some(&k) = self.known_symlinks.get() {
             return k;
         }
-        // `UpdateProgram` hands the cache to the next program version, which shares `processed`: in the language
-        // server it lives in the region that owns `processed` (the full build's), not in this version's.
-        let _region = tsrs_core::arena::enter_owner(std::ptr::from_ref::<ProcessedFiles>(
-            self.processed,
-        ) as usize);
         *self.known_symlinks.get_or_init(|| {
+            // `UpdateProgram` hands the cache to the next program version, so it must not go to a region of this
+            // version. The versions share the full build's loader regions (`opts.regions`), which are freed after the
+            // last of them.
+            let _region =
+                crate::programregions::enter(self.opts.regions.as_deref()).or_else(|| {
+                    tsrs_core::arena::enter_owner(std::ptr::from_ref::<ProcessedFiles>(
+                        self.processed,
+                    ) as usize)
+                });
             let resolver = self.new_resolver();
             let known_symlinks = symlinks::new_known_symlink(
                 self.get_current_directory(),
