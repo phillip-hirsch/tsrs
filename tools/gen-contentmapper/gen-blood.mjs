@@ -177,7 +177,7 @@ function genResult(name) {
             ...doc(s), "@derive(Copy)", `pub struct ${name} {`,
             ...items.flatMap(({ item, field, isOptional, type }) => [...doc(item, "    "), `    pub ${field}: ${isOptional ? `Option<${type[0]}> = .None` : `${type[0]} = ${type[1]}`}`]),
             "}", "",
-            `fn read_${snake(name)}${SIGNATURE} -> ${name} ${FAILS} {`,
+            `priv fn read_${snake(name)}${SIGNATURE} -> ${name} ${FAILS} {`,
             `    let v = ${name} {}`,
             "    let count: u64 = 0",
             "    let more = json.open(text, mut at, '[', ']')?",
@@ -202,7 +202,7 @@ function genResult(name) {
         ...inherited.map((from) => `    pub ${snake(from)}: ${from} = ${from} {}`),
         ...own.flatMap(({ property, value, isPointer }) => [...doc(value.description ? value : definitions[reference(value)], "    "), `    pub ${snake(property)}: ${bloodType(value, isPointer).slice(0, 2).join(" = ")}`]),
         "}", "",
-        `fn read_${snake(name)}${SIGNATURE} -> ${name} ${FAILS} {`,
+        `priv fn read_${snake(name)}${SIGNATURE} -> ${name} ${FAILS} {`,
         `    let v = ${name} {}`,
         "    let more = json.open(text, mut at, '{', '}')?",
         "    while more {",
@@ -258,7 +258,7 @@ function genProtocol() {
     assert(encodings.enum.join() === "utf-8,utf-16", "the position encodings have changed");
     out.push(...doc(encodings), "@derive(Copy, Eq, Show)", "pub enum PositionEncoding { UTF8, UTF16 }", "",
         "pub fn PositionEncoding.name(e: PositionEncoding) -> str { match e { .UTF8 => \"utf-8\", .UTF16 => \"utf-16\" } }", "",
-        "fn push_encodings(mut out: Vec<u8>, list: [PositionEncoding]) {",
+        "priv fn push_encodings(mut out: Vec<u8>, list: [PositionEncoding]) {",
         "    out.push('[')",
         "    for i in 0..list.len() { out.push_bytes(\"${if i > 0 { \",\" } else { \"\" }}\\\"${list[i].name()}\\\"\") }",
         "    out.push(']')", "}", "");
@@ -289,8 +289,8 @@ function genProtocol() {
             `    try { read_${snake(name)}(text, mut at)? } catch { json.SyntaxError {} => fail ResultError.new(text, ${numbers.get(`contentmapper.${name}`)}) }`,
             "}", "");
     }
-    out.push("/// What Go decodes the results into, for the text of an error.", `const GO_TYPES: [json.GoType; ${types.length}] = [`, ...types.map((t) => `    json.${t},`), "]", "",
-        `const GO_FIELDS: [json.GoField; ${fields.length}] = [`, ...fields.map((f) => `    json.${f},`), "]", "");
+    out.push("/// What Go decodes the results into, for the text of an error.", `priv const GO_TYPES: [json.GoType; ${types.length}] = [`, ...types.map((t) => `    json.${t},`), "]", "",
+        `priv const GO_FIELDS: [json.GoField; ${fields.length}] = [`, ...fields.map((f) => `    json.${f},`), "]", "");
     write("contentmapper/protocol_generated.blood", out);
 }
 
@@ -318,7 +318,7 @@ function genOptions() {
         const [condition, value] = optionValue(option);
         out.push(`    if ${condition} {`, `        push_key(mut out, start, "${option.name}")`, `        ${value}`, "    }");
     });
-    out.push("    out.push('}')", "}", "", "/// Appends the value of one option. Returns false if it isn't set, or if there is no such option.", "fn push_option(mut out: Vec<u8>, o: core.CompilerOptions, name: [u8]) -> bool {");
+    out.push("    out.push('}')", "}", "", "/// Appends the value of one option. Returns false if it isn't set, or if there is no such option.", "priv fn push_option(mut out: Vec<u8>, o: core.CompilerOptions, name: [u8]) -> bool {");
     const byLength = new Map();
     for (const option of list) byLength.set(option.name.length, [...(byLength.get(option.name.length) ?? []), option]);
     out.push("    match name.len() {");
@@ -373,7 +373,7 @@ function genPrintable() {
         if (line.length + item.length > 140) rows.push(line), (line = "");
         line += `${line ? " " : "    "}${item}`;
     }
-    write("json/printable_generated.blood", ["namespace json", "", "/// The first and the last character of each range that Go's `strconv.IsPrint` accepts.", `const PRINTABLE: [(u32, u32); ${ranges.length}] = [`, ...rows, line, "]"]);
+    write("json/printable_generated.blood", ["namespace json", "", "/// The first and the last character of each range that Go's `strconv.IsPrint` accepts.", `priv const PRINTABLE: [(u32, u32); ${ranges.length}] = [`, ...rows, line, "]"]);
 }
 
 genSpanMap();

@@ -30,7 +30,7 @@ function write(file, lines) {
 
 const str = (s) => JSON.stringify(s).replaceAll("$", "$$$$");
 const indent = (lines, by = "    ") => lines.flatMap((l) => l.split("\n")).map((l) => (l ? by + l : l));
-const table = (name, type, rows) => [`const ${name}: [${type}; ${rows.length}] = [`, ...rows.map((r) => `    ${r},`), "]", ""];
+const table = (name, type, rows) => [`priv const ${name}: [${type}; ${rows.length}] = [`, ...rows.map((r) => `    ${r},`), "]", ""];
 const byBytes = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
 
 // The names of the messages in blood/diagnostics/generated.blood, by their text.
@@ -199,7 +199,7 @@ function genDeclarations() {
     named("EXTENDS_OPTION_DECLARATION", placeOf("root", "extends"), "extendsOptionDeclaration");
     named("COMPILE_ON_SAVE_COMMAND_LINE_OPTION", placeOf("root", "compileOnSave"), "compileOnSaveCommandLineOption");
     named("TSCONFIG_ROOT_OPTIONS_MAP", placeOf("root", "undefined"), "tsconfigRootOptionsMap");
-    const span = (name, first, last, doc) => out.push(`/// The places of Go's \`${doc}\`: the first one, and the one after the last.`, `const ${name}: (u32, u32) = (${first}, ${last})`, "");
+    const span = (name, first, last, doc) => out.push(`/// The places of Go's \`${doc}\`: the first one, and the one after the last.`, `priv const ${name}: (u32, u32) = (${first}, ${last})`, "");
     span("COMMON_OPTIONS_WITH_BUILD", start.common, start.compiler, "commonOptionsWithBuild");
     span("OPTIONS_FOR_COMPILER", start.compiler, start.build, "optionsForCompiler");
     span("OPTIONS_FOR_BUILD", start.build, start.acquisition, "OptionsForBuild");
@@ -225,7 +225,7 @@ function genDeclarations() {
         spans.push(`(${first}, ${entries.length})`);
     }
     out.push("/// Go `commandLineOptionEnumMap`: each option that takes one of several names.", "@derive(Copy, Eq)", `pub enum EnumMap { ${enumMapNames.map((n) => enumMap(n).slice(1)).join(", ")} }`, "");
-    out.push("/// The places of its names in `ENUM_ENTRIES`.", "fn EnumMap.span(m: EnumMap) -> (u64, u64) {", "    match m {", ...enumMapNames.map((n, i) => `        ${enumMap(n)} => ${spans[i]}`), "    }", "}", "");
+    out.push("/// The places of its names in `ENUM_ENTRIES`.", "pub fn EnumMap.span(m: EnumMap) -> (u64, u64) {", "    match m {", ...enumMapNames.map((n, i) => `        ${enumMap(n)} => ${spans[i]}`), "    }", "}", "");
     out.push(...table("ENUM_ENTRIES", "EnumEntry", entries));
     const libs = model.enums.find((e) => e.name === "ScriptTarget").members.filter((m) => m.lib);
     out.push("/// Go `targetToLibMap`.", "pub fn target_to_lib(target: core.ScriptTarget) -> Option<str> {", "    match target.value {", ...libs.map((m) => `        ${m.value} => .Some(${str(m.lib)})`), "        _ => .None", "    }", "}", "");
@@ -274,21 +274,21 @@ function genFunctions() {
     out.push("/// The names of all fields of the options, sorted, and the number of the field.", ...table("FIELD_NAMES", "str", fields.map(([n]) => str(n))), ...table("FIELD_NUMBERS", "u32", fields.map(([, i]) => i)));
     const aliases = model.compilerOptions.flatMap((o) => o.parseAliases ?? []);
     out.push("/// Those of them that only reading knows. Go's merging goes by the other names.", ...table("FIELD_ALIASES", "str", aliases.map(str)));
-    out.push(`const FIELD_COUNT: u64 = ${model.compilerOptions.length}`, "");
-    out.push("/// Go `parseCompilerOptions`, for the field with the number `field`.", "fn parse_field(field: u32, value: Value, mut options: core.CompilerOptions) {", "    match field {");
+    out.push(`priv const FIELD_COUNT: u64 = ${model.compilerOptions.length}`, "");
+    out.push("/// Go `parseCompilerOptions`, for the field with the number `field`.", "priv fn parse_field(field: u32, value: Value, mut options: core.CompilerOptions) {", "    match field {");
     model.compilerOptions.forEach((o, i) => out.push(`        ${i} => { ${assign(o)} }`));
     out.push("        _ => core.unreachable()", "    }", "}", "");
 
     const defaults = model.compilerOptions.filter((o) => o.jsconfigDefault !== undefined);
     const literal = (v) => (typeof v === "boolean" ? (v ? ".True" : ".False") : typeof v === "number" ? `.Some(${v})` : `std.bytes.of_str(${str(v)})`);
     const isJsconfig = 'config_file_name.len() > 0 && tspath.base_name(config_file_name).eq("jsconfig.json")';
-    out.push("/// Go `getDefaultCompilerOptions`.", "fn get_default_compiler_options(config_file_name: [u8]) -> core.CompilerOptions {", `    if ${isJsconfig} {`, `        return core.CompilerOptions { ${defaults.map((o) => `${field(o)}: ${literal(o.jsconfigDefault)}`).join(", ")} }`, "    }", "    core.CompilerOptions {}", "}", "");
-    out.push("/// Go `getDefaultTypeAcquisition`.", "fn get_default_type_acquisition(config_file_name: [u8]) -> core.TypeAcquisition {", `    if ${isJsconfig} { return core.TypeAcquisition { ${model.typeAcquisition.filter((o) => o.jsconfigDefault !== undefined).map((o) => `${snake(o.name)}: ${literal(o.jsconfigDefault)}`).join(", ")} } }`, "    core.TypeAcquisition {}", "}", "");
+    out.push("/// Go `getDefaultCompilerOptions`.", "priv fn get_default_compiler_options(config_file_name: [u8]) -> core.CompilerOptions {", `    if ${isJsconfig} {`, `        return core.CompilerOptions { ${defaults.map((o) => `${field(o)}: ${literal(o.jsconfigDefault)}`).join(", ")} }`, "    }", "    core.CompilerOptions {}", "}", "");
+    out.push("/// Go `getDefaultTypeAcquisition`.", "priv fn get_default_type_acquisition(config_file_name: [u8]) -> core.TypeAcquisition {", `    if ${isJsconfig} { return core.TypeAcquisition { ${model.typeAcquisition.filter((o) => o.jsconfigDefault !== undefined).map((o) => `${snake(o.name)}: ${literal(o.jsconfigDefault)}`).join(", ")} } }`, "    core.TypeAcquisition {}", "}", "");
     for (const [name, list, before] of [["TypeAcquisition", acquisitionFields, []], ["BuildOptions", buildFields, ["    let name = if OptionMap.Build.get(key) is .Some(option) { option.name() } else { core.display(key) }"]]]) {
         out.push(`/// Go \`Parse${name}\`.`, `pub fn parse_${snake(name)}(key: [u8], value: Value, mut options: core.${name}) {`, "    if value is .Null { return }", ...before, `    match ${before.length ? "name" : "core.display(key)"} {`, ...list.map((o) => `        ${str(o.name)} => { ${assign(o)} }`), "        _ => {}", "    }", "}", "");
     }
 
-    out.push("/// Go `mergeCompilerOptionFields`. `nulls` has the fields that the source sets to null.", "fn merge_compiler_option_fields(mut target: core.CompilerOptions, source: core.CompilerOptions, nulls: FieldSet) {");
+    out.push("/// Go `mergeCompilerOptionFields`. `nulls` has the fields that the source sets to null.", "priv fn merge_compiler_option_fields(mut target: core.CompilerOptions, source: core.CompilerOptions, nulls: FieldSet) {");
     model.compilerOptions.forEach((o, i) => {
         const copy = o.type === "Tristate" || isEnum(o.type) || o.type === "*int" ? "" : ".clone()";
         out.push(`    if nulls.has(${i}) { target.${field(o)} = ${zero(o)} } else if ${isSet(o, `source.${field(o)}`)} { target.${field(o)} = source.${field(o)}${copy} }`);
@@ -320,7 +320,7 @@ function genFunctions() {
         const category = o.declaration?.category?.go;
         return o.showConfig !== false && o.declaration && category !== "diagnostics.Command_line_Options" && category !== "diagnostics.Output_Formatting";
     });
-    out.push("/// Go `serializeCompilerOptions`.", "fn serialize_compiler_options(options: core.CompilerOptions, config_file_path: [u8], case_sensitivity: tspath.CaseSensitivity) -> core.ByteMap<Value> {", "    let result: core.ByteMap<Value> = core.ByteMap.new()");
+    out.push("/// Go `serializeCompilerOptions`.", "priv fn serialize_compiler_options(options: core.CompilerOptions, config_file_path: [u8], case_sensitivity: tspath.CaseSensitivity) -> core.ByteMap<Value> {", "    let result: core.ByteMap<Value> = core.ByteMap.new()");
     for (const o of shown) {
         const at = `options.${field(o)}`;
         let value = toValue(o, at);
@@ -344,7 +344,7 @@ function genOracle() {
     const print = { "[]string": "list", "[]PluginImport": "list", "*collections.OrderedMap[string, []string]": "paths", string: "text", "*int": "optional" };
     const out = ["namespace oracle.tsoptions", ""];
     for (const [name, title, list] of [["CompilerOptions", "option", model.compilerOptions], ["TypeAcquisition", "typeAcquisition", acquisitionFields], ["BuildOptions", "build", orderedBuildFields]]) {
-        out.push(`fn Lines.${snake(name)}(mut out: Lines, options: core.${name}) {`);
+        out.push(`pub fn Lines.${snake(name)}(mut out: Lines, options: core.${name}) {`);
         for (const o of list) {
             const at = `options.${field(o)}`;
             const call = print[o.type] ? `${print[o.type]}(` : "number(";
