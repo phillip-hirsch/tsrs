@@ -33,6 +33,7 @@ function diskScenario(seed, root, writes) {
     const below = (n) => Math.floor(next() * n);
     const chance = (p) => next() < p;
     const pick = (list) => list[below(list.length)];
+    const shuffled = (list) => random(seed + 9).shuffle(list);
     const times = (most, act) => {
         for (let i = below(most + 1); i > 0; i--) act();
     };
@@ -95,6 +96,15 @@ function diskScenario(seed, root, writes) {
     if (writes && scenario.cached) scenario.requests = scenario.requests.filter(({ kind }) => kind !== "entrypoints");
     const lookups = scenario.requests.filter(({ kind }) => ["module", "type", "stat", "list", "read", "config"].includes(kind));
     const links = steps.filter(([operation]) => operation === "link").map(([, file]) => file.toLowerCase());
+    if (writes && chance(0.3)) {
+        // A path through a link that leads nowhere at first. The cache keeps that answer, also after something below it was found.
+        const link = `${pick(folders)}/late`;
+        steps.push(["link", link, pick(folders)]);
+        links.push(link.toLowerCase());
+        const stat = (file) => ({ kind: "stat", name: "", file, mode: 0 });
+        const asked = [`${link}/new`, `${link}/new/a.ts`];
+        scenario.requests.push(stat(asked[0]), { kind: "write", name: "", file: asked[1], mode: 0, text: "" }, ...shuffled([...asked, ...asked]).map(stat));
+    }
     if (writes)
         for (let i = 0; i < 10; i++) {
             // The answers from before the change, with a cache and without.

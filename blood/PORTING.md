@@ -308,7 +308,11 @@ the memory of the last one. A whole process with one round takes 0.92 times as m
   recursion, here too. If the name grows at each step (`"#*": "#x*"`), Go also takes all memory of the computer. (3) A type reference directive for which `typesVersions` names a JavaScript file: "expected a TypeScript file extension", and an `assert` here.
 - With the cache on, a real path starts from that of its directory in the cache. So if a link to a directory is removed or changed while the cache is on, a path through it
   that nobody asked for before still gets the old real path. Go asks the system for each path. The Rust version does what is done here, and it saves most `lstat` calls.
-  Clear the cache after such a change. A directory that led nowhere is asked for again, as in Go.
+  Clear the cache after such a change. A directory that led nowhere is asked for again, as in Go. Links that are followed through the cache don't count toward the
+  limit of the system (40 on Linux). A file behind more of them isn't found here either, but its real path has an answer.
+- What a thread worked out before `clear_cache` is never stored after it. Go stores it, so a file that was removed before the clear can be there again in the cache.
+- If a `package.json` is created while two threads look for it, the one that read it uses it here. In Go it can get the "missing" of the other one and then stops at that
+  directory, once.
 - `get_entrypoints_from_package_json_info` lists directories one after another. Go reads them ahead on several threads, also some that it then skips because a link led
   there before. The answer is the same, but Go's cache then knows directories that this one asks for later.
 - `FS.from_map` stops if a file is below a link. Go takes it, finds it and can't open it.
