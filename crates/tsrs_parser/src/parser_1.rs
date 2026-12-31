@@ -2000,8 +2000,8 @@ impl Parser {
         }
         // We reached this point because we encountered decorators and/or modifiers and assumed a declaration
         // would follow. For recovery and error reporting purposes, return an incomplete declaration.
-        // tsrs-only: Go panics without modifiers, which `take_scanner_token` makes possible: `enum` before a conflict
-        // marker is the start of a declaration, and then the marker is the token.
+        // tsrs-only: Go panics without modifiers. After a JSX fragment without a closing tag, a lookahead can accept the
+        // parser's old token, and its rewind then makes a conflict marker the token.
         let node_pos = self.node_pos();
         self.parse_error_at(node_pos, node_pos, &diagnostics::DECLARATION_EXPECTED, &[]);
         let result = self.factory.new_missing_declaration(modifiers);
