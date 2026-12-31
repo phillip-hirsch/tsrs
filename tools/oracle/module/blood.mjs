@@ -23,7 +23,7 @@ const byNumber = (trace) => trace.replace(/^[^|]*?(\d+)(?=\||$)/, "$1");
 
 function comparable(output, traced) {
     const results = (output.results ?? []).map(({ traces, list = [], ...result }) => ({ ...result, list, ...(traced && { traces: traces.map(byNumber) }) }));
-    return { results, automaticTypes: output.automaticTypes ?? [] };
+    return { results, automaticTypes: output.automaticTypesInOrder ?? [] };
 }
 
 /// Prints the first differences and returns how many scenarios differ.

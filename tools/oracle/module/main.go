@@ -4,7 +4,8 @@
 // requests) and writes one JSON line per scenario with each request's result and traces.
 //
 // A request may also ask what is under resolution (`list` in its result has the answers), and
-// "disk" in a scenario takes the real file system instead of its files.
+// "disk" in a scenario takes the real file system instead of its files. "cached" puts cachedvfs in
+// front of either.
 package main
 
 import (
@@ -27,6 +28,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/module"
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
 	"github.com/microsoft/TypeScript/tsc/internal/vfs"
+	"github.com/microsoft/TypeScript/tsc/internal/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/internal/vfs/osvfs"
 	"github.com/microsoft/TypeScript/tsc/internal/vfs/vfsmatch"
 	"github.com/microsoft/TypeScript/tsc/internal/vfs/vfstest"
@@ -40,6 +42,7 @@ type scenario struct {
 	Options       options                    `json:"options"`
 	Requests      []request                  `json:"requests"`
 	Disk          bool                       `json:"disk"`
+	Cached        bool                       `json:"cached"`
 	Mappers       *mappers                   `json:"mappers"`
 	References    []reference                `json:"references"`
 	Typings       string                     `json:"typings"`
@@ -130,10 +133,11 @@ type result struct {
 }
 
 type output struct {
-	Name           string   `json:"name"`
-	Results        []result `json:"results"`
-	AutomaticTypes []string `json:"automaticTypes"`
-	Error          string   `json:"error,omitempty"`
+	Name                  string   `json:"name"`
+	Results               []result `json:"results"`
+	AutomaticTypes        []string `json:"automaticTypes"`
+	AutomaticTypesInOrder []string `json:"automaticTypesInOrder"`
+	Error                 string   `json:"error,omitempty"`
 }
 
 type host struct {
@@ -302,7 +306,7 @@ func answer(req request, h *host, resolver *module.DefaultResolver) (list []stri
 			} else if entry.Type()&fs.ModeSymlink != 0 {
 				kind = "link"
 			}
-			say("%s %s %s", kind, path.BaseName(), path)
+			say("%s %s %s", kind, entry.Name(), path)
 			if strings.HasPrefix(entry.Name(), "skip") {
 				return vfs.SkipDir
 			}
@@ -348,6 +352,16 @@ func answer(req request, h *host, resolver *module.DefaultResolver) (list []stri
 		}
 	case "remove":
 		say("%v", h.fs.Remove(path.AsPath()) == nil)
+	case "cache":
+		cached := h.fs.(*cachedvfs.FS)
+		switch req.Name {
+		case "clear":
+			cached.ClearCache()
+		case "disable":
+			cached.DisableAndClearCache()
+		case "enable":
+			cached.Enable()
+		}
 	default:
 		panic("unknown request " + req.Kind)
 	}
@@ -390,6 +404,9 @@ func run(s scenario) (out output) {
 		caseSensitivity = fileSystem.CaseSensitivity()
 	} else {
 		fileSystem = vfstest.FromMap(files, caseSensitivity)
+	}
+	if s.Cached {
+		fileSystem = cachedvfs.From(fileSystem)
 	}
 	h := &host{fs: fileSystem, cwd: tspath.RootedDirectoryPathFromAbsolute(cwd)}
 	o := s.Options
@@ -488,6 +505,7 @@ func run(s scenario) (out output) {
 		out.Results = append(out.Results, r)
 	}
 	out.AutomaticTypes = module.GetAutomaticTypeDirectiveNames(opts, resolver.BaseDirectory(), h.fs)
+	out.AutomaticTypesInOrder = slices.Clone(out.AutomaticTypes)
 	sort.Strings(out.AutomaticTypes)
 	return out
 }

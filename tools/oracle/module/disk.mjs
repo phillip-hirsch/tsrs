@@ -54,6 +54,12 @@ function diskScenario(seed, root, writes) {
         const to = pick([() => pick(known), () => pick(folders), () => from, () => root + "/nowhere", () => pick(known) + "/", () => path.posix.join(pick(folders), "link")])();
         add("link", from, chance(0.6) ? path.posix.relative(path.posix.dirname(from), to) || "." : to);
     });
+    if (chance(0.4)) {
+        // Directories of types whose names are other ones once their `\` is a `/`.
+        const root = pick(scenario.options.typeRoots?.filter((folder) => folder.startsWith("/")) ?? [`${folders.at(-1)}/node_modules/@types`]) ?? `${folders.at(-1)}/types`;
+        times(4, () => add("file", `${root}/${pick(["a\\z", "z", "a\\.b", ".x\\y", "é", "b"])}/${pick(["index.d.ts", "package.json"])}`, pick(['{"typings":null}', "{}", ""])));
+        scenario.options.types = pick([["*"], ["b", "*", "a"], ["*", "z"]]);
+    }
     if (chance(0.1)) add("pipe", `${pick(folders)}/pipe.ts`);
     times(3, () => steps.push(chance(0.5) ? ["mode", pick(known), pick([0, 0, 0o200, 0o444])] : ["mode", pick(folders), pick([0, 0o111, 0o444, 0o555])]));
 
@@ -68,12 +74,19 @@ function diskScenario(seed, root, writes) {
     };
     for (let i = 0; i < 12; i++) ask(pick(["list", "stat", "read", "read"]));
     ask("walk");
+    const lookups = scenario.requests.filter(({ kind }) => ["module", "type", "stat", "list", "read", "config"].includes(kind));
+    const links = steps.filter(([operation]) => operation === "link").map(([, file]) => file.toLowerCase());
     if (writes)
         for (let i = 0; i < 10; i++) {
+            // The answers from before the change, with a cache and without.
+            times(3, () => scenario.requests.push(pick(lookups)));
+            if (scenario.cached && chance(0.2)) scenario.requests.push({ kind: "cache", name: pick(["clear", "clear", "disable", "enable"]), file: root, mode: 0 });
             const kind = pick(["write", "write", "append", "remove", "times"]);
             const file = path.posix.normalize(chance(0.5) ? place() : `${pick(folders)}/${pick(["new", "a", "é"])}/${pick(["new/a.ts", "a.ts", "b"])}`);
             // `remove` takes everything under a folder with it.
             if (!file.startsWith(root + "/") || /pipe/i.test(file)) continue;
+            // Blood takes the real path of a directory from the cache, where Go asks again: see "Not the same as Go" in blood/PORTING.md.
+            if (scenario.cached && kind === "remove" && links.some((link) => `${link}/`.startsWith(`${file.toLowerCase()}/`))) continue;
             scenario.requests.push({ kind, name: "", file, mode: below(9) - 4, text: pick(["", "text", "é\u{1F600}"]) }, { kind: "stat", name: "", file, mode: 0 }, { kind: "read", name: "", file, mode: 0 });
         }
     return { scenario: { ...scenario, name: `disk/${seed}`, disk: true }, steps };

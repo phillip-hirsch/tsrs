@@ -47,7 +47,8 @@ export function randomScenario(seed) {
             return "./" + (chance(0.4) ? name : chance(0.5) ? emitted(name) : chance(0.5) ? withoutExtension(name) : name.replace(/[^/]*?(\.[a-z.]+)?$/, "*$1"));
         }
         const name = pick([fileName, fileName, () => withoutExtension(fileName()), () => pick(FOLDERS), () => `${pick(FOLDERS)}*`, () => `${pick(FOLDERS)}*${pick(COMMON)}`])();
-        return pick(["./", "./", "./", "./", "", "../", "./../", "/", "./node_modules/", "././", "./lib/../"]) + name;
+        const start = pick(["./", "./", "./", "./", "", "../", "./../", "/", "./node_modules/", "././", "./lib/../"]);
+        return start + (chance(0.05) ? pick(["..\\", "a\\..\\", "lib\\", ".\\", "node_modules\\b\\", "\\"]) : "") + name;
     };
     /// A value for a member that has to be text, which it is most of the time.
     const textOr = (make) => (chance(0.93) ? make() : pick([null, 1, true, [], {}, "", ["x"]]));
@@ -135,6 +136,7 @@ export function randomScenario(seed) {
             () => `${real}/${specifierIn(file)}`,
             () => `${real}/${specifierIn(fileName())}`,
             () => `${real}/${pick(FOLDERS)}`,
+            () => `${real}/${chance(0.7) ? specifierIn(file) : pick(["lib\\a", "a\\..\\b", "..\\a", ".\\a", "lib\\", "node_modules\\b\\a", "\\a"])}`,
             () => relative() + specifierIn(fileName()),
             () => relative() + specifierIn(fileName()),
             () => relative() + pick(["", "/", ...FOLDERS]),
@@ -201,6 +203,7 @@ export function randomScenario(seed) {
         name: `random/${seed}`,
         cwd: pick(["/", "/p", "/p", "/p/src"]),
         caseSensitive,
+        cached: some(0.3, () => true),
         files: Object.fromEntries(files.values()),
         options: compilerOptions(),
         requests: next.shuffle(requests) ?? requests,

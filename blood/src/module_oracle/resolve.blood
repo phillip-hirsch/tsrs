@@ -45,7 +45,7 @@ struct Answer {
 struct Output {
     @std.Json(rename_all: "camelCase") name: str
     results: Vec<Answer>
-    automatic_types: Vec<str>
+    automatic_types_in_order: Vec<str>
 }
 
 fn text(v: [u8]) -> str { std.bytes.to_str(v) catch { std.Malformed { .. } => "<not UTF-8>" } }
@@ -147,6 +147,7 @@ fn new_world(n: std.json.DocNode, trace: bool) -> World needs { std.os.Libc, std
     }
     let options = module.ResolutionOptions.new(compiler_options(core.unwrap(n.get("options")), cwd, trace));
     let fs = if tristate(n, "disk") == .True { vfs.FS.os()? } else { vfs.FS.from_map(files, case_sensitivity) };
+    if tristate(n, "cached") == .True { fs = vfs.FS.cached(move fs); }
     if !trace { fs = vfs.FS.cached(move fs); }
     let packages = packagejson.InfoCache.new(fs.case_sensitivity());
     let project_references: Vec<module.ResolvedProjectReference> = [];
@@ -243,9 +244,7 @@ fn World.answer(w: World, mut reader: module.ResultReader, i: u64, result: u32, 
 }
 
 fn World.automatic_types(w: World) -> Vec<str> needs { std.os.Libc } {
-    let names = [text(t) for t in module.get_automatic_type_directive_names(w.resolver.options.compiler_options, w.resolver.base_directory, w.fs)];
-    names.sort();
-    names
+    [text(t) for t in module.get_automatic_type_directive_names(w.resolver.options.compiler_options, w.resolver.base_directory, w.fs)]
 }
 
 fn Answer.set_module(mut a: Answer, m: module.Resolution) {
@@ -296,7 +295,7 @@ fn World.answer_list(w: World, mut a: Answer, r: Request) needs { std.os.Libc, s
                 a.list.push("missing ${text(entry.path)}");
                 return vfs.Walk.SkipAll;
             }
-            a.list.push("${match entry.kind { .Directory => "directory", .Symlink => "link", _ => "file" }} ${text(tspath.base_name(entry.path))} ${text(entry.path)}");
+            a.list.push("${match entry.kind { .Directory => "directory", .Symlink => "link", _ => "file" }} ${text(entry.name)} ${text(entry.path)}");
             if entry.name.starts_with("skip") { .SkipDir } else if entry.name.starts_with("stop") { .SkipAll } else { .Continue }
         });
     } else if r.kind == "list" {
@@ -321,6 +320,8 @@ fn World.answer_list(w: World, mut a: Answer, r: Request) needs { std.os.Libc, s
     } else if r.kind == "times" {
         a.list.push(yes(try { w.fs.change_times(r.path, 1_000_000_000, r.mode.value.to_i64() * 500_000_000)?; true } catch { vfs.Error { .. } => false }));
         if w.fs.stat(r.path) is .Some(info) { a.list.push("${info.modified == r.mode.value.to_i64() * 500_000_000}"); }
+    } else if r.kind == "cache" {
+        if r.name == "clear" { w.fs.clear_cache(); } else if r.name == "disable" { w.fs.disable_and_clear_cache(); } else { w.fs.enable_cache(); }
     } else {
         assert(r.kind == "remove");
         a.list.push(yes(try { w.fs.remove(r.path)?; true } catch { vfs.Error { .. } => false }));
@@ -347,7 +348,8 @@ fn resolve_all(move job: ResolveJob) -> Vec<u32> needs { std.os.Libc } {
             if start == 1 && i == count { w.fs.enable_cache(); }
             let at = (start * 7 + (if start % 2 == 0 { i % count } else { count - 1 - i % count })) % count;
             let (number, _) = w.resolve(at);
-            assert(i < count || numbers[at] == number); // the same answer from the cache
+            // The same answer from the cache, or that of another thread if it has diagnostics.
+            assert(i < count || numbers[at] == number || w.resolver.with_result(number, { m => m.resolution_diagnostics.len() > 0 }));
             numbers[at] = number;
         }
         numbers
@@ -399,7 +401,7 @@ fn resolve_file(file: str, threads: u64) needs { std.os.Libc, std.sys.Fs, std.sy
             });
             std.sync.Shared.release_with(move shared, { move w => w.release() });
         }
-        out.push_str(std.json.encode(Output { name, results, automatic_types }));
+        out.push_str(std.json.encode(Output { name, results, automatic_types_in_order: automatic_types }));
         out.push_byte('\n');
     }
     let _ = std.sys.Stdio.write_out_or_broken_pipe(out.view_of())?;

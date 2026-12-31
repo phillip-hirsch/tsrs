@@ -4,7 +4,8 @@ namespace vfs;
 pub struct CachedFS {
     fs: FS
     priv enabled: std.sync.Atomic<u32>
-    priv kinds: core.SyncMap // Go has a cache for each question; one call to the system answers both
+    priv files: core.SyncMap // 1 for a path that is a file
+    priv directories: core.SyncMap
     priv realpaths: core.SyncMap
     priv entries: core.SyncMap // the number of a list in `lists`
     priv lists: std.sync.Mutex<Lists>
@@ -22,7 +23,8 @@ pub fn FS.cached(move fs: FS) -> FS {
     .Cached(Box.new(CachedFS {
         fs: move fs,
         enabled: std.sync.Atomic.new(1u32),
-        kinds: core.SyncMap.new(),
+        files: core.SyncMap.new(),
+        directories: core.SyncMap.new(),
         realpaths: core.SyncMap.new(),
         entries: core.SyncMap.new(),
         lists: std.sync.Mutex.new(Lists { first: 0, items: Vec.new_linear() }),
@@ -31,9 +33,10 @@ pub fn FS.cached(move fs: FS) -> FS {
 }
 
 fn CachedFS.release(move c: CachedFS) {
-    let CachedFS { fs, enabled: _, kinds, realpaths, entries, lists, stats } = move c;
+    let CachedFS { fs, enabled: _, files, directories, realpaths, entries, lists, stats } = move c;
     fs.release();
-    kinds.release();
+    files.release();
+    directories.release();
     realpaths.release();
     entries.release();
     let Lists { first: _, items } = std.sync.Mutex.into_inner(move lists);
@@ -58,7 +61,8 @@ priv fn CachedFS.enable(c: CachedFS) { c.enabled.store(1, .SeqCst); }
 priv fn CachedFS.is_enabled(c: CachedFS) -> bool { c.enabled.load(.SeqCst) == 1 }
 
 priv fn CachedFS.clear_cache(c: CachedFS) {
-    c.kinds.clear();
+    c.files.clear();
+    c.directories.clear();
     c.realpaths.clear();
     c.entries.clear();
     c.stats.clear();
@@ -68,13 +72,33 @@ priv fn CachedFS.clear_cache(c: CachedFS) {
     });
 }
 
-fn CachedFS.kind(c: CachedFS, path: [u8]) -> Kind needs { std.os.Libc } {
-    if !c.is_enabled() { return c.fs.kind(path); }
+// Each function asks again before it stores whether the cache is on, since it may have been switched off and cleared in between.
+
+fn CachedFS.file_exists(c: CachedFS, path: [u8]) -> bool needs { std.os.Libc } {
+    if !c.is_enabled() { return c.fs.file_exists(path); }
     let hash = core.hash_bytes(path);
-    if c.kinds.load(hash, path) is .Some(kind) { return match kind { 0 => .Missing, 1 => .File, _ => .Directory }; }
-    let kind = c.fs.kind(path);
-    c.kinds.store(hash, path, match kind { .Missing => 0, .File => 1, .Directory => 2 });
-    kind
+    if c.files.load(hash, path) is .Some(found) { return found == 1; }
+    let found = c.fs.file_exists(path);
+    if c.is_enabled() { c.files.store(hash, path, if found { 1 } else { 0 }); }
+    found
+}
+
+fn CachedFS.directory_exists(c: CachedFS, path: [u8]) -> bool needs { std.os.Libc } {
+    if !c.is_enabled() { return c.fs.directory_exists(path); }
+    let hash = core.hash_bytes(path);
+    if c.directories.load(hash, path) is .Some(found) { return found == 1; }
+    let found = c.fs.directory_exists(path);
+    if c.is_enabled() { c.directories.store(hash, path, if found { 1 } else { 0 }); }
+    found
+}
+
+fn CachedFS.read_file_if_exists(c: CachedFS, path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if !c.is_enabled() { return c.fs.read_file_if_exists(path); }
+    let hash = core.hash_bytes(path);
+    if c.files.load(hash, path) is .Some(found) { return if found == 1 { .Some(c.fs.read_file(path) ?? []) } else { .None }; }
+    let text = c.fs.read_file_if_exists(path);
+    if c.is_enabled() { c.files.store(hash, path, if text.is_some() { 1 } else { 0 }); }
+    text
 }
 
 fn CachedFS.stat(c: CachedFS, path: [u8]) -> Option<FileInfo> needs { std.os.Libc } {
@@ -82,7 +106,7 @@ fn CachedFS.stat(c: CachedFS, path: [u8]) -> Option<FileInfo> needs { std.os.Lib
     let hash = core.hash_bytes(path);
     if c.stats.load_bytes(hash, path) is .Some(found) { return if found is .Some(bytes) { .Some(FileInfo.unpack(bytes)) } else { .None }; }
     let info = c.fs.stat(path);
-    c.stats.store_bytes(hash, path, if info is .Some(i) { .Some(i.pack().view_of()) } else { .None });
+    if c.is_enabled() { c.stats.store_bytes(hash, path, if info is .Some(i) { .Some(i.pack().view_of()) } else { .None }); }
     info
 }
 
@@ -96,6 +120,7 @@ fn CachedFS.get_accessible_entries(c: CachedFS, path: [u8]) -> std.sync.Shared<E
         if move found is .Some(entries) { return entries; }
     }
     let entries = c.read_entries(path);
+    if !c.is_enabled() { return entries; }
     let kept = std.sync.Shared.share(entries);
     let number = std.sync.Mutex.with(c.lists, { mut lists =>
         lists.items.push_linear(move kept);
@@ -109,7 +134,7 @@ priv fn CachedFS.read_entries(c: CachedFS, path: [u8]) -> std.sync.Shared<Entrie
     std.sync.Shared.new(match c.fs {
         .Os(f) => f.get_accessible_entries(path)
         .Map(f) => f.view().get_accessible_entries(path)
-        .Cached(_) => core.unreachable<Entries>() // a cache of a cache
+        .Cached(f) => return f.view().get_accessible_entries(path)
     })
 }
 
@@ -126,7 +151,7 @@ priv fn CachedFS.try_realpath(c: CachedFS, path: [u8], links: u32) -> Option<Vec
     let hash = core.hash_bytes(path);
     if c.realpaths.load_bytes(hash, path) is .Some(found) { return found; }
     let result = if c.fs is .Os(_) { c.realpath_by_directory(path, links) } else { .Some(c.fs.realpath(path)) };
-    c.realpaths.store_bytes(hash, path, if result is .Some(real) { .Some(real.view_of()) } else { .None });
+    if c.is_enabled() { c.realpaths.store_bytes(hash, path, if result is .Some(real) { .Some(real.view_of()) } else { .None }); }
     result
 }
 

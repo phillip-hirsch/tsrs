@@ -11,6 +11,7 @@ priv struct MapState {
     case_sensitivity: tspath.CaseSensitivity
     files: core.ByteMap<u32> // canonical path to the number of a node; `REMOVED` for one that is gone
     nodes: Vec<Node>
+    free: Vec<u32> // nodes of removed files
     clock: i64 // counts the changes, so that later ones have later times
 }
 
@@ -33,7 +34,7 @@ pub struct MapFile {
 
 /// Go `FromMap`. The paths are absolute, normalized and all different, also in their canonical form.
 pub fn FS.from_map(move files: Vec<MapFile>, case_sensitivity: tspath.CaseSensitivity) -> FS {
-    let state = MapState { case_sensitivity, files: core.ByteMap.new<u32>(), nodes: [], clock: 0 };
+    let state = MapState { case_sensitivity, files: core.ByteMap.new<u32>(), nodes: [], free: [], clock: 0 };
     // Parents before their children, when the caller gives both.
     let order: Vec<u64> = [i for i in 0..files.len()];
     core.sort_func(mut order, { a, b => compare_paths_by_parts(without_root(files[a].path), without_root(files[b].path)) });
@@ -108,8 +109,14 @@ priv fn MapState.get_following_symlinks(s: MapState, path: [u8]) -> (Option<u64>
 
 priv fn MapState.set_entry(mut s: MapState, realpath: [u8], canonical: [u8], kind: std.sys.FileKind, move data: Vec<u8>) {
     s.clock += 1;
-    s.nodes.push(Node { kind, data: move data, realpath: realpath.to_vec(), modified: s.clock });
-    s.files.set(canonical, (s.nodes.len() - 1).to_u32());
+    let node = Node { kind, data: move data, realpath: realpath.to_vec(), modified: s.clock };
+    if s.lookup(canonical) is .Some(old) {
+        s.nodes[old] = node;
+        return;
+    }
+    let number = s.free.pop() ?? s.nodes.len().to_u32();
+    if number.to_u64() == s.nodes.len() { s.nodes.push(node); } else { s.nodes[number.to_u64()] = node; }
+    s.files.set(canonical, number);
 }
 
 /// Go `mkdirAll`. Says whether it could.
@@ -157,7 +164,10 @@ fn MapFS.stat(f: MapFS, path: [u8]) -> Option<FileInfo> {
     })
 }
 
-fn MapFS.kind(f: MapFS, path: [u8]) -> Kind { if f.stat(path) is .Some(info) { info.exists_as() } else { .Missing } }
+fn MapFS.info_name(f: MapFS, path: [u8]) -> Vec<u8> {
+    if without_root(path).is_empty() { return b".".to_vec(); }
+    tspath.base_name(f.realpath(path)).to_vec()
+}
 
 fn MapFS.read_file(f: MapFS, path: [u8]) -> Option<Vec<u8>> {
     let bytes = std.sync.Mutex.with(f.state, { mut s =>
@@ -236,10 +246,20 @@ fn MapFS.remove(f: MapFS, path: [u8]) { std.sync.Mutex.with(f.state, { mut s => 
 priv fn MapState.remove(mut s: MapState, path: [u8]) {
     let canonical = s.case_sensitivity.canonicalize(path);
     let .Some(node) = s.lookup(canonical) else { return };
-    s.files.set(canonical, REMOVED);
-    if s.nodes[node].kind != .Dir { return; }
+    let is_directory = s.nodes[node].kind == .Dir;
+    s.remove_entry(core.unwrap(s.files.find(canonical)));
+    if !is_directory { return; }
     canonical.push('/');
-    for entry in 0..s.files.len() { if s.files.key_at(entry).starts_with(canonical) { s.files.set_value_at(entry, REMOVED); } }
+    for entry in 0..s.files.len() { if s.files.key_at(entry).starts_with(canonical) { s.remove_entry(entry); } }
+}
+
+/// Frees the text, too.
+priv fn MapState.remove_entry(mut s: MapState, entry: u64) {
+    let node: u32 = s.files.value_at(entry);
+    if node == REMOVED { return; }
+    s.files.set_value_at(entry, REMOVED);
+    s.nodes[node.to_u64()] = Node { kind: .Other, data: [], realpath: [], modified: 0 };
+    s.free.push(node);
 }
 
 fn MapFS.change_times(f: MapFS, path: [u8], modified: i64) fails { Error } {
