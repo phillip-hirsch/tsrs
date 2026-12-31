@@ -10,7 +10,7 @@ diagnostics. This file covers what is different in Blood.
 [`PLAN.md`](PLAN.md) splits the stages into parts, one pull request each, and has the state of each part.
 
 1. Scanner and parser, with the core and AST code they need. **Done.**
-2. Binder and module resolution (**done**), loading a program, checker.
+2. Binder, module resolution, config and command line parsing (**done**), loading a program, checker.
 3. JavaScript and declaration output, command line, incremental builds.
 4. Language server, API, lint.
 5. Remove the Rust code, once the Blood version passes the same tests.
@@ -43,19 +43,23 @@ repository root:
 - `node tools/oracle/leaf/blood.mjs` compares the functions below it on random input: paths, versions and ranges, globs, `package.json`, dynamic file names and
   content mapper filters.
 
+- `node tools/oracle/tsoptions/blood.mjs` compares how configs and command lines are read: options, file lists and their order, wildcard directories, output paths, `--showConfig` and
+  each diagnostic with its place. It takes all 4,549 configs and command lines of the test suite and of Go's unit tests, and random ones that are often wrong. Then all configs
+  are read again with one cache for those that others extend, on one and on four threads. `--seed N` gives other random ones. `--project DIR` compares the configs of a project.
+
 To fuzz, point `ORACLE_GO` and `ORACLE_RS` at the two binaries that a script builds in `target/blood-oracle/bin` and run
 `node tools/fuzz/parser.mjs`. Rerun a finding a few times: Go picks spelling suggestions in random order, so it
 can differ from itself.
 
-`node tools/gen-ast/gen-blood.mjs` writes the generated files, which start with `Code generated`. Never edit those.
-`tools/gen-check.sh` runs it too.
+`gen-blood.mjs` in `tools/gen-ast`, `tools/gen-tsoptions` and `tools/gen-locale` writes the generated files, which start with `Code generated`. Never edit those.
+`tools/gen-check.sh` runs all three, too: it writes the files and fails if one has changed. With `--check` they only compare.
 
 ## Layout
 
 One namespace per Go package, one file per Go file where the size allows it: `core`, `stringutil`, `jsnum`,
-`tspath`, `diagnostics`, `json`, `glob`, `semver`, `nativepath`, `vfs`, `vfsmatch`, `packagejson`, `contentmapper`, `module`, `ast`, `scanner`, `parser`, `binder`.
+`tspath`, `diagnostics`, `json`, `glob`, `semver`, `nativepath`, `vfs`, `vfsmatch`, `packagejson`, `contentmapper`, `module`, `ast`, `scanner`, `parser`, `binder`, `locale`, `outputpaths`, `tsoptions`.
 `vfs` has `osvfs`, `cachedvfs`, `iovfs`, `vfstest`, `internal` and `walkdir` of Go in one namespace, because they are the variants of one enum. The programs `oracle`,
-`binder_oracle` and `module_oracle` print what the comparisons need. `module_oracle` also measures: `bench` and `list` (see its `main.blood`). So does `binder_oracle`: it takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit`, `climb` or `containers`),
+`binder_oracle`, `module_oracle` and `tsoptions_oracle` print what the comparisons need. `module_oracle` and `tsoptions_oracle` also measure (see their `main.blood`). So does `binder_oracle`: it takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit`, `climb` or `containers`),
 rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the same work in Rust.
 
 ## Tree
@@ -289,17 +293,17 @@ the memory of the last one. A whole process with one round takes 0.92 times as m
   a lock and counts, and threads that read the same results with it wait for each other.
 - `Resolution` keeps its texts and flags in one run of bytes and has a function for each field.
 
-### For part 2b2
+### For part 2b3
 
 - The bundled library files are not here, because Blood 0.0.28 can't embed files. Go's build with `noembed` reads them from the folder `libs` beside the program. Add a variant to
   `vfs.FS` for `bundled:///libs/`. If the program must be one file, generate a `.blood` file with their texts.
 - `Resolution` has no `ResolvedPath`: ask `CaseSensitivity.path_key` once for each number. It has no `IsCustomResolution`: only `StaticResolutions` gives such results, so the caller of
   `lookup` knows.
 - A project reference is its index in `ResolverOptions.project_references`, where Go passes the parsed config. Only the config name, the options and the content mappers are read from it.
-- `contentmapper` has what the resolver asks: `Mapper`, `FileMatcher` and the specs of extensions. The external process is missing.
+- `contentmapper` has what the resolver and the config ask: `Manifest`, `Mapper` and `FileMatcher`. The external process is missing.
 - `vfsmatch.read_directory` lists directories on several threads and needs `std.tasks.Tasks`: `provide { std.tasks.PoolTasks }` in `main`. `read_directory_single_threaded`
   doesn't. Both give the same list.
-- `symlinks` (only module specifiers ask it) and `outputpaths` (only config parsing and emit) are not ported, because the resolver calls neither.
+- `symlinks` is not ported, because only module specifiers ask it.
 - A path with a drive letter or a network name is understood as in Go, but no system call for Windows exists.
 
 ### Not the same as Go
@@ -358,6 +362,67 @@ run, which repeats the filled states 3 to 100 times (type references 20 times as
   mikro-orm 30,230 / 28,732. Only the 76 type references of mikro-orm need more, 99 / 105: `std.sys.Process.self_path` calls `readlink` 10 times when a program
   starts. Blood opens a `package.json` at once, where Go and Rust ask first if it is there. So it has more `open` calls that fail, and fewer calls in total.
 - Listing all files of mikro-orm with `vfsmatch` takes 6.4 ms instead of 6.6 on one thread and 4.4 instead of 5.1 on several, and nuxt's 14,314 files 361 instead of 370 to 433 ms.
+
+## Configs and the command line
+
+- `tsoptions.get_parsed_command_line_of_config_file` reads a config, and `parse_command_line` and `parse_build_command_line` read arguments. A `ParsedCommandLine` has no field that is
+  filled later, so threads can share it. The functions that go through all files (`file_paths`, `common_source_directory`, `parse_input_output_names`, `possible_matches`)
+  return their result, and the caller keeps it. Go keeps it inside.
+- Make one `ExtendedConfigCache` for all projects of a program and pass it to each call. Threads share it, no lock is held while a file is read, and the answers are those of
+  Go without a cache in any order of the threads. It keeps the text it saw first, so take a new one when a config changed.
+- A `tsoptions.Diagnostic` has the file name and the range of its place. For an error in another config the text is in `ParsedCommandLine.texts`, for the message with its lines.
+- `tsoptions.Value` is Go's `any` for JSON: `.NilArray` is the nil slice, which `raw` shows as `[]`. A nested pattern such as `x.get(k) is .Some(.Object(map))` copies
+  the map, so match in two steps.
+- `core.CompilerOptions`, `BuildOptions`, `TypeAcquisition` and all option tables are generated from the TypeScript model of the options in `ts-ref/tools/scripts/tsc`,
+  which Go's own tables come from.
+- `outputpaths.Host` is a struct of values where Go has an interface. `for_each_emitted_file` takes `outputpaths.SourceFile`, which 2b3 fills from the program.
+- Each config of a chain of `extends` takes 8 to 16 kB of stack. Go's stack grows. A thread with 512 MB reads a chain of 8,000, one with 8 MB between 500 and 1,000. So
+  read configs on a thread with a large stack, as for parsing, and not in a task of the pool.
+- `vfsmatch.read_directory` lists directories with up to 4 threads. More threads wait for each other in `open` on macOS. A folder with very many files doesn't hold up the others.
+
+### Not the same as Go
+
+- Go asks its cache for extended configs in the order of its threads, so with circles its errors depend on that order, and two threads in one circle can wait for each other
+  forever. Here a config isn't kept if a circle leaves it, and one that is kept isn't used inside its own circle.
+- Go panics in these cases:
+  - A command line without a config is asked for its wildcard directories or its "include". Here it has none.
+  - `[{"files": []}]` is the whole config, or broken JSON is read as such a list. Here it is an error without a place.
+  - An enum option of the API has a value that isn't a number. Here it gets the default.
+  - An "include" names the root, such as `/` or `../../..` in `/w`. Here its wildcard directory is `/`.
+  - A list of globs without a match has a number that JSON can't write, such as `1e999`. Here error 18003 names no globs.
+- Numbers without a name for an enum option of the API (`moduleDetection`, `moduleResolution`, `newLine`, `jsx`) become the default. Go keeps them.
+- A number outside the range of an `int64`, or of an `int32` for an enum option of the API, becomes the nearest one that fits, as in Rust. In Go the result depends on the processor: arm64 gives the nearest
+  one, too, but amd64 always the smallest one of the type. The comparison counts the two as the same.
+- Where capitals don't count, a content mapper can have two `outputExtensions` that differ only in capitals, and neither may be written as its extension is. Go then takes a random one. Here it is
+  the first in the order of their bytes.
+- A file whose name ends in an extension of a content mapper that isn't UTF-8 isn't found. Go finds it, where a file can have such a name.
+- Two content mappers are equal if one manifest has no `compilerOptions` and the other has an empty list.
+
+### Numbers for configs
+
+Medians of 6 runs that took turns, on an M-series Mac. "Nothing cached" is what a start of `tsc` does. "Files cached" keeps the cache of the file system, "configs" also the one of extended configs. Each
+cell is Rust, then Blood. Instructions and memory are for the whole run, which repeats the filled states 3 to 100 times. The first two rows are the public repositories of
+`bench/projects.json` with that name.
+
+| Without PGO | ms, 1 thread, nothing cached | ms, 4 threads, nothing cached | ms, 1 thread, files cached | ms, 1 thread, configs too | M instructions, nothing cached | MB, 1 thread | MB, 4 threads |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| t3code-server, 312 configs | 121.8 / 84.9 | 70.3 / 63.7 | 54.1 / 39.0 | 53.7 / 38.8 | 2,415 / 2,163 | 43.1 / 25.4 | 54.1 / 52.3 |
+| mui-docs, 67 configs | 93.2 / 52.2 | 47.6 / 39.2 | 61.8 / 27.6 | 61.2 / 27.2 | 2,055 / 1,241 | 48.4 / 29.5 | 43.8 / 35.3 |
+| 1,500 packages that extend one config | 123.4 / 114.4 | 39.2 / 37.5 | 44.4 / 36.9 | 44.8 / 36.9 | 1,788 / 1,714 | 15.4 / 6.6 | 16.8 / 7.1 |
+| 100 chains of 20 configs | 44.0 / 39.5 | 14.2 / 13.2 | 39.2 / 34.5 | 2.3 / 1.7 | 1,925 / 1,869 | 62.4 / 22.4 | 63.7 / 24.5 |
+| one config over 20,000 files in 1,000 folders | 20.3 / 13.4 | 20.6 / 13.6 | 6.9 / 4.9 | 6.9 / 4.8 | 619 / 477 | 17.5 / 12.4 | 18.0 / 12.4 |
+| 300 configs with all options | 14.7 / 10.4 | 4.2 / 3.0 | 14.7 / 10.4 | 14.7 / 10.4 | 1,210 / 1,002 | 44.3 / 3.6 | 45.5 / 4.2 |
+| 10,000 names in "files" | 4.75 / 3.85 | 4.60 / 3.70 | 4.75 / 3.80 | 4.60 / 3.80 | 2,082 / 1,738 | 53.1 / 21.0 | 53.2 / 21.5 |
+| 300 configs full of mistakes | 90.0 / 73.0 | 28.5 / 19.5 | 89.2 / 71.6 | 88.7 / 70.9 | 9,730 / 7,290 | 91.8 / 3.9 | 93.1 / 4.8 |
+
+- 1,000 command lines take 8.2 / 2.3 ms on one thread and 2.2 / 0.6 ms on four.
+- With PGO, trained on half of the inputs and measured on the others, Blood takes 0.26 to 0.96 of the time and 0.30 to 1.00 of the instructions of Rust with PGO. The memory is lower in all rows
+  but one: with 4 threads and nothing cached, t3code-server needs 52 to 55 MB in both.
+- Not in the table: Blood gives the memory of the cache back at the end, which takes 1.5 ms for 1,900 configs. The Rust version never does.
+- System calls with nothing cached, on 1 thread, Rust / Blood: 100 chains 13,813 / 11,834, mui-docs 1,985 / 3,380. The second counts `opendir` as one call in Rust and as `open`
+  and `close` in Blood. Both list the same directories.
+- On macOS every second run that starts with nothing cached takes more instructions in the kernel, whichever program it is. So runs must take turns in pairs: old, old, new, new.
+- The parser and the binder take the same instructions as before this part, and so does the resolver. Listing the sources of a project takes 0.88 of what it took.
 
 ## Speed
 

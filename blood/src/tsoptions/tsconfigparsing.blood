@@ -1,0 +1,510 @@
+namespace tsoptions;
+
+/// Go `configFileSpecs`: what a config says about its files.
+struct ConfigFileSpecs {
+    validated_file_names: Vec<Vec<u8>> = [] // of "files"
+    file_spec_by_path: core.ByteMap<u32> = core.ByteMap.new<u32>()
+    validated_files_spec_before_substitution: Vec<Vec<u8>> = []
+    validated_include_specs: Vec<Vec<u8>> = []
+    validated_include_specs_before_substitution: Vec<Vec<u8>> = []
+    validated_exclude_specs: Vec<Vec<u8>> = []
+    is_default_include_spec: bool = false
+}
+
+/// Go `getMatchedIncludeSpec`: the spec as it was written, or empty.
+fn ConfigFileSpecs.get_matched_include_spec(s: ConfigFileSpecs, file_name: [u8], current_directory: [u8], case_sensitivity: tspath.CaseSensitivity) -> Vec<u8> {
+    let specs: [Vec<u8>] = s.validated_include_specs;
+    for i in 0..specs.len() {
+        if vfsmatch.new_spec_matcher(specs[i..i + 1], current_directory, .Files, case_sensitivity) is .Some(matcher) && matcher.match_string(file_name) { return s.validated_include_specs_before_substitution[i].clone(); }
+    }
+    []
+}
+
+/// Go `ParseConfigHost`.
+@derive(Copy)
+pub struct ParseConfigHost {
+    pub fs: view vfs.FS
+    pub workspace: Option<[Vec<u8>]> = .None // the folders that content mappers may be in; Go asks `IsContentMapperPackageAllowed`
+}
+
+/// Go `IsContentMapperPackageAllowed` of the language server, which is the only one with a workspace.
+fn ParseConfigHost.is_content_mapper_package_allowed(h: ParseConfigHost, directory: [u8]) -> bool needs { std.os.Libc } {
+    let .Some(folders) = h.workspace else { return true };
+    for root in folders {
+        if tspath.CaseSensitivity.CaseSensitive.contains_path(root, directory) { return true; }
+        // An ancestor that differs from the folder only in case may be another directory. So the two must have the same real path. It isn't the package
+        // whose real path counts, since a package may be a link that leaves the workspace.
+        let ancestor = directory;
+        loop {
+            if tspath.compare_paths(ancestor, root, h.fs.case_sensitivity()) == .Equal {
+                if h.fs.realpath(root) == h.fs.realpath(ancestor) { return true; }
+                break;
+            }
+            let parent = tspath.directory(ancestor);
+            if parent.len() == ancestor.len() { break; }
+            ancestor = parent;
+        }
+    }
+    false
+}
+
+/// Go `parseOwnConfigOfJsonSourceFile`.
+fn parse_own_config_of_json_source_file(source: ConfigSource, fs: vfs.FS, base_path: [u8], config_file_name: [u8], mut errors: Vec<Diagnostic>) -> ParsedTsconfig needs { std.os.Libc } {
+    let config = OwnConfig {
+        active: true,
+        options: ParsedCompilerOptions { options: get_default_compiler_options(config_file_name), unresolved_paths: [] },
+        type_acquisition: get_default_type_acquisition(config_file_name),
+    };
+    let raw = convert_config_file_to_object(Conversion { source, fs, base_path }, mut config, mut errors);
+    let OwnConfig { options, type_acquisition, extended_config_paths, root_compiler_options, .. } = move config;
+    if root_compiler_options.len() > 0 && raw is .Object(map) && !map.has("compilerOptions") {
+        let name = root_compiler_options[0];
+        errors.push(create_diagnostic_for_node_in_source_file(source, name, diagnostics.X_0_SHOULD_BE_SET_INSIDE_THE_COMPILER_OPTIONS_OBJECT_OF_THE_CONFIG_JSON_FILE, [core.display(source.name_text(name) ?? "")]));
+    }
+    ParsedTsconfig { raw, options: .Some(options), type_acquisition, extended_config_paths, content_mappers_config_file: config_file_name.to_vec() }
+}
+
+/// Go `convertOptionsFromJson`: calls `set` with each option and its value.
+fn convert_options_from_json(map: OptionMap, json: Option<view Value>, base_path: [u8], mut errors: Vec<Diagnostic>) -> Vec<(CommandLineOption, Value)> {
+    let result: Vec<(CommandLineOption, Value)> = [];
+    // !!! probably should be an error
+    let .Some(.Object(options)) = json else { return result };
+    for i in 0..options.len() {
+        let key = options.key_at(i);
+        let .Some(option) = map.get(key) else {
+            errors.push(create_unknown_option_error(map, key, "", Place {}));
+            continue;
+        };
+        if !key.eq(option.name()) {
+            // Case-insensitive match found but exact case doesn't match - provide "did you mean" suggestion
+            errors.push(compiler_diagnostic(map.unknown_did_you_mean_diagnostic(), [core.display(key), option.name()]));
+            continue;
+        }
+        result.push((option, convert_json_option(option, options.value_at(i), base_path, Place {}, Place {}, mut errors)));
+    }
+    result
+}
+
+/// Go `parseOwnConfigOfJson`.
+fn parse_own_config_of_json(move json: Value, fs: vfs.FS, base_path: [u8], config_file_name: [u8], mut errors: Vec<Diagnostic>) -> ParsedTsconfig needs { std.os.Libc } {
+    if json.has("excludes") { errors.push(compiler_diagnostic(diagnostics.UNKNOWN_OPTION_EXCLUDES_DID_YOU_MEAN_EXCLUDE, [])); }
+    let options = ParsedCompilerOptions { options: get_default_compiler_options(config_file_name), unresolved_paths: [] };
+    for (option, value) in convert_options_from_json(.Compiler, json.get("compilerOptions"), base_path, mut errors) { options.parse_option(option, value); }
+    if config_file_name.len() > 0 { options.options.config_file_path = config_file_name.to_vec(); }
+    let type_acquisition = get_default_type_acquisition(config_file_name);
+    for (option, value) in convert_options_from_json(.TypeAcquisition, json.get("typeAcquisition"), base_path, mut errors) { parse_type_acquisition(option.name(), value, mut type_acquisition); }
+    let converted: Option<Value> = .None;
+    if json.get("compileOnSave") is .Some(value) { converted = .Some(convert_json_option(COMPILE_ON_SAVE_COMMAND_LINE_OPTION, value, base_path, Place {}, Place {}, mut errors)); }
+    if move converted is .Some(value) { json.set("compileOnSave", move value); }
+    let extended_config_paths: Vec<Vec<u8>> = [];
+    if json.get("extends") is .Some(value) && !value.is_null() && !(value is .String(s) && s.is_empty()) {
+        extended_config_paths = get_extends_config_path_or_array(value, fs, base_path, config_file_name, Place {}, Place {}, mut errors);
+    }
+    ParsedTsconfig { raw: json, options: .Some(options), type_acquisition, extended_config_paths, content_mappers_config_file: config_file_name.to_vec() }
+}
+
+/// Go `extendsResult`.
+struct ExtendsResult {
+    options: ParsedCompilerOptions
+    include: Option<Vec<Value>> = .None
+    exclude: Option<Vec<Value>> = .None
+    files: Option<Vec<Value>> = .None
+    content_mappers: Option<Vec<Value>> = .None
+    content_mappers_config_file: Vec<u8> = []
+    content_mapper_source: Option<SourceText> = .None
+    compile_on_save: bool = false
+}
+
+/// Go `parseConfig`: extracts options, include, exclude and files out of a config file, but doesn't look for the included files. The config is either `json` or `source`.
+fn parse_config(
+    move json: Option<Value>,
+    source: Option<view ConfigSource>,
+    fs: vfs.FS,
+    base_path: [u8],
+    config_file_name: [u8],
+    mut stack: ResolutionStack,
+    cache: Option<view ExtendedConfigCache>,
+    mut errors: Vec<Diagnostic>,
+) -> ParsedTsconfig needs { std.os.Libc } {
+    let case_sensitivity = fs.case_sensitivity();
+    let resolved_path = case_sensitivity.path_key(if config_file_name.len() > 0 { config_file_name } else { base_path });
+    if stack.paths.find_index({ path => path == resolved_path }) is .Some(first) {
+        stack.lowest_circle = core.min(stack.lowest_circle, first);
+        let circle: Vec<u8> = [];
+        for path in stack.paths.view_of()[first..] {
+            circle.push_bytes(path);
+            circle.push_bytes(" -> ");
+        }
+        circle.push_bytes(resolved_path);
+        errors.push(compiler_diagnostic(diagnostics.CIRCULARITY_DETECTED_WHILE_RESOLVING_CONFIGURATION_COLON_0, [core.display(circle)]));
+        return ParsedTsconfig { raw: if source is .Some(source) { convert_to_object(Conversion { source, fs, base_path }, mut errors) } else { core.unwrap(move json) } };
+    }
+    let own = if source is .Some(source) { parse_own_config_of_json_source_file(source, fs, base_path, config_file_name, mut errors) } else { parse_own_config_of_json(core.unwrap(move json), fs, base_path, config_file_name, mut errors) };
+    let own_options = core.unwrap(std.mem.take(mut own.options));
+    // If we end up needing to resolve relative paths from 'paths' relative to
+    // the config file location, we'll need to know where that config file was.
+    // Since 'paths' can be inherited from an extended config in another directory,
+    // we wouldn't know which directory to use unless we store it here.
+    if own_options.options.paths.is_some() { own_options.options.paths_base_path = base_path.to_vec(); }
+    if own.extended_config_paths.is_empty() {
+        own.options = .Some(own_options);
+        return own;
+    }
+
+    stack.paths.push(resolved_path.clone());
+    let result = ExtendsResult { options: ParsedCompilerOptions { options: core.CompilerOptions {}, unresolved_paths: [] } };
+    for path in own.extended_config_paths.clone() {
+        let extended = get_extended_config(path, fs, mut stack, cache);
+        std.sync.Shared.with(extended, { e =>
+            for error in e.errors { errors.push(error.clone()); }
+            for text in e.texts { add_text(mut own.texts, text.clone()); }
+            if source.is_some() {
+                let is_first = own.extended_source_files.is_empty();
+                add_new(mut own.extended_source_files, e.file_name.clone());
+                // The list of a config has no name twice, so that of the first one can only have the config itself.
+                if e.config is .Some(config) { for file in config.extended_source_files { if !is_first { add_new(mut own.extended_source_files, file.clone()); } else if file != e.file_name { own.extended_source_files.push(file.clone()); } } }
+            }
+            if e.config is .Some(config) {
+                result.apply_extended_config(own.raw, config, tspath.directory(path), base_path, case_sensitivity);
+            }
+        });
+        std.sync.Shared.release(move extended);
+    }
+    core.drop_last(mut stack.paths);
+    own.extended_source_files.retain { file => case_sensitivity.path_key(file) != resolved_path };
+    own.extended_source_files.sort_by { a, b => std.bytes.cmp(a, b) };
+
+    let ExtendsResult { options, include, exclude, files, content_mappers, content_mappers_config_file, content_mapper_source, compile_on_save } = move result;
+    if move include is .Some(specs) { own.raw.set("include", .Array(specs)); }
+    if move exclude is .Some(specs) { own.raw.set("exclude", .Array(specs)); }
+    if move files is .Some(specs) { own.raw.set("files", .Array(specs)); }
+    if !own.raw.has("contentMappers") && move content_mappers is .Some(mappers) {
+        own.raw.set("contentMappers", .Array(mappers));
+        own.content_mappers_config_file = content_mappers_config_file;
+        own.content_mapper_source = content_mapper_source;
+    }
+    if compile_on_save && !own.raw.has("compileOnSave") { own.raw.set("compileOnSave", .Bool(true)); }
+    merge_parsed_compiler_options(mut options, own_options, own.raw);
+    own.options = .Some(options);
+    own
+}
+
+fn add_new(mut list: Vec<Vec<u8>>, move item: Vec<u8>) { if !list.contains(item) { list.push(move item); } }
+
+/// Go `applyExtendedConfig` in `parseConfig`.
+fn ExtendsResult.apply_extended_config(mut result: ExtendsResult, own_raw: Value, extended: ParsedTsconfig, extended_directory: [u8], base_path: [u8], case_sensitivity: tspath.CaseSensitivity) {
+    let .Some(options) = extended.options else { return };
+    let relative_difference: Vec<u8> = [];
+    for i in 0..4 {
+        let name = ["include", "exclude", "files", "contentMappers"][i];
+        let .Some(value) = extended.raw.get(name) else { continue };
+        if i < 3 && own_raw.has(name) { continue; }
+        if value.elements() is .Some(specs) && relative_difference.is_empty() && specs.len() > 0 { relative_difference = tspath.convert_to_relative_path(extended_directory, base_path, case_sensitivity); }
+        let rebased: Option<Vec<Value>> = if value.elements() is .Some(specs) { .Some(rebase_extended_specs(specs, relative_difference)) } else { .None };
+        match i {
+            0 => { if rebased.is_some() { result.include = rebased; } }
+            1 => { if rebased.is_some() { result.exclude = rebased; } }
+            2 => { if rebased.is_some() { result.files = rebased; } }
+            _ => {
+                result.content_mappers = if value.elements() is .Some(mappers) { .Some([rebase_mapper(m, relative_difference) for m in mappers]) } else { .None };
+                result.content_mappers_config_file = extended.content_mappers_config_file.clone();
+                result.content_mapper_source = extended.content_mapper_source.clone();
+            }
+        }
+    }
+    if extended.raw.get("compileOnSave") is .Some(.Bool(b)) { result.compile_on_save = b; }
+    // Also into empty options: a null takes away what the config has from elsewhere, such as the defaults of a `jsconfig.json`.
+    merge_parsed_compiler_options(mut result.options, options, extended.raw);
+}
+
+/// Go `rebaseExtendedSpecs`: the specs of another directory as this one sees them.
+fn rebase_extended_specs(specs: [Value], relative_difference: [u8]) -> Vec<Value> {
+    [if v is .String(s) && !starts_with_config_dir_template(s) && !tspath.is_rooted_disk_path(s) { Value.String(tspath.combine_paths(relative_difference, s)) } else { v.clone() } for v in specs]
+}
+
+fn rebase_mapper(mapper: Value, relative_difference: [u8]) -> Value {
+    let result = mapper.clone();
+    if mapper.get("include") is .Some(.Array(include)) { result.set("include", .Array(rebase_extended_specs(include, relative_difference))); }
+    result
+}
+
+const DEFAULT_INCLUDE_SPEC: str = "**/*";
+
+fn specs_text(specs: PropOfRaw) -> str { core.display(Value.Array(if specs.slice_value is .Some(list) { list.to_vec() } else { [] }).to_json() ?? []) }
+
+/// Go `propOfRaw`: a list in the config, or why there is none.
+@derive(Copy)
+struct PropOfRaw {
+    slice_value: Option<[Value]> = .None
+    wrong_value: WrongValue = .Right
+}
+
+@derive(Copy, Eq)
+enum WrongValue { Right, NotArray, NoProp }
+
+fn PropOfRaw.is_empty_list(p: PropOfRaw) -> bool { p.slice_value is .Some(list) && list.is_empty() }
+
+fn is_null_or_missing(value: Option<view Value>) -> bool { if value is .Some(v) { v.is_null() } else { true } }
+
+/// Go `getPropFromRaw`. Only a config without a file has errors here, because those of a file came before.
+fn get_prop_from_raw(raw: Value, name: str, is_json: bool, element_type_name: str, mut errors: Vec<Diagnostic>) -> PropOfRaw {
+    let .Some(value) = raw.get(name) else { return PropOfRaw { wrong_value: .NoProp } };
+    match value {
+        .NilArray => PropOfRaw {}
+        .Array(list) => {
+            let is_right = if element_type_name == "object" { list.all { v => v is .Object(_) } } else { list.all { v => v is .String(_) } };
+            if is_json && !is_right { errors.push(compiler_diagnostic(diagnostics.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, [name.clone(), element_type_name.clone()])); }
+            PropOfRaw { slice_value: .Some(list.view_of()) }
+        }
+        _ => {
+            if value.is_null() || !is_json { return PropOfRaw { wrong_value: .NoProp }; }
+            errors.push(compiler_diagnostic(diagnostics.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, [name.clone(), "Array"]));
+            PropOfRaw { wrong_value: .NotArray }
+        }
+    }
+}
+
+/// Go `ParseJsonConfigFileContent`: a config that is not a file, as an API gives it.
+pub fn parse_json_config_file_content(
+    move json: Value,
+    host: ParseConfigHost,
+    base_path: [u8],
+    existing_options: core.CompilerOptions,
+    config_file_name: [u8],
+    cache: Option<view ExtendedConfigCache>,
+) -> ParsedCommandLine needs { std.os.Libc, std.tasks.Tasks } {
+    let json: Value = if json is .Object(_) { json } else { .Object(core.ByteMap.new()) };
+    json.normalize();
+    parse_json_config_file_content_worker(.Some(json), .None, host, base_path, existing_options, .Null, config_file_name, cache)
+}
+
+/// Go `ParseJsonSourceFileConfigFileContent`. `existing_options` go over those of the file, and `existing_options_raw` has them as they were written, in "compilerOptions".
+pub fn parse_json_source_file_config_file_content(
+    move source: ConfigSource,
+    host: ParseConfigHost,
+    base_path: [u8],
+    existing_options: core.CompilerOptions,
+    existing_options_raw: Value,
+    cache: Option<view ExtendedConfigCache>,
+) -> ParsedCommandLine needs { std.os.Libc, std.tasks.Tasks } {
+    let file_name = source.file_name.clone();
+    parse_json_config_file_content_worker(.None, .Some(source), host, base_path, existing_options, existing_options_raw, file_name, cache)
+}
+
+/// Go `GetParsedCommandLineOfConfigFile`: reads the config file. The error is that it can't be read.
+pub fn get_parsed_command_line_of_config_file(
+    config_file_name: [u8],
+    options: core.CompilerOptions,
+    options_raw: Value,
+    host: ParseConfigHost,
+    cache: Option<view ExtendedConfigCache>,
+) -> Result<ParsedCommandLine, Diagnostic> needs { std.os.Libc, std.tasks.Tasks } {
+    let .Some(text) = host.fs.read_file(config_file_name) else { return .Err(compiler_diagnostic(diagnostics.CANNOT_READ_FILE_0, [core.display(config_file_name)])) };
+    .Ok(parse_json_source_file_config_file_content(ConfigSource.parse(config_file_name, text), host, tspath.directory(config_file_name), options, options_raw, cache))
+}
+
+/// Go `parseJsonConfigFileContentWorker`. Go also takes a stack of configs that led here. No caller has one.
+fn parse_json_config_file_content_worker(
+    move json: Option<Value>,
+    move own_source: Option<ConfigSource>,
+    host: ParseConfigHost,
+    base_path: [u8],
+    existing_options: core.CompilerOptions,
+    existing_options_raw: Value,
+    config_file_name: [u8],
+    cache: Option<view ExtendedConfigCache>,
+) -> ParsedCommandLine needs { std.os.Libc, std.tasks.Tasks } {
+    let fs = host.fs;
+    let case_sensitivity = fs.case_sensitivity();
+    let is_json = own_source.is_none();
+    let base_path_for_file_names = if config_file_name.len() > 0 { tspath.directory(config_file_name) } else { base_path };
+    let errors: Vec<Diagnostic> = [];
+    let source: Option<view ConfigSource> = if own_source is .Some(s) { .Some(s) } else { .None };
+    let stack = ResolutionStack { paths: [], lowest_circle: NO_CIRCLE };
+    let parsed_config = parse_config(move json, source, fs, base_path, config_file_name, mut stack, cache, mut errors);
+    let parsed_options = core.unwrap(std.mem.take(mut parsed_config.options));
+    merge_parsed_compiler_options(mut parsed_options, ParsedCompilerOptions { options: existing_options.clone(), unresolved_paths: [] }, existing_options_raw);
+    parsed_options.substitute_config_dir(base_path_for_file_names);
+    let ParsedCompilerOptions { options, unresolved_paths: _ } = move parsed_options;
+    if config_file_name.len() > 0 { options.config_file_path = config_file_name.to_vec(); }
+
+    let raw: view Value = parsed_config.raw;
+    let references_of_raw = get_prop_from_raw(raw, "references", is_json, "object", mut errors);
+    let file_specs = get_prop_from_raw(raw, "files", is_json, "string", mut errors);
+    if file_specs.is_empty_list() && (references_of_raw.slice_value.is_none() || references_of_raw.is_empty_list()) && is_null_or_missing(raw.get("extends")) {
+        // The place is that of "files".
+        let place = Place { source, node: if source is .Some(s) { s.config_value("files") } else { .None } };
+        errors.push(place.diagnostic(diagnostics.THE_FILES_LIST_IN_CONFIG_FILE_0_IS_EMPTY, [if config_file_name.is_empty() && !is_json { "tsconfig.json" } else { core.display(config_file_name) }]));
+    }
+    let include_specs = get_prop_from_raw(raw, "include", is_json, "string", mut errors);
+    let exclude_specs = get_prop_from_raw(raw, "exclude", is_json, "string", mut errors);
+    let output_directories: Vec<Value> = [];
+    if exclude_specs.wrong_value == .NoProp && (options.out_dir.len() > 0 || options.declaration_dir.len() > 0) {
+        for directory in [options.out_dir.view_of(), options.declaration_dir.view_of()] { if directory.len() > 0 { output_directories.push(.String(directory.to_vec())); } }
+        exclude_specs = PropOfRaw { slice_value: .Some(output_directories.view_of()) };
+    }
+    let specs = ConfigFileSpecs {};
+    let default_include: Vec<Value> = [];
+    if file_specs.slice_value.is_none() && include_specs.slice_value.is_none() {
+        default_include.push(.String(std.bytes.of_str(DEFAULT_INCLUDE_SPEC)));
+        include_specs = PropOfRaw { slice_value: .Some(default_include.view_of()) };
+        specs.is_default_include_spec = true;
+    }
+    if include_specs.slice_value is .Some(list) {
+        specs.validated_include_specs_before_substitution = validate_specs(list, true, base_path_for_file_names, source, "include", mut errors);
+        specs.validated_include_specs = substitute_config_dir_in_list(specs.validated_include_specs_before_substitution, base_path_for_file_names);
+    }
+    if exclude_specs.slice_value is .Some(list) {
+        specs.validated_exclude_specs = substitute_config_dir_in_list(validate_specs(list, false, base_path_for_file_names, source, "exclude", mut errors), base_path_for_file_names);
+    }
+    if file_specs.slice_value is .Some(list) {
+        for value in list {
+            let .String(spec) = value else { continue };
+            if is_network_path_value(spec, base_path_for_file_names) {
+                errors.push(place_of_spec(source, "files", spec).diagnostic(diagnostics.NETWORK_PATH_0_IS_NOT_SUPPORTED, [core.display(spec)]));
+                continue;
+            }
+            let number = specs.validated_file_names.len().to_u32();
+            let substituted = if starts_with_config_dir_template(spec) { get_substituted_path_with_config_dir_template(spec, base_path_for_file_names) } else { spec.clone() };
+            let file_name = if substituted.is_empty() { base_path_for_file_names.to_vec() } else { tspath.to_rooted_path(substituted, base_path_for_file_names) };
+            let path = case_sensitivity.path_key(file_name);
+            let hash = core.hash_bytes(path);
+            if specs.file_spec_by_path.find_hashed(hash, path).is_none() { let _ = specs.file_spec_by_path.add_hashed(hash, path, number); }
+            specs.validated_file_names.push(file_name);
+            specs.validated_files_spec_before_substitution.push(spec.clone());
+        }
+    }
+
+    let content_mappers: Option<Vec<contentmapper.Mapper>> = .None;
+    if raw.has("contentMappers") {
+        // Another config may have them. Then its text is read again for the places of the errors.
+        let other: Option<ConfigSource> = if parsed_config.content_mapper_source is .Some(s) { .Some(ConfigSource.parse(s.file_name, s.text)) } else { .None };
+        let mapper_source: Option<view ConfigSource> = if other is .Some(s) { .Some(s) } else { source };
+        let before = errors.len();
+        let containing_file: Vec<u8> = if parsed_config.content_mappers_config_file.len() > 0 { parsed_config.content_mappers_config_file.clone() }
+            else if config_file_name.len() > 0 { config_file_name.to_vec() } else { tspath.resolve(base_path_for_file_names, "tsconfig.json") };
+        if get_prop_from_raw(raw, "contentMappers", is_json, "object", mut errors).slice_value is .Some(list) {
+            content_mappers = parse_content_mappers(list, host, mapper_source, containing_file, base_path_for_file_names, options, mut errors);
+        }
+        if errors.len() > before { if parsed_config.content_mapper_source is .Some(s) { add_text(mut parsed_config.texts, s.clone()); } }
+    }
+    let has_content_mappers = content_mappers.is_some();
+    let mapper_matcher = contentmapper.FileMatcher.new(content_mappers ?? [], base_path_for_file_names, case_sensitivity);
+
+    let (file_names, literal_file_names_len) = get_file_names_from_config_specs(specs, base_path_for_file_names, options, fs, content_mapper_extensions(mapper_matcher.mappers), mapper_matcher);
+    if file_names.is_empty() && !raw.has("files") && !raw.has("references") {
+        let texts: Vec<str> = [core.display(config_file_name)];
+        texts.push(specs_text(include_specs));
+        texts.push(specs_text(exclude_specs));
+        errors.push(compiler_diagnostic(diagnostics.NO_INPUTS_WERE_FOUND_IN_CONFIG_FILE_0_SPECIFIED_INCLUDE_PATHS_WERE_1_AND_EXCLUDE_PATHS_WERE_2, texts));
+    }
+    let project_references = get_project_references(get_prop_from_raw(raw, "references", is_json, "object", mut errors), source, base_path_for_file_names, mut errors);
+    let result = ParsedCommandLine.new(options, file_names, project_references, base_path_for_file_names, case_sensitivity);
+    let compile_on_save = raw.get("compileOnSave") is .Some(.Bool(true));
+    let ParsedTsconfig { raw: raw_config, type_acquisition, extended_source_files, texts, .. } = move parsed_config;
+    result.type_acquisition = .Some(type_acquisition);
+    result.set_content_mappers(mapper_matcher);
+    result.has_content_mappers = has_content_mappers;
+    result.config_source = own_source;
+    result.extended_source_files = extended_source_files;
+    result.texts = texts;
+    result.raw = raw_config;
+    result.errors = errors;
+    result.compile_on_save = .Some(compile_on_save);
+    result.specs = .Some(specs);
+    result.literal_file_names_len = literal_file_names_len;
+    result
+}
+
+/// Go `getProjectReferences` in `parseJsonConfigFileContentWorker`.
+fn get_project_references(references: PropOfRaw, source: Option<view ConfigSource>, base_path: [u8], mut errors: Vec<Diagnostic>) -> Option<Vec<core.ProjectReference>> {
+    let .Some(list) = references.slice_value else { return .None };
+    let result: Vec<core.ProjectReference> = [];
+    for i in 0..list.len() {
+        let .Some(reference) = parse_project_reference(list[i]) else { continue };
+        let place = place_of_project_reference_property(source, i, "path");
+        let .Some(path) = reference.path else {
+            errors.push(place.diagnostic(diagnostics.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, ["reference.path", "string"]));
+            continue;
+        };
+        if path.is_empty() {
+            errors.push(place.diagnostic(diagnostics.COMPILER_OPTION_0_CANNOT_BE_GIVEN_AN_EMPTY_STRING, ["reference.path"]));
+            continue;
+        }
+        if is_network_path_value(path, base_path) {
+            errors.push(place.diagnostic(diagnostics.NETWORK_PATH_0_IS_NOT_SUPPORTED, [core.display(path)]));
+            continue;
+        }
+        if !reference.circular_valid {
+            errors.push(place_of_project_reference_property(source, i, "circular").diagnostic(diagnostics.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, ["reference.circular", "boolean"]));
+        }
+        result.push(core.ProjectReference { path: tspath.to_rooted_path(path, base_path), original_path: path.clone(), circular: reference.circular });
+    }
+    .Some(result)
+}
+
+/// Where the element of a list in the config is that has this text. Go `createDiagnosticForSpec`.
+fn place_of_spec(source: Option<view ConfigSource>, key: [u8], spec: [u8]) -> Place {
+    let .Some(s) = source else { return Place {} };
+    let .Some(list) = s.config_value(key) else { return Place {} };
+    Place { source, node: s.find_string(list, spec) }
+}
+
+/// Go `createDiagnosticAtProjectReferenceProperty`: the property, or else the whole reference.
+fn place_of_project_reference_property(source: Option<view ConfigSource>, index: u64, name: [u8]) -> Place {
+    let .Some(s) = source else { return Place {} };
+    let .Some(list) = s.config_value("references") else { return Place {} };
+    let .Some(elements) = s.elements(list) else { return Place {} };
+    if index >= elements.count.to_u64() { return Place {}; }
+    let element = s.ast.at(elements, index.to_u32());
+    if s.ast.kind(element) != .ObjectLiteralExpression { return Place {}; }
+    Place { source, node: .Some(s.property_value(element, name) ?? element) }
+}
+
+/// Go `CreateDiagnosticAtReferenceSyntax`: an error at the project reference `index`.
+pub fn create_diagnostic_at_reference_syntax(config: ParsedCommandLine, index: u64, message: diagnostics.Message, args: [str]) -> Option<Diagnostic> {
+    let .Some(source) = config.config_source else { return .None };
+    let elements = source.elements(source.config_value("references")?)?;
+    if index >= elements.count.to_u64() { return .None; }
+    .Some(create_diagnostic_for_node_in_source_file(source, source.ast.at(elements, index.to_u32()), message, args))
+}
+
+/// Go `validateSpecs`.
+fn validate_specs(specs: [Value], disallow_trailing_recursion: bool, base_path: [u8], source: Option<view ConfigSource>, key: [u8], mut errors: Vec<Diagnostic>) -> Vec<Vec<u8>> {
+    let result: Vec<Vec<u8>> = [];
+    for value in specs {
+        let .String(spec) = value else { continue };
+        if spec_to_diagnostic(spec, disallow_trailing_recursion, base_path) is .Some(message) { errors.push(place_of_spec(source, key, spec).diagnostic(message, [core.display(spec)])); } else { result.push(spec.clone()); }
+    }
+    result
+}
+
+/// Go `specToDiagnostic`.
+fn spec_to_diagnostic(spec: [u8], disallow_trailing_recursion: bool, base_path: [u8]) -> Option<diagnostics.Message> {
+    // `?` is a wildcard in specs, so only UNC and device roots can name a
+    // network path; a `/??/` spec matches local directories.
+    if !stays_in_root(spec, base_path) && tspath.get_normalized_absolute_path(spec, base_path).view_of().starts_with("//") { return .Some(diagnostics.NETWORK_PATH_0_IS_NOT_SUPPORTED); }
+    if disallow_trailing_recursion && invalid_trailing_recursion(spec) { return .Some(diagnostics.FILE_SPECIFICATION_CANNOT_END_IN_A_RECURSIVE_DIRECTORY_WILDCARD_ASTERISK_ASTERISK_COLON_0); }
+    if invalid_dot_dot_after_recursive_wildcard(spec) { return .Some(diagnostics.FILE_SPECIFICATION_CANNOT_CONTAIN_A_PARENT_DIRECTORY_THAT_APPEARS_AFTER_A_RECURSIVE_DIRECTORY_WILDCARD_ASTERISK_ASTERISK_COLON_0); }
+    .None
+}
+
+/// Matches **, /**, **/, and /**/, but not a**b.
+fn invalid_trailing_recursion(spec: [u8]) -> bool {
+    let s = if spec.ends_with("/") { spec[..spec.len() - 1] } else { spec };
+    s.eq("**") || s.ends_with("/**")
+}
+
+/// Whether some `/..` comes after some `**/`.
+fn invalid_dot_dot_after_recursive_wildcard(s: [u8]) -> bool {
+    let wildcard: Option<u64> = if s.starts_with("**/") { .Some(0) } else { find_text(s, "/**/") };
+    let .Some(wildcard) = wildcard else { return false };
+    if s.ends_with("/..") { return s.len() > wildcard; }
+    // The last one is after the wildcard if any is.
+    find_text(s[wildcard + 1..], "/../").is_some()
+}
+
+fn find_text(s: [u8], text: [u8]) -> Option<u64> {
+    let at = s.find(0, s.len(), text);
+    if at == s.len() { .None } else { .Some(at) }
+}

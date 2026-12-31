@@ -1,0 +1,288 @@
+namespace tsoptions;
+
+/// Go `commandLineParser`. Go keeps the messages of each mode in tables. Here the mode is the map of its options.
+struct CommandLineParser {
+    mode: OptionMap // `.Compiler` or `.Build`
+    current_directory: Vec<u8>
+    options: core.ByteMap<Value>
+    file_names: Vec<Vec<u8>>
+    errors: Vec<Diagnostic>
+    response_file_stack: Vec<Vec<u8>>
+}
+
+/// Go `ParseCommandLine`.
+pub fn parse_command_line(command_line: [Vec<u8>], fs: vfs.FS, current_directory: [u8]) -> ParsedCommandLine needs { std.os.Libc } {
+    let parser = parse_command_line_worker(.Compiler, command_line, fs, current_directory);
+    let CommandLineParser { options: raw, file_names, errors, .. } = move parser;
+    let options = raw.clone();
+    convert_to_options_with_absolute_paths(mut options, .Compiler, current_directory);
+    let compiler_options = core.CompilerOptions {};
+    for i in 0..options.len() { parse_compiler_options(options.key_at(i), options.value_at(i), mut compiler_options); }
+    let result = ParsedCommandLine.new(compiler_options, [tspath.to_rooted_path(f, current_directory) for f in file_names], .None, current_directory, fs.case_sensitivity());
+    result.root_file_names_for_diagnostics = file_names;
+    result.errors = errors;
+    result.raw = .Object(raw);
+    result
+}
+
+/// Go `ParseBuildCommandLine`.
+pub fn parse_build_command_line(command_line: [Vec<u8>], fs: vfs.FS, current_directory: [u8]) -> ParsedBuildCommandLine needs { std.os.Libc } {
+    let parser = parse_command_line_worker(.Build, command_line, fs, current_directory);
+    let CommandLineParser { options: raw, file_names: projects, errors, .. } = move parser;
+    let compiler_options = core.CompilerOptions {};
+    let build_options = core.BuildOptions {};
+    for i in 0..raw.len() {
+        let build_option = OptionMap.Build.get(raw.key_at(i));
+        if build_option == .Some(TSC_BUILD_OPTION) || build_option == OptionMap.Compiler.get(raw.key_at(i)) { parse_compiler_options(raw.key_at(i), raw.value_at(i), mut compiler_options); }
+        parse_build_options(raw.key_at(i), raw.value_at(i), mut build_options);
+    }
+    // tsc -b invoked with no extra arguments; act as if invoked with "tsc -b ."
+    if projects.is_empty() { projects.push(b".".to_vec()); }
+    // Nonsensical combinations
+    let clean = build_options.clean == .True;
+    for (both, first, second) in [
+        (clean && build_options.force == .True, "clean", "force"),
+        (clean && build_options.verbose == .True, "clean", "verbose"),
+        (clean && compiler_options.watch == .True, "clean", "watch"),
+        (compiler_options.watch == .True && build_options.dry == .True, "watch", "dry"),
+    ] {
+        if both { errors.push(compiler_diagnostic(diagnostics.OPTIONS_0_AND_1_CANNOT_BE_COMBINED, [first.clone(), second.clone()])); }
+    }
+    ParsedBuildCommandLine { build_options, compiler_options, projects, errors, raw: .Object(raw), current_directory: current_directory.to_vec() }
+}
+
+fn parse_command_line_worker(mode: OptionMap, command_line: [Vec<u8>], fs: vfs.FS, current_directory: [u8]) -> CommandLineParser needs { std.os.Libc } {
+    let parser = CommandLineParser { mode, current_directory: current_directory.to_vec(), options: core.ByteMap.new(), file_names: [], errors: [], response_file_stack: [] };
+    parser.parse_strings(command_line, fs);
+    parser
+}
+
+fn CommandLineParser.error(mut p: CommandLineParser, message: diagnostics.Message, args: [str]) { p.errors.push(compiler_diagnostic(message, args)); }
+
+fn CommandLineParser.parse_strings(mut p: CommandLineParser, args: [Vec<u8>], fs: vfs.FS) needs { std.os.Libc } {
+    let i: u64 = 0;
+    while i < args.len() {
+        let s: [u8] = args[i];
+        i += 1;
+        if s.len() == 0 { continue; }
+        match s[0] {
+            '@' => { p.parse_response_file(s[1..], fs); }
+            '-' => {
+                let input_option_name = get_input_option_name(s);
+                if p.mode.get_option_declaration_from_name(input_option_name, true) is .Some(option) {
+                    i = p.parse_option_value(args, i, option);
+                } else {
+                    let error = p.create_unknown_option_error(input_option_name, s);
+                    p.errors.push(error);
+                }
+            }
+            _ => { p.file_names.push(s.to_vec()); }
+        }
+    }
+}
+
+/// Removes at most two leading `-`.
+fn get_input_option_name(input: [u8]) -> [u8] {
+    if input.starts_with("--") { return input[2..]; }
+    if input.starts_with("-") { input[1..] } else { input }
+}
+
+/// Go `createUnknownOptionError` with an alternate mode: `tsc` knows the options of `tsc --build`, and the other way around.
+fn CommandLineParser.create_unknown_option_error(p: CommandLineParser, name: [u8], text: [u8]) -> Diagnostic {
+    let other: OptionMap = if p.mode == .Compiler { .Build } else { .Compiler };
+    if other.get(name) is .Some(option) {
+        let message = if option.name() == "build" { diagnostics.OPTION_BUILD_MUST_BE_THE_FIRST_COMMAND_LINE_ARGUMENT }
+            else if p.mode == .Compiler { diagnostics.COMPILER_OPTION_0_MAY_ONLY_BE_USED_WITH_BUILD } else { diagnostics.COMPILER_OPTION_0_MAY_NOT_BE_USED_WITH_BUILD };
+        return compiler_diagnostic(message, [core.display(name)]);
+    }
+    create_unknown_option_error(p.mode, name, text, Place {})
+}
+
+fn CommandLineParser.parse_response_file(mut p: CommandLineParser, file_name: [u8], fs: vfs.FS) needs { std.os.Libc } {
+    let path = if file_name.is_empty() { p.current_directory.clone() } else { tspath.to_rooted_path(file_name, p.current_directory) };
+    let key = fs.case_sensitivity().path_key(path);
+    if p.response_file_stack.contains(key) { return; }
+    let .Some(text) = fs.read_file(path) else {
+        p.error(diagnostics.CANNOT_READ_FILE_0, [core.display(path)]);
+        return;
+    };
+    p.response_file_stack.push(key);
+    let args: Vec<Vec<u8>> = [];
+    let pos: u64 = 0;
+    loop {
+        while pos < text.len() && text[pos] <= ' ' { pos += 1; }
+        if pos == text.len() { break; }
+        let start = pos;
+        if text[pos] == '"' {
+            pos += 1;
+            while pos < text.len() && text[pos] != '"' { pos += 1; }
+            if pos < text.len() {
+                args.push(through_runes(text.view_of()[start + 1..pos]));
+                pos += 1;
+            } else {
+                p.error(diagnostics.UNTERMINATED_QUOTED_STRING_IN_RESPONSE_FILE_0, [core.display(file_name)]);
+            }
+        } else {
+            while pos < text.len() && text[pos] > ' ' { pos += 1; }
+            args.push(through_runes(text.view_of()[start..pos]));
+        }
+    }
+    p.parse_strings(args, fs);
+    core.drop_last(mut p.response_file_stack);
+}
+
+/// Go `string([]rune(text))`: each byte that isn't UTF-8 becomes a U+FFFD.
+fn through_runes(text: [u8]) -> Vec<u8> {
+    if text.is_valid_utf8() { return text.to_vec(); }
+    let out: Vec<u8> = [];
+    let i: u64 = 0;
+    while i < text.len() {
+        let (r, size) = stringutil.decode_rune(text[i..]);
+        stringutil.push_rune(mut out, r);
+        i += size;
+    }
+    out
+}
+
+/// Reads the value of an option at `args[i]`, and returns the place of the next argument.
+fn CommandLineParser.parse_option_value(mut p: CommandLineParser, args: [Vec<u8>], i: u64, option: CommandLineOption) -> u64 {
+    let name = option.name();
+    let has_value = i < args.len();
+    let text: [u8] = if has_value { args[i].view_of() } else { "" };
+    let is_word = text.eq("true") || text.eq("false") || text.eq("null");
+    if name == "runExternalCode" && p.response_file_stack.len() > 0 {
+        p.error(diagnostics.OPTION_0_CAN_ONLY_BE_SPECIFIED_ON_COMMAND_LINE, [name]);
+        return if is_word { i + 1 } else { i };
+    }
+    if text.eq("null") {
+        p.options.set(name, .Null);
+        return i + 1;
+    }
+    if option.is_tsconfig_only() {
+        if option.kind() == .Boolean {
+            if text.eq("false") { p.options.set(name, .Bool(false)); }
+            else { p.error(diagnostics.OPTION_0_CAN_ONLY_BE_SPECIFIED_IN_TSCONFIG_JSON_FILE_OR_SET_TO_FALSE_OR_NULL_ON_COMMAND_LINE, [name]); }
+            return if is_word { i + 1 } else { i };
+        }
+        p.error(diagnostics.OPTION_0_CAN_ONLY_BE_SPECIFIED_IN_TSCONFIG_JSON_FILE_OR_SET_TO_NULL_ON_COMMAND_LINE, [name]);
+        return if text.len() > 0 && text[0] != '-' { i + 1 } else { i };
+    }
+    let mismatch = if p.mode == .Compiler { diagnostics.COMPILER_OPTION_0_EXPECTS_AN_ARGUMENT } else { diagnostics.BUILD_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1 };
+    // Check to see if no argument was provided (e.g. "--locale" is the last command-line argument).
+    if !has_value {
+        match option.kind() {
+            .Boolean => { p.options.set(name, .Bool(true)); }
+            _ => {
+                p.error(mismatch, [name.clone(), option.value_type_string()]);
+                if option.kind() == .List { p.options.set(name, .Array([])); }
+                if option.enum_map() is .Some(map) { p.errors.push(create_diagnostic_for_invalid_enum_type(option, map, Place {})); }
+            }
+        }
+        return i;
+    }
+    match option.kind() {
+        .Number => {
+            // !!! Make sure this parseInt matches JS parseInt
+            match parse_int(text) {
+                .Some(n) if n >= option.min_value() => { p.options.set(name, .Int(n)); }
+                .Some(_) => { p.error(diagnostics.OPTION_0_REQUIRES_VALUE_TO_BE_GREATER_THAN_1, [name, "${option.min_value()}"]); }
+                .None => { p.error(mismatch, [name.clone(), "number"]); }
+            }
+            i + 1
+        }
+        .Boolean => {
+            // boolean flag has optional value true, false, others
+            p.options.set(name, .Bool(!text.eq("false")));
+            if is_word { i + 1 } else { i }
+        }
+        .String => {
+            if validate_json_option_value(option, text, Place {}, mut p.errors) {
+                if option.path_kind().is_rooted() && is_network_path_value(text, p.current_directory) {
+                    p.error(diagnostics.NETWORK_PATH_0_IS_NOT_SUPPORTED, [core.display(text)]);
+                } else {
+                    p.options.set(name, .String(text.to_vec()));
+                }
+            }
+            i + 1
+        }
+        .List => {
+            let before = p.errors.len();
+            let result = parse_list_type_option(option, text, mut p.errors);
+            let used = result is .Array(list) && list.len() > 0 || p.errors.len() > before;
+            p.options.set(name, result);
+            if used { i + 1 } else { i }
+        }
+        .Enum => {
+            let value = convert_json_option_of_enum_type(option, trim_white_space_like(text), Place {}, mut p.errors);
+            p.options.set(name, value);
+            i + 1
+        }
+        .Object | .ListOrElement => core.unreachable()
+    }
+}
+
+/// Go `strconv.Atoi`.
+fn parse_int(text: [u8]) -> Option<i64> {
+    let negative = text.starts_with("-");
+    let digits = if negative || text.starts_with("+") { text[1..] } else { text };
+    if digits.is_empty() { return .None; }
+    let n: i64 = 0; // below zero, where one more number fits
+    for b in digits {
+        if b < '0' || b > '9' { return .None; }
+        let digit = (b - '0').to_i64();
+        if n < (std.i64.MIN + digit) / 10 { return .None; }
+        n = n * 10 - digit;
+    }
+    if negative { return .Some(n); }
+    if n == std.i64.MIN { .None } else { .Some(0 - n) }
+}
+
+/// Go `strings.TrimFunc(text, stringutil.IsWhiteSpaceLike)`.
+fn trim_white_space_like(text: [u8]) -> [u8] {
+    let start: u64 = 0;
+    while start < text.len() {
+        let (r, size) = stringutil.decode_rune(text[start..]);
+        if !stringutil.is_white_space_like(r) { break; }
+        start += size;
+    }
+    let end = text.len();
+    while end > start {
+        let (r, size) = stringutil.decode_last_rune(text[start..end]);
+        if !stringutil.is_white_space_like(r) { break; }
+        end -= size;
+    }
+    text[start..end]
+}
+
+/// Go `ParseListTypeOption`: a list, which is nil if nothing in the text is valid.
+pub fn parse_list_type_option(option: CommandLineOption, text: [u8], mut errors: Vec<Diagnostic>) -> Value {
+    let value = stringutil.trim_space(text);
+    let result: Vec<Value> = [];
+    if value.is_empty() || value.starts_with("-") { return .Array(result); }
+    let element = core.unwrap(option.elements());
+    let start: u64 = 0;
+    loop {
+        let end = if value[start..].find_byte_opt(',') is .Some(n) { start + n } else { value.len() };
+        let item = value[start..end];
+        match element.kind() {
+            .String => { if validate_json_option_value(element, item, Place {}, mut errors) && item.len() > 0 { result.push(.String(item.to_vec())); } }
+            .Enum => {
+                let converted = convert_json_option_of_enum_type(element, trim_white_space_like(item), Place {}, mut errors);
+                if converted is .String(_) { result.push(move converted); }
+            }
+            _ => core.unreachable<()>() // Go: List of this kind is not yet supported.
+        }
+        if end == value.len() { break; }
+        start = end + 1;
+    }
+    if result.is_empty() { .NilArray } else { .Array(result) }
+}
+
+/// Go `convertJsonOptionOfEnumType`: `.Null` for an empty or an unknown name.
+fn convert_json_option_of_enum_type(option: CommandLineOption, value: [u8], place: Place, mut errors: Vec<Diagnostic>) -> Value {
+    if value.is_empty() { return .Null; }
+    let .Some(map) = option.enum_map() else { return .Null };
+    if map.get(stringutil.to_lower(value)) is .Some(v) { return v; }
+    errors.push(create_diagnostic_for_invalid_enum_type(option, map, place));
+    .Null
+}

@@ -1,0 +1,298 @@
+namespace tsoptions;
+
+/// A mapper while it is being checked.
+struct CheckedMapper {
+    mapper: contentmapper.Mapper
+    index: u64 // in "contentMappers"
+    raw_has_extensions: bool
+    raw_has_output_extensions: bool
+}
+
+/// The part of Go's `parseJsonConfigFileContentWorker` for "contentMappers".
+fn parse_content_mappers(
+    list: [Value],
+    host: ParseConfigHost,
+    source: Option<view ConfigSource>,
+    containing_file: [u8],
+    base_path: [u8],
+    options: core.CompilerOptions,
+    mut errors: Vec<Diagnostic>,
+) -> Option<Vec<contentmapper.Mapper>> needs { std.os.Libc } {
+    let case_sensitivity = host.fs.case_sensitivity();
+    let mappers: Vec<CheckedMapper> = [];
+    for i in 0..list.len() {
+        let mapper_errors: Vec<Diagnostic> = [];
+        let parsed = parse_content_mapper(list[i], mut mapper_errors);
+        for error in move mapper_errors { errors.push(place_of_mapper(source, i, "").move_to(move error)); }
+        let .Some(mapper) = move parsed else { continue };
+        let checked = CheckedMapper { mapper, index: i, raw_has_extensions: list[i].has("extensions"), raw_has_output_extensions: list[i].has("outputExtensions") };
+        match resolve_content_mapper_manifest(host, containing_file, mut checked.mapper) {
+            .Some(error) => { errors.push(place_of_mapper(source, i, "package").move_to(move error)); }
+            .None => {
+                if !checked.raw_has_extensions {
+                    let .Some(extensions) = checked.mapper.manifest.default_extensions else {
+                        errors.push(place_of_mapper(source, i, "package").diagnostic(diagnostics.CONTENT_MAPPER_0_MUST_SPECIFY_EXTENSIONS_IN_TSCONFIG_OR_ITS_PACKAGE_MANIFEST, [core.display(checked.mapper.package)]));
+                        continue;
+                    };
+                    checked.mapper.extensions = extensions.clone();
+                }
+                if !checked.raw_has_output_extensions { checked.mapper.output_extensions = checked.mapper.manifest.default_output_extensions.clone(); }
+            }
+        }
+        if checked.mapper.include is .Some(include) {
+            for spec in include {
+                if spec_to_diagnostic(spec, true, base_path) is .Some(message) { errors.push(place_of_mapper(source, i, "include").diagnostic(message, [core.display(spec)])); }
+            }
+            checked.mapper.include = .Some(substitute_config_dir_in_list(include, base_path));
+        }
+        mappers.push(move checked);
+    }
+
+    if mappers.is_empty() { return .None; }
+
+    let seen_extensions: Vec<Vec<u8>> = []; // of the mappers without "include"
+    for m in 0..mappers.len() { check_extensions(mut mappers[m], mut seen_extensions, case_sensitivity, source, mut errors); }
+
+    // Without a name the manifest wasn't found.
+    let resolved: Vec<CheckedMapper> = [];
+    for checked in move mappers {
+        if checked.mapper.manifest.name.is_empty() { continue; }
+        for extension in checked.mapper.extensions {
+            let .Some(output) = checked.mapper.output_extension(extension, case_sensitivity) else { continue };
+            if case_sensitivity.equal(extension, output) || options.rewrite_relative_import_extensions == .True { continue; }
+            errors.push(place_of_mapper(source, checked.index, "").diagnostic(
+                diagnostics.CONTENT_MAPPER_OUTPUT_EXTENSION_MAPPING_FROM_0_TO_1_REQUIRES_REWRITE_RELATIVE_IMPORT_EXTENSIONS_TO_BE_ENABLED, [core.display(extension), core.display(output)],
+            ));
+        }
+        resolved.push(move checked);
+    }
+    check_outputs(resolved, case_sensitivity, source, mut errors);
+    let result: Vec<contentmapper.Mapper> = [];
+    for checked in move resolved {
+        let CheckedMapper { mapper, .. } = move checked;
+        result.push(mapper);
+    }
+    .Some(result)
+}
+
+/// Keeps the extensions that this mapper can take, and checks the ones of its output.
+fn check_extensions(mut checked: CheckedMapper, mut seen_extensions: Vec<Vec<u8>>, case_sensitivity: tspath.CaseSensitivity, source: Option<view ConfigSource>, mut errors: Vec<Diagnostic>) {
+    let has_include = checked.mapper.include.is_some();
+    let valid_extensions: Vec<Vec<u8>> = [];
+    let canonical_extensions: Vec<Vec<u8>> = [];
+    for extension in checked.mapper.extensions {
+        let place = if checked.raw_has_extensions { place_of_mapper_extension(source, checked.index, extension) } else { place_of_mapper(source, checked.index, "package") };
+        let canonical = case_sensitivity.canonicalize(extension);
+        let message: Option<diagnostics.Message> =
+            if !extension.view_of().starts_with(".") { .Some(diagnostics.CONTENT_MAPPER_FILE_EXTENSION_0_MUST_BEGIN_WITH_A) }
+            else if contentmapper.has_path_separator(extension) { .Some(diagnostics.CONTENT_MAPPER_EXTENSION_0_MUST_NOT_CONTAIN_PATH_SEPARATORS) }
+            else if contentmapper.has_reserved_source_extension(extension) { .Some(diagnostics.CONTENT_MAPPER_FILE_EXTENSION_0_CANNOT_BE_REGISTERED_BECAUSE_IT_ENDS_IN_A_BUILT_IN_EXTENSION) }
+            else if canonical_extensions.contains(canonical) || !has_include && seen_extensions.contains(canonical) { .Some(diagnostics.CONTENT_MAPPER_FILE_EXTENSION_0_IS_REGISTERED_BY_MORE_THAN_ONE_CONTENT_MAPPER) }
+            else { .None };
+        if message is .Some(message) {
+            errors.push(place.diagnostic(message, [core.display(extension)]));
+            continue;
+        }
+        if !has_include { seen_extensions.push(canonical.clone()); }
+        canonical_extensions.push(canonical);
+        valid_extensions.push(extension.clone());
+    }
+    checked.mapper.extensions = valid_extensions;
+    let .Some(output_extensions) = checked.mapper.output_extensions else { return };
+    let place = place_of_mapper(source, checked.index, "outputExtensions");
+    for (input, output) in output_extensions {
+        for extension in [input.view_of(), output.view_of()] {
+            if contentmapper.has_path_separator(extension) {
+                errors.push(place.diagnostic(diagnostics.CONTENT_MAPPER_EXTENSION_0_MUST_NOT_CONTAIN_PATH_SEPARATORS, [core.display(extension)]));
+            } else if !contentmapper.is_valid_extension(extension) {
+                errors.push(place.diagnostic(diagnostics.CONTENT_MAPPER_OUTPUT_EXTENSION_0_MUST_BE_NON_EMPTY_AND_BEGIN_WITH_A, [core.display(extension)]));
+            }
+        }
+        if checked.raw_has_output_extensions && !canonical_extensions.contains(case_sensitivity.canonicalize(input)) {
+            errors.push(place.diagnostic(diagnostics.CONTENT_MAPPER_OUTPUT_EXTENSION_MAPPING_SOURCE_0_IS_NOT_REGISTERED_BY_THIS_CONTENT_MAPPER, [core.display(input)]));
+        }
+    }
+}
+
+/// Go `extensionOutput`.
+struct ExtensionOutput {
+    extension: Vec<u8>
+    output: Vec<u8>
+    mapper: u64
+    mapped: bool
+}
+
+/// Two mappers for the same extension must give the same name to the output.
+fn check_outputs(mappers: [CheckedMapper], case_sensitivity: tspath.CaseSensitivity, source: Option<view ConfigSource>, mut errors: Vec<Diagnostic>) {
+    let outputs: Vec<ExtensionOutput> = [];
+    for m in 0..mappers.len() {
+        for extension in mappers[m].mapper.extensions {
+            let output = mappers[m].mapper.output_extension(extension, case_sensitivity);
+            outputs.push(ExtensionOutput { extension: case_sensitivity.canonicalize(extension), output: case_sensitivity.canonicalize(output ?? extension.view_of()), mapper: m, mapped: output.is_some() });
+        }
+    }
+    for i in 0..outputs.len() {
+        for j in i + 1..outputs.len() {
+            let extension: view ExtensionOutput = outputs[i];
+            let other: view ExtensionOutput = outputs[j];
+            if extension.mapper == other.mapper { continue; }
+            let is_swapped = extension.extension.len() < other.extension.len();
+            let longer: view ExtensionOutput = if is_swapped { other } else { extension };
+            let shorter: view ExtensionOutput = if is_swapped { extension } else { other };
+            let first: view CheckedMapper = mappers[extension.mapper];
+            let second: view CheckedMapper = mappers[other.mapper];
+            if !longer.extension.view_of().ends_with(shorter.extension) || first.mapper.include.is_none() && second.mapper.include.is_none() { continue; }
+            // A runtime rewrite cannot select an include filter. Compare resulting names:
+            // .part.vue -> .js and .vue -> .js remove different amounts of the source name.
+            let expected = longer.extension.view_of()[..longer.extension.len() - shorter.extension.len()].to_vec();
+            expected.push_bytes(shorter.output);
+            if longer.output == expected { continue; }
+            let message = if extension.mapped { diagnostics.CONTENT_MAPPER_0_IS_ALSO_REGISTERED_FOR_THE_EXTENSION_1_BUT_HAS_A_CONFLICTING_OUTPUT_EXTENSIONS_MAPPING_EACH_R_18127 }
+                else { diagnostics.CONTENT_MAPPER_0_IS_ALSO_REGISTERED_FOR_THE_EXTENSION_1_BUT_HAS_NO_OUTPUT_EXTENSIONS_MAPPING_EACH_REGISTRATION_18128 };
+            let related = if extension.mapped && !first.raw_has_output_extensions { diagnostics.THE_CONFLICTING_MAPPER_REGISTRATION_IS_DECLARED_HERE_ITS_OUTPUT_EXTENSIONS_SETTING_IS_INHERITED_FROM_THE_MAPPER_S_PACKAGE_JSON }
+                else { diagnostics.THE_CONFLICTING_MAPPER_REGISTRATION_IS_DECLARED_HERE };
+            let error = place_of_mapper(source, second.index, "").diagnostic(message, [core.display(first.mapper.package), core.display(extension.extension)]);
+            error.related_information.push(place_of_mapper(source, first.index, "").diagnostic(related, []));
+            errors.push(error);
+        }
+    }
+}
+
+/// Go `resolveContentMapperManifest`: finds the package, reads its `package.json` and fills in the mapper. It never runs the package. Returns what is wrong.
+fn resolve_content_mapper_manifest(host: ParseConfigHost, containing_file: [u8], mut mapper: contentmapper.Mapper) -> Option<Diagnostic> needs { std.os.Libc } {
+    let package_name = core.display(mapper.package);
+    let options = module.ResolutionOptions.new(core.CompilerOptions { module_resolution: .Bundler });
+    let resolver = module.Resolver.new(module.ResolverOptions { options, base_directory: tspath.directory(containing_file).to_vec() });
+    let packages = packagejson.InfoCache.new(host.fs.case_sensitivity());
+    let resolved = resolver.resolve_package_directory(module.ResolutionHost { fs: host.fs, package_json_info_cache: packages }, mapper.package, containing_file, core.ModuleKind.NONE, .None);
+    resolver.release();
+    packages.release();
+    let .Some(resolved) = resolved else { return .Some(compiler_diagnostic(diagnostics.THE_CONTENT_MAPPER_PACKAGE_0_COULD_NOT_BE_RESOLVED, [package_name])) };
+    if resolved.resolved_file_name().is_empty() { return .Some(compiler_diagnostic(diagnostics.THE_CONTENT_MAPPER_PACKAGE_0_COULD_NOT_BE_RESOLVED, [package_name])); }
+    let logical_directory = if resolved.original_path().len() > 0 { resolved.original_path() } else { resolved.resolved_file_name() };
+    if !host.is_content_mapper_package_allowed(logical_directory) {
+        return .Some(compiler_diagnostic(diagnostics.THE_CONTENT_MAPPER_PACKAGE_0_IS_OUTSIDE_THE_OPEN_WORKSPACE_AND_WILL_NOT_BE_LOADED, [package_name]));
+    }
+    mapper.package_directory = resolved.resolved_file_name().to_vec();
+    let .Some(contents) = host.fs.read_file(tspath.resolve(mapper.package_directory, "package.json")) else {
+        return .Some(compiler_diagnostic(diagnostics.THE_CONTENT_MAPPER_PACKAGE_0_COULD_NOT_BE_RESOLVED, [package_name]));
+    };
+    match read_manifest(contents, package_name) {
+        .Err(error) => .Some(error)
+        .Ok(manifest) => {
+            mapper.manifest = manifest;
+            .None
+        }
+    }
+}
+
+fn read_manifest(contents: [u8], package_name: str) -> Result<contentmapper.Manifest, Diagnostic> {
+    let .Some(fields) = packagejson.parse(contents) else { return .Err(compiler_diagnostic(diagnostics.THE_PACKAGE_JSON_OF_THE_CONTENT_MAPPER_PACKAGE_0_COULD_NOT_BE_PARSED, [package_name.clone()])) };
+    let manifest = contentmapper.Manifest { name: text_of(fields, fields.name), version: text_of(fields, fields.version) };
+    if manifest.name.is_empty() { return .Err(compiler_diagnostic(diagnostics.THE_PACKAGE_JSON_OF_THE_CONTENT_MAPPER_PACKAGE_0_DOES_NOT_SPECIFY_A_NAME, [package_name.clone()])); }
+    // A content mapper package must declare how to run it: a "typescript.contentMapper" object with a non-empty
+    // "exec" array of strings.
+    let no_mapper = compiler_diagnostic(diagnostics.THE_PACKAGE_JSON_OF_THE_CONTENT_MAPPER_PACKAGE_0_DOES_NOT_DECLARE_A_TYPESCRIPT_CONTENT_MAPPER_OBJECT, [package_name.clone()]);
+    let .Some(content_mapper) = fields.content_mapper else { return .Err(no_mapper) };
+    let expected: packagejson.Expected<packagejson.ContentMapperFields> = content_mapper.get();
+    if !expected.valid { return .Err(no_mapper); }
+    let mapper = expected.value;
+    manifest.exec = strings_of(fields, mapper.exec);
+    if !mapper.exec.valid || manifest.exec.is_empty() {
+        return .Err(compiler_diagnostic(diagnostics.THE_TYPESCRIPT_CONTENT_MAPPER_EXEC_OF_THE_CONTENT_MAPPER_PACKAGE_0_MUST_BE_A_NON_EMPTY_ARRAY_OF_STRINGS, [package_name.clone()]));
+    }
+    manifest.compiler_options = strings_of(fields, mapper.compiler_options);
+    if mapper.extensions.is_present() {
+        if !mapper.extensions.valid { return .Err(compiler_diagnostic(diagnostics.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, ["typescript.contentMapper.extensions", "string[]"])); }
+        manifest.default_extensions = .Some(strings_of(fields, mapper.extensions));
+    }
+    manifest.dynamic_config = mapper.dynamic_config.valid && mapper.dynamic_config.value;
+    if mapper.output_extensions.is_present() {
+        if !mapper.output_extensions.valid {
+            return .Err(compiler_diagnostic(diagnostics.THE_TYPESCRIPT_CONTENT_MAPPER_OUTPUT_EXTENSIONS_OF_THE_CONTENT_MAPPER_PACKAGE_0_MUST_BE_AN_OBJECT_WITH_STRING_VALUES, [package_name.clone()]));
+        }
+        let map: core.ByteMap<Vec<u8>> = core.ByteMap.new();
+        for i in 0..mapper.output_extensions.value.len() {
+            let (input, output) = fields.pair(mapper.output_extensions.value, i);
+            map.set(input, output.to_vec());
+        }
+        let pairs = sorted_pairs(map);
+        for (input, output) in pairs {
+            for extension in [input.view_of(), output.view_of()] {
+                if contentmapper.has_path_separator(extension) { return .Err(compiler_diagnostic(diagnostics.CONTENT_MAPPER_EXTENSION_0_MUST_NOT_CONTAIN_PATH_SEPARATORS, [core.display(extension)])); }
+            }
+            if !contentmapper.is_valid_extension(input) || !contentmapper.is_valid_extension(output) {
+                return .Err(compiler_diagnostic(
+                    diagnostics.THE_TYPESCRIPT_CONTENT_MAPPER_OUTPUT_EXTENSIONS_OF_THE_CONTENT_MAPPER_PACKAGE_0_CONTAINS_AN_INVALID_MAPPING_FR_18121,
+                    [package_name.clone(), core.display(input), core.display(output)],
+                ));
+            }
+        }
+        manifest.default_output_extensions = .Some(pairs);
+    }
+    .Ok(manifest)
+}
+
+fn text_of(fields: packagejson.Fields, field: packagejson.Expected<packagejson.Text>) -> Vec<u8> { if field.valid { fields.text(field.value).to_vec() } else { [] } }
+
+/// Go takes these even if the list isn't valid. Then it has the elements up to the first wrong one, which is empty.
+fn strings_of(fields: packagejson.Fields, field: packagejson.Expected<packagejson.Strings>) -> Vec<Vec<u8>> {
+    [fields.pair(field.value, i).1.to_vec() for i in 0..field.value.len()]
+}
+
+/// The entries of a map, in the order of their keys.
+fn sorted_pairs(map: core.ByteMap<Vec<u8>>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let pairs: Vec<(Vec<u8>, Vec<u8>)> = [];
+    for i in 0..map.len() { pairs.push((map.key_at(i).to_vec(), map.value_at(i).view_of().to_vec())); }
+    pairs.sort_by { a, b => std.bytes.cmp(a.0, b.0) };
+    pairs
+}
+
+/// Go `getContentMapperSyntax`: the value of `key` in the mapper `index`, or else the mapper, or else the whole list.
+fn place_of_mapper(source: Option<view ConfigSource>, index: u64, key: [u8]) -> Place {
+    let .Some(s) = source else { return Place {} };
+    let .Some(list) = s.config_value("contentMappers") else { return Place {} };
+    let .Some(elements) = s.elements(list) else { return Place { source, node: .Some(list) } };
+    if index >= elements.count.to_u64() { return Place { source, node: .Some(list) }; }
+    let element = s.ast.at(elements, index.to_u32());
+    if key.len() > 0 && s.ast.kind(element) == .ObjectLiteralExpression { return Place { source, node: .Some(s.property_value(element, key) ?? element) }; }
+    Place { source, node: .Some(element) }
+}
+
+/// Go `getContentMapperExtensionSyntax`: the extension, or else where `place_of_mapper` finds "extensions".
+fn place_of_mapper_extension(source: Option<view ConfigSource>, index: u64, extension: [u8]) -> Place {
+    let place = place_of_mapper(source, index, "extensions");
+    let .Some(s) = place.source else { return place };
+    Place { source: place.source, node: .Some(s.find_string(core.unwrap(place.node), extension) ?? core.unwrap(place.node)) }
+}
+
+/// Go `setContentMapperDiagnosticLocation`.
+fn Place.move_to(p: Place, move error: Diagnostic) -> Diagnostic {
+    let result = p.diagnostic(error.message, error.args);
+    result.related_information = std.mem.take(mut error.related_information);
+    result
+}
+
+/// Go `GetContentMapperDiagnosticLocation`: the name "contentMappers" in the config's own file, for its mapper `index`.
+pub fn get_content_mapper_diagnostic_location(config: ParsedCommandLine) -> Option<core.TextRange> {
+    let .Some(source) = config.config_source else { return .None };
+    .Some(source.range_of(source.ast.property_assignment_name(source.property(source.object()?, "contentMappers")?)))
+}
+
+/// Go `OptionPathSegment`: a property or an index.
+pub enum OptionPathSegment { Property(Vec<u8>), Index(u64) }
+
+/// Go `GetContentMapperOptionDiagnosticLocation`: the place of a value in the "options" of the mapper `index`. The mapper of another config has none.
+pub fn get_content_mapper_option_diagnostic_location(config: ParsedCommandLine, index: u64, path: [OptionPathSegment]) -> Option<core.TextRange> {
+    let .Some(source) = config.config_source else { return .None };
+    let node = place_of_mapper(.Some(source), index, "options").node?;
+    for segment in path {
+        let next: Option<ast.NodeId> = match segment {
+            .Index(i) => if source.elements(node) is .Some(elements) && i < elements.count.to_u64() { .Some(source.ast.at(elements, i.to_u32())) } else { .None }
+            .Property(name) => if source.ast.kind(node) == .ObjectLiteralExpression { source.property_value(node, name) } else { .None }
+        };
+        let .Some(next) = next else { break };
+        node = next;
+    }
+    .Some(source.range_of(node))
+}
