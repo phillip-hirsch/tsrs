@@ -27,7 +27,7 @@ priv fn Scanner.scan_string_text(mut s: Scanner, src: [u8], quote: u8) {
 }
 
 priv fn Scanner.scan_string_slow(mut s: Scanner, src: [u8], quote: u8, move start: u32) -> core.Text {
-    let value = s.pool.len()
+    let pool_start = s.pool.len()
     loop {
         s.append(src, s.slice(start, s.state.pos))
         let .Some(ch) = s.char(src) else {
@@ -50,7 +50,7 @@ priv fn Scanner.scan_string_slow(mut s: Scanner, src: [u8], quote: u8, move star
         s.error(diagnostics.UNTERMINATED_STRING_LITERAL)
         break
     }
-    s.kept_since(value)
+    s.kept_since(pool_start)
 }
 
 pub fn Scanner.scan_template_and_set_token_value(mut s: Scanner, src: [u8], should_emit_invalid_escape_error: bool) -> ast.Kind {
@@ -58,7 +58,7 @@ pub fn Scanner.scan_template_and_set_token_value(mut s: Scanner, src: [u8], shou
     s.state.pos += 1
     let start = s.state.pos
     // Go collects the parts in a slice and joins them; a single untouched part is a source slice.
-    let value = s.pool.len()
+    let pool_start = s.pool.len()
     let is_computed = false
     loop {
         s.scan_ascii_while(src, { b => b != '`' && b != '$' && b != '\\' && b != '\r' })
@@ -67,17 +67,17 @@ pub fn Scanner.scan_template_and_set_token_value(mut s: Scanner, src: [u8], shou
             .None => {
                 s.state.token_flags |= ast.TokenFlags.Unterminated
                 s.error(diagnostics.UNTERMINATED_TEMPLATE_LITERAL)
-                s.finish_template_parts(src, value, is_computed, start, part_end)
+                s.finish_template_parts(src, pool_start, is_computed, start, part_end)
                 return if started_with_backtick { .NoSubstitutionTemplateLiteral } else { .TemplateTail }
             }
             .Some('`') => {
                 s.state.pos += 1
-                s.finish_template_parts(src, value, is_computed, start, part_end)
+                s.finish_template_parts(src, pool_start, is_computed, start, part_end)
                 return if started_with_backtick { .NoSubstitutionTemplateLiteral } else { .TemplateTail }
             }
             .Some('$') if s.char_at(src, 1) is .Some('{') => {
                 s.state.pos += 2
-                s.finish_template_parts(src, value, is_computed, start, part_end)
+                s.finish_template_parts(src, pool_start, is_computed, start, part_end)
                 return if started_with_backtick { .TemplateHead } else { .TemplateMiddle }
             }
             .Some('\\') => {
@@ -103,21 +103,27 @@ pub fn Scanner.scan_template_and_set_token_value(mut s: Scanner, src: [u8], shou
     }
 }
 
-priv fn Scanner.finish_template_parts(mut s: Scanner, src: [u8], value: u64, is_computed: bool, start: u32, end: u32) {
+priv fn Scanner.finish_template_parts(
+    mut s: Scanner, src: [u8],
+    pool_start: u64,
+    is_computed: bool,
+    start: u32,
+    end: u32
+) {
     let last = s.slice(start, end)
     if !is_computed {
         s.state.token_value = last
         return
     }
     s.append(src, last)
-    s.state.token_value = s.kept_since(value)
+    s.state.token_value = s.kept_since(pool_start)
 }
 
 /// Go `stringutil.EncodeJSStringRune(ch)`, or `string(ch)` for a value that is never a surrogate.
 pub fn Scanner.keep_rune(mut s: Scanner, ch: u32) -> core.Text {
-    let start = s.pool.len()
+    let pool_start = s.pool.len()
     if ch < stringutil.RUNE_SELF { s.pool.push(ch.to_u8()) } else { stringutil.push_js_string_rune(mut s.pool, ch) }
-    s.kept_since(start)
+    s.kept_since(pool_start)
 }
 
 pub fn Scanner.scan_escape_sequence(mut s: Scanner, src: [u8], flags: u32) -> core.Text {
@@ -133,7 +139,7 @@ pub fn Scanner.scan_escape_sequence(mut s: Scanner, src: [u8], flags: u32) -> co
             if ch == '0' {
                 // Although '0' preceding any digit is treated as LegacyOctalEscapeSequence,
                 // '\08' should separately be interpreted as '\0' + '8'.
-                if !(s.char(src) is .Some(ch) && stringutil.is_digit(ch.to_u32())) { return s.keep_rune(0) }
+                if !(s.char(src) is .Some(ch) && std.text.is_ascii_digit(ch)) { return s.keep_rune(0) }
             }
             if ch <= '3' {
                 // '\01', '\011'
@@ -146,10 +152,9 @@ pub fn Scanner.scan_escape_sequence(mut s: Scanner, src: [u8], flags: u32) -> co
             // '\47'
             s.state.token_flags |= ast.TokenFlags.ContainsInvalidEscape
             if flags & EscapeFlags.ReportInvalidEscapeErrors != 0 {
-                let code = parse_int(s.value(src, s.slice(start + 1, s.state.pos)), 8, MAX_I64).to_u32()
-                let hex: str = "0123456789abcdef"
-                let arg = "\\x${hex[(code / 16).to_u64()..(code / 16 + 1).to_u64()]}${hex[(code % 16).to_u64()..(code % 16 + 1).to_u64()]}"
-                if (flags & EscapeFlags.RegularExpression != 0) && (flags & EscapeFlags.AtomEscape == 0) && ch != '0' {
+                let code = parse_int(s.value(src, s.slice(start + 1, s.state.pos)), 8, std.i64.MAX).to_u32()
+                let arg = "\\x${std.text.fmt_hex_u64(code.to_u64(), 2)}"
+                if flags & EscapeFlags.RegularExpression != 0 && flags & EscapeFlags.AtomEscape == 0 && ch != '0' {
                     s.error_at(
                         diagnostics.OCTAL_ESCAPE_SEQUENCES_AND_BACKREFERENCES_ARE_NOT_ALLOWED_IN_A_CHARACTER_CLASS_IF_THIS_WAS_INTENDED_AS_AN_ESCA_1536,
                         start,
@@ -167,7 +172,7 @@ pub fn Scanner.scan_escape_sequence(mut s: Scanner, src: [u8], flags: u32) -> co
             // the invalid '\8' and '\9'
             s.state.token_flags |= ast.TokenFlags.ContainsInvalidEscape
             if flags & EscapeFlags.ReportInvalidEscapeErrors != 0 {
-                if (flags & EscapeFlags.RegularExpression != 0) && (flags & EscapeFlags.AtomEscape == 0) {
+                if flags & EscapeFlags.RegularExpression != 0 && flags & EscapeFlags.AtomEscape == 0 {
                     s.error_at(
                         diagnostics.DECIMAL_ESCAPE_SEQUENCES_AND_BACKREFERENCES_ARE_NOT_ALLOWED_IN_A_CHARACTER_CLASS,
                         start,
@@ -194,7 +199,7 @@ pub fn Scanner.scan_escape_sequence(mut s: Scanner, src: [u8], flags: u32) -> co
             // '\uDDDD' and '\u{DDDDDD}'
             let extended = s.char(src) is .Some('{')
             s.state.pos -= 2
-            let code_point = s.scan_unicode_escape(src, (flags & EscapeFlags.ReportInvalidEscapeErrors != 0))
+            let code_point = s.scan_unicode_escape(src, flags & EscapeFlags.ReportInvalidEscapeErrors != 0)
             if extended {
                 if flags & EscapeFlags.AllowExtendedUnicodeEscape == 0 {
                     s.state.token_flags |= ast.TokenFlags.ContainsInvalidEscape
@@ -213,10 +218,12 @@ pub fn Scanner.scan_escape_sequence(mut s: Scanner, src: [u8], flags: u32) -> co
                 // In string literals, a high surrogate \u{...} followed by a low
                 // surrogate escape forms a single code point, exactly as adjacent
                 // UTF-16 code units would in a JavaScript string.
-                if (flags & EscapeFlags.RegularExpression == 0) && stringutil.is_high_surrogate(code_point)
-                    && s.scan_low_surrogate_escape(src, code_point) is .Some(combined) {
-                        return s.keep_rune(combined)
-                    }
+                if flags & EscapeFlags.RegularExpression == 0
+                    && stringutil.is_high_surrogate(code_point)
+                    && s.scan_low_surrogate_escape(src, code_point) is .Some(combined)
+                {
+                    return s.keep_rune(combined)
+                }
                 return s.keep_rune(code_point)
             }
             let .Some(code_point) = code_point else {
@@ -228,30 +235,31 @@ pub fn Scanner.scan_escape_sequence(mut s: Scanner, src: [u8], flags: u32) -> co
                     // \u{Low}) into a single code point in string literals, matching
                     // how adjacent UTF-16 code units pair in a JavaScript string.
                     if s.scan_low_surrogate_escape(src, code_point) is .Some(combined) { return s.keep_rune(combined) }
-                } else if (flags & EscapeFlags.AnyUnicodeMode != 0)
+                } else if flags & EscapeFlags.AnyUnicodeMode != 0
                     && s.char(src) is .Some('\\')
                     && s.char_at(src, 1) is .Some('u')
                     && !(s.char_at(src, 2) is .Some('{'))
                 {
-                    // In regex AnyUnicodeMode, combine \uHigh\uLow so scanClassRanges
+                    // In regex AnyUnicodeMode, combine \uHigh\uLow so that `scan_class_ranges`
                     // can compare the pair numerically. In non-unicode regex mode they
                     // are separate atoms, and extended \u{...} escapes never combine.
                     let saved_pos = s.state.pos
-                    let next_code_point = s.scan_unicode_escape(src, (flags & EscapeFlags.ReportInvalidEscapeErrors != 0))
-                    if next_code_point is .Some(next_code_point) && stringutil.is_low_surrogate(next_code_point) {
-                        return s.keep_rune(stringutil.surrogate_pair_to_code_point(code_point, next_code_point))
+                    if s.scan_unicode_escape(src, flags & EscapeFlags.ReportInvalidEscapeErrors != 0) is .Some(low)
+                        && stringutil.is_low_surrogate(low)
+                    {
+                        return s.keep_rune(stringutil.surrogate_pair_to_code_point(code_point, low))
                     }
                     s.state.pos = saved_pos
                 }
             }
             // Preserve lone surrogates in the cooked value. In a
-            // non-unicode regex this also lets scanClassRanges compare it numerically.
+            // non-unicode regex this also lets `scan_class_ranges` compare it numerically.
             s.keep_rune(code_point)
         }
         'x' => {
             // '\xDD'
             while s.state.pos < start + 4 {
-                if !(s.char(src) is .Some(ch) && stringutil.is_hex_digit(ch.to_u32())) {
+                if !(s.char(src) is .Some(ch) && std.text.is_ascii_hexdigit(ch)) {
                     s.state.token_flags |= ast.TokenFlags.ContainsInvalidEscape
                     if flags & EscapeFlags.ReportInvalidEscapeErrors != 0 {
                         s.error(diagnostics.HEXADECIMAL_DIGIT_EXPECTED)
@@ -261,7 +269,7 @@ pub fn Scanner.scan_escape_sequence(mut s: Scanner, src: [u8], flags: u32) -> co
                 s.state.pos += 1
             }
             s.state.token_flags |= ast.TokenFlags.HexEscape
-            let escaped_value = parse_int(s.value(src, s.slice(start + 2, s.state.pos)), 16, MAX_I64).to_u32()
+            let escaped_value = parse_int(s.value(src, s.slice(start + 2, s.state.pos)), 16, std.i64.MAX).to_u32()
             s.keep_rune(escaped_value)
         }
         // when encountering a LineContinuation (i.e. a backslash and a line terminator sequence),
@@ -282,10 +290,10 @@ pub fn Scanner.scan_escape_sequence(mut s: Scanner, src: [u8], flags: u32) -> co
                 s.state.pos += size.to_u32()
             }
             // LineContinuation: a backslash followed by a line terminator is "the empty code unit sequence".
-            if ch == 0x2028 || ch == 0x2029 { return core.Text.EMPTY }
-            if (flags & EscapeFlags.AnyUnicodeMode != 0)
-                || (flags & EscapeFlags.RegularExpression != 0)
-                    && (flags & EscapeFlags.AnnexB == 0)
+            if ch is 0x2028 | 0x2029 { return core.Text.EMPTY }
+            if flags & EscapeFlags.AnyUnicodeMode != 0
+                || flags & EscapeFlags.RegularExpression != 0
+                    && flags & EscapeFlags.AnnexB == 0
                     && is_identifier_part(ch)
             {
                 s.error_at(diagnostics.THIS_CHARACTER_CANNOT_BE_ESCAPED_IN_A_REGULAR_EXPRESSION, start, s.state.pos - start, [])
@@ -299,7 +307,7 @@ pub fn Scanner.scan_escape_sequence(mut s: Scanner, src: [u8], flags: u32) -> co
     }
 }
 
-// Known to be at \u
+/// The code point of the escape at the scanner, which must be at the `\` of a `\u`. `.None` if the escape is not valid.
 pub fn Scanner.scan_unicode_escape(mut s: Scanner, src: [u8], should_emit_invalid_escape_error: bool) -> Option<u32> {
     s.state.pos += 2
     let start = s.state.pos
@@ -312,8 +320,8 @@ pub fn Scanner.scan_unicode_escape(mut s: Scanner, src: [u8], should_emit_invali
     } else {
         s.state.token_flags |= ast.TokenFlags.UnicodeEscape
         let value: u32 = 0
-        while s.state.pos < start + 4 && s.char(src) is .Some(ch) && stringutil.is_hex_digit(ch.to_u32()) {
-            value = value << 4 | (if ch <= '9' { ch - '0' } else { (ch | 0x20) - 'a' + 10 }).to_u32()
+        while s.state.pos < start + 4 && s.char(src) is .Some(ch) && std.text.is_ascii_hexdigit(ch) {
+            value = value << 4 | std.num.digit_value(ch).to_u32()
             s.state.pos += 1
         }
         if s.state.pos == start + 4 { return .Some(value) }
@@ -355,13 +363,9 @@ pub fn Scanner.scan_unicode_escape(mut s: Scanner, src: [u8], should_emit_invali
     .Some(hex_value.to_u32())
 }
 
-// scanLowSurrogateEscape attempts to consume a low-surrogate Unicode escape
-// (either '\uLow' or '\u{Low}') immediately following an already-scanned high
-// surrogate and combine them into a single supplementary code point. This
-// mirrors how adjacent UTF-16 code units form a surrogate pair in a JavaScript
-// string, regardless of which escape syntax produced each half. On success it
-// returns the combined code point; otherwise it restores the scanner
-// position and returns None.
+/// The code point of the surrogate `high`, which was scanned just now, and the low surrogate that must follow it as an
+/// escape, `\uLow` or `\u{Low}`. Adjacent UTF-16 code units form a surrogate pair in a JavaScript string, regardless of
+/// which escape syntax produced each half. If there is none, the scanner does not move.
 pub fn Scanner.scan_low_surrogate_escape(mut s: Scanner, src: [u8], high: u32) -> Option<u32> {
     if !(s.char(src) is .Some('\\')) || !(s.char_at(src, 1) is .Some('u')) { return .None }
     let saved_pos = s.state.pos
@@ -369,17 +373,16 @@ pub fn Scanner.scan_low_surrogate_escape(mut s: Scanner, src: [u8], high: u32) -
     // Speculatively scan the escape with diagnostics suppressed: if it isn't a
     // low surrogate we rewind below, and the caller re-scans the same escape and
     // reports any error then, so reporting here would duplicate diagnostics.
-    let low = s.scan_unicode_escape(src, false)
-    if low is .Some(low) {
-        if stringutil.is_low_surrogate(low) { return .Some(stringutil.surrogate_pair_to_code_point(high, low)) }
+    if s.scan_unicode_escape(src, false) is .Some(low) && stringutil.is_low_surrogate(low) {
+        return .Some(stringutil.surrogate_pair_to_code_point(high, low))
     }
     s.state.pos = saved_pos
     s.state.token_flags = saved_token_flags
     .None
 }
 
-// Current character is known to be a backslash. Check for Unicode escape of the form '\uXXXX'
-// or '\u{XXXXXX}' and return the code point if a valid Unicode escape is found.
+/// The code point of the escape `\uXXXX` or `\u{XXXXXX}` at the scanner, or `.None` if it is not valid. The scanner must
+/// be at a backslash and does not move.
 pub fn Scanner.peek_unicode_escape(mut s: Scanner, src: [u8]) -> Option<u32> {
     if s.char_at(src, 1) is .Some('u') {
         let save_pos = s.state.pos

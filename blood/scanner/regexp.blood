@@ -54,46 +54,44 @@ pub fn Scanner.check_regular_expression_flag_availability(mut s: Scanner, flag: 
 
 @derive(Copy)
 priv struct GroupNameReference {
-    pub pos: u32,
-    pub end: u32,
-    pub name: core.Text,
+    pub pos: u32
+    pub end: u32
+    pub name: core.Text
 }
 
 @derive(Copy)
 priv struct DecimalEscapeValue {
-    pub pos: u32,
-    pub end: u32,
-    pub value: i64,
+    pub pos: u32
+    pub end: u32
+    pub value: i64
 }
 
 pub struct RegExpParser {
-    pub scanner: Scanner,
-    pub end: u32,
-    priv any_unicode_mode: bool,
-    priv unicode_sets_mode: bool,
-    priv annex_b: bool,
+    pub scanner: Scanner
+    pub end: u32
+    priv any_unicode_mode: bool
+    priv unicode_sets_mode: bool
+    priv annex_b: bool = true
 
-    priv any_unicode_mode_or_non_annex_b: bool,
-    priv named_capture_groups: bool,
+    priv any_unicode_mode_or_non_annex_b: bool = false
+    priv named_capture_groups: bool
 
-    // See scanClassSetExpression.
-    priv may_contain_strings: bool,
+    // See `scan_class_set_expression`.
+    priv may_contain_strings: bool = false
     // The number of all (named and unnamed) capturing groups defined in the regex.
-    priv number_of_capturing_groups: u32,
+    priv number_of_capturing_groups: u32 = 0
     // All named capturing groups defined in the regex, in the order of their definitions.
-    priv group_specifiers: Vec<str>,
+    priv group_specifiers: Vec<str> = []
     // All references to named capturing groups in the regex.
-    priv group_name_references: Vec<GroupNameReference>,
+    priv group_name_references: Vec<GroupNameReference> = []
     // All numeric backreferences within the regex.
-    priv decimal_escapes: Vec<DecimalEscapeValue>,
-    // A stack of scopes for named capturing groups. See scanGroupName.
-    priv named_capturing_groups: Vec<Vec<str>>,
+    priv decimal_escapes: Vec<DecimalEscapeValue> = []
+    // A stack of scopes for named capturing groups. See `scan_group_name`.
+    priv named_capturing_groups: Vec<Vec<str>> = []
 
-    // pendingLowSurrogate holds the low surrogate to emit on the next
-    // scanSourceCharacter call when Corsa has to split a non-BMP rune into
-    // UTF-16 surrogate code units in non-unicode mode. Strada did not need
-    // this bookkeeping because its source text was already indexed as UTF-16.
-    priv pending_low_surrogate: Option<u32>,
+    // The low surrogate that the next `scan_source_character` returns. Without a Unicode flag, a character above U+FFFF
+    // counts as two UTF-16 code units.
+    priv pending_low_surrogate: Option<u32> = .None
 }
 
 /// Is the decimal number `a` larger than `b`?
@@ -128,7 +126,10 @@ pub fn RegExpParser.error(mut r: RegExpParser, msg: diagnostics.Message, pos: u3
     r.scanner.error_at(msg, pos, length, args)
 }
 
-pub fn RegExpParser.text_byte(r: RegExpParser, src: [u8], i: u32) -> u8 { src[i.to_u64()] }
+/// Whether the byte before the current position is `ch`.
+pub fn RegExpParser.is_after(r: RegExpParser, src: [u8], ch: u8) -> bool {
+    r.pos() > 0 && src[(r.pos() - 1).to_u64()] == ch
+}
 
 // Disjunction ::= Alternative ('|' Alternative)*
 priv fn RegExpParser.scan_disjunction(mut r: RegExpParser, src: [u8], is_in_group: bool) {
@@ -297,21 +298,19 @@ priv fn RegExpParser.scan_alternative(mut r: RegExpParser, src: [u8], is_in_grou
                             if !max_str.is_empty() || r.char(src) is .Some('}') {
                                 r.error(diagnostics.INCOMPLETE_QUANTIFIER_DIGIT_EXPECTED, digits_start, 0, [])
                             } else {
-                                let s = std.text.from_scalar(ch.to_u32())
-                                r.error(diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, start, 1, [s])
+                                r.error(diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, start, 1, ["{"])
                                 is_previous_term_quantifiable = true
                                 continue
                             }
                         } else if !max_str.is_empty()
                             && is_larger_decimal(r.scanner.value(src, min_str), r.scanner.value(src, max_str))
-                                && (r.any_unicode_mode_or_non_annex_b || r.char(src) is .Some('}'))
-                            {
-                                r.error(diagnostics.NUMBERS_OUT_OF_ORDER_IN_QUANTIFIER, digits_start, r.pos() - digits_start, [])
-                            }
+                            && (r.any_unicode_mode_or_non_annex_b || r.char(src) is .Some('}'))
+                        {
+                            r.error(diagnostics.NUMBERS_OUT_OF_ORDER_IN_QUANTIFIER, digits_start, r.pos() - digits_start, [])
+                        }
                     } else if min_str.is_empty() {
                         if r.any_unicode_mode_or_non_annex_b {
-                            let s = std.text.from_scalar(ch.to_u32())
-                            r.error(diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, start, 1, [s])
+                            r.error(diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, start, 1, ["{"])
                         }
                         is_previous_term_quantifiable = true
                         continue
@@ -376,10 +375,10 @@ priv fn RegExpParser.scan_pattern_modifiers(mut r: RegExpParser, src: [u8], move
         if ch == stringutil.RUNE_ERROR || !is_identifier_part(ch) { break }
         match char_code_to_reg_exp_flag(ch) {
             .None => r.error(diagnostics.UNKNOWN_REGULAR_EXPRESSION_FLAG, r.pos(), size, []),
-            .Some(flag) if (curr_flags & flag != 0) => {
+            .Some(flag) if curr_flags & flag != 0 => {
                 r.error(diagnostics.DUPLICATE_REGULAR_EXPRESSION_FLAG, r.pos(), size, [])
             }
-            .Some(flag) if (flag & RegularExpressionFlags.Modifiers == 0) => {
+            .Some(flag) if flag & RegularExpressionFlags.Modifiers == 0 => {
                 r.error(diagnostics.THIS_REGULAR_EXPRESSION_FLAG_CANNOT_BE_TOGGLED_WITHIN_A_SUBPATTERN, r.pos(), size, [])
             }
             .Some(flag) => {
@@ -400,7 +399,7 @@ priv fn RegExpParser.scan_pattern_modifiers(mut r: RegExpParser, src: [u8], move
 //	| CharacterEscape
 //	| 'k<' RegExpIdentifierName '>'
 priv fn RegExpParser.scan_atom_escape(mut r: RegExpParser, src: [u8]) {
-    assert(r.pos() > 0 && r.text_byte(src, r.pos() - 1) == '\\')
+    assert(r.is_after(src, '\\'))
     let ch = r.char(src)
     if ch is .Some('k') {
         r.inc_pos(1)
@@ -432,16 +431,12 @@ priv fn RegExpParser.scan_atom_escape(mut r: RegExpParser, src: [u8]) {
 
 // DecimalEscape ::= [1-9] [0-9]*
 priv fn RegExpParser.scan_decimal_escape(mut r: RegExpParser, src: [u8]) -> bool {
-    assert(r.pos() > 0 && r.text_byte(src, r.pos() - 1) == '\\')
+    assert(r.is_after(src, '\\'))
     if r.char(src) is .Some(ch) && ch >= '1' && ch <= '9' {
         let start = r.pos()
         r.scan_digits(src)
-        let val = parse_int(r.scanner.value(src, r.scanner.state.token_value), 10, MAX_I64)
-        r.decimal_escapes.push(DecimalEscapeValue {
-            pos: start,
-            end: r.pos(),
-            value: val,
-        })
+        let val = parse_int(r.scanner.value(src, r.scanner.state.token_value), 10, std.i64.MAX)
+        r.decimal_escapes.push(DecimalEscapeValue { pos: start, end: r.pos(), value: val })
         return true
     }
     false
@@ -451,16 +446,15 @@ priv fn RegExpParser.scan_decimal_escape(mut r: RegExpParser, src: [u8]) -> bool
 //
 //	| `c` ControlLetter
 //	| IdentityEscape
-//	| (Other sequences handled by `scanEscapeSequence`)
+//	| (Other sequences handled by `scan_escape_sequence`)
 //
 // IdentityEscape ::=
 //
 //	| '^' | '$' | '/' | '\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
 //	| [~AnyUnicodeMode] (any other non-identifier characters)
 pub fn RegExpParser.scan_character_escape(mut r: RegExpParser, src: [u8], atom_escape: bool) -> core.Text {
-    assert(r.pos() > 0 && r.text_byte(src, r.pos() - 1) == '\\')
-    let ch = r.char(src)
-    match ch {
+    assert(r.is_after(src, '\\'))
+    match r.char(src) {
         .None => {
             r.error(diagnostics.UNDETERMINED_CHARACTER_ESCAPE, r.pos() - 1, 1, [])
             r.scanner.keep("\\")
@@ -468,7 +462,7 @@ pub fn RegExpParser.scan_character_escape(mut r: RegExpParser, src: [u8], atom_e
         .Some('c') => {
             r.inc_pos(1)
             let ch = r.char(src)
-            if ch is .Some(ch) && stringutil.is_ascii_letter(ch.to_u32()) {
+            if ch is .Some(ch) && std.text.is_ascii_alpha(ch) {
                 r.inc_pos(1)
                 return r.scanner.keep_rune((ch & 0x1F).to_u32())
             }
@@ -485,7 +479,7 @@ pub fn RegExpParser.scan_character_escape(mut r: RegExpParser, src: [u8], atom_e
             r.scanner.keep_rune(ch.to_u32())
         }
         _ => {
-            r.dec_pos(1) // back up to include the backslash for scanEscapeSequence
+            r.dec_pos(1) // back up to include the backslash for `scan_escape_sequence`
             let flags = EscapeFlags.RegularExpression
             if r.annex_b { flags |= EscapeFlags.AnnexB }
             if r.any_unicode_mode { flags |= EscapeFlags.AnyUnicodeMode }
@@ -496,7 +490,7 @@ pub fn RegExpParser.scan_character_escape(mut r: RegExpParser, src: [u8], atom_e
 }
 
 priv fn RegExpParser.scan_group_name(mut r: RegExpParser, src: [u8], is_reference: bool) {
-    assert(r.pos() > 0 && r.text_byte(src, r.pos() - 1) == '<')
+    assert(r.is_after(src, '<'))
     r.scanner.state.token_start = r.pos()
     if !r.scanner.scan_identifier(src, 0, .RegExpGroupName) {
         r.error(diagnostics.EXPECTED_A_CAPTURING_GROUP_NAME, r.pos(), 0, [])
@@ -569,7 +563,7 @@ pub fn RegExpParser.scan_source_character(mut r: RegExpParser, src: [u8]) -> cor
             // Not a valid rune; consume one raw byte.
             r.inc_pos(1)
             // Go `string(byte)`. The text has a byte here that is not valid UTF-8, or it ends inside a character.
-            return r.scanner.keep_rune(r.text_byte(src, r.pos() - 1).to_u32())
+            return r.scanner.keep_rune(src[(r.pos() - 1).to_u64()].to_u32())
         }
         if ch >= 0x10000 {
             // Non-BMP character: emit the high surrogate first WITHOUT advancing.
@@ -603,7 +597,7 @@ pub fn RegExpParser.scan_expected_char(mut r: RegExpParser, src: [u8], ch: u8) {
 
 pub fn RegExpParser.scan_digits(mut r: RegExpParser, src: [u8]) {
     let start = r.pos()
-    while r.pos() < r.end && (r.char(src) is .Some(ch) && stringutil.is_digit(ch.to_u32())) { r.inc_pos(1) }
+    while r.pos() < r.end && r.char(src) is .Some(ch) && std.text.is_ascii_digit(ch) { r.inc_pos(1) }
     r.scanner.state.token_value = r.scanner.slice(start, r.pos())
 }
 
@@ -664,17 +658,8 @@ pub fn Scanner.check_reg_exp(mut s: Scanner, src: [u8], end: u32, flags: u32, na
         end,
         any_unicode_mode: flags & RegularExpressionFlags.AnyUnicodeMode != 0,
         unicode_sets_mode: flags & RegularExpressionFlags.UnicodeSets != 0,
-        annex_b: true,
-        any_unicode_mode_or_non_annex_b: false,
         named_capture_groups,
-        may_contain_strings: false,
-        number_of_capturing_groups: 0,
-        group_specifiers: [],
-        group_name_references: [],
-        decimal_escapes: [],
-        named_capturing_groups: [],
-        pending_low_surrogate: .None,
     }
     parser.run(src)
-    for e in move parser.scanner.errors { s.errors.push(e) }
+    s.errors.append_move(move parser.scanner.errors)
 }

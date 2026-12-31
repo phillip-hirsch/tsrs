@@ -5,7 +5,7 @@ namespace locale
 pub fn is_valid(text: [u8]) -> bool {
     if text.is_empty() { return false }
     if is_grandfathered(text) { return true }
-    let s = Scanner { text: [if b == '_' { '-' } else if b >= 'A' && b <= 'Z' { b + 32 } else { b } for b in text], size: text.len(), token_start: 0, token_len: 0, start: 0, end: 0, next: 0 }
+    let s = Scanner { text: [if b == '_' { '-' } else { std.text.ascii_lower(b) } for b in text], size: text.len() }
     try {
         s.scan()?
         if s.token_len <= 1 {
@@ -32,14 +32,14 @@ priv struct Scanner {
     pub text: Vec<u8> // in lower case, with `-` for each `_`. What is after `size` stays, as in Go.
     pub size: u64
     // Where Go's `token` points to. It stays there when the text moves.
-    pub token_start: u64
-    priv token_len: u64
-    pub start: u64
-    pub end: u64
-    pub next: u64
+    pub token_start: u64 = 0
+    priv token_len: u64 = 0
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub next: u64 = 0
 }
 
-priv fn Scanner.token(s: Scanner) -> [u8] { s.text.view_of()[s.token_start..s.token_start + s.token_len] }
+priv fn Scanner.token(s: Scanner) -> [u8] { s.text[s.token_start..s.token_start + s.token_len] }
 priv fn Scanner.token_is(s: Scanner, text: str) -> bool { s.token().eq(text) }
 
 /// Goes to the next token, which is empty at the end, and returns the end of the last one.
@@ -78,11 +78,12 @@ priv fn Scanner.accept_min_size(mut s: Scanner, least: u64) -> u64 fails { NoLoc
 
 /// Puts `text` in the place of a range. What follows moves.
 priv fn Scanner.put(mut s: Scanner, start: u64, end: u64, text: [u8]) {
-    let rest = s.text.view_of()[end..s.size].to_vec()
-    s.size = start + text.len() + rest.len()
+    let count = s.size - end
+    let rest_start = start + text.len()
+    s.size = rest_start + count
     if s.size > s.text.len() { s.text.resize_u8(s.size, 0) }
-    for i in 0..text.len() { s.text[start + i] = text[i] }
-    for i in 0..rest.len() { s.text[start + text.len() + i] = rest[i] }
+    s.text.copy_within(rest_start, end, count)
+    s.text.copy_from_slice(start, text, 0, text.len())
 }
 
 /// Go `parseTag`: language, script, region and variants. Returns their end.
@@ -110,7 +111,7 @@ priv fn Scanner.parse_variants(mut s: Scanner, move end: u64) -> u64 fails { NoL
     let is_sorted = true
     while s.token_len >= 4 {
         let .Some(variant) = find(VARIANTS, s.token()) else { fail NoLocale {} }
-        if is_sorted && variants.len() > 0 && variants[variants.len() - 1] >= variant { is_sorted = false }
+        if is_sorted && !variants.is_empty() && variants[variants.len() - 1] >= variant { is_sorted = false }
         variants.push(variant)
         // Go gives up here, but only if this one is the first in the wrong order.
         if !is_sorted && variants.len() > 8 && is_ascending(variants[..variants.len() - 1]) { break }
@@ -119,11 +120,11 @@ priv fn Scanner.parse_variants(mut s: Scanner, move end: u64) -> u64 fails { NoL
     }
     if is_sorted { return end }
     variants.sort()
+    variants.dedup()
     let names: Vec<u8> = []
-    for i in 0..variants.len() {
-        if i > 0 && variants[i] == variants[i - 1] { continue }
-        if i > 0 { names.push('-') }
-        names.append_cloned(std.bytes.of_str(VARIANTS[variants[i]]))
+    for variant in variants {
+        if !names.is_empty() { names.push('-') }
+        names.push_bytes(VARIANTS[variant])
     }
     s.start = start
     let new_end = start + names.len()
@@ -200,18 +201,18 @@ priv fn Scanner.parse_keys(mut s: Scanner, attributes_end: u64) -> u64 fails { N
         while s.token_len == 2 {
             let key_start = s.start
             end = s.parse_key()?
-            keys.push(s.text.view_of()[key_start..end].to_vec())
+            keys.push(s.text[key_start..end].to_vec())
         }
-        keys.sort_by { a, b => a.view_of()[..2].cmp(b.view_of()[..2]) }
+        keys.sort_by { a, b => a[..2].cmp(b[..2]) }
         let sorted: Vec<u8> = []
         for i in 0..keys.len() {
-            if i > 0 && keys[i].view_of()[..2].eq(keys[i - 1].view_of()[..2]) {
+            if i > 0 && keys[i][..2].eq(keys[i - 1][..2]) {
                 // The same key again must have the same value.
                 if keys[i] != keys[i - 1] { fail NoLocale {} }
                 continue
             }
             if i > 0 { sorted.push('-') }
-            sorted.append_cloned(keys[i])
+            sorted.push_bytes(keys[i])
         }
         let new_end = start + sorted.len()
         if new_end < end {
@@ -222,7 +223,7 @@ priv fn Scanner.parse_keys(mut s: Scanner, attributes_end: u64) -> u64 fails { N
             s.end -= less
             end = new_end
         }
-        for i in 0..sorted.len() { s.text[start + i] = sorted[i] }
+        s.text.copy_from_slice(start, sorted, 0, sorted.len())
         break
     }
     end
@@ -289,9 +290,6 @@ priv fn letters(code: [u8]) -> Option<u64> {
 priv fn has(bits: [u64], number: u64) -> bool { bits[number / 64] >> (number % 64) & 1 != 0 }
 
 /// The place of `name` in `names`, which has the variants in Go's order.
-priv fn find(names: [str], name: [u8]) -> Option<u64> {
-    for i in 0..names.len() { if name.eq(names[i]) { return .Some(i) } }
-    .None
-}
+priv fn find(names: [str], name: [u8]) -> Option<u64> { names.find_index { known => name.eq(known) } }
 
 priv fn contains(names: [str], name: [u8]) -> bool { find(names, name).is_some() }

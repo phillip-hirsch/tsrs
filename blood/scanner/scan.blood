@@ -1,3 +1,6 @@
+// Kernel: scan finishes short tokens, plain strings and plain integers from tables and whole words, and leaves the rest to scan_any.
+// Reference: blood/scanner/scan.blood#Scanner.scan_any
+// Test: blood/scanner/scan_paths_tests.blood#both ways to scan agree on every short text of difficult bytes
 /// The scanner. It does not have the text: each function that reads it gets `src`, the text of the file and `core.PADDING` after it, so that
 /// wide loads stay in bounds. The parser passes the text in the tree, which is the only copy. Positions are byte offsets,
 /// and a token value is a `core.Text` handle to the source, or to `Scanner.pool` when it had to be computed (an escape,
@@ -11,13 +14,13 @@
 /// comment), `take_state` and `restore_state` move the comment directives too. Neither covers the buffered errors.
 namespace scanner
 
-/// Scans the next token. Kept out of line even with a profile: a copy in every caller costs more in the instruction cache
-/// than the call.
-///
-/// This, `scan_after_space` and `scan_after_white_space` finish the short tokens, each with its own copy of
-/// `scan_short_token`: the processor predicts the kind of a token from the address of the branch, and what follows a space, a
-/// line break or another token differs. The other functions are only called in tail position, so that the common way through
-/// here needs no stack frame.
+// Kept out of line even with a profile: a copy in every caller costs more in the instruction cache than the call.
+//
+// This, `scan_after_space` and `scan_after_white_space` finish the short tokens, each with its own copy of
+// `scan_short_token`: the processor predicts the kind of a token from the address of the branch, and what follows a
+// space, a line break or another token differs. The other functions are only called in tail position, so that the
+// common way through here needs no stack frame.
+/// Scans the next token.
 @inline(never)
 @overflow(wrap)
 pub fn Scanner.scan(mut s: Scanner, src: [u8]) -> ast.Kind {
@@ -101,7 +104,8 @@ priv fn Scanner.scan_short_token(mut s: Scanner, src: [u8], pos: u64) -> ast.Kin
     s.scan_any(src)
 }
 
-/// A string without an escape that ends on its line. Like `scan`, this leaves the rest to `scan_any` in tail position.
+// Like `scan`, this leaves the rest to `scan_any` in tail position.
+/// A string without an escape that ends on its line.
 @inline(never)
 @overflow(wrap)
 priv fn Scanner.scan_plain_string(mut s: Scanner, src: [u8], start: u64) -> ast.Kind {
@@ -200,7 +204,6 @@ priv fn Scanner.scan_any_identifier(mut s: Scanner, src: [u8], pos: u64) -> ast.
 priv fn Scanner.scan_any(mut s: Scanner, src: [u8]) -> ast.Kind {
     loop {
         let pos = s.state.pos
-        let bytes = src
         let byte = loop {
             if pos >= s.end {
                 s.state.pos = pos
@@ -208,7 +211,7 @@ priv fn Scanner.scan_any(mut s: Scanner, src: [u8]) -> ast.Kind {
                 s.state.token = .EndOfFile
                 return .EndOfFile
             }
-            let byte = bytes[pos.to_u64()]
+            let byte = src[pos.to_u64()]
             if s.skip_trivia {
                 // Skip ASCII white space here, without the frame of the Unicode trivia path.
                 match byte {
@@ -372,8 +375,8 @@ priv fn Scanner.scan_byte_asterisk(mut s: Scanner, src: [u8]) -> Option<ast.Kind
     } else {
         s.state.pos += 1
         if s.state.skip_jsdoc_leading_asterisks != 0
-            && (s.state.token_flags & ast.TokenFlags.PrecedingJSDocLeadingAsterisks == 0)
-            && (s.state.token_flags & ast.TokenFlags.PrecedingLineBreak != 0)
+            && s.state.token_flags & ast.TokenFlags.PrecedingJSDocLeadingAsterisks == 0
+            && s.state.token_flags & ast.TokenFlags.PrecedingLineBreak != 0
         {
             s.state.token_flags |= ast.TokenFlags.PrecedingJSDocLeadingAsterisks
             return .None
@@ -415,7 +418,7 @@ priv fn Scanner.scan_byte_minus(mut s: Scanner, src: [u8]) -> Option<ast.Kind> {
 
 priv fn Scanner.scan_byte_dot(mut s: Scanner, src: [u8]) -> Option<ast.Kind> {
     let next = s.char_at(src, 1)
-    let token = if (next is .Some(ch) && stringutil.is_digit(ch.to_u32())) {
+    let token = if next is .Some(ch) && std.text.is_ascii_digit(ch) {
         s.scan_number(src)
     } else if next is .Some('.') && s.char_at(src, 2) is .Some('.') {
         s.state.pos += 3
@@ -497,8 +500,8 @@ priv fn Scanner.scan_byte_slash(mut s: Scanner, src: [u8]) -> Option<ast.Kind> {
     .Some(token)
 }
 
-// After the first line break, only the closing delimiter and final line start remain relevant.
-// Keep the final line start for comment directives; CRLF ends after LF, like the scalar loop.
+/// Goes to the end of a comment after its first line break. Returns whether it is closed and where its last line
+/// starts, for comment directives.
 priv fn Scanner.scan_multi_line_comment_tail(mut s: Scanner, src: [u8]) -> (bool, u32) {
     let start = s.state.pos.to_u64()
     let end = s.end.to_u64()
@@ -507,7 +510,7 @@ priv fn Scanner.scan_multi_line_comment_tail(mut s: Scanner, src: [u8]) -> (bool
     let line_start = close
     while line_start > start {
         let b = text[line_start - 1]
-        if b == '\n' || b == '\r' { break }
+        if b is '\n' | '\r' { break }
         if (b == 0xA8 || b == 0xA9) && line_start >= start + 3 && text[line_start - 2] == 0x80 && text[line_start - 3] == 0xE2 { break }
         line_start -= 1
     }
@@ -517,9 +520,8 @@ priv fn Scanner.scan_multi_line_comment_tail(mut s: Scanner, src: [u8]) -> (bool
 }
 
 priv fn Scanner.scan_byte_number(mut s: Scanner, src: [u8]) -> Option<ast.Kind> {
-    let ch = s.char(src)
-    if ch is .Some('0') {
-        if s.char_at(src, 1) is .Some('X') || s.char_at(src, 1) is .Some('x') {
+    if s.char(src) is .Some('0') {
+        if s.char_at(src, 1) is .Some('X' | 'x') {
             let start = s.state.pos
             s.state.pos += 2
             let digits = s.scan_hex_digits(src, 1, .{ scan_as_many_as_possible: true, can_have_separators: true })
@@ -532,7 +534,7 @@ priv fn Scanner.scan_byte_number(mut s: Scanner, src: [u8]) -> Option<ast.Kind> 
             s.state.token_flags |= ast.TokenFlags.HexSpecifier
             return .Some(s.scan_big_int_suffix(src))
         }
-        if s.char_at(src, 1) is .Some('B') || s.char_at(src, 1) is .Some('b') {
+        if s.char_at(src, 1) is .Some('B' | 'b') {
             s.state.pos += 2
             let (value, has_digits) = s.scan_binary_or_octal_digits(src, 2, "0b")
             if has_digits {
@@ -544,7 +546,7 @@ priv fn Scanner.scan_byte_number(mut s: Scanner, src: [u8]) -> Option<ast.Kind> 
             s.state.token_flags |= ast.TokenFlags.BinarySpecifier
             return .Some(s.scan_big_int_suffix(src))
         }
-        if s.char_at(src, 1) is .Some('O') || s.char_at(src, 1) is .Some('o') {
+        if s.char_at(src, 1) is .Some('O' | 'o') {
             s.state.pos += 2
             let (value, has_digits) = s.scan_binary_or_octal_digits(src, 8, "0o")
             if has_digits {
@@ -622,9 +624,7 @@ priv fn Scanner.scan_byte_greater_than(mut s: Scanner, src: [u8]) -> Option<ast.
 }
 
 priv fn Scanner.scan_byte_question(mut s: Scanner, src: [u8]) -> Option<ast.Kind> {
-    let token = if s.char_at(src, 1) is .Some('.')
-        && !(s.char_at(src, 2) is .Some(ch) && stringutil.is_digit(ch.to_u32()))
-    {
+    let token = if s.char_at(src, 1) is .Some('.') && !(s.char_at(src, 2) is .Some(ch) && std.text.is_ascii_digit(ch)) {
         s.state.pos += 2
         ast.Kind.QuestionDotToken
     } else if s.char_at(src, 1) is .Some('?') {
@@ -681,8 +681,7 @@ priv fn Scanner.scan_byte_identifier(mut s: Scanner, src: [u8]) -> ast.Kind {
     let start = s.state.pos
     s.state.pos += 1
     s.scan_table_while(src, IS_ASCII_IDENTIFIER_PART)
-    let ch = s.char(src)
-    if !(ch is .Some(ch) && !(ch < stringutil.RUNE_SELF.to_u8() && ch != '\\')) {
+    if !(s.char(src) is .Some(ch) && (ch >= 0x80 || ch == '\\')) {
         s.state.token_value = s.slice(start, s.state.pos)
         return get_identifier_token(s.value(src, s.state.token_value))
     }
@@ -737,8 +736,7 @@ priv fn Scanner.scan_byte_default(mut s: Scanner, src: [u8]) -> Option<ast.Kind>
     if stringutil.is_white_space_single_line(ch) {
         s.state.pos += size
 
-        // If we get here and it's not 0x0085 (nextLine), then we're handling non-ASCII whitespace.
-        // Handle skipTrivia like we do in the space case above.
+        // U+0085 (next line) is always skipped. Other white space becomes a token if the scanner keeps trivia.
         if ch == 0x0085 || s.skip_trivia { return .None }
 
         loop {
@@ -771,9 +769,9 @@ priv fn Scanner.process_comment_directive(mut s: Scanner, src: [u8], start: u32,
     let pos = start.to_u64()
     if multiline {
         // Skip whitespace
-        while pos < end_u && (text[pos] == ' ' || text[pos] == '\t') { pos += 1 }
+        while pos < end_u && text[pos] is ' ' | '\t' { pos += 1 }
         // Skip combinations of / and *
-        while pos < end_u && (text[pos] == '/' || text[pos] == '*') { pos += 1 }
+        while pos < end_u && text[pos] is '/' | '*' { pos += 1 }
     } else {
         // Skip opening //
         pos += 2
@@ -781,7 +779,7 @@ priv fn Scanner.process_comment_directive(mut s: Scanner, src: [u8], start: u32,
         while pos < end_u && text[pos] == '/' { pos += 1 }
     }
     // Skip whitespace
-    while pos < end_u && (text[pos] == ' ' || text[pos] == '\t') { pos += 1 }
+    while pos < end_u && text[pos] is ' ' | '\t' { pos += 1 }
     // Directive must start with '@'
     if !(pos < end_u && text[pos] == '@') { return }
     pos += 1
