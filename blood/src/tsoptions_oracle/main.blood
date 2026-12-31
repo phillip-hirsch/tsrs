@@ -1,0 +1,255 @@
+/// Compares `tsconfig.json` files and command lines with Go:
+///
+///     tsrs-blood-tsoptions FILE [THREADS]
+///                                      print what the scenarios in FILE give, in the format of tools/oracle/tsoptions/main.go. With THREADS all
+///                                      of them read all configs twice, with one cache for the configs that others extend.
+///     tsrs-blood-tsoptions bench FILE THREADS ROUNDS cold|fs|all|command
+///                                      measure it
+namespace tsoptions_oracle;
+
+pub fn main() needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow } {
+    let args = std.os.args();
+    if args.len() == 1 { provide { std.tasks.PoolTasks } { return run_file(args[0], 0)?; } }
+    if args.len() == 2 { provide { std.tasks.PoolTasks } { return run_file(args[0], std.text.parse_u64(args[1])?)?; } }
+    if args.len() == 5 && args[0] == "bench" { provide { std.tasks.PoolTasks } { return bench(args[1], std.text.parse_u64(args[2])?, std.text.parse_u64(args[3])?, args[4])?; } }
+    std.sys.Stdio.eprintln("usage: tsrs-blood-tsoptions FILE [THREADS]|bench FILE THREADS ROUNDS cold|fs|all|command");
+}
+
+/// What Go prints about a scenario.
+struct Lines { list: Vec<str> = [] }
+
+@derive(std.Json)
+struct Output {
+    name: str
+    lines: Vec<str>
+}
+
+/// Bytes that aren't UTF-8 are written in a way that JSON keeps, as in main.go.
+fn show(v: [u8]) -> str {
+    let text = core.display(v);
+    if v.eq(text) { return text; }
+    let result: Vec<u8> = [];
+    let i: u64 = 0;
+    while i < v.len() {
+        let (r, size) = stringutil.decode_rune(v[i..]);
+        if r == 0xfffd && size == 1 {
+            let digits = std.bytes.of_str("0123456789abcdef");
+            result.append_cloned([92, 'x', digits[(v[i] >> 4).to_u64()], digits[(v[i] & 15).to_u64()]]);
+        } else { for b in v[i..i + size] { result.push(b); } }
+        i += size;
+    }
+    core.display(result)
+}
+fn yes(v: bool) -> str { if v { "true" } else { "false" } }
+
+fn Lines.add(mut out: Lines, name: str, values: [str]) {
+    let line = name.clone();
+    for value in values {
+        line.push("|");
+        line.push(value);
+    }
+    out.list.push(line);
+}
+
+fn Lines.sorted(mut out: Lines, name: str, move values: Vec<Vec<u8>>) {
+    values.sort_by { a, b => std.bytes.cmp(a, b) };
+    for value in values { out.add(name, [show(value)]); }
+}
+
+fn json_text(v: tsoptions.Value) -> str { if v.to_json() is .Some(text) { show(text) } else { "no JSON" } }
+fn strings(list: [Vec<u8>]) -> tsoptions.Value { .Array([tsoptions.Value.String(s.clone()) for s in list]) }
+
+fn tristate_number(t: core.Tristate) -> i32 {
+    match t {
+        .Unknown => 0
+        .False => 1
+        .True => 2
+    }
+}
+
+/// The two ends of a number's type count as the same, since what Go gives for a number outside of it depends on the processor. See main.go.
+const OUT_OF_RANGE: str = "out of range";
+
+fn Lines.number(mut out: Lines, name: str, key: str, value: i32) {
+    if value != 0 { out.add(name, [key.clone(), if value == std.i32.MIN || value == std.i32.MAX { OUT_OF_RANGE } else { "$value" }]); }
+}
+
+fn Lines.optional(mut out: Lines, name: str, key: str, value: Option<i64>) {
+    if value is .Some(n) { out.add(name, [key.clone(), if n == std.i64.MIN || n == std.i64.MAX { OUT_OF_RANGE } else { "$n" }]); }
+}
+fn Lines.text(mut out: Lines, name: str, key: str, value: [u8]) { if value.len() > 0 { out.add(name, [key.clone(), json_text(.String(value.to_vec()))]); } }
+fn Lines.list(mut out: Lines, name: str, key: str, value: Option<Vec<Vec<u8>>>) { if value is .Some(list) { out.add(name, [key.clone(), json_text(strings(list))]); } }
+
+fn Lines.paths(mut out: Lines, name: str, key: str, value: Option<core.PathMappings>) {
+    let .Some(paths) = value else { return };
+    let map: core.ByteMap<tsoptions.Value> = core.ByteMap.new();
+    for i in 0..paths.len() { map.set(paths.key_at(i), strings(paths.substitutions_at(i))); }
+    out.add(name, [key.clone(), json_text(.Object(map))]);
+}
+
+fn position(p: u32) -> str { if p == core.NO_POS { "-1" } else { "$p" } }
+
+fn Lines.diagnostic(mut out: Lines, name: str, d: tsoptions.Diagnostic) {
+    out.add(name, [show(d.file), position(d.loc.pos), position(d.loc.end), "${d.message.code()}", category_name(d.message), d.text()]);
+    for related in d.related_information { out.diagnostic("$name related", related); }
+}
+
+fn Lines.diagnostics(mut out: Lines, name: str, list: [tsoptions.Diagnostic]) { for d in list { out.diagnostic(name, d); } }
+
+fn pairs(m: Option<Vec<(Vec<u8>, Vec<u8>)>>) -> str {
+    let .Some(m) = m else { return "nil" };
+    let texts: Vec<str> = [];
+    for i in 0..m.len() { texts.push("${show(m[i].0)}=${show(m[i].1)}"); }
+    std.text.join(texts, ",")
+}
+
+fn list_text(list: Option<Vec<Vec<u8>>>) -> str { if list is .Some(list) { "${list.len()}:${std.text.join([show(v) for v in list], ",")}" } else { "nil" } }
+
+fn Lines.mapper(mut out: Lines, m: contentmapper.Mapper) {
+    let options: [u8] = if m.options is .Some(options) { options.view_of() } else { "" };
+    out.add("mapper", [show(m.package), list_text(.Some(m.extensions.clone())), list_text(m.include), pairs(m.output_extensions), show(options), yes(m.options.is_none())]);
+    let manifest = m.manifest;
+    out.add("manifest", [
+        show(manifest.name), show(manifest.version), list_text(.Some(manifest.exec.clone())), list_text(.Some(manifest.compiler_options.clone())), yes(manifest.dynamic_config),
+        pairs(manifest.default_output_extensions), list_text(manifest.default_extensions),
+    ]);
+    out.add("mapper place", [show(m.package_directory), show(m.identity())]);
+    let extensions: Vec<Vec<u8>> = [b".js".to_vec(), b".json".to_vec(), b".d.ts".to_vec(), b".TS".to_vec()];
+    for extension in m.extensions { extensions.push(extension.clone()); }
+    for extension in extensions { out.add("virtual extension", [show(extension), yes(contentmapper.is_supported_virtual_extension(extension))]); }
+}
+
+fn location(p: tsoptions.ParsedCommandLine, loc: Option<core.TextRange>) -> str { if loc is .Some(range) { "${show(p.config_name())} ${range.pos}-${range.end}" } else { "nowhere" } }
+
+/// One part of a scenario, ready to run.
+struct Scenario {
+    kind: str
+    cwd: Vec<u8>
+    fs: vfs.FS
+    later: Option<vfs.FS>
+    args: Vec<Vec<u8>>
+    others: Vec<Vec<u8>>
+    configs: Vec<Vec<u8>>
+    text: Vec<u8>
+    texts: Vec<Vec<u8>>
+    base: Vec<u8>
+    workspace: Option<Vec<Vec<u8>>>
+    probes: Vec<Vec<u8>>
+}
+
+fn Scenario.release(move s: Scenario) {
+    let Scenario { fs, later, .. } = move s;
+    fs.release();
+    if move later is .Some(fs) { fs.release(); }
+}
+
+fn Lines.command_line(mut out: Lines, s: Scenario, p: tsoptions.ParsedCommandLine) needs { std.os.Libc } {
+    out.compiler_options(p.compiler_options);
+    if p.type_acquisition is .Some(t) { out.type_acquisition(t); } else { out.add("typeAcquisition", ["nil"]); }
+    out.add("raw", [json_text(p.raw)]);
+    if p.compile_on_save is .Some(v) { out.add("compileOnSave", [yes(v)]); }
+    for i in 0..p.file_names.len() { out.add("file", [show(p.file_names[i]), show(p.root_file_name_for_diagnostic(i))]); }
+    out.add("literal", ["${p.literal_file_names().len()}", "${p.file_paths().len()}"]);
+    let references: [core.ProjectReference] = if p.project_references is .Some(list) { list.view_of() } else { [] };
+    for i in 0..references.len() {
+        out.add("reference", [show(references[i].path), show(references[i].original_path), yes(references[i].circular)]);
+        let error = tsoptions.create_diagnostic_at_reference_syntax(p, i, diagnostics.FILE_0_NOT_FOUND, [core.display(references[i].path)]);
+        if error is .Some(d) { out.diagnostic("reference error", d); } else { out.add("reference error", ["nil"]); }
+    }
+    for path in p.resolved_project_reference_paths() { out.add("reference path", [show(path)]); }
+    let errors = p.get_config_file_parsing_diagnostics();
+    out.diagnostics("error", errors);
+    out.add("errors", ["${p.errors.len()}"]);
+    for file in p.extended_source_files { out.add("extended", [show(file)]); }
+    out.add("name", [show(p.config_name()), show(p.config_file_name()), show(p.base_directory())]);
+    let matches = p.possible_matches();
+    let directories: Vec<Vec<u8>> = [];
+    for directory in matches.wildcard_directories {
+        let line = directory.path.clone();
+        line.push_bytes(if directory.recursive { " true" } else { " false" });
+        directories.push(line);
+    }
+    out.sorted("wildcard", directories);
+    out.sorted("glob", [g.to_bytes() for g in matches.globs]);
+    let mappers = p.content_mappers();
+    for i in 0..mappers.len() {
+        out.mapper(mappers[i]);
+        if i == 0 { out.add("mapper location", [location(p, tsoptions.get_content_mapper_diagnostic_location(p))]); }
+        let paths: Vec<Vec<tsoptions.OptionPathSegment>> = [
+            [], [.Property(b"a".to_vec())], [.Property(b"b".to_vec()), .Index(1)], [.Property(b"b".to_vec()), .Index(0), .Property(b"c".to_vec())],
+        ];
+        for path in paths { out.add("mapper option", [location(p, tsoptions.get_content_mapper_option_diagnostic_location(p, i, path))]); }
+    }
+    out.add("mapper extensions", [list_text(.Some(p.content_mapper_extensions()))]);
+    for r in p.content_mapper_extension_rewrites() { out.add("rewrite", ["{${show(r.source)} ${show(r.target)} ${yes(r.runtime)}}"]); }
+    for text in if s.kind == "command" { [] } else { s.probes.view_of() } {
+        let path = tspath.to_rooted_path(text, s.cwd);
+        let key = p.case_sensitivity().path_key(path);
+        let (spec, is_default) = p.get_matched_include_spec(path);
+        let mapper = if p.get_content_mapper_for_file_name(path) is .Some(i) { "$i" } else { "-1" };
+        out.add("probe", [
+            show(path), show(p.get_matched_file_spec(path)), show(spec), yes(is_default), yes(p.possibly_matches_file_name(matches, path)), yes(p.possibly_matches_directory_name(matches, key)),
+            yes(p.is_excluded_directory(path)), mapper, show(p.content_mapper_extension_for_file_name(path)),
+        ]);
+    }
+    out.outputs(p);
+    let name: Vec<u8> = if p.config_name().len() > 0 { p.config_name().to_vec() } else { tspath.resolve(s.cwd, "tsconfig.json") };
+    let depth = "\n        \"maxNodeModuleJsDepth\": ";
+    out.add("show", [show(tsoptions.show_config(p, name)).replace("${depth}9223372036854775807", "${depth}$OUT_OF_RANGE").replace("${depth}-9223372036854775808", "${depth}$OUT_OF_RANGE")]);
+}
+
+fn Lines.outputs(mut out: Lines, p: tsoptions.ParsedCommandLine) {
+    let directory = p.common_source_directory();
+    out.add("common directory", [show(directory)]);
+    for file in p.get_output_file_names() { out.add("output", [show(file)]); }
+    out.add("build info", [show(p.get_build_info_file_name())]);
+    out.add("default lib", [tsoptions.get_default_lib_file_name(p.compiler_options)]);
+    let libs: Vec<Vec<u8>> = [b"ES5".to_vec(), b"Lib.D.ts".to_vec(), b"es3".to_vec()];
+    if p.compiler_options.lib is .Some(list) { for lib in list { libs.push(lib.clone()); } }
+    for lib in libs {
+        let from = if lib.view_of().starts_with("lib.") { 4 } else { 0 };
+        let short = lib.view_of()[from..];
+        let to = if short.ends_with(".d.ts") { short.len() - 5 } else { short.len() };
+        for name in [lib.view_of(), short[..to]] {
+            let found = tsoptions.get_lib_file_name(name).is_some();
+            let file: str = tsoptions.get_lib_file_name(name) ?? "";
+            out.add("lib", [show(name), file, yes(found)]);
+        }
+    }
+    let names = p.parse_input_output_names();
+    for file in p.file_names {
+        let found = names.files[names.source_to_project_reference.value_at(core.unwrap(names.source_to_project_reference.find(p.case_sensitivity().path_key(file)))).to_u64()];
+        out.add("source", [show(found.source), show(found.output_dts)]);
+        if found.output_dts.len() > 0 {
+            let of_output = names.files[names.output_dts_to_project_reference.value_at(core.unwrap(names.output_dts_to_project_reference.find(p.case_sensitivity().path_key(found.output_dts)))).to_u64()];
+            out.add("source of output", [show(of_output.source)]);
+        }
+    }
+    let options = p.compiler_options;
+    let host = p.output_paths_host(directory);
+    let sources: Vec<outputpaths.SourceFile> = [];
+    for i in 0..core.min(p.file_names.len(), 30) {
+        let file = p.file_names[i];
+        if tspath.is_declaration_file_name(file) { continue; }
+        let source = outputpaths.SourceFile { file_name: file, is_json: core.get_script_kind_from_file_name(file) == .JSON, has_content_mapper: p.content_mapper_extension_for_file_name(file).len() > 0 };
+        sources.push(source);
+        for force in [outputpaths.ForceEmitPaths {}, outputpaths.ForceEmitPaths { dts: true }, outputpaths.ForceEmitPaths { dts: true, js: true, declaration_map: true }] {
+            let paths = outputpaths.get_output_paths_for(source, options, host, force);
+            out.add("paths", [show(paths.js_file_path), show(paths.source_map_file_path), show(paths.declaration_file_path), show(paths.declaration_map_path), show(paths.external_output_file_path)]);
+        }
+        out.add("path", [
+            show(outputpaths.get_output_js_file_name(file, options, host)), show(outputpaths.get_output_js_file_name_worker(file, options, host)),
+            show(outputpaths.get_output_declaration_file_name_worker(file, options, host)), show(outputpaths.change_to_declaration_extension(file, host)), outputpaths.get_output_extension(file, options.jsx),
+        ]);
+    }
+    // The file in the middle is in both lists.
+    let middle = sources.len() / 2;
+    let external: Vec<outputpaths.SourceFile> = [sources[i] for i in middle..sources.len()];
+    let first: Vec<outputpaths.SourceFile> = [sources[i] for i in 0..core.min(middle + 1, sources.len())];
+    let emitted: Vec<Vec<str>> = [];
+    out.add("stopped", [yes(outputpaths.for_each_emitted_file(host, options, first, external, false, { paths, source => 
+        emitted.push([show(source.file_name), show(paths.js_file_path), show(paths.declaration_file_path), show(paths.external_output_file_path)]);
+        emitted.len() == 8
+    }))]);
+    for line in emitted { out.add("emitted", line); }
+}

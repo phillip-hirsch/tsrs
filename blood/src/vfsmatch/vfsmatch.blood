@@ -48,6 +48,8 @@ struct GlobPattern {
     components: Vec<Component>
     segments: Vec<Segment> // of all components with wildcards
     text: Vec<u8> // of all components
+    directory: Vec<u8> = [] // the directory that the first parts name, with a separator at its end, if they have no wildcard and start at `/`
+    directory_parts: u64 = 0
     case_sensitivity: tspath.CaseSensitivity
     is_exclude: bool
     exclude_min_js: bool
@@ -112,6 +114,16 @@ fn compile_glob_pattern(spec: [u8], base_path: [u8], usage: Usage, case_sensitiv
         p.add_component("**", is_include);
         p.add_component("*", is_include);
     }
+    if p.components[0].kind == .Literal && p.components[0].end == 0 {
+        p.directory.push('/');
+        p.directory_parts = 1;
+        while p.directory_parts < p.components.len() && p.components[p.directory_parts].kind == .Literal {
+            let part = p.components[p.directory_parts];
+            p.directory.push_bytes(p.text[part.start.to_u64()..part.end.to_u64()]);
+            p.directory.push('/');
+            p.directory_parts += 1;
+        }
+    }
     .Some(p)
 }
 
@@ -153,37 +165,64 @@ fn GlobPattern.add_literal(mut p: GlobPattern, text: [u8]) {
     p.segments.push(Segment { kind: .Literal, start, end: p.text.len().to_u32() });
 }
 
-fn GlobPattern.matches(p: GlobPattern, path: [u8]) -> bool { p.match_path_parts(path, path[..0], 0, 0, false) }
+/// The parts of the pattern where it can go on after `prefix`, a directory with its separator. For a name in that directory only these count, so
+/// a directory with many files is matched once. False if everything in it matches, which only an "exclude" pattern can say. `after` is only a buffer.
+fn GlobPattern.states_after(p: GlobPattern, prefix: [u8], prefix_only: bool, mut states: Vec<u64>, mut after: Vec<u64>) -> bool {
+    states.clear();
+    states.push(0);
+    let offset: u64 = 0;
+    if p.directory_parts > 0 && prefix.starts_with(p.directory) {
+        states[0] = p.directory_parts;
+        offset = core.max(p.directory.len() - 1, 1);
+    }
+    while next_path_part(prefix, offset) is .Some((part, next)) {
+        after.clear();
+        let i: u64 = 0;
+        while i < states.len() {
+            let index = states[i];
+            i += 1;
+            if index >= p.components.len() {
+                if p.is_exclude && !prefix_only { return false; }
+                continue;
+            }
+            let is_any = p.components[index].kind == .DoubleAsterisk;
+            if is_any && !states.contains(index + 1) { states.push(index + 1); }
+            let to = if is_any { index } else { index + 1 };
+            if p.takes_part(p.components[index], part) && !after.contains(to) { after.push(to); }
+        }
+        std.mem.swap(mut states, mut after);
+        if states.is_empty() { return true; }
+        offset = next;
+    }
+    true
+}
 
-/// Whether `prefix` and `suffix` together match. The first is a directory with its separator, and the second a name in it, so that
-/// nobody has to put the two together.
-fn GlobPattern.matches_parts(p: GlobPattern, prefix: [u8], suffix: [u8]) -> bool { p.match_path_parts(prefix, suffix, 0, 0, false) }
+/// Most paths are in the directory that the pattern starts with. One comparison then stands for all of these parts.
+fn GlobPattern.matches(p: GlobPattern, path: [u8]) -> bool {
+    if p.directory_parts > 0 && path.starts_with(p.directory) { return p.match_from(path, core.max(p.directory.len() - 1, 1), p.directory_parts, false); }
+    p.match_from(path, 0, 0, false)
+}
 
-/// Whether files in this directory could match.
-fn GlobPattern.matches_prefix_parts(p: GlobPattern, prefix: [u8], suffix: [u8]) -> bool { p.match_path_parts(prefix, suffix, 0, 0, true) }
-
-fn GlobPattern.match_path_parts(p: GlobPattern, prefix: [u8], suffix: [u8], start: u64, first: u64, prefix_only: bool) -> bool {
+/// Whether the parts of the pattern from `first` match those of the path from `start`. With `prefix_only` it is enough that something below the path could.
+fn GlobPattern.match_from(p: GlobPattern, path: [u8], start: u64, first: u64, prefix_only: bool) -> bool {
     let offset = start;
     let index = first;
     loop {
-        let .Some((part, next)) = next_path_part_parts(prefix, suffix, offset) else { return prefix_only || p.pattern_satisfied(index) };
+        let .Some((part, next)) = next_path_part(path, offset) else { return prefix_only || p.pattern_satisfied(index) };
         if index >= p.components.len() { return p.is_exclude && !prefix_only; }
         let c = p.components[index];
-        match c.kind {
-            .DoubleAsterisk => {
-                if p.match_path_parts(prefix, suffix, offset, index + 1, prefix_only) { return true; }
-                if !p.is_exclude && !p.match_all_names && (is_hidden_path(part) || is_package_folder(part)) { return false; }
-                offset = next;
-                continue;
-            }
-            .Literal => if !p.strings_equal(p.text_of(c.start, c.end), part) { return false; }
-            .Wildcard => {
-                if c.skip_package_folders && is_package_folder(part) { return false; }
-                if !p.match_wildcard(p.segments[c.start.to_u64()..c.end.to_u64()], part) { return false; }
-            }
-        }
+        if c.kind == .DoubleAsterisk && p.match_from(path, offset, index + 1, prefix_only) { return true; }
+        if !p.takes_part(c, part) { return false; }
         offset = next;
-        index += 1;
+        if c.kind != .DoubleAsterisk { index += 1; }
+    }
+}
+
+fn GlobPattern.takes_part(p: GlobPattern, c: Component, part: [u8]) -> bool {
+    match c.kind {
+        .DoubleAsterisk => p.is_exclude || p.match_all_names || !is_hidden_path(part) && !is_package_folder(part)
+        .Literal => p.strings_equal(p.text_of(c.start, c.end), part)
+        .Wildcard => !(c.skip_package_folders && is_package_folder(part)) && p.match_wildcard(p.segments[c.start.to_u64()..c.end.to_u64()], part)
     }
 }
 
@@ -194,7 +233,7 @@ fn GlobPattern.pattern_satisfied(p: GlobPattern, index: u64) -> bool {
 }
 
 /// The part of `s` at `offset`, and the offset after it.
-priv fn next_path_part_single(s: [u8], offset: u64) -> Option<([u8], u64)> {
+priv fn next_path_part(s: [u8], offset: u64) -> Option<([u8], u64)> {
     if offset >= s.len() { return .None; }
     if offset == 0 && s[0] == '/' { return .Some((s[..0], 1)); }
     let start = offset;
@@ -202,22 +241,6 @@ priv fn next_path_part_single(s: [u8], offset: u64) -> Option<([u8], u64)> {
     if start >= s.len() { return .None; }
     let end = s.find_byte(start, s.len(), '/');
     .Some((s[start..end], end))
-}
-
-priv fn next_path_part_parts(prefix: [u8], suffix: [u8], offset: u64) -> Option<([u8], u64)> {
-    if suffix.len() == 0 { return next_path_part_single(prefix, offset); }
-    if prefix.len() == 0 { return next_path_part_single(suffix, offset); }
-    let total = prefix.len() + suffix.len();
-    if offset >= total { return .None; }
-    if offset == 0 && prefix[0] == '/' { return .Some((prefix[..0], 1)); }
-    let start = offset;
-    while start < prefix.len() && prefix[start] == '/' { start += 1; }
-    if start < prefix.len() {
-        let end = prefix.find_byte(start, prefix.len(), '/');
-        assert(end < prefix.len()); // the prefix ends in `/`
-        return .Some((prefix[start..end], end));
-    }
-    .Some((suffix[start - prefix.len()..], total))
 }
 
 fn GlobPattern.match_wildcard(p: GlobPattern, segments: [Segment], s: [u8]) -> bool {
@@ -322,19 +345,37 @@ fn GlobMatcher.new(includes: [Vec<u8>], excludes: [Vec<u8>], base_path: [u8], ca
     m
 }
 
-/// The number of the "include" pattern that matches a file, or zero if there are none.
-fn GlobMatcher.matches_file_parts(m: GlobMatcher, prefix: [u8], suffix: [u8]) -> Option<u64> {
-    for p in m.excludes { if p.matches_parts(prefix, suffix) { return .None; } }
-    if m.includes.len() == 0 { return if m.had_includes { .None } else { .Some(0) }; }
-    for i in 0..m.includes.len() { if m.includes[i].matches_parts(prefix, suffix) { return .Some(i); } }
-    .None
+/// What the patterns say about the names in one directory. In place of the path of each file, only its name is matched.
+struct NameMatcher {
+    excludes: Vec<(u64, u64)> // a pattern and the part of it where it goes on
+    includes: Vec<(u64, u64)>
+    includes_all: bool // there are no "include" patterns
+    prefix_only: bool // whether files in a directory of that name could match
 }
 
-/// Whether files in this directory could match.
-fn GlobMatcher.matches_directory_parts(m: GlobMatcher, prefix: [u8], suffix: [u8]) -> bool {
-    for p in m.excludes { if p.matches_parts(prefix, suffix) { return false; } }
-    if m.includes.len() == 0 { return !m.had_includes; }
-    m.includes.any { p => p.matches_prefix_parts(prefix, suffix) }
+/// `.None` if nothing in the directory can match. `prefix` ends in a separator.
+fn GlobMatcher.names_in(m: GlobMatcher, prefix: [u8], prefix_only: bool) -> Option<NameMatcher> {
+    if m.includes.is_empty() && m.had_includes { return .None; }
+    let names = NameMatcher { excludes: [], includes: [], includes_all: m.includes.is_empty(), prefix_only };
+    let (states, buffer): (Vec<u64>, Vec<u64>) = ([], []);
+    for i in 0..m.includes.len() {
+        let _ = m.includes[i].states_after(prefix, prefix_only, mut states, mut buffer);
+        for state in states { names.includes.push((i, state)); }
+    }
+    if !names.includes_all && names.includes.is_empty() { return .None; }
+    for i in 0..m.excludes.len() {
+        if !m.excludes[i].states_after(prefix, false, mut states, mut buffer) { return .None; }
+        for state in states { names.excludes.push((i, state)); }
+    }
+    .Some(names)
+}
+
+/// Go `matchesFileParts` and `matchesDirectoryParts`: the number of the "include" pattern that matches, or zero if there are none.
+fn GlobMatcher.matches_name(m: GlobMatcher, names: NameMatcher, name: [u8]) -> Option<u64> {
+    for (i, state) in names.excludes { if m.excludes[i].match_from(name, 0, state, false) { return .None; } }
+    if names.includes_all { return .Some(0); }
+    for (i, state) in names.includes { if m.includes[i].match_from(name, 0, state, names.prefix_only) { return .Some(i); } }
+    .None
 }
 
 /// What to search for: Go passes these one by one.
@@ -424,49 +465,86 @@ fn Matchers.list(m: Matchers, fs: vfs.FS, path: [u8]) -> Listing needs { std.os.
 fn Matchers.match_entries(m: Matchers, entries: vfs.Entries, path: [u8]) -> Listing {
     let prefix = tspath.ensure_trailing_directory_separator(path);
     let result = Listing { files: [], directories: vfs.Names.new() };
-    for i in 0..entries.files.len() {
-        let file = entries.files.at(i);
-        if m.extensions.len() > 0 && !tspath.file_extension_is_one_of(file, m.extensions) { continue; }
-        if m.file_matcher.matches_file_parts(prefix, file) is .Some(index) { result.files.push((index, tspath.resolve(path, file))); }
+    if entries.files.len() > 0 && m.file_matcher.names_in(prefix, false) is .Some(names) {
+        for i in 0..entries.files.len() {
+            let file = entries.files.at(i);
+            if m.extensions.len() > 0 && !tspath.file_extension_is_one_of(file, m.extensions) { continue; }
+            if m.file_matcher.matches_name(names, file) is .Some(index) { result.files.push((index, tspath.resolve(path, file))); }
+        }
     }
-    for i in 0..entries.directories.len() {
-        let name = entries.directories.at(i);
-        if m.directory_matcher.matches_directory_parts(prefix, name) { result.directories.push(name, entries.directories.is_link(i)); }
+    if entries.directories.len() > 0 && m.directory_matcher.names_in(prefix, true) is .Some(names) {
+        for i in 0..entries.directories.len() {
+            let name = entries.directories.at(i);
+            if m.directory_matcher.matches_name(names, name).is_some() { result.directories.push(name, entries.directories.is_link(i)); }
+        }
     }
     result
 }
 
-/// With fewer directories than this, threads cost more than they save.
+/// With fewer directories in the queue than this, threads cost more than they save.
 const DIRECTORIES_FOR_THREADS: u64 = 16;
+/// More threads than this only wait for each other in the system.
+const READERS: u64 = 4;
 
-/// Go `prefetchDirectories`: lists what the walk is going to visit, all directories of a level at once. It lists none twice and follows no links,
-/// so it can't run in circles. The walk lists what is missing here.
-fn GlobVisitor.prefetch_directories(mut v: GlobVisitor, fs: vfs.FS, base_paths: [Vec<u8>], search_depth: u64) needs { std.os.Libc, std.tasks.Tasks } {
-    let depth = search_depth;
-    let level: Vec<Vec<u8>> = [];
-    for base_path in base_paths { if !v.prefetched.has(base_path) { v.prefetched.set(base_path, .None); level.push(base_path.clone()); } }
-    while level.len() > 0 {
-        let matchers: view Matchers = v.matchers;
-        let listings = if level.len() < DIRECTORIES_FOR_THREADS { [matchers.list(fs, path) for path in level] } else { std.tasks.par_map_dynamic(level, 4, { path => matchers.list(fs, path) }) };
-        let next: Vec<Vec<u8>> = [];
-        for i in 0..level.len() {
-            let directories: view vfs.Names = listings[i].directories;
-            if depth == 1 { break; }
-            for j in 0..directories.len() {
-                if directories.is_link(j) { continue; }
-                let child = tspath.resolve(level[i], directories.at(j));
-                if v.prefetched.has(child) { continue; }
-                v.prefetched.set(child, .None);
-                next.push(child);
-            }
-        }
-        let done: u64 = 0;
-        for listing in move listings {
-            v.prefetched.set(level[done], .Some(listing));
-            done += 1;
-        }
-        if depth != UNLIMITED_DEPTH { depth -= 1; }
-        level = next;
+/// A directory to list, and how far down to go from it.
+priv struct Pending {
+    path: Vec<u8>
+    depth: u64
+}
+
+/// Go `prefetchDirectories`: lists what the walk is going to visit. It lists none twice and follows no links, so it can't run in circles.
+/// The walk lists what is missing here.
+fn GlobVisitor.prefetch_directories(mut v: GlobVisitor, fs: vfs.FS, base_paths: [Vec<u8>], depth: u64) needs { std.os.Libc, std.tasks.Tasks } {
+    let queue: Vec<Pending> = [];
+    for base_path in base_paths { if !queue.any({ p => p.path == base_path }) { queue.push(Pending { path: base_path.clone(), depth }); } }
+    let next: u64 = 0;
+    while next < queue.len() && queue.len() - next < DIRECTORIES_FOR_THREADS {
+        let path = queue[next].path.clone();
+        let depth = queue[next].depth;
+        next += 1;
+        let listing = v.matchers.list(fs, path);
+        push_directories_below(mut queue, path, depth, listing, base_paths);
+        v.prefetched.set(path, .Some(listing));
+    }
+    if next == queue.len() { return; }
+    let matchers: view Matchers = v.matchers;
+    let waiting = std.sync.Channel.new<Pending>(0);
+    let unlisted = std.sync.Atomic.new(queue.len() - next); // the ones in the channel and in the hands of a reader
+    for i in next..queue.len() { let _ = waiting.send(Pending { path: queue[i].path.clone(), depth: queue[i].depth }); }
+    let found = {
+        let readers = core.min(READERS, std.tasks.Tasks.width());
+        std.tasks.for_n_bounded(readers, readers, { _ => read_ahead(matchers, fs, base_paths, waiting, unlisted) })
+    };
+    std.sync.Channel.release(move waiting);
+    for listings in move found { for (path, listing) in move listings { v.prefetched.set(path, .Some(listing)); } }
+}
+
+/// The work of one reader: it goes on with one of the directories that it finds and leaves the others to all readers.
+fn read_ahead(matchers: Matchers, fs: vfs.FS, base_paths: [Vec<u8>], waiting: std.sync.Channel<Pending>, unlisted: std.sync.Atomic<u64>) -> Vec<(Vec<u8>, Listing)> needs { std.os.Libc } {
+    let listings: Vec<(Vec<u8>, Listing)> = [];
+    let own: Vec<Pending> = [];
+    loop {
+        let pending = own.pop() ?? try { waiting.recv()? } catch { std.sync.ChannelClosed { .. } => break };
+        let listing = matchers.list(fs, pending.path);
+        push_directories_below(mut own, pending.path, pending.depth, listing, base_paths);
+        listings.push((pending.path, listing));
+        let _ = unlisted.fetch_add(own.len(), .Relaxed);
+        while own.len() > 1 { let _ = waiting.send(own.pop() ?? core.unreachable()); }
+        if unlisted.fetch_sub(1, .AcqRel) == 1 { waiting.close(); }
+    }
+    listings
+}
+
+/// A walk from a directory above another base path stops at that one. A name with a root, such as `c:`, leads out of the tree, so that is left to the walk.
+fn push_directories_below(mut queue: Vec<Pending>, path: [u8], depth: u64, listing: Listing, base_paths: [Vec<u8>]) {
+    if depth == 1 { return; }
+    let directories: view vfs.Names = listing.directories;
+    for i in 0..directories.len() {
+        let name = directories.at(i);
+        if directories.is_link(i) || tspath.get_root_length(name) > 0 || name.count_byte('\\') > 0 { continue; }
+        let child = tspath.resolve(path, name);
+        if base_paths.any({ base => base == child }) { continue; }
+        queue.push(Pending { path: child, depth: if depth == UNLIMITED_DEPTH { depth } else { depth - 1 } });
     }
 }
 
