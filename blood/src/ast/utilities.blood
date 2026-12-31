@@ -12,6 +12,10 @@ pub const OuterExpressionKinds.Satisfies: u32 = 1 << 5;
 pub const OuterExpressionKinds.ExcludeJSDocTypeAssertion: u32 = 1 << 6;
 pub const OuterExpressionKinds.Assignments: u32 = 1 << 7;
 pub const OuterExpressionKinds.Comma: u32 = 1 << 8;
+pub const OuterExpressionKinds.Assertions: u32 = OuterExpressionKinds.TypeAssertions | OuterExpressionKinds.NonNullAssertions | OuterExpressionKinds.Satisfies;
+pub const OuterExpressionKinds.All: u32 = OuterExpressionKinds.Parentheses | OuterExpressionKinds.Assertions | OuterExpressionKinds.PartiallyEmittedExpressions | OuterExpressionKinds.ExpressionsWithTypeArguments;
+pub const OuterExpressionKinds.AllExceptAssertionsOrExpressionsWithTypeArguments: u32 = OuterExpressionKinds.All & ~OuterExpressionKinds.Assertions & ~OuterExpressionKinds.ExpressionsWithTypeArguments;
+pub const OuterExpressionKinds.ExpressionTypePassthrough: u32 = OuterExpressionKinds.Parentheses | OuterExpressionKinds.Assignments | OuterExpressionKinds.Comma;
 
 @derive(Copy, Eq)
 pub enum JSDeclarationKind {
@@ -1086,8 +1090,10 @@ priv fn is_left_hand_side_expression_kind(kind: Kind) -> bool {
             | .ImportKeyword)
 }
 
-pub fn Ast.skip_partially_emitted_expressions<S: TreeStore>(a: Ast<S>, node: NodeId) -> NodeId {
-    a.skip_outer_expressions(node, OuterExpressionKinds.PartiallyEmittedExpressions)
+pub fn Ast.skip_partially_emitted_expressions<S: TreeStore>(a: Ast<S>, start: NodeId) -> NodeId {
+    let node = start;
+    while a.kind(node) == .PartiallyEmittedExpression { node = a.partially_emitted_expression_expression(node); }
+    node
 }
 
 pub fn Ast.is_expando_initializer<S: TreeStore>(a: Ast<S>, declaration: NodeId, initializer: Option<NodeId>) -> bool {
@@ -1357,3 +1363,129 @@ pub fn is_type_node_kind(kind: Kind) -> bool {
 }
 
 pub fn Ast.is_type_node<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { is_type_node_kind(a.kind(node)) }
+
+pub fn Ast.is_member_name<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.kind(node) is .Identifier | .PrivateIdentifier }
+
+pub fn Ast.is_parse_tree_node<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.flags(node) & NodeFlags.Synthesized == 0 }
+
+pub fn Ast.node_is_synthesized<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { range_is_synthesized(a.loc(node)) }
+
+pub fn range_is_synthesized(loc: core.TextRange) -> bool { position_is_synthesized(loc.pos) || position_is_synthesized(loc.end) }
+
+/// NOTE: a synthesized position is negative in Go. The other one than -1 is the -2 of a deep clone.
+pub fn position_is_synthesized(pos: u32) -> bool { pos >= 0x8000_0000 }
+
+pub fn Ast.has_trailing_comma<S: TreeStore>(a: Ast<S>, l: ListId) -> bool {
+    let .Some(last) = a.last(a.nodes_of(l)) else { return false };
+    a.end(last).to_i32() < a.list_end(l).to_i32()
+}
+
+pub fn Ast.is_property_name<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) is .Identifier | .PrivateIdentifier | .StringLiteral | .NumericLiteral | .ComputedPropertyName
+}
+
+pub fn Ast.try_get_property_name_of_binding_or_assignment_element<S: TreeStore>(a: Ast<S>, binding_element: NodeId) -> Option<NodeId> {
+    let name: Option<NodeId> = match a.kind(binding_element) {
+        .BindingElement => a.binding_element_property_name(binding_element)
+        .PropertyAssignment => .Some(a.property_assignment_name(binding_element))
+        .SpreadAssignment => return .None // it has no name
+        _ => .None
+    };
+    if name is .Some(property_name) {
+        if a.is_computed_property_name(property_name) && a.is_string_or_numeric_literal_like(a.computed_property_name_expression(property_name)) {
+            return .Some(a.computed_property_name_expression(property_name));
+        }
+        return name;
+    }
+    if a.get_target_of_binding_or_assignment_element(binding_element) is .Some(target) && a.is_property_name(target) { return .Some(target); }
+    .None
+}
+
+/// Go `isStatementKindButNotDeclarationKind`.
+pub fn is_statement_kind_but_not_declaration_kind(kind: Kind) -> bool {
+    kind is .BreakStatement
+        | .ContinueStatement
+        | .DebuggerStatement
+        | .DoStatement
+        | .ExpressionStatement
+        | .EmptyStatement
+        | .ForInStatement
+        | .ForOfStatement
+        | .ForStatement
+        | .IfStatement
+        | .LabeledStatement
+        | .ReturnStatement
+        | .SwitchStatement
+        | .ThrowStatement
+        | .TryStatement
+        | .VariableStatement
+        | .WhileStatement
+        | .WithStatement
+        | .NotEmittedStatement
+}
+
+pub fn Ast.is_statement_but_not_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { is_statement_kind_but_not_declaration_kind(a.kind(node)) }
+
+pub fn Ast.is_statement<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_statement_but_not_declaration(node) || a.is_declaration_statement(node) || a.is_block_statement(node)
+}
+
+/// Determines if a node is a `Block` that is a statement and not the body of a function or a part of a `try` statement.
+pub fn Ast.is_block_statement<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    if a.kind(node) != .Block { return false; }
+    let .Some(parent) = a.parent(node) else { return true };
+    if a.kind(parent) is .TryStatement | .CatchClause { return false; }
+    !a.is_function_like(parent)
+}
+
+pub fn is_unary_expression_kind(kind: Kind) -> bool {
+    if kind is .PrefixUnaryExpression | .PostfixUnaryExpression | .DeleteExpression | .TypeOfExpression | .VoidExpression | .AwaitExpression | .TypeAssertionExpression { return true; }
+    is_left_hand_side_expression_kind(kind)
+}
+
+pub fn is_expression_kind(kind: Kind) -> bool {
+    if kind is .ConditionalExpression
+        | .YieldExpression
+        | .ArrowFunction
+        | .BinaryExpression
+        | .SpreadElement
+        | .AsExpression
+        | .OmittedExpression
+        | .PartiallyEmittedExpression
+        | .SatisfiesExpression
+    {
+        return true;
+    }
+    is_unary_expression_kind(kind)
+}
+
+/// Determines whether a node is an expression based only on its kind. Note that this does not account for contextual usage, such as an
+/// identifier that is the name of a declaration.
+pub fn Ast.is_expression<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { is_expression_kind(a.kind(a.skip_partially_emitted_expressions(node))) }
+
+pub fn Ast.is_type_element<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) is .ConstructSignature | .CallSignature | .PropertySignature | .MethodSignature | .IndexSignature | .GetAccessor | .SetAccessor | .NotEmittedTypeElement
+}
+
+pub fn Ast.is_jsx_child<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) is .JsxElement | .JsxExpression | .JsxSelfClosingElement | .JsxText | .JsxFragment
+}
+
+pub fn is_template_literal_kind(kind: Kind) -> bool { kind == .NoSubstitutionTemplateLiteral || is_pseudo_literal_kind(kind) }
+
+pub fn Ast.is_unterminated_literal<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    let kind = a.kind(node);
+    is_literal_kind(kind) && a.any_literal_like_node_token_flags(node) & TokenFlags.Unterminated != 0
+        || is_template_literal_kind(kind) && a.any_template_literal_like_node_template_flags(node) & TokenFlags.Unterminated != 0
+}
+
+pub fn Ast.is_in_json_file<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.flags(node) & NodeFlags.JsonFile != 0 }
+
+pub fn Ast.is_node_descendant_of<S: TreeStore>(a: Ast<S>, start: NodeId, ancestor: NodeId) -> bool {
+    let node = start;
+    loop {
+        if node == ancestor { return true; }
+        let .Some(parent) = a.parent(node) else { return false };
+        node = parent;
+    }
+}

@@ -369,6 +369,43 @@ function genFactory(out, n) {
     }
 }
 
+const goUpdates = new Set([...(read("ast/ast_generated.go")).matchAll(/^func \(f \*NodeFactory\) Update(\w+)\(/gm)].map((m) => m[1]));
+
+// Go `NodeFactory.UpdateX`, which calls the hooks of the emit context.
+function genUpdate(out, n) {
+    if (!goUpdates.has(n.name)) return;
+    const l = layouts.get(n.name), prefix = snake(n.name);
+    const params = [], args = [], same = [];
+    for (const m of n.members.filter((m) => !m.noFactory && !isAny(m))) {
+        if (m.isKindParam()) { args.push("a.kind(n)"); continue; }
+        const p = ident(m.goParamName());
+        args.push(p);
+        if (isNodeFlags(m)) {
+            params.push(`${p}: u32`);
+            same.push(`${p} == a.flags(n)`);
+            continue;
+        }
+        const f = l.byName.get(m.name);
+        if (f.storage === "string") throw new Error(`Update${n.name} has a text`);
+        params.push(`${p}: ${fieldType(f)}`);
+        const old = `a.${prefix}_${f.blood}(n)`;
+        same.push(["nodes", "strings"].includes(f.storage) ? `${p}.is_same(${old})` : `${p} == ${old}`);
+    }
+    const kind = args.includes("a.kind(n)");
+    const create = (name) => `e.own.new_${name}(${args.join(", ").replace("a.kind(n)", "kind")})`;
+    // A node keeps its kind where one struct is for several.
+    const created = kind ? create(prefix) : n.kindAliases.reduceRight((other, k) => `if kind == .${k} { ${create(snake(k))} } else { ${other} }`, create(prefix));
+    fn(out, `update_${prefix}`, [
+        `pub fn EmitContext.update_${prefix}(mut e: EmitContext, f: ast.ForestReader, n: ast.NodeId, ${params.join(", ").replace(/\b(NodeId|ListId|Nodes|Texts|Kind)\b/g, "ast.$1")}) -> ast.NodeId {`,
+        "    let a = e.at(f);",
+        `    if ${same.join(" && ")} { return n; }`,
+        ...(kind || n.kindAliases.length ? ["    let kind = a.kind(n);"] : []),
+        `    let updated = ${created};`,
+        "    e.update_node(f, updated, n)",
+        "}",
+    ]);
+}
+
 function genPredicates(out, n) {
     const kinds = n.kindTypes().map((k) => k.name);
     const one = (name, body) => fn(out, `is_${name}`, oneLine(`pub fn Ast.is_${name}<S: TreeStore>(a: Ast<S>, n: NodeId) -> bool`, body));
@@ -378,6 +415,19 @@ function genPredicates(out, n) {
 }
 
 const CHILD = { node: 0, list: 1, nodes: 2 };
+
+// Go's visitor has a hook for some children. The generated Go code says which one a field uses.
+const VISITOR_HOOKS = { visitNode: "Node", visitNodes: "Nodes", visitModifiers: "Modifiers", visitParameters: "Parameters", visitToken: "Token",
+    visitEmbeddedStatement: "EmbeddedStatement", visitIterationBody: "IterationBody", visitFunctionBody: "FunctionBody", visitTopLevelStatements: "TopLevelStatements" };
+const goVisitors = new Map();
+for (const m of (read("ast/ast_generated.go") + read("ast/ast.go")).matchAll(/^func \(node \*(\w+)\) VisitEachChild\(v \*NodeVisitor\) \*Node \{\n([^]*?)\n\}/gm)) {
+    goVisitors.set(m[1], [...m[2].matchAll(/(requiredChild\()?(?:node\.\w+, )?v\.(visit\w+)\((?:node\.(\w+)|n)\)/g)].map(([, required, hook, field]) => {
+        if (!VISITOR_HOOKS[hook]) throw new Error(`no hook ${hook}`);
+        return { required: !!required, hook: VISITOR_HOOKS[hook], field };
+    }));
+}
+// Written by hand in Go (`visitEachChild_JSDocParameterOrPropertyTag`).
+goVisitors.set("JSDocParameterOrPropertyTag", [["TagName", "Node", true], ["name", "Node", true], ["TypeExpression", "Node", false], ["Comment", "Nodes", false]].map(([field, hook, required]) => ({ required, hook, field })));
 
 function genNodes() {
     const out = ["namespace ast;", ""];
@@ -400,7 +450,7 @@ function genNodes() {
 
     // Children in Go's ForEachChild order. A JSDoc parameter tag visits its name first or last (`IsNameFirst`), so it
     // has a second run, right after the first.
-    const starts = [], childs = [];
+    const starts = [], childs = [], visited = [], textStarts = [], texts = [];
     for (const n of nodes) {
         starts.push(childs.length);
         const l = layouts.get(n.name);
@@ -412,6 +462,18 @@ function genNodes() {
             orders.push(pick("TagName", "name", "TypeExpression", "Comment"));
         } else if (n.handWrittenVisitor) throw new Error(`${n.name} has a hand-written visitor`);
         for (const o of orders) childs.push(...o.map((f) => f.slot * 4 + CHILD[f.storage]));
+        const visits = goVisitors.get(n.name) ?? [];
+        for (const o of orders) {
+            if (visits.length !== o.length) throw new Error(`${n.name}: Go visits ${visits.length} children and not ${o.length}`);
+            o.forEach((f, i) => {
+                const visit = visits.find((v) => v.field === f.name) ?? visits[i];
+                if (visit.field && visit.field !== f.name) throw new Error(`${n.name}.${f.name}: Go visits ${visit.field}`);
+                visited.push(`ChildVisit { slot: ${HEADER_WORDS + f.slot}, hook: .${CHILD[f.storage] === 2 ? "Run" : visit.hook}, is_required: ${visit.required} }`);
+            });
+        }
+        if (fields.length && l.fields.some((f) => f.storage === "string") && n.name !== "SourceFile") throw new Error(`${n.name} has texts and children, which copy_with_children does not expect`);
+        textStarts.push(texts.length);
+        texts.push(...l.fields.filter((f) => f.storage === "string").map((f) => f.slot));
     }
     starts.push(childs.length);
     const range = (n) => (n ? [starts[tagIndex.get(n.name)], starts[tagIndex.get(n.name) + 1]] : [0, 0]);
@@ -419,6 +481,14 @@ function genNodes() {
     out.push(...table("CHILD_START", "u16", perKind((n) => range(n)[0])), ...table("CHILD_END", "u16", perKind((n) => range(n)[1])));
     out.push("/// `slot * 4 + what`, where `what` is 0 for a node, 1 for a list and 2 for a run of nodes.");
     out.push(...table("CHILD_SLOTS", "u8", childs));
+    out.push("/// How Go's `VisitEachChild` visits a child.", "@derive(Copy, Eq)", "pub enum ChildHook {", ...Object.values(VISITOR_HOOKS).map((h) => `    ${h}`), "    Run // nodes that are not in a list", "}", "");
+    out.push("@derive(Copy)", "pub struct ChildVisit {", "    pub slot: u8 // from the start of the node", "    pub hook: ChildHook", "    pub is_required: bool // a visitor may not take the child away", "}", "");
+    out.push("/// How a visitor visits the child of each entry of `CHILD_SLOTS`.");
+    out.push(...table("CHILD_VISITS", "ChildVisit", visited));
+    textStarts.push(texts.length);
+    const textRange = (n) => (n ? [textStarts[tagIndex.get(n.name)], textStarts[tagIndex.get(n.name) + 1]] : [0, 0]);
+    out.push("/// Each kind's run in `TEXT_SLOTS`: the slots with a `core.Text`, which says nothing in another `Ast`.");
+    out.push(...table("TEXT_START", "u8", perKind((n) => textRange(n)[0])), ...table("TEXT_END", "u8", perKind((n) => textRange(n)[1])), ...table("TEXT_SLOTS", "u8", texts));
     genForEachChild(kindNames.map((k) => (byKind.has(k) ? childs.slice(...range(byKind.get(k))) : [])));
 
     const offsetTable = (value) => perKind((n) => (n ? value(n) ?? NO_SLOT : NO_SLOT));
@@ -451,6 +521,10 @@ function genNodes() {
     for (const n of nodes) genFactory(make, n);
     make.push("/// Whether Go's factory counts the text of a new node of this kind.", "pub fn counts_text(k: Kind) -> bool {", `    k is ${textKinds.map((k) => `.${k}`).join("\n        | ")}`, "}", "");
     write("ast/factory.blood", make);
+
+    const update = ["namespace printer;", ""];
+    for (const n of nodes) genUpdate(update, n);
+    write("printer/update_generated.blood", update);
 
     const is = ["namespace ast;", ""];
     for (const n of nodes) genPredicates(is, n);

@@ -4,6 +4,7 @@
 //
 //	tsrs-oracle-printer print MODE FILE [FLAGS]   print FILE with the printer
 //	tsrs-oracle-printer hash MODE < list          print "hash path" for every "path[\tFLAGS]" line on stdin
+//	tsrs-oracle-printer modes                     print the modes that "all" stands for
 //
 // MODE selects the PrinterOptions: "default" (PrinterOptions{}, what `createPrinterWithDefaults` uses) or
 // "nocomments" (RemoveComments, what `createPrinterWithRemoveComments` uses for type printing), "omitsemi"
@@ -16,7 +17,7 @@
 // parsed like tools/oracle/ast does (osvfs, script kind from the file name, FLAGS = external module indicator options).
 // Files with parse diagnostics are reported as "SKIP" (hash mode) since the comparison only covers files that parse
 // cleanly; a printer panic is reported as "PANIC".
-// Keep this file in sync with crates/tsrs_printer/examples/printer_oracle.rs.
+// Keep this file in sync with crates/tsrs_printer/examples/printer_oracle.rs. cases.go has more modes, which only the Blood version knows.
 package main
 
 import (
@@ -24,6 +25,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"os"
+	"runtime/debug"
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/internal/ast"
@@ -69,15 +71,21 @@ func printFile(mode string, path string, flags string) (text string, status stri
 	}
 	opts := ast.SourceFileParseOptions{FileName: rfp(path), PathKey: tspath.PathKey(path), ExternalModuleIndicatorOptions: parseFlags(flags)}
 	file := parser.ParseSourceFile(opts, content, core.EnsureScriptKindFromFileName(rfp(path)))
-	if len(file.Diagnostics()) > 0 {
+	if len(file.Diagnostics()) > 0 && !isCase(mode) {
 		return "", "SKIP"
 	}
 	defer func() {
 		if r := recover(); r != nil {
+			if os.Getenv("ORACLE_VERBOSE") != "" {
+				fmt.Fprintf(os.Stderr, "%v\n%s", r, debug.Stack())
+			}
 			text = ""
 			status = "PANIC"
 		}
 	}()
+	if isCase(mode) {
+		return printCase(mode, file), ""
+	}
 	if strings.HasPrefix(mode, "synth") {
 		return printSynthesized(mode, file), ""
 	}
@@ -151,6 +159,8 @@ func main() {
 			h.Write([]byte(text))
 			fmt.Fprintf(w, "%016x %s\n", h.Sum64(), path)
 		}
+	case "modes":
+		fmt.Println(strings.Join(allModes, "\n"))
 	default:
 		panic("unknown command " + os.Args[1])
 	}

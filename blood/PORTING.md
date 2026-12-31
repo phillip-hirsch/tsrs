@@ -10,7 +10,7 @@ diagnostics. This file covers what is different in Blood.
 [`PLAN.md`](PLAN.md) splits the stages into parts, one pull request each, and has the state of each part.
 
 1. Scanner and parser, with the core and AST code they need. **Done.**
-2. Binder, module resolution, config and command line parsing, loading a program (**done**), checker.
+2. Binder, module resolution, config and command line parsing, loading a program, printer (**done**), checker.
 3. JavaScript and declaration output, command line, incremental builds.
 4. Language server, API, lint.
 5. Remove the Rust code, once the Blood version passes the same tests.
@@ -46,6 +46,12 @@ repository root:
 - `node tools/oracle/tsoptions/blood.mjs` compares how configs and command lines are read: options, file lists and their order, wildcard directories, output paths, `--showConfig` and
   each diagnostic with its place. It takes all 4,549 configs and command lines of the test suite and of Go's unit tests, and random ones that are often wrong. Then all configs
   are read again with one cache for those that others extend, on one and on four threads. `--seed N` gives other random ones. `--project DIR` compares the configs of a project.
+- `node tools/oracle/printer/blood.mjs` prints every conformance and library file and 6,000 random ones in 22 ways and compares the text and the source map byte by byte. The ways are in `tools/oracle/printer/main.go` and
+  `cases.go`: the options of the printer, copies without positions, trees that a visitor changed at random, nodes that the factory and its helpers make, generated names, each node alone, the writer of the change tracker, and source maps through a
+  span map. The random files are changed test files (comments, line breaks and escapes in odd places, broken code), literals, expressions with parentheses in odd places, and very long and very deep ones.
+  `--mode NAME` runs one way, `--list FILE` other files, `--seed N` and `--count N` choose the random ones. Go panics on some files; the count is in the output. Then the ways are compared one by one.
+- `node tools/oracle/sourcemap/blood.mjs` compares the source map generator, the decoder, the source mapper, the line tables, the number operators and the evaluator for constant expressions on random input, the maps of all baselines and
+  the initializers of the test suite. `--only NAME` runs one group, `--seed N` and `--count N` choose the random input.
 - `node tools/oracle/program/blood.mjs` loads programs and compares the files and their order, the texts of `--explainFiles`, what each name in each file leads to, the project references, and all
   errors that don't need a checker. It takes the scenarios of the test suite, random projects in memory and on the disk, projects with content mappers that run, and edits of one file. Each is loaded
   with one thread and then with four, twice. `--group NAME` runs one group (`commandBaselines`, `caseScenarios`, `withRealLibs`, `edited`, `special`, `random`, `randomOnDisk`, `mappers` or `randomMappers`), `--seed N` and
@@ -64,9 +70,9 @@ can differ from itself.
 
 One namespace per Go package, one file per Go file where the size allows it: `core`, `stringutil`, `jsnum`,
 `tspath`, `diagnostics`, `json`, `glob`, `semver`, `nativepath`, `vfs`, `vfsmatch`, `packagejson`, `contentmapper`, `module`, `ast`, `scanner`, `parser`, `binder`, `locale`, `outputpaths`, `tsoptions`,
-`bundled`, `symlinks`, `spanmap`, `jsonrpc`, `ipc`, `xxh3`, `program`. Go's package `compiler` is `program` here, because Blood keeps the name `compiler` for itself.
+`bundled`, `symlinks`, `spanmap`, `jsonrpc`, `ipc`, `xxh3`, `program`, `sourcemap`, `evaluator`, `nodebuilder`, `printer`. Go's package `compiler` is `program` here, because Blood keeps the name `compiler` for itself.
 `vfs` has `osvfs`, `cachedvfs`, `iovfs`, `vfstest`, `internal` and `walkdir` of Go in one namespace, because they are the variants of one enum. The programs `oracle`,
-`binder_oracle`, `module_oracle`, `tsoptions_oracle`, `program_oracle` and `contentmapper_oracle` print what the comparisons need. `module_oracle`, `tsoptions_oracle` and `program_oracle` also measure (see their `main.blood`). So does `binder_oracle`: it takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit`, `climb` or `containers`),
+`binder_oracle`, `module_oracle`, `tsoptions_oracle`, `program_oracle`, `contentmapper_oracle`, `sourcemap_oracle` and `printer_oracle` print what the comparisons need. `module_oracle`, `tsoptions_oracle`, `program_oracle` and `printer_oracle` also measure (see their `main.blood`). So does `binder_oracle`: it takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit`, `climb` or `containers`),
 rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the same work in Rust.
 
 ## Tree
@@ -178,15 +184,14 @@ The rules that follow for the checker:
 - `new_modifier_list` and `modifiers_to_flags` read the kinds of the nodes. For nodes of a file, get the flags from the reader of both and make
   the list with `new_modifier_list_of`.
 - What a checker knows about a node or symbol is in a `core.LinkStore<V>`, found by the id. `core.IdMap` holds one number per id. A map takes
-  36 kB when it is empty, and 16 kB more for each range of 2^20 ids in which it has an entry, wherever that range is.
+  no memory while it is empty, then 36 kB, and 16 kB more for each range of 2^20 ids in which it has an entry, wherever that range is.
   Types belong to one checker, as in Go, so put them in vectors of the checker and name them by index. Do not use a `FlowId` as a key: the
   map keeps ids apart that differ by 4 or more, and a flow node has three words.
 - `Parser.jsdoc_of_shared` parses the JSDoc of a node into the checker's own `Ast` the first time the checker asks. Each checker that asks parses it
   again. The range of the checker needs room for those comments, and its `Ast` keeps a copy of the text of each such file.
 - The resolvers are generic functions over a trait. A method of the trait is a hook of Go's struct, and one that Go may leave nil has a
   default.
-- `Ast.subtree_facts` and the deep clone work on an `Ast` that can be changed. A checker that clones a node of a file needs a variant that reads
-  `Ast<Both>` and writes `own`. It is not written yet.
+- `Ast.subtree_facts` and `Ast.deep_clone_reparse` work on an `Ast` that can be changed. `EmitContext.deep_clone_node` copies a tree of a file into the `Ast` of the checker ("Nodes made by code").
 
 ### Numbers
 
@@ -271,6 +276,115 @@ the memory of the last one. A whole process with one round takes 0.92 times as m
 - Clearing the words of an `Ast` in steps of 32 kB as nodes need them, instead of asking for zero pages: up to 30% fewer instructions in repeated rounds, but 9% more time,
   also in a process with one round.
 - Searching for the end of a comment in blocks of 64 bytes instead of 16: 2% fewer instructions on the libraries and no less time.
+
+## Nodes made by code
+
+The checker, the transformers and the language service make nodes that don't come from a file. All of them use `printer.EmitContext`, and the printer reads what they made.
+
+- An `EmitContext` has its own `Ast`, `e.own`, whose range of ids comes from the `IdSpace` of the program, and tables with what Go keeps in the maps of its `EmitContext`: originals, emit flags, ranges, comments, helpers, generated names.
+  One thread has one. The files are a `ForestReader` and a parameter `f` of each function, never a field. `e.at(f)` reads both.
+- A new node may have children from a file. They stay as they are, with their old parent, so nothing is copied or locked, and four threads can change and print the same files at once (`printer_tests.blood`, whose expected lines come from Go).
+  A new node has no parent, the flag `Synthesized` and no position, as in Go.
+- `e.own.new_x(...)` makes a node from ids. If a text is involved that isn't in `own` yet, use the functions of `printer/factory.blood` (`e.new_identifier(bytes)`), and `e.new_identifier_from(f, node)` for Go's `NewIdentifier(node.Text())`.
+  `e.update_x(f, node, ...)` returns `node` if no child is another one, and otherwise a new node with its range, its flags and `node` as its original. `gen-blood.mjs` writes both.
+- A transformer is a type with `impl NodeVisitor<State>`. The type is a small value that says which visitor it is, and the state is a parameter, because Go's transformers have several visitors with one state. `e.visit_each_child(VISITOR, mut state, f, node)` works from the
+  tables of the generator. The hooks have the names of Go's `NodeVisitorHooks`. `has_scopes` chooses between Go's two constructors.
+- `e.reset()` between files drops the nodes and the tables and keeps the memory. All ids of nodes of `own` mean something else afterwards. Do not keep one, neither as a key of a table nor as a value, and make a new
+  writer for the change tracker, which knows nodes by their ids.
+- `let kept = e.mark()` and later `e.reset_to(kept)` drop only what came after `mark`: the new nodes, and what became known about any node, also about one of a file. The older new nodes themselves and their originals must not change in between, but they can be
+  printed and cloned. In Go, what is known about the node of a file stays for as long as the context. Only the last mark counts, so a cache can move its mark forward for ever.
+- A copy of a `SourceFile` starts without diagnostics. `e.at(f).found_lists_of(copy)` has the ones that it gets, and `lists_of(file)` what it shares with the original, such as its references.
+- `e.deep_clone_node(f, node)` is Go's `DeepCloneNode`, `e.clone_node(f, node)` its `node.Clone`. The second one costs little: it copies the words.
+
+What a checker (2d) must do:
+
+- Go's node builder makes its nodes in an `EmitContext` that its caller passes, or in a new one. Do the same: `mut e: EmitContext` is a parameter of the node builder. The checker owns one for texts in diagnostics. For the declarations of
+  a file, the transformer passes its own, because the nodes end up in its tree.
+- Go's `getNodeBuilder` lets go of the memory of the nodes after each text, and the garbage collector keeps those that `serializedTypes` still has. A cached type isn't always what a new run would give (`symbolDepth` cuts a deep one), so the cache
+  can't be dropped. After the outermost text, and never after a nested one, whose nodes the outer text still needs: call `e.clear_display_type_arguments()`, and
+  then `kept = e.mark()` if this text put a node in the cache, and `e.reset_to(kept)` if not. The mode `kept` of the comparison does the same.
+- That keeps all nodes of a text that put one in the cache, and Go keeps only the cached ones. Rust keeps the nodes of all texts until the end. So take a range of ids that is large enough (`IdSpace.take`), and measure how much stays when the checker runs. If it is too much, copy the cached nodes to the place of the mark instead of moving the mark.
+- The nodes and symbols that live as long as the checker belong in the `Ast` of the checker, and not in an `EmitContext`. A reader has room for two trees, a forest and one own `Ast`. If the node builder needs to read synthetic nodes of both at once, add a third view to `ast.Both`
+  and measure it: its test for "not in the forest" is the slow way already.
+- If a table of the checker has a node of an `EmitContext` as a key or a value, clear it together with the context, or keep the nodes with a mark. `links` of Go's node builder has both: its keys are mostly nodes of files, and its values have the cached nodes.
+- Keep one `Printer` for each set of options and call `reset(options)` before each text. Go makes a new one each time. It must be done after a `reset` or `reset_to` of the context, since the printer remembers names by the ids of nodes. If it is missing, the
+  next `write` stops the program. `Printer.new` is cheap too, but starts without memory for texts.
+- `p.set_symbol(identifier, symbol)` is Go's `IdToSymbol`. With `w.record_parts()` the `TextWriter` writes down each piece with its kind and symbol. That stands for the writers that Go's language service and baselines implement themselves.
+- Go's interfaces `EmitResolver` and `EmitHost` have no counterpart: code that uses them can name the checker and the program. Their result types are in `emitresolver.blood`, and the `SymbolTracker` is a trait in `nodebuilder`.
+- A generated name differs from all names in the file (`e.is_file_level_unique_name`). They are collected once for each file. No one sets Go's `HasGlobalName`, so it is left out.
+
+## Printer and source maps
+
+- Go's writers are classes behind an interface. Here `TextWriter` is one type with a mode, and the semicolon that is held back is a flag of it. Go's `PrintHandlers` are built in: a writer in the mode `ChangeTracker` gets the positions of all nodes, and
+  `p.map_positions_of(file)` leads a source map through the span map of a content mapper.
+- `enter_node` looks once for all that the context knows about a node, and not at all if it knows nothing about any.
+- A name or a literal whose text is in the tree as it is in the source goes to the output without a copy. `push_text_of_node` decides for the others.
+- `text_file` is the file whose text the printer reads. It isn't the current file if that is a changed copy.
+- Lines and columns for a source map are found from the place before, and for a file of ASCII text without looking at the text. In Go and Rust the time grows with the square of the length of a line.
+- `Generator` refuses what Go refuses. The printer never gives it such input, so there it stops the program.
+
+### Not the same as Go
+
+- `visit_each_child` calls the hooks for nodes, tokens, lists and modifiers only for a child that is there. In Go, a hook gets nil for an absent one and could put something in its place. All hooks of Go (`emitcontext.go`, `changetrackerwriter.go`,
+  `deepclone.go`, `nodecopy.go`, `tokens.go`, `span.go`, `selectionranges.go`, `encoder.go`) give nil back and do nothing else. The hooks with another purpose (`hook_parameters`, `hook_function_body` and so on) are called as in Go.
+- `**` of the evaluator gives the bits that Go gives on arm64, on every processor, as in Rust. On amd64 the last bits of Go's answer can be others, and for a base below 2^-1022 its logarithm is wrong. `tools/oracle/sourcemap/blood.mjs` has the rule
+  for the comparison there.
+- The printer does not check that a name belongs to the current file (`emitIdentifierText`). That would be a walk to the root for each name.
+- Go makes a token for the dot of a property access without one. No one can see it, so it isn't made.
+- Go adds `NoSourceMap` to the emit flags of a function body while it prints. Here the printer passes that on without a change of the context.
+- As in Go, some files stop the printer: a `JSImportDeclaration` (`emitStatement` has no case for it), JSDoc nodes, and some incomplete files with `preserveSourceNewlines`. Emit must take JavaScript imports out first.
+
+### Numbers for the printer
+
+Rust / Blood, medians of runs that took turns, on an M-series Mac. The first three lists have files that nothing was tuned on; the large files are generated.
+The time and the instructions are for one round over the list. The memory is the peak of the process with the trees of the files.
+
+| List | Work | ms, 1 thread | ms, 4 threads | Million instructions | MB, 1 thread | MB, 4 threads |
+| --- | --- | --- | --- | --- | --- | --- |
+| Small tests | comments | 17 / 9 | 7.64 / 3.73 | 274 / 187 | 56 / 11 | 59 / 12 |
+| Small tests | plain | 12 / 5.35 | 5.13 / 2.29 | 167 / 107 | 56 / 11 | 58 / 12 |
+| Small tests | maps | 27 / 17 | 11 / 6.73 | 464 / 349 | 61 / 12 | 66 / 13 |
+| Small tests | clone | 17 / 13 | 7.38 / 5.36 | 272 / 236 | 17 / 13 | 23 / 14 |
+| Small tests | update | 31 / 24 | 13 / 9.83 | 528 / 454 | 19 / 14 | 26 / 15 |
+| Tests with much code | comments | 38 / 20 | 19 / 10 | 613 / 408 | 57 / 18 | 62 / 20 |
+| Tests with much code | plain | 26 / 12 | 13 / 6.04 | 371 / 237 | 56 / 18 | 61 / 20 |
+| Tests with much code | maps | 52 / 33 | 27 / 17 | 936 / 707 | 67 / 19 | 69 / 21 |
+| Tests with much code | clone | 38 / 27 | 20 / 14 | 587 / 489 | 29 / 21 | 41 / 26 |
+| Tests with much code | update | 58 / 47 | 30 / 24 | 1,040 / 921 | 32 / 23 | 48 / 28 |
+| Library files | comments | 5.74 / 3.99 | 4.03 / 2.68 | 102 / 80 | 11 / 6.88 | 15 / 7.94 |
+| Library files | plain | 3.2 / 1.95 | 2.25 / 1.22 | 56 / 40 | 11 / 6.82 | 13 / 7.85 |
+| Library files | maps | 8.6 / 6.66 | 6.02 / 4.64 | 163 / 140 | 15 / 7.3 | 19 / 8.59 |
+| Library files | clone | 5.11 / 3.89 | 3.77 / 2.86 | 90 / 77 | 11 / 8.63 | 16 / 10 |
+| Library files | update | 9.8 / 8.53 | 6.88 / 5.9 | 180 / 171 | 14 / 9.7 | 21 / 12 |
+| Large files | comments | 211 / 111 | 86 / 47 | 4,281 / 2,774 | 163 / 119 | 174 / 126 |
+| Large files | plain | 140 / 63 | 56 / 27 | 2,647 / 1,621 | 160 / 118 | 176 / 125 |
+| Large files | maps | 302 / 196 | 131 / 87 | 6,637 / 4,860 | 222 / 133 | 220 / 149 |
+| Large files | clone | 236 / 171 | 112 / 81 | 4,304 / 3,786 | 190 / 154 | 279 / 211 |
+| Large files | update | 377 / 283 | 174 / 130 | 7,540 / 6,412 | 251 / 165 | 307 / 211 |
+
+- "Comments" and "plain" print with and without comments, "maps" with a source map too, "clone" copies the whole tree first, and "update" changes each name and prints the new tree with a source map.
+- With profiles of the other half of the files (PGO), Blood takes 0.41 to 0.94 of the time of Rust with its own profile, and 0.60 to 0.9985 of the instructions. The closest is "update" on library files, where the instructions are as good as equal.
+- What helped most: one look for all that is known about a node, no copy of a text on its way to the output, places on a line counted from the place before, and copies of a node as words.
+- A walk that changes nothing pays for the search for children. `CHILD_VISITS` of the generator says for each child which hook it needs, so that there is one loop and no `match` on the kind.
+- Without gain: to copy the children of a node out before the visit. A view of the words of a node of a file stays valid while `own` grows, and is faster.
+
+### Numbers for source maps and constant expressions
+
+| Work | ms | Million instructions | MB |
+| --- | --- | --- | --- |
+| Write a map with 10 mappings, 300,000 times | 230 / 130 | 4,692 / 3,199 | 2.5 / 1.9 |
+| Write a map with 200,000 mappings, 100 times | 200 / 160 | 5,544 / 4,677 | 9.4 / 4.2 |
+| The same with names and source texts, 60 times | 340 / 300 | 6,921 / 5,523 | 21.2 / 12.4 |
+| Write a large map as a data URL, 60 times | 470 / 330 | 10,626 / 5,719 | 21.2 / 15.9 |
+| Read 10 mappings, 2,000,000 times | 310 / 110 | 6,448 / 2,987 | 2.4 / 1.9 |
+| Read 200,000 mappings, 100 times | 280 / 110 | 6,207 / 2,928 | 5.8 / 4.1 |
+| Map 50,000 positions, 30 times | 370 / 180 | 5,613 / 2,038 | 13.4 / 8.5 |
+| Map 5,000 positions on one line, 5 times | 550 / under 10 | 11,407 / 48 | 4.1 / 2.8 |
+| 5,000 expressions, 4,000 times | 200 / 150 | 3,712 / 3,407 | 3.8 / 3.2 |
+| The same with numbers only, 2,000 times | 490 / 380 | 9,633 / 9,401 | 5.4 / 4.2 |
+| The same with strings, 1,200 times | 360 / 310 | 7,041 / 6,955 | 45.7 / 4.1 |
+
+"One line" has all mappings on one line. Rust searches from its start for each position, so its time grows with the square of the length.
 
 ## Files and threads
 
@@ -449,9 +563,9 @@ p.release();
 - All errors outside a tree are `ast.FileDiagnostic`, which replaces 2b2's `tsoptions.Diagnostic`. It names its file where Go points to it. `Ast.file_diagnostic` makes one of a `Diagnostic` in a tree.
 - The errors of loading (`p.program_diagnostics`, `include_diagnostics` and those of content mappers) are worked out once in `Program.new`. Go does it when somebody asks.
 
-### For parts 2c and 2d
+### For parts 2c2 and 2d
 
-- `program.go` has more that belongs to later parts. Module specifiers (2c): `collectPackageNames` and what uses it, `GetSymlinkCache` (`symlinks` itself is here). Checker (2d): the pool, `GetSemanticDiagnostics` and its neighbors,
+- `program.go` has more that belongs to later parts. Module specifiers (2c2): `collectPackageNames` and what uses it, `GetSymlinkCache` (`symlinks` itself is here). Checker (2d): the pool, `GetSemanticDiagnostics` and its neighbors,
   `applyContentMapperDiagnosticDirectives`, and the filter for `ReportsUnnecessary` in `filterAndSortDiagnostics`. Emit (3a, 3b): `Emit`, `GetDeclarationDiagnostics`, `HandleNoEmitOptions`.
 - The lines about `@ts-ignore` and `@ts-expect-error` are ported (`Program.get_diagnostics_with_preceding_directives`), since errors about includes need them.
 - A checker shares the trees as a `Forest` ("Threads and checkers"). `p.trees` has one `Ast` or more for each thread that loaded, and one more for each edited file.

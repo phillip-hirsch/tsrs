@@ -1,0 +1,940 @@
+// Go `emitcontext.go`. See PORTING.md, "Nodes made by code".
+namespace printer;
+
+/// What the code that changes trees tells the printer, and the memory of the nodes that it makes. One thread has one, and uses it for one file
+/// after the other. The files themselves are a parameter `f` of each function and not a field, as in a checker.
+pub struct EmitContext {
+    pub own: ast.Ast
+    originals: Vec<u32> // of the nodes of `own`, by the place of the node in `own` / 4, 0 for none. May end earlier.
+    links: core.LinkStore<NodeLinks>
+    auto_generate: Vec<AutoGenerateInfo> // the first one stands for none
+    extras: Vec<EmitExtra> // the first one stands for none
+    next_auto_generate_id: u32
+    var_scopes: Vec<VarScope>
+    let_scopes: Vec<VarScope>
+    emit_helpers: Vec<EmitHelper>
+    identifiers: core.ByteMap<bool> // Go's `SourceFile.identifiers` of the file `identifiers_of`
+    identifiers_of: ast.NodeId
+    displayed: Vec<u64> // the places in `links` that have type arguments for display
+    start: Mark
+    // The last mark. Links and extras that are older are written down here before they change.
+    kept: Mark
+    marks: u32 // how many there were, so that no two have the same number
+    resets: u32 // how many there were. After one, the ids of nodes can stand for other nodes, see `Printer.resets`.
+    changed_links: Vec<ChangedLinks>
+    changed_extras: Vec<ChangedExtra>
+}
+
+@derive(Copy)
+priv struct ChangedLinks {
+    place: u64
+    before: NodeLinks
+}
+
+priv struct ChangedExtra {
+    place: u64
+    before: EmitExtra
+}
+
+/// How much there was at some time, for `reset_to`.
+@derive(Copy)
+pub struct Mark {
+    own: ast.Mark
+    links: u64
+    auto_generate: u64
+    extras: u64
+    number: u32 // counts the marks
+}
+
+/// Go has a map from nodes for each of the fields. One look finds all of them here. 0 stands for none.
+@derive(Copy)
+struct NodeLinks {
+    node: u32 // whose links these are
+    original: u32 // only of a node that is not of `own`
+    text_source: u32
+    display: u32
+    assigned_name: u32
+    class_this: u32
+    auto_generate: u32 // in `EmitContext.auto_generate`
+    // The rest is Go's `emitNode`.
+    extra: u32 // in `EmitContext.extras`
+    type_node: u32
+    flags: u32
+    emit_flags: u32
+    comment_range: core.TextRange
+    source_map_range: core.TextRange
+}
+
+priv const NodeLinks.NONE: NodeLinks = NodeLinks {
+    node: 0,
+    original: 0,
+    text_source: 0,
+    display: 0,
+    assigned_name: 0,
+    class_this: 0,
+    auto_generate: 0,
+    extra: 0,
+    type_node: 0,
+    flags: 0,
+    emit_flags: 0,
+    comment_range: core.TextRange.UNDEFINED,
+    source_map_range: core.TextRange.UNDEFINED,
+};
+
+// The flags of `NodeLinks`.
+const HAS_COMMENT_RANGE: u32 = 1 << 0;
+const HAS_SOURCE_MAP_RANGE: u32 = 1 << 1;
+priv const HAS_EMIT_NODE: u32 = 1 << 2; // Go has an `emitNode`, even if nothing is in it
+priv const HAS_DISPLAY: u32 = 1 << 3; // Go has an entry in `display`, even if it is nil
+
+/// The fields of Go's `emitNode` that few nodes have.
+struct EmitExtra {
+    saved_for: u32 // the number of the mark for which it was written down
+    token_source_map_ranges: Vec<TokenRange>
+    helpers: Vec<EmitHelper>
+    external_helpers_module_name: Option<ast.NodeId>
+    leading_comments: Vec<SynthesizedComment>
+    trailing_comments: Vec<SynthesizedComment>
+    snippet_element: Option<SnippetElement>
+}
+
+@derive(Copy)
+struct TokenRange {
+    kind: ast.Kind
+    loc: core.TextRange
+}
+
+priv fn EmitExtra.new() -> EmitExtra {
+    EmitExtra { saved_for: 0, token_source_map_ranges: [], helpers: [], external_helpers_module_name: .None, leading_comments: [], trailing_comments: [], snippet_element: .None }
+}
+
+@derive(Copy, Eq)
+pub enum SnippetKind { TabStop }
+
+@derive(Copy, Eq)
+pub struct SnippetElement {
+    pub kind: SnippetKind
+    pub order: u32
+}
+
+@derive(Copy)
+pub struct SynthesizedComment {
+    pub kind: ast.Kind
+    pub loc: core.TextRange
+    pub has_leading_new_line: bool
+    pub has_trailing_new_line: bool
+    pub text: core.Text // of `EmitContext.own`
+}
+
+@derive(Copy)
+pub struct AutoGenerateInfo {
+    pub flags: u32 // Specifies whether to auto-generate the text for an identifier.
+    pub id: u32 // Ensures unique generated identifiers get unique names, but clones get the same name.
+    pub prefix: core.Text // Optional prefix to apply to the start of the generated name
+    pub suffix: core.Text // Optional suffix to apply to the end of the generated name
+    pub node: Option<ast.NodeId> // For a GeneratedIdentifierFlagsNode, the node from which to generate an identifier
+}
+
+@derive(Copy)
+pub struct AutoGenerateOptions {
+    pub flags: u32
+    pub prefix: core.Text // of `EmitContext.own`
+    pub suffix: core.Text
+}
+
+pub const AutoGenerateOptions.NONE: AutoGenerateOptions = AutoGenerateOptions { flags: 0, prefix: core.Text.EMPTY, suffix: core.Text.EMPTY };
+
+// Go's `environmentFlags`.
+priv const IN_PARAMETERS: u32 = 1 << 0; // currently visiting a parameter list
+priv const VARIABLES_HOISTED_IN_PARAMETERS: u32 = 1 << 1; // a temp variable was hoisted while visiting a parameter list
+
+struct VarScope {
+    variables: Vec<ast.NodeId>
+    functions: Vec<ast.NodeId>
+    flags: u32
+    initialization_statements: Vec<ast.NodeId>
+}
+
+priv fn VarScope.new() -> VarScope { VarScope { variables: [], functions: [], flags: 0, initialization_statements: [] } }
+
+/// `range` is for the nodes that it makes. It comes from the `IdSpace` of the program.
+pub fn EmitContext.new(range: ast.IdRange) -> EmitContext {
+    let own = ast.Ast.new_in(range);
+    own.set_adopts(false);
+    let _ = own.set_new_flags(ast.NodeFlags.Synthesized); // Go's `onCreate`
+    let start = Mark { own: own.mark(), links: 1, auto_generate: 1, extras: 1, number: 0 };
+    EmitContext {
+        own,
+        originals: [],
+        links: core.LinkStore.new(NodeLinks.NONE),
+        auto_generate: [AutoGenerateInfo { flags: 0, id: 0, prefix: core.Text.EMPTY, suffix: core.Text.EMPTY, node: .None }],
+        extras: [EmitExtra.new()],
+        next_auto_generate_id: 0,
+        var_scopes: [],
+        let_scopes: [],
+        emit_helpers: [],
+        identifiers: core.ByteMap.new(),
+        identifiers_of: ast.NodeId.NONE,
+        displayed: [],
+        start,
+        kept: start,
+        marks: 0,
+        resets: 0,
+        changed_links: [],
+        changed_extras: [],
+    }
+}
+
+/// Drops all nodes and what is known about nodes, and keeps the memory for the next file.
+pub fn EmitContext.reset(mut e: EmitContext) { e.reset_to(e.start); }
+
+/// Drops the nodes since `kept`, and what became known about any node since then. The older nodes themselves and their originals must not have changed.
+/// So a cache can keep nodes, as the one of the checker for types. `kept` must be the last mark.
+pub fn EmitContext.reset_to(mut e: EmitContext, kept: Mark) {
+    assert(kept.number == e.kept.number || kept.number == 0);
+    if kept.number != 0 {
+        while !e.changed_links.is_empty() {
+            let ChangedLinks { place, before } = e.changed_links.pop() ?? core.unreachable();
+            if before.flags & HAS_DISPLAY != 0 { e.displayed.push(place); }
+            e.links.values[place] = before;
+        }
+        while !e.changed_extras.is_empty() {
+            let ChangedExtra { place, before } = e.changed_extras.pop() ?? core.unreachable();
+            e.extras[place] = before;
+        }
+    }
+    e.forget_changes();
+    e.resets += 1;
+    e.kept = kept;
+    e.own.drop_to(kept.own);
+    e.originals.truncate(core.min(e.originals.len(), kept.own.used.to_u64() / 4));
+    if kept.links == 1 {
+        e.links.clear();
+    } else {
+        for i in kept.links..e.links.values.len() { e.links.remove_place(e.links.values[i].node); }
+        e.links.values.truncate(kept.links);
+    }
+    e.forget_displayed(kept.links);
+    e.auto_generate.truncate(kept.auto_generate);
+    e.extras.truncate(kept.extras);
+    e.var_scopes.clear();
+    e.let_scopes.clear();
+    e.emit_helpers.clear();
+    e.identifiers_of = ast.NodeId.NONE;
+}
+
+/// All that there is now stays until `reset`. Marks before this one can't be used any more.
+pub fn EmitContext.mark(mut e: EmitContext) -> Mark {
+    e.forget_changes();
+    e.marks += 1;
+    e.kept = Mark { own: e.own.mark(), links: e.links.values.len(), auto_generate: e.auto_generate.len(), extras: e.extras.len(), number: e.marks };
+    e.kept
+}
+
+/// Leaves in `displayed` each place below `end` that has type arguments, once.
+priv fn EmitContext.forget_displayed(mut e: EmitContext, end: u64) {
+    if e.displayed.is_empty() { return; }
+    let kept: Vec<u64> = [];
+    for i in e.displayed {
+        if i >= end || e.links.values[i].flags & HAS_DISPLAY == 0 { continue; }
+        // Without the flag, the same place doesn't count again.
+        e.links.values[i].flags &= ~HAS_DISPLAY;
+        kept.push(i);
+    }
+    for i in kept { e.links.values[i].flags |= HAS_DISPLAY; }
+    e.displayed = kept;
+}
+
+priv fn EmitContext.forget_changes(mut e: EmitContext) {
+    e.changed_links.clear();
+    e.changed_extras.clear();
+}
+
+/// The nodes of the files and the new ones.
+@inline(always)
+pub fn EmitContext.at(e: EmitContext, f: ast.ForestReader) -> ast.Ast<ast.Both> { e.own.with_forest(f) }
+
+/// The links of `n`, to change them.
+@inline
+priv fn EmitContext.link(mut e: EmitContext, n: ast.NodeId) -> u64 {
+    let i = e.links.get(n.ix);
+    e.keep_links(i);
+    e.links.values[i].node = n.ix;
+    i
+}
+
+@inline
+priv fn EmitContext.keep_links(mut e: EmitContext, place: u64) { if place < e.kept.links { e.changed_links.push(ChangedLinks { place, before: e.links.values[place] }); } }
+
+/// Go's `emitNodes.Get`.
+priv fn EmitContext.emit_node(mut e: EmitContext, n: ast.NodeId) -> u64 {
+    let i = e.link(n);
+    e.links.values[i].flags |= HAS_EMIT_NODE;
+    i
+}
+
+/// The fields of the emit node that few nodes have.
+priv fn EmitContext.emit_extra(mut e: EmitContext, n: ast.NodeId) -> u64 {
+    let i = e.emit_node(n);
+    if e.links.values[i].extra == 0 {
+        e.links.values[i].extra = e.extras.len().to_u32();
+        e.extras.push(EmitExtra.new());
+    }
+    e.keep_extra(e.links.values[i].extra.to_u64());
+    e.links.values[i].extra.to_u64()
+}
+
+priv fn EmitContext.keep_extra(mut e: EmitContext, place: u64) {
+    if place >= e.kept.extras || e.extras[place].saved_for == e.kept.number { return; }
+    e.changed_extras.push(ChangedExtra { place, before: e.extras[place].clone() });
+    e.extras[place].saved_for = e.kept.number;
+}
+
+priv fn EmitContext.extra_of(e: EmitContext, n: ast.NodeId) -> view EmitExtra { e.extras[e.links_of(n).extra.to_u64()] }
+
+/// All that is known about `n`, for a caller that needs several of the fields.
+@inline(always)
+fn EmitContext.links_of(e: EmitContext, n: ast.NodeId) -> NodeLinks { e.links.values[e.links.find(n.ix)] }
+
+/// Go `updateNode`, with the hook that sets the original.
+pub fn EmitContext.update_node(mut e: EmitContext, f: ast.ForestReader, updated: ast.NodeId, original: ast.NodeId) -> ast.NodeId {
+    if updated == original { return updated; }
+    let a = e.at(f);
+    let (flags, loc) = (a.flags(original), a.loc(original));
+    e.own.finish(updated, loc, 0);
+    e.own.set_flags(updated, flags);
+    e.set_original(updated, original);
+    updated
+}
+
+/// Go `node.Clone`.
+pub fn EmitContext.clone_node(mut e: EmitContext, f: ast.ForestReader, n: ast.NodeId) -> ast.NodeId {
+    let updated = e.own.copy_node(f, n);
+    e.set_original(updated, n);
+    if e.own.kind(updated) is .Identifier | .PrivateIdentifier {
+        let auto_generate = e.links_of(n).auto_generate;
+        if auto_generate != 0 {
+            let i = e.link(updated);
+            e.links.values[i].auto_generate = auto_generate;
+        }
+    }
+    updated
+}
+
+//
+// Environment tracking
+//
+
+/// Starts a new VariableEnvironment used to track hoisted `var` statements and function declarations.
+///
+/// see: https://tc39.es/ecma262/#table-additional-state-components-for-ecmascript-code-execution-contexts
+///
+/// NOTE: This is the equivalent of `transformContext.startLexicalEnvironment` in Strada.
+pub fn EmitContext.start_variable_environment(mut e: EmitContext) {
+    e.var_scopes.push(VarScope.new());
+    e.start_lexical_environment();
+}
+
+/// Ends the current VariableEnvironment, returning a list of statements that should be emitted at the start of the current scope.
+///
+/// NOTE: This is the equivalent of `transformContext.endLexicalEnvironment` in Strada.
+pub fn EmitContext.end_variable_environment(mut e: EmitContext) -> Vec<ast.NodeId> {
+    let VarScope { variables, functions, initialization_statements, .. } = e.var_scopes.pop() ?? core.unreachable();
+    let statements = functions;
+    if !variables.is_empty() { statements.push(e.new_hoisted_statement(variables, ast.NodeFlags.None)); }
+    statements.append_copy(initialization_statements);
+    statements.append_copy(e.end_lexical_environment());
+    statements
+}
+
+priv fn EmitContext.new_hoisted_statement(mut e: EmitContext, variables: [ast.NodeId], flags: u32) -> ast.NodeId {
+    let declarations = e.new_node_list(variables);
+    let list = e.own.new_variable_declaration_list(declarations, flags);
+    let statement = e.own.new_variable_statement(.None, list);
+    e.set_emit_flags(statement, EmitFlags.CustomPrologue);
+    statement
+}
+
+/// Invokes `end_variable_environment` and merges the results into `statements`
+pub fn EmitContext.end_and_merge_variable_environment_list(mut e: EmitContext, f: ast.ForestReader, statements: Option<ast.ListId>) -> Option<ast.ListId> {
+    let declarations = e.end_variable_environment();
+    e.merge_into_list(f, statements, declarations)
+}
+
+/// Invokes `end_variable_environment` and merges the results into `statements`
+pub fn EmitContext.end_and_merge_variable_environment(mut e: EmitContext, f: ast.ForestReader, statements: [ast.NodeId]) -> Vec<ast.NodeId> {
+    let declarations = e.end_variable_environment();
+    e.merge_environment(f, statements, declarations)
+}
+
+priv fn EmitContext.merge_into_list(mut e: EmitContext, f: ast.ForestReader, statements: Option<ast.ListId>, declarations: [ast.NodeId]) -> Option<ast.ListId> {
+    if declarations.is_empty() { return statements; }
+    .Some(e.merge_environment_list(f, core.unwrap(statements), declarations))
+}
+
+/// Adds a `var` declaration to the current VariableEnvironment
+///
+/// NOTE: This is the equivalent of `transformContext.hoistVariableDeclaration` in Strada.
+pub fn EmitContext.add_variable_declaration(mut e: EmitContext, name: ast.NodeId) {
+    let declaration = e.own.new_variable_declaration(name, .None, .None, .None);
+    e.set_emit_flags(declaration, EmitFlags.NoNestedSourceMaps);
+    let scope = e.var_scopes.len() - 1;
+    e.var_scopes[scope].variables.push(declaration);
+    if e.var_scopes[scope].flags & IN_PARAMETERS != 0 { e.var_scopes[scope].flags |= VARIABLES_HOISTED_IN_PARAMETERS; }
+}
+
+/// Adds a hoisted function declaration to the current VariableEnvironment
+///
+/// NOTE: This is the equivalent of `transformContext.hoistFunctionDeclaration` in Strada.
+pub fn EmitContext.add_hoisted_function_declaration(mut e: EmitContext, node: ast.NodeId) {
+    e.set_emit_flags(node, EmitFlags.CustomPrologue);
+    let scope = e.var_scopes.len() - 1;
+    e.var_scopes[scope].functions.push(node);
+}
+
+/// Starts a new LexicalEnvironment used to track block-scoped `let`, `const`, and `using` declarations.
+///
+/// see: https://tc39.es/ecma262/#table-additional-state-components-for-ecmascript-code-execution-contexts
+///
+/// NOTE: This is the equivalent of `transformContext.startBlockScope` in Strada.
+/// NOTE: This is *not* the same as `startLexicalEnvironment` in Strada as that method is incorrectly named.
+pub fn EmitContext.start_lexical_environment(mut e: EmitContext) { e.let_scopes.push(VarScope.new()); }
+
+/// Ends the current EndLexicalEnvironment, returning a list of statements that should be emitted at the start of the current scope.
+///
+/// NOTE: This is the equivalent of `transformContext.endLexicalEnvironment` in Strada.
+/// NOTE: This is *not* the same as `endLexicalEnvironment` in Strada as that method is incorrectly named.
+pub fn EmitContext.end_lexical_environment(mut e: EmitContext) -> Vec<ast.NodeId> {
+    let VarScope { variables, .. } = e.let_scopes.pop() ?? core.unreachable();
+    let statements: Vec<ast.NodeId> = [];
+    if !variables.is_empty() { statements.push(e.new_hoisted_statement(variables, ast.NodeFlags.Let)); }
+    statements
+}
+
+/// Invokes `end_lexical_environment` and merges the results into `statements`
+pub fn EmitContext.end_and_merge_lexical_environment_list(mut e: EmitContext, f: ast.ForestReader, statements: Option<ast.ListId>) -> Option<ast.ListId> {
+    let declarations = e.end_lexical_environment();
+    e.merge_into_list(f, statements, declarations)
+}
+
+/// Invokes `end_lexical_environment` and merges the results into `statements`
+pub fn EmitContext.end_and_merge_lexical_environment(mut e: EmitContext, f: ast.ForestReader, statements: [ast.NodeId]) -> Vec<ast.NodeId> {
+    let declarations = e.end_lexical_environment();
+    e.merge_environment(f, statements, declarations)
+}
+
+/// Adds a `let` declaration to the current LexicalEnvironment.
+pub fn EmitContext.add_lexical_declaration(mut e: EmitContext, name: ast.NodeId) {
+    let declaration = e.own.new_variable_declaration(name, .None, .None, .None);
+    e.set_emit_flags(declaration, EmitFlags.NoNestedSourceMaps);
+    let scope = e.let_scopes.len() - 1;
+    e.let_scopes[scope].variables.push(declaration);
+}
+
+/// Merges declarations produced by `end_variable_environment` or `end_lexical_environment` into a statement list
+pub fn EmitContext.merge_environment_list(mut e: EmitContext, f: ast.ForestReader, statements: ast.ListId, declarations: [ast.NodeId]) -> ast.ListId {
+    if declarations.is_empty() { return statements; }
+    let a = e.at(f);
+    let left = a.copy_nodes(a.nodes_of(statements));
+    let (result, changed) = e.merge_environment_worker(f, left, declarations);
+    if !changed { return statements; }
+    let loc = e.at(f).list_loc(statements);
+    e.own.new_list(loc, result)
+}
+
+/// Merges declarations produced by `end_variable_environment` or `end_lexical_environment` into a slice of statements
+pub fn EmitContext.merge_environment(e: EmitContext, f: ast.ForestReader, statements: [ast.NodeId], declarations: [ast.NodeId]) -> Vec<ast.NodeId> {
+    if declarations.is_empty() { return statements.to_vec(); }
+    let (result, _) = e.merge_environment_worker(f, statements, declarations);
+    result
+}
+
+/// Go's `findSpanEnd`: the end of the run of nodes from `start` on that `passes` accepts.
+priv fn find_span_end(nodes: [ast.NodeId], start: u64, passes: ast.NodeId -> bool) -> u64 {
+    let i = start;
+    while i < nodes.len() && passes(nodes[i]) { i += 1; }
+    i
+}
+
+priv fn EmitContext.merge_environment_worker(e: EmitContext, f: ast.ForestReader, statements: [ast.NodeId], declarations: [ast.NodeId]) -> (Vec<ast.NodeId>, bool) {
+    // When we merge new lexical statements into an existing statement list, we merge them in the following manner:
+    //
+    // Given:
+    //
+    // | Left                               | Right                               |
+    // |------------------------------------|-------------------------------------|
+    // | [standard prologues (left)]        | [standard prologues (right)]        |
+    // | [hoisted functions (left)]         | [hoisted functions (right)]         |
+    // | [hoisted variables (left)]         | [hoisted variables (right)]         |
+    // | [lexical init statements (left)]   | [lexical init statements (right)]   |
+    // | [other statements (left)]          |                                     |
+    //
+    // The resulting statement list will be:
+    //
+    // | Result                              |
+    // |-------------------------------------|
+    // | [standard prologues (right)]        |
+    // | [standard prologues (left)]         |
+    // | [hoisted functions (right)]         |
+    // | [hoisted functions (left)]          |
+    // | [hoisted variables (right)]         |
+    // | [hoisted variables (left)]          |
+    // | [lexical init statements (right)]   |
+    // | [lexical init statements (left)]    |
+    // | [other statements (left)]           |
+    //
+    // NOTE: It is expected that new lexical init statements must be evaluated before existing lexical init statements,
+    // as the prior transformation may depend on the evaluation of the lexical init statements to be in the correct state.
+
+    let a = e.at(f);
+    // find standard prologues on left in the following order: standard directives, hoisted functions, hoisted variables, other custom
+    let left_standard = find_span_end(statements, 0, { n => a.is_prologue_directive(n) });
+    let left_functions = find_span_end(statements, left_standard, { n => e.is_hoisted_function(f, n) });
+    let left_variables = find_span_end(statements, left_functions, { n => e.is_hoisted_variable_statement(f, n) });
+
+    // find standard prologues on right in the following order: standard directives, hoisted functions, hoisted variables, other custom
+    let right_standard = find_span_end(declarations, 0, { n => a.is_prologue_directive(n) });
+    let right_functions = find_span_end(declarations, right_standard, { n => e.is_hoisted_function(f, n) });
+    let right_variables = find_span_end(declarations, right_functions, { n => e.is_hoisted_variable_statement(f, n) });
+    let right_custom = find_span_end(declarations, right_variables, { n => e.is_custom_prologue(n) });
+    assert(right_custom == declarations.len()); // Expected declarations to be valid standard or custom prologues
+
+    // The standard prologues of the right that are not already in the left come first. The other parts of the right go before those of the left.
+    let result: Vec<ast.NodeId> = [];
+    for right in declarations[0..right_standard] {
+        let text = a.bytes(a.text(core.unwrap(a.expression(right))));
+        let known = false;
+        for left in statements[0..left_standard] { known = known || a.bytes(a.text(core.unwrap(a.expression(left)))).eq(text); }
+        if !known { result.push(right); }
+    }
+    let changed = !result.is_empty() || right_custom > right_standard;
+    for n in statements[0..left_standard] { result.push(n); }
+    for n in declarations[right_standard..right_functions] { result.push(n); }
+    for n in statements[left_standard..left_functions] { result.push(n); }
+    for n in declarations[right_functions..right_variables] { result.push(n); }
+    for n in statements[left_functions..left_variables] { result.push(n); }
+    for n in declarations[right_variables..right_custom] { result.push(n); }
+    for n in statements[left_variables..statements.len()] { result.push(n); }
+    (result, changed)
+}
+
+pub fn EmitContext.is_custom_prologue(e: EmitContext, node: ast.NodeId) -> bool { e.emit_flags(node) & EmitFlags.CustomPrologue != 0 }
+
+priv fn EmitContext.is_hoisted_function(e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> bool {
+    e.is_custom_prologue(node) && e.at(f).is_function_declaration(node)
+}
+
+priv fn EmitContext.is_hoisted_variable_statement(e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> bool {
+    let a = e.at(f);
+    if !e.is_custom_prologue(node) || !a.is_variable_statement(node) { return false; }
+    for ix in a.view_list(a.variable_declaration_list_declarations(a.variable_statement_declaration_list(node))) {
+        let n = ast.NodeId { ix };
+        if a.initializer(n).is_some() || !a.is_identifier(core.unwrap(a.name(n))) { return false; }
+    }
+    true
+}
+
+//
+// Name Generation
+//
+
+/// Gets whether a given name has an associated AutoGenerateInfo entry.
+pub fn EmitContext.has_auto_generate_info(e: EmitContext, node: ast.NodeId) -> bool { e.links_of(node).auto_generate != 0 }
+
+/// Gets the associated AutoGenerateInfo entry for a given name.
+pub fn EmitContext.get_auto_generate_info(e: EmitContext, name: ast.NodeId) -> Option<AutoGenerateInfo> {
+    let i = e.links_of(name).auto_generate;
+    if i == 0 { return .None; }
+    .Some(e.auto_generate[i.to_u64()])
+}
+
+/// Walks the associated AutoGenerateInfo entries of a name to find the root node from which the name should be generated.
+pub fn EmitContext.get_node_for_generated_name(e: EmitContext, f: ast.ForestReader, name: ast.NodeId) -> ast.NodeId {
+    if e.get_auto_generate_info(name) is .Some(info) && info.node is .Some(node) && is_node_name(info.flags) { return e.get_node_for_generated_name_worker(f, node, info.id); }
+    name
+}
+
+/// Go `GeneratedIdentifierFlags.IsNode`.
+fn is_node_name(flags: u32) -> bool { flags & GeneratedIdentifierFlags.KindMask == GeneratedIdentifierFlags.Node }
+
+fn EmitContext.get_node_for_generated_name_worker(e: EmitContext, f: ast.ForestReader, start: ast.NodeId, auto_generate_id: u32) -> ast.NodeId {
+    let node = start;
+    let original = e.original(node);
+    while original is .Some(o) {
+        node = o;
+        if e.at(f).is_member_name(node) {
+            // if "node" is a different generated name (having a different "autoGenerateId"), use it and stop traversing.
+            let .Some(info) = e.get_auto_generate_info(node) else { break };
+            if is_node_name(info.flags) {
+                if info.id != auto_generate_id { break; }
+                original = info.node;
+                continue;
+            }
+        }
+        original = e.original(node);
+    }
+    node
+}
+
+//
+// Original Node Tracking
+//
+
+/// Sets the original node for a given node.
+///
+/// NOTE: This is the equivalent to `setOriginalNode` in Strada.
+pub fn EmitContext.set_original(mut e: EmitContext, node: ast.NodeId, original: ast.NodeId) { e.set_original_ex(node, original, false); }
+
+pub fn EmitContext.unset_original(mut e: EmitContext, node: ast.NodeId) { if e.original(node).is_some() { e.write_original(node, 0); } }
+
+/// Most nodes that code makes have an original and nothing else, so it has a small table of its own.
+priv fn EmitContext.write_original(mut e: EmitContext, node: ast.NodeId, original: u32) {
+    if !e.own.owns(node.ix) {
+        let i = e.link(node);
+        e.links.values[i].original = original;
+        return;
+    }
+    let i = place_of_original(e.own, node);
+    if i >= e.originals.len() { e.grow_originals(i); }
+    e.originals[i] = original;
+}
+
+/// Makes room for place `i` and a few after it.
+@inline(never)
+priv fn EmitContext.grow_originals(mut e: EmitContext, i: u64) {
+    let zeros: Vec<u32> = Vec.filled(core.max(64, e.originals.len() / 8), 0u32);
+    while e.originals.len() <= i { e.originals.append_copy(zeros); }
+}
+
+@inline(always)
+priv fn place_of_original(own: ast.Ast, node: ast.NodeId) -> u64 { own.word_at(node.ix) / 4 }
+
+pub fn EmitContext.set_original_ex(mut e: EmitContext, node: ast.NodeId, original: ast.NodeId, allow_overwrite: bool) {
+    assert(original != ast.NodeId.NONE); // Original cannot be nil.
+    if e.own.owns(node.ix) && e.has_no_links() {
+        // The rest in short, as for most nodes.
+        let i = place_of_original(e.own, node);
+        if i >= e.originals.len() { e.grow_originals(i); }
+        let old = e.originals[i];
+        assert(old == 0 || allow_overwrite || old == original.ix); // Original node already set.
+        e.originals[i] = original.ix;
+        return;
+    }
+    let existing = e.original(node);
+    assert(existing.is_none() || allow_overwrite || existing == .Some(original)); // Original node already set.
+    e.write_original(node, original.ix);
+    if existing.is_some() || e.has_no_links() { return; }
+    let from = e.links_of(original);
+    if from.flags & (HAS_DISPLAY | HAS_EMIT_NODE) == 0 { return; }
+    let i = e.link(node);
+    if from.flags & HAS_DISPLAY != 0 {
+        e.set_display(i, from.display);
+    }
+    if from.flags & HAS_EMIT_NODE == 0 { return; }
+    // Go `emitNode.copyFrom`. It leaves out the comments and the type node.
+    e.links.values[i].flags = from.flags | e.links.values[i].flags & HAS_DISPLAY;
+    e.links.values[i].emit_flags = from.emit_flags;
+    e.links.values[i].comment_range = from.comment_range;
+    e.links.values[i].source_map_range = from.source_map_range;
+    if from.extra == 0 && e.links.values[i].extra == 0 { return; }
+    let to = e.emit_extra(node);
+    let source = from.extra.to_u64();
+    e.extras[to].token_source_map_ranges = e.extras[source].token_source_map_ranges.clone();
+    e.extras[to].helpers = e.extras[source].helpers.clone();
+    e.extras[to].external_helpers_module_name = e.extras[source].external_helpers_module_name;
+    if e.extras[source].snippet_element is .Some(element) { e.extras[to].snippet_element = .Some(element); }
+}
+
+/// Gets the original node for a given node.
+///
+/// NOTE: This is the equivalent to reading `node.original` in Strada.
+pub fn EmitContext.original(e: EmitContext, node: ast.NodeId) -> Option<ast.NodeId> {
+    if !e.own.owns(node.ix) { return ast.NodeId.from_slot(e.links_of(node).original); }
+    let i = place_of_original(e.own, node);
+    if i < e.originals.len() { ast.NodeId.from_slot(e.originals[i]) } else { .None }
+}
+
+/// Gets the most original node associated with this node by walking Original pointers.
+///
+/// NOTE: This method is analogous to `getOriginalNode` in the old compiler, but the name has changed to avoid accidental
+/// conflation with `SetOriginal`/`Original`
+pub fn EmitContext.most_original(e: EmitContext, node: ast.NodeId) -> ast.NodeId {
+    let n = node;
+    while e.original(n) is .Some(original) { n = original; }
+    n
+}
+
+/// Gets the original parse tree node for a given node.
+///
+/// NOTE: This is the equivalent to `getParseTreeNode` in Strada.
+pub fn EmitContext.parse_node(e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> Option<ast.NodeId> {
+    let original = e.most_original(node);
+    if original == ast.NodeId.NONE || !e.at(f).is_parse_tree_node(original) { return .None; }
+    .Some(original)
+}
+
+/// Whether nothing is known about any node, apart from its original.
+@inline(always)
+fn EmitContext.has_no_links(e: EmitContext) -> bool { e.links.values.len() == 1 }
+
+/// Whether `node` comes from a parsed node of the same kind.
+fn EmitContext.is_similar_to_parse_node(e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> bool {
+    e.parse_node(f, node) is .Some(parse_node) && (parse_node == node || e.at(f).kind(parse_node) == e.at(f).kind(node))
+}
+
+/// Go's callback `hasGlobalName` is the first thing that the caller has to ask.
+pub fn EmitContext.is_file_level_unique_name(mut e: EmitContext, f: ast.ForestReader, source_file: ast.NodeId, name: [u8]) -> bool {
+    let file = e.most_original(source_file);
+    if e.identifiers_of != file {
+        e.identifiers.clear();
+        collect_identifiers_for_source_file(e.own.with_forest(f), file, mut e.identifiers);
+        e.identifiers_of = file;
+    }
+    !e.identifiers.has(name)
+}
+
+/// Go has it in `ast.go`.
+priv fn collect_identifiers_for_source_file<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId, mut identifiers: core.ByteMap<bool>) {
+    if a.kind(node) is .Identifier | .PrivateIdentifier | .StringLiteral | .NumericLiteral | .BigIntLiteral | .NoSubstitutionTemplateLiteral {
+        identifiers.set(a.bytes(a.text(node)), true);
+    }
+    let _ = a.for_each_child(node, { c =>
+        collect_identifiers_for_source_file(a, c, mut identifiers);
+        false
+    });
+}
+
+//
+// Emit-related Data
+//
+
+/// DisplayTypeArguments returns type arguments shown with node: after an
+/// identifier in an entity name or property access, as in C<string>.x, or in
+/// place of a signature's type parameters, as in <string>(value: string). They
+/// may include type parameter declarations, as in
+/// C<out T extends string = "a">.prototype.
+pub fn EmitContext.display_type_arguments(e: EmitContext, node: ast.NodeId) -> Option<ast.ListId> { ast.ListId.from_slot(e.links_of(node).display) }
+
+pub fn EmitContext.set_display_type_arguments(mut e: EmitContext, node: ast.NodeId, type_arguments: Option<ast.ListId>) {
+    let i = e.link(node);
+    e.set_display(i, ast.ListId.to_slot(type_arguments));
+}
+
+priv fn EmitContext.set_display(mut e: EmitContext, i: u64, display: u32) {
+    e.links.values[i].display = display;
+    if e.links.values[i].flags & HAS_DISPLAY == 0 { e.displayed.push(i); }
+    e.links.values[i].flags |= HAS_DISPLAY;
+}
+
+/// ClearDisplayTypeArguments removes all display type arguments, so they are
+/// not retained once their nodes have been printed.
+pub fn EmitContext.clear_display_type_arguments(mut e: EmitContext) {
+    for i in std.mem.take(mut e.displayed) {
+        e.keep_links(i);
+        e.links.values[i].display = 0;
+        e.links.values[i].flags &= ~HAS_DISPLAY;
+    }
+}
+
+pub fn EmitContext.emit_flags(e: EmitContext, node: ast.NodeId) -> u32 { e.links_of(node).emit_flags }
+
+pub fn EmitContext.set_emit_flags(mut e: EmitContext, node: ast.NodeId, flags: u32) {
+    let i = e.emit_node(node);
+    e.links.values[i].emit_flags = flags;
+}
+
+pub fn EmitContext.add_emit_flags(mut e: EmitContext, node: ast.NodeId, flags: u32) {
+    let i = e.emit_node(node);
+    e.links.values[i].emit_flags |= flags;
+}
+
+pub fn EmitContext.snippet_element(e: EmitContext, node: ast.NodeId) -> Option<SnippetElement> { e.extra_of(node).snippet_element }
+
+pub fn EmitContext.set_snippet_element(mut e: EmitContext, node: ast.NodeId, snippet_element: SnippetElement) {
+    let i = e.emit_extra(node);
+    e.extras[i].snippet_element = .Some(snippet_element);
+}
+
+/// Gets the range to use for a node when emitting comments.
+pub fn EmitContext.comment_range(e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> core.TextRange {
+    let links = e.links_of(node);
+    if links.flags & HAS_COMMENT_RANGE != 0 { return links.comment_range; }
+    e.at(f).loc(node)
+}
+
+/// Sets the range to use for a node when emitting comments.
+pub fn EmitContext.set_comment_range(mut e: EmitContext, node: ast.NodeId, loc: core.TextRange) {
+    let i = e.emit_node(node);
+    e.links.values[i].comment_range = loc;
+    e.links.values[i].flags |= HAS_COMMENT_RANGE;
+}
+
+/// Sets the range to use for a node when emitting comments.
+pub fn EmitContext.assign_comment_range(mut e: EmitContext, f: ast.ForestReader, to: ast.NodeId, from: ast.NodeId) { e.set_comment_range(to, e.comment_range(f, from)); }
+
+/// Gets the range to use for a node when emitting source maps.
+pub fn EmitContext.source_map_range(e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> core.TextRange {
+    let links = e.links_of(node);
+    if links.flags & HAS_SOURCE_MAP_RANGE != 0 { return links.source_map_range; }
+    e.at(f).loc(node)
+}
+
+/// Sets the range to use for a node when emitting source maps.
+pub fn EmitContext.set_source_map_range(mut e: EmitContext, node: ast.NodeId, loc: core.TextRange) {
+    let i = e.emit_node(node);
+    e.links.values[i].source_map_range = loc;
+    e.links.values[i].flags |= HAS_SOURCE_MAP_RANGE;
+}
+
+/// Sets the range to use for a node when emitting source maps.
+pub fn EmitContext.assign_source_map_range(mut e: EmitContext, f: ast.ForestReader, to: ast.NodeId, from: ast.NodeId) { e.set_source_map_range(to, e.source_map_range(f, from)); }
+
+/// Sets the range to use for a node when emitting comments and source maps.
+pub fn EmitContext.assign_comment_and_source_map_ranges(mut e: EmitContext, f: ast.ForestReader, to: ast.NodeId, from: ast.NodeId) {
+    e.assign_comment_range(f, to, from);
+    e.assign_source_map_range(f, to, from);
+}
+
+/// Gets the range for a token of a node when emitting source maps.
+pub fn EmitContext.token_source_map_range(e: EmitContext, node: ast.NodeId, kind: ast.Kind) -> Option<core.TextRange> {
+    for range in e.extra_of(node).token_source_map_ranges { if range.kind == kind { return .Some(range.loc); } }
+    .None
+}
+
+/// Sets the range for a token of a node when emitting source maps.
+pub fn EmitContext.set_token_source_map_range(mut e: EmitContext, node: ast.NodeId, kind: ast.Kind, loc: core.TextRange) {
+    let i = e.emit_extra(node);
+    e.extras[i].token_source_map_ranges.retain({ range => range.kind != kind });
+    e.extras[i].token_source_map_ranges.push(TokenRange { kind, loc });
+}
+
+pub fn EmitContext.assigned_name(e: EmitContext, node: ast.NodeId) -> Option<ast.NodeId> { ast.NodeId.from_slot(e.links_of(node).assigned_name) }
+
+pub fn EmitContext.text_source(e: EmitContext, node: ast.NodeId) -> Option<ast.NodeId> { ast.NodeId.from_slot(e.links_of(node).text_source) }
+
+fn EmitContext.set_text_source(mut e: EmitContext, node: ast.NodeId, source: ast.NodeId) {
+    let i = e.link(node);
+    e.links.values[i].text_source = source.ix;
+}
+
+pub fn EmitContext.set_assigned_name(mut e: EmitContext, node: ast.NodeId, name: ast.NodeId) {
+    let i = e.link(node);
+    e.links.values[i].assigned_name = name.ix;
+}
+
+pub fn EmitContext.class_this(e: EmitContext, node: ast.NodeId) -> Option<ast.NodeId> { ast.NodeId.from_slot(e.links_of(node).class_this) }
+
+pub fn EmitContext.set_class_this(mut e: EmitContext, node: ast.NodeId, class_this: ast.NodeId) {
+    let i = e.link(node);
+    e.links.values[i].class_this = class_this.ix;
+}
+
+fn EmitContext.set_auto_generate(mut e: EmitContext, name: ast.NodeId, info: AutoGenerateInfo) {
+    let i = e.link(name);
+    e.links.values[i].auto_generate = e.auto_generate.len().to_u32();
+    e.auto_generate.push(info);
+}
+
+pub fn EmitContext.request_emit_helper(mut e: EmitContext, helper: EmitHelper) {
+    assert(!helper.scoped()); // Cannot request a scoped emit helper
+    for h in helper.dependencies() { e.request_emit_helper(h); }
+    if !e.emit_helpers.contains(helper) { e.emit_helpers.push(helper); }
+}
+
+pub fn EmitContext.read_emit_helpers(mut e: EmitContext) -> Vec<EmitHelper> { std.mem.take(mut e.emit_helpers) }
+
+pub fn EmitContext.add_emit_helper(mut e: EmitContext, node: ast.NodeId, helpers: [EmitHelper]) {
+    let i = e.emit_extra(node);
+    for h in helpers { if !e.extras[i].helpers.contains(h) { e.extras[i].helpers.push(h); } }
+}
+
+pub fn EmitContext.move_emit_helpers(mut e: EmitContext, source: ast.NodeId, target: ast.NodeId, predicate: EmitHelper -> bool) {
+    let from = e.links_of(source).extra.to_u64();
+    if e.extras[from].helpers.is_empty() { return; }
+    e.keep_extra(from);
+    let to = e.emit_extra(target);
+    let kept: Vec<EmitHelper> = [];
+    for helper in e.extras[from].helpers.clone() {
+        if !predicate(helper) { kept.push(helper); } else if !e.extras[to].helpers.contains(helper) { e.extras[to].helpers.push(helper); }
+    }
+    e.extras[from].helpers = kept;
+}
+
+pub fn EmitContext.get_emit_helpers(e: EmitContext, node: ast.NodeId) -> [EmitHelper] { e.extra_of(node).helpers }
+
+pub fn EmitContext.get_external_helpers_module_name(e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> Option<ast.NodeId> {
+    let .Some(n) = e.parse_node(f, node) else { return .None };
+    e.extra_of(n).external_helpers_module_name
+}
+
+pub fn EmitContext.set_external_helpers_module_name(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, name: ast.NodeId) {
+    // Node must be a parse tree node or have an Original pointer to a parse tree node.
+    let i = e.emit_extra(core.unwrap(e.parse_node(f, node)));
+    e.extras[i].external_helpers_module_name = .Some(name);
+}
+
+pub fn EmitContext.has_recorded_external_helpers(e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> bool {
+    let .Some(n) = e.parse_node(f, node) else { return false };
+    e.extra_of(n).external_helpers_module_name.is_some() || e.emit_flags(n) & EmitFlags.ExternalHelpers != 0
+}
+
+pub fn EmitContext.is_call_to_helper(e: EmitContext, f: ast.ForestReader, first_segment: ast.NodeId, helper_name: str) -> bool {
+    let a = e.at(f);
+    if !a.is_call_expression(first_segment) { return false; }
+    let callee = a.call_expression_expression(first_segment);
+    a.is_identifier(callee) && e.emit_flags(callee) & EmitFlags.HelperName != 0 && a.text_is(a.identifier_text(callee), helper_name)
+}
+
+pub fn EmitContext.set_synthetic_leading_comments(mut e: EmitContext, node: ast.NodeId, move comments: Vec<SynthesizedComment>) {
+    let i = e.emit_extra(node);
+    e.extras[i].leading_comments = comments;
+}
+
+pub fn EmitContext.add_synthetic_leading_comment(mut e: EmitContext, node: ast.NodeId, kind: ast.Kind, text: [u8], has_trailing_new_line: bool) {
+    let i = e.emit_extra(node);
+    let text = e.own.intern(text);
+    e.extras[i].leading_comments.push(SynthesizedComment { kind, loc: core.TextRange.UNDEFINED, has_leading_new_line: false, has_trailing_new_line, text });
+}
+
+pub fn EmitContext.get_synthetic_leading_comments(e: EmitContext, node: ast.NodeId) -> [SynthesizedComment] { e.extra_of(node).leading_comments }
+
+pub fn EmitContext.set_synthetic_trailing_comments(mut e: EmitContext, node: ast.NodeId, move comments: Vec<SynthesizedComment>) {
+    let i = e.emit_extra(node);
+    e.extras[i].trailing_comments = comments;
+}
+
+pub fn EmitContext.add_synthetic_trailing_comment(mut e: EmitContext, node: ast.NodeId, kind: ast.Kind, text: [u8], has_trailing_new_line: bool) {
+    let i = e.emit_extra(node);
+    let text = e.own.intern(text);
+    e.extras[i].trailing_comments.push(SynthesizedComment { kind, loc: core.TextRange.UNDEFINED, has_leading_new_line: false, has_trailing_new_line, text });
+}
+
+pub fn EmitContext.get_synthetic_trailing_comments(e: EmitContext, node: ast.NodeId) -> [SynthesizedComment] { e.extra_of(node).trailing_comments }
+
+/// SetTypeNode stores the original type node on a name node when the type is erased,
+/// so the emitter can use the type's position for comment preservation.
+pub fn EmitContext.set_type_node(mut e: EmitContext, node: ast.NodeId, type_node: ast.NodeId) {
+    let i = e.emit_node(node);
+    e.links.values[i].type_node = type_node.ix;
+}
+
+/// GetTypeNode gets the type node stored on a name node by the type eraser.
+pub fn EmitContext.get_type_node(e: EmitContext, node: ast.NodeId) -> Option<ast.NodeId> { ast.NodeId.from_slot(e.links_of(node).type_node) }
+
+pub fn EmitContext.new_not_emitted_statement(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
+    let statement = e.own.new_not_emitted_statement();
+    e.own.set_loc(statement, e.at(f).loc(node));
+    e.set_original(statement, node);
+    e.assign_comment_range(f, statement, node);
+    statement
+}
+
+/// Go `NodeFactory.UpdateSourceFile`. The new file has all that `file` says of the old one.
+pub fn EmitContext.update_source_file(mut e: EmitContext, f: ast.ForestReader, n: ast.NodeId, statements: ast.ListId, end_of_file_token: ast.NodeId) -> ast.NodeId {
+    let a = e.at(f);
+    if statements == a.source_file_statements(n) && end_of_file_token == a.source_file_end_of_file_token(n) { return n; }
+    let updated = e.clone_node(f, n);
+    e.own.set_any_slot(updated, 0, statements.ix);
+    e.own.set_any_slot(updated, 1, end_of_file_token.ix);
+    updated
+}

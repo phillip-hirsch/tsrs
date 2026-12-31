@@ -36,22 +36,31 @@ export function buildBlood(name, namespace) {
     return binary;
 }
 
-/// Compares what `go` and `blood` say of every conformance test file, which `goAst` splits, and of every library file. `each` gets the
-/// list of the files and the hashes of Go, and returns how many files differ in a check of its own.
-export function compareAll(goAst, go, blood, each = () => 0) {
+/// The lists of every conformance test file, which `goAst` splits, and of every library file, as text.
+export function listFiles(goAst) {
     fs.rmSync(path.join(OUT, "units"), { recursive: true, force: true });
-    const lists = { tests: ["--make-tests", path.join(OUT, "units")], libs: ["--make-libs"] };
-    let different = 0;
-    for (const [name, make] of Object.entries(lists)) {
-        const list = path.join(OUT, `${name}.list`);
-        const made = driver(goAst, blood, ...make);
+    const lists = {};
+    for (const [name, make] of Object.entries({ tests: ["--make-tests", path.join(OUT, "units")], libs: ["--make-libs"] })) {
+        const made = driver(goAst, "", ...make);
         requireValue(!made.stderr, `${name}: ${made.stderr}`);
-        write(list, made.stdout);
+        write(path.join(OUT, `${name}.list`), made.stdout);
         const files = made.stdout.split("\n").filter(Boolean);
         requireValue(files.length, `${name}: no files to compare`);
         // Two units written to one file (names can differ in case or Unicode form) would leave one of them out.
         const inodes = new Set(files.map((line) => fs.statSync(line.split("\t")[0]).ino));
         requireValue(inodes.size === files.length, `${name}: two units share a file`);
+        lists[name] = made.stdout;
+    }
+    return lists;
+}
+
+/// Compares what `go` and `blood` say of every file of `listFiles`. `each` gets the
+/// list of the files and the hashes of Go, and returns how many files differ in a check of its own.
+export function compareAll(goAst, go, blood, each = () => 0) {
+    let different = 0;
+    for (const [name, text] of Object.entries(listFiles(goAst))) {
+        const list = path.join(OUT, `${name}.list`);
+        const files = text.split("\n").filter(Boolean);
         const out = path.join(OUT, `out-${name}`);
         process.stdout.write(driver(go, blood, list, "--diffs", "3", "--out", out).stdout);
         // When both programs fail on a file, the driver counts it as identical.
@@ -59,7 +68,7 @@ export function compareAll(goAst, go, blood, each = () => 0) {
         requireValue(hashes.length === files.length, `${name}: Go read ${hashes.length} of ${files.length} files`);
         for (const file of ["mismatches.list", "non_utf8.list"])
             different += read(path.join(out, file)).split("\n").filter(Boolean).length;
-        different += each(name, made.stdout, hashes);
+        different += each(name, text, hashes);
     }
     requireValue(different === 0, `${different} files differ from Go; the lists are in ${OUT}`);
 }
