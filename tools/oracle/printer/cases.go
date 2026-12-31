@@ -41,6 +41,9 @@ func isCase(mode string) bool {
 // The same pseudo-random numbers as on the other side.
 type choices struct{ state uint32 }
 
+// Each file gets other numbers.
+func choicesOf(file *ast.SourceFile, seed uint32) choices { return choices{seed + uint32(file.End())*7919} }
+
 func (c *choices) below(n uint32) uint32 {
 	c.state = c.state*1664525 + 1013904223
 	return (c.state >> 16) % n
@@ -228,7 +231,7 @@ func printChanged(file *ast.SourceFile, mask int, seed uint32) string {
 	if mask&2 != 0 {
 		binder.BindSourceFile(file)
 	}
-	t := &changer{ec: printer.NewEmitContext(), mask: mask, c: choices{seed}, file: file, last: file.AsNode()}
+	t := &changer{ec: printer.NewEmitContext(), mask: mask, c: choicesOf(file, seed), file: file, last: file.AsNode()}
 	t.f = t.ec.Factory
 	t.visitor = t.ec.NewNodeVisitor(t.visit)
 	changed := t.visitor.VisitNode(file.AsNode()).AsSourceFile()
@@ -461,7 +464,7 @@ func (t *changer) annotate(node *ast.Node) *ast.Node {
 func printFactory(file *ast.SourceFile, seed uint32) string {
 	ec := printer.NewEmitContext()
 	f := ec.Factory
-	c := choices{seed}
+	c := choicesOf(file, seed)
 	var expressions []*ast.Node
 	var declarations []*ast.Node
 	var find func(node *ast.Node) bool

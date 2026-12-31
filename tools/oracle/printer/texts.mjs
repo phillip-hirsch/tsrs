@@ -2,7 +2,7 @@
 // or repeated, and written ones with every escape or a very long or very deep tree. The same seed gives the same files.
 import fs from "node:fs";
 import path from "node:path";
-import { read } from "../../lib/cli.mjs";
+import { read, requireValue, ROOT } from "../../lib/cli.mjs";
 
 const TRIVIA = [
     "/*a*/", " /* b */ ", "/** c */", "/*! d */", "// e\n", "\n// f\n", "\n/* g\n   h */\n", "\n/** i\n * j\n */\n", " // k\r\n", "\n\n// l\n\n", "\n\n/*! m\n*/\n\n",
@@ -111,6 +111,13 @@ const LARGE = {
     "shebang.ts": () => "#!a",
 };
 
+/// The inputs of Go's `TestEmit`.
+function* unitInputs() {
+    const text = read(path.join(ROOT, "ts-ref/tsc/internal/printer/printer_test.go"));
+    for (const [, input, rest] of text.matchAll(/\binput: (`[^`]*`|"(?:\\.|[^"\\])*")(.*)/g))
+        yield [input[0] === "`" ? input.slice(1, -1) : JSON.parse(input), /jsx: +true/.test(rest)];
+}
+
 /// Writes the files to `folder` and returns their list. `tests` is the list of the test files.
 export function writeTexts(folder, tests, seed, count) {
     fs.rmSync(folder, { recursive: true, force: true });
@@ -124,6 +131,8 @@ export function writeTexts(folder, tests, seed, count) {
         list.push(`${file}\t${flags}\n`);
     };
     for (const [name, make] of Object.entries(LARGE)) write(name, make(), "-");
+    for (const [input, isJsx] of unitInputs()) write(`${list.length}.${isJsx ? "tsx" : "ts"}`, input, "-");
+    requireValue(list.length > 500, "found no inputs in printer_test.go");
     while (list.length < count) {
         const kind = random.below(5);
         if (kind === 0) { write(`${list.length}.tsx`, literals(random), "-"); continue; }
