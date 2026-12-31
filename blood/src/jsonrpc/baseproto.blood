@@ -1,0 +1,170 @@
+/// Go `jsonrpc`: messages of JSON-RPC 2.0, each after a header with its length, as the language server protocol has them.
+namespace jsonrpc;
+
+/// Why a stream of messages can't go on. The text is Go's.
+@derive(Eq)
+pub struct ReadError { pub text: str }
+
+/// Go's reader has no limit for a line of the header. This one stops a program that never ends it.
+const MAX_HEADER_LINE: u64 = 1 << 20;
+
+/// Go makes room for the whole message at once, and ends the program if the memory isn't there. Here a message grows as it comes, and a longer one than this
+/// is an error as soon as its header says so.
+const MAX_CONTENT: u64 = 1 << 31;
+
+/// Up to this length there is room at once.
+const EAGER_CONTENT: u64 = 1 << 24;
+
+const READ_SIZE: u64 = 64 << 10;
+
+/// Go `Reader`, which waits for its bytes. This one is given them, and says when it has a message.
+pub struct Reader {
+    priv buffer: std.bytes.Bytes // what comes before the content of a message, and maybe the next messages
+    priv at: u64 // in `buffer`, the first byte that is not used
+    priv searched: u64 // from `at` up to here there is no end of a line
+    priv content_length: i64
+    priv in_content: bool
+    priv content: std.bytes.Bytes
+}
+
+pub fn Reader.new() -> Reader { Reader { buffer: std.bytes.Bytes.with_capacity(0), at: 0, searched: 0, content_length: 0, in_content: false, content: std.bytes.Bytes.with_capacity(0) } }
+
+/// Reads once from `fd`. Returns how many bytes there were, which is 0 at the end of the stream.
+pub fn Reader.read_from(mut r: Reader, fd: std.os.Fd) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if r.in_content && r.at == r.buffer.len() {
+        let missing = r.content_length.to_u64() - r.content.len();
+        let count = std.num.min(missing, std.num.max(r.content.len(), READ_SIZE));
+        if r.content.cap() - r.content.len() < std.num.min(count, READ_SIZE) { r.content.reserve(count); }
+        return r.content.read_from_fd_upto(fd, std.num.min(count, r.content.cap() - r.content.len()))?;
+    }
+    r.drop_used();
+    r.buffer.read_from_fd_upto(fd, READ_SIZE)?
+}
+
+/// Takes `bytes` as if they had been read.
+pub fn Reader.push(mut r: Reader, bytes: [u8]) {
+    r.drop_used();
+    r.buffer.push_bytes(bytes);
+}
+
+priv fn Reader.drop_used(mut r: Reader) {
+    if r.at == 0 { return; }
+    r.buffer.consume(r.at);
+    r.searched -= r.at;
+    r.at = 0;
+}
+
+/// Go `Read`: the content of the next message, or `.None` if more bytes are needed for it.
+pub fn Reader.next(mut r: Reader) -> Option<Vec<u8>> fails { ReadError } {
+    while !r.in_content {
+        let end = r.buffer.view_of().find_byte(r.searched, r.buffer.len(), '\n');
+        if end == r.buffer.len() {
+            r.searched = end;
+            if end - r.at > MAX_HEADER_LINE { fail ReadError { text: "jsonrpc: read header: line too long" }; }
+            return .None;
+        }
+        let start = r.at;
+        r.at = end + 1;
+        r.searched = r.at;
+        let line = r.buffer.view_range(start, end + 1);
+        if line.eq("\r\n") {
+            if r.content_length <= 0 { fail ReadError { text: "jsonrpc: no content length" }; }
+            if r.content_length.to_u64() > MAX_CONTENT { fail ReadError { text: "jsonrpc: read content: message too long" }; }
+            r.in_content = true;
+            r.content = std.bytes.Bytes.with_capacity(std.num.min(r.content_length.to_u64(), EAGER_CONTENT));
+        } else if read_header(line)? is .Some(length) { r.content_length = length; }
+    }
+    let length = r.content_length.to_u64();
+    let count = std.num.min(length - r.content.len(), r.buffer.len() - r.at);
+    if count > 0 {
+        r.content.push_bytes(r.buffer.view_range(r.at, r.at + count));
+        r.at += count;
+        r.searched = r.at;
+    }
+    if r.content.len() < length { return .None; }
+    r.in_content = false;
+    r.content_length = 0;
+    let content = std.mem.replace(mut r.content, std.bytes.Bytes.with_capacity(0));
+    .Some(content.into_vec())
+}
+
+/// What Go's `Read` says when the stream ends here. `.None` is Go's `io.EOF`, the end of a conversation. That is also what half a header gives, and a header
+/// without any content after it.
+pub fn Reader.error_at_end(r: Reader) -> Option<ReadError> {
+    if r.in_content && r.content.len() > 0 { .Some(ReadError { text: "jsonrpc: read content: unexpected EOF" }) } else { .None }
+}
+
+/// The length that a line of the header has, if it is about that.
+priv fn read_header(line: [u8]) -> Option<i64> fails { ReadError } {
+    let colon = line.find_byte(0, line.len(), ':');
+    if colon == line.len() { fail ReadError { text: "jsonrpc: invalid header: ${json.quoted(line)}" }; }
+    if !line[..colon].eq("Content-Length") { return .None; }
+    let length = parse_int(trim_space(line[colon + 1..]))?;
+    if length < 0 { fail ReadError { text: "jsonrpc: invalid content length: negative value $length" }; }
+    .Some(length)
+}
+
+/// Go `bytes.TrimSpace`.
+priv fn trim_space(text: [u8]) -> [u8] {
+    let start: u64 = 0;
+    let end = text.len();
+    while start < end {
+        let (r, size) = stringutil.decode_rune(text[start..end]);
+        if !stringutil.is_space(r) { break; }
+        start += size;
+    }
+    while start < end {
+        let (r, size) = stringutil.decode_last_rune(text[start..end]);
+        if !stringutil.is_space(r) { break; }
+        end -= size;
+    }
+    text[start..end]
+}
+
+/// Go `strconv.ParseInt(text, 10, 64)`.
+priv fn parse_int(text: [u8]) -> i64 fails { ReadError } {
+    let is_negative = text.len() > 0 && text[0] == '-';
+    let digits = if is_negative || text.len() > 0 && text[0] == '+' { text[1..] } else { text };
+    if digits.is_empty() { fail parse_error(text, "invalid syntax"); }
+    let value: u64 = 0;
+    for c in digits {
+        if c < '0' || c > '9' { fail parse_error(text, "invalid syntax"); }
+        let digit = (c - '0').to_u64();
+        if value > (std.u64.MAX - digit) / 10 { fail parse_error(text, "value out of range"); }
+        value = value * 10 + digit;
+    }
+    let limit: u64 = 1 << 63;
+    if value > limit || value == limit && !is_negative { fail parse_error(text, "value out of range"); }
+    if value == limit { return std.i64.MIN; }
+    if is_negative { 0 - value.to_i64() } else { value.to_i64() }
+}
+
+priv fn parse_error(text: [u8], problem: str) -> ReadError {
+    ReadError { text: "jsonrpc: invalid content length: parse error: strconv.ParseInt: parsing ${json.quoted(text)}: $problem" }
+}
+
+/// Go `Writer`: a message with its header before it.
+pub struct Frame {
+    pub bytes: Vec<u8> // room for the header, and then the content, which the caller appends
+    priv start: u64
+}
+
+const HEADER_ROOM: u64 = 40;
+
+pub fn Frame.new() -> Frame {
+    let bytes: Vec<u8> = [];
+    for _ in 0..HEADER_ROOM { bytes.push(0); }
+    Frame { bytes, start: HEADER_ROOM }
+}
+
+pub fn Frame.body(f: Frame) -> [u8] { f.bytes.view_of()[HEADER_ROOM..] }
+
+/// Writes the header. The content must be complete.
+pub fn Frame.close(mut f: Frame) {
+    let header = "Content-Length: ${f.bytes.len() - HEADER_ROOM}\r\n\r\n";
+    f.start = HEADER_ROOM - header.len();
+    for i in 0..header.len() { f.bytes[f.start + i] = header.byte(i); }
+}
+
+/// The header and the content.
+pub fn Frame.view_of(f: Frame) -> [u8] { f.bytes.view_of()[f.start..] }

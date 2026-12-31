@@ -1,0 +1,437 @@
+/// Go `AsyncConn`, as far as the content mappers use it: this side asks, and a request of the other side is refused. The times that Go collects for the API server, notifications from this
+/// side, the connection that answers one request after the other (`conn_sync.go`) and the pipes with a name (`transport*.go`) are left out. They come with the API.
+namespace ipc;
+
+/// Shared by all threads that ask. One more thread is in `run`.
+pub struct AsyncConn {
+    pub log: Log
+    priv outgoing: std.sync.Mutex<Outgoing>
+    priv calls: std.sync.Mutex<Calls>
+    priv last_call: std.sync.Atomic<u64>
+    priv is_stopping: std.sync.Atomic<bool>
+}
+
+/// What goes to the child. Whoever has something to send writes as much of it as the pipe takes. The rest waits its turn. Then the thread that asks writes it, so that the
+/// child can read a large request while `run` takes the last answer apart. `run` writes answers, and what a caller leaves behind.
+priv struct Outgoing {
+    output: i32 // the standard input of the child, or -1 after the end
+    wake: i32 // a byte here makes `run` look
+    waiting: std.VecDeque<Waiting>
+    size: u64 // of all in `waiting`
+    writer: u64 // the call whose thread writes the first of `waiting`, or 0 for `run`
+    needs_guard: bool // a write to a child that is gone gives a signal
+}
+
+priv struct Waiting {
+    frame: jsonrpc.Frame
+    at: u64 // the bytes before this are written
+    call: u64 // 0 for an answer
+    problem: str // what Go writes before the error
+}
+
+priv struct Calls {
+    open: Vec<Call>
+    terminal: Option<CallError> // why there can't be another call
+}
+
+/// A thread waits at the other end.
+priv struct Call {
+    number: u64
+    answer: std.sync.Sink<Answer>
+}
+
+priv enum Answer {
+    Message(jsonrpc.Message)
+    Failed(CallError)
+    Turn // not an answer yet: the request is the first that waits for the pipe
+}
+
+/// What a try to write the first message that waits came to.
+priv enum Written {
+    All
+    Part
+    NotMine
+    Failed { call: u64, text: str }
+}
+
+/// How often a thread that waits for the pipe looks whether its call is over, in milliseconds.
+const LOOK_AGAIN: i32 = 20;
+
+/// A child that asks without end and never reads would fill the memory with answers. Go has no limit here.
+const MAX_WAITING: u64 = 16 << 20;
+
+/// `output` and `wake` are descriptors for writing that don't wait. They belong to the connection now.
+pub fn AsyncConn.new(output: i32, wake: i32, move log: Log) -> AsyncConn needs { std.os.Libc } {
+    // macOS can turn the signal off for one pipe (F_SETNOSIGPIPE), which is cheaper than to do it around each write.
+    let needs_guard = if std.os.target() is .MacOs { try { std.os.Libc.fcntl(output, 73, 1)? < 0 } catch { std.os.Errno { .. } => true } } else { true };
+    AsyncConn {
+        log,
+        outgoing: std.sync.Mutex.new(Outgoing { output, wake, waiting: std.VecDeque.new(), size: 0, writer: 0, needs_guard }),
+        calls: std.sync.Mutex.new(Calls { open: Vec.new_linear(), terminal: .None }),
+        last_call: std.sync.Atomic.new(0u64),
+        is_stopping: std.sync.Atomic.new(false),
+    }
+}
+
+/// After the end of `run`.
+pub fn AsyncConn.release(move c: AsyncConn) {
+    let AsyncConn { log, outgoing, calls, .. } = move c;
+    log.release();
+    let _ = std.sync.Mutex.into_inner(move outgoing);
+    let Calls { open, .. } = std.sync.Mutex.into_inner(move calls);
+    release_calls(move open);
+}
+
+priv fn release_calls(move calls: Vec<Call>) {
+    calls.drain_with({ move call => call.release() });
+}
+
+// ── Asking ────────────────────────────────────────────────────────────────────
+
+/// Go `Call`: sends a request and waits for the answer, at most `limit` nanoseconds. `frame` is an open frame with the parameters, made by `open_request`.
+pub fn AsyncConn.call(c: AsyncConn, method: str, number: u64, move frame: jsonrpc.Frame, limit: u64) -> jsonrpc.Message needs { std.os.Libc, std.sys.Clock, std.sys.Process } fails { CallError } {
+    let end = std.sys.Clock.now() + limit;
+    frame.bytes.push('}');
+    frame.close();
+    // Room for the turn and the answer, so that nobody waits for this thread.
+    let answers: std.sync.Channel<Answer> = std.sync.Channel.new(2);
+    let sink = std.sync.Channel.sink(answers);
+    // First the entry and then the request, since the answer can be there at once.
+    let refused = std.sync.Mutex.with(c.calls, { mut calls => calls.add(Call { number, answer: move sink }) });
+    if refused is .Some(error) {
+        std.sync.Channel.release(move answers);
+        fail error;
+    }
+    if !c.log.logger.is_none() { c.log.write("send", frame.body()); }
+    let problem = c.send(Waiting { frame, at: 0, call: number, problem: "" });
+    let answer: Answer = if problem is .Some(text) { .Failed(.Write { text: text.clone() }) } else {
+        let received = std.sync.Channel.recv_timeout(answers, limit);
+        if received is .Ok(.Turn) {
+            received = match c.write_turn(number, answers, end) {
+                .Some(answer) => .Ok(answer)
+                .None => std.sync.Channel.recv_timeout(answers, end.saturating_sub(std.sys.Clock.now()))
+            };
+        }
+        match move received {
+            .Ok(answer) => move answer
+            .Err(error) => if error == .Timeout {
+                // Who doesn't answer in time doesn't get another question. Go waits without a limit in most cases.
+                c.end_calls(.Closed { cause: "no answer to $method in time" });
+                c.stop();
+                Answer.Failed(.DeadlineExceeded)
+            } else { Answer.Failed(c.terminal_error()) }
+        }
+    };
+    std.sync.Mutex.with(c.calls, { mut calls => if move calls.take(number) is .Some(call) { call.release(); } });
+    // After the entry is gone nobody gives this thread a turn anymore.
+    std.sync.Mutex.with(c.outgoing, { mut o => if o.writer == number { o.leave_to_run(); } });
+    std.sync.Channel.release(move answers);
+    match move answer {
+        .Message(m) => {
+            if m.error is .Some(error) { fail .Remote { code: error.code, message: error.message.clone() }; }
+            m
+        }
+        .Failed(error) => fail error
+        .Turn => core.unreachable()
+    }
+}
+
+/// Writes the request of this thread, which is the first that waits. Returns the answer if there is one before that.
+priv fn AsyncConn.write_turn(c: AsyncConn, number: u64, answers: std.sync.Channel<Answer>, end: u64) -> Option<Answer> needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
+    // A descriptor of its own, since `finish` can close the other one at any time.
+    let copied = std.sync.Mutex.with(c.outgoing, { mut o =>
+        let fd = if o.writer != number { -1 } else { try { std.os.Libc.fcntl(o.output, if std.os.target() is .Linux { 1030 } else { 67 }, 3)? } catch { std.os.Errno { .. } => -1 } }; // F_DUPFD_CLOEXEC
+        if fd < 0 && o.writer == number { o.leave_to_run(); }
+        fd
+    });
+    if copied < 0 { return .None; }
+    let output = std.os.from_raw(copied);
+    let early: Option<Answer> = .None;
+    while std.sys.Clock.now() < end {
+        let batch = std.os.poll_batch(output.borrow().raw_fd(), std.os.POLLOUT);
+        let _ = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), LOOK_AGAIN)? } catch { std.os.Errno { .. } => 0 };
+        match c.write_first(number) {
+            .Part => {}
+            .All | .NotMine => break
+            .Failed { text, .. } => {
+                early = .Some(.Failed(.Write { text: text.clone() }));
+                break;
+            }
+        }
+        if std.sync.Channel.try_recv(answers) is .Ok(answer) {
+            early = .Some(answer);
+            break;
+        }
+    }
+    std.os.close_quiet(move output);
+    early
+}
+
+/// The number for a new call and the frame of its request, in which only the parameters are missing.
+pub fn AsyncConn.open_request(c: AsyncConn, method: str) -> (u64, jsonrpc.Frame) {
+    let number = c.last_call.fetch_add(1, .Relaxed) + 1;
+    let frame = jsonrpc.Frame.new();
+    jsonrpc.push_request_start(mut frame.bytes, "api$number", method);
+    (number, frame)
+}
+
+priv fn AsyncConn.terminal_error(c: AsyncConn) -> CallError {
+    std.sync.Mutex.with(c.calls, { mut calls => if calls.terminal is .Some(error) { error.clone() } else { CallError.Closed { cause: "" } } })
+}
+
+/// Returns the reason if the connection has ended.
+priv fn Calls.add(mut calls: Calls, move call: Call) -> Option<CallError> {
+    if calls.terminal is .Some(error) {
+        let error = error.clone();
+        call.release();
+        return .Some(error);
+    }
+    calls.open.push_linear(move call);
+    .None
+}
+
+priv fn Calls.take(mut calls: Calls, number: u64) -> Option<Call> {
+    let .Some(at) = calls.open.find_index({ call => call.number == number }) else { return .None };
+    calls.open.try_remove(at)
+}
+
+priv fn Call.release(move call: Call) {
+    let Call { answer, .. } = move call;
+    std.sync.Sink.release(move answer);
+}
+
+priv fn Call.finish(move call: Call, move answer: Answer) {
+    let _ = std.sync.Sink.try_send(call.answer, move answer);
+    call.release();
+}
+
+/// Go cancels the context of the host: every call that waits, now or later, ends at once.
+pub fn AsyncConn.cancel(c: AsyncConn) { c.end_calls(.Canceled); }
+
+/// Go `closePendingCalls`.
+priv fn AsyncConn.end_calls(c: AsyncConn, error: CallError) {
+    let open = std.sync.Mutex.with(c.calls, { mut calls =>
+        if calls.terminal.is_none() { calls.terminal = .Some(error.clone()); }
+        std.mem.replace(mut calls.open, Vec.new_linear())
+    });
+    open.drain_with({ move call => call.finish(.Failed(error.clone())) });
+}
+
+/// Makes `run` return soon.
+pub fn AsyncConn.stop(c: AsyncConn) needs { std.os.Libc } {
+    c.is_stopping.store(true, .Release);
+    std.sync.Mutex.with(c.outgoing, { mut o => o.wake_reader() });
+}
+
+// ── Sending ───────────────────────────────────────────────────────────────────
+
+/// Sends a message, or lets it wait for the thread in `run`. Returns Go's error if the pipe is broken.
+priv fn AsyncConn.send(c: AsyncConn, move message: Waiting) -> Option<str> needs { std.os.Libc, std.sys.Process } {
+    std.sync.Mutex.with(c.outgoing, { mut o =>
+        if o.waiting.is_empty() {
+            let problem = o.write(mut message);
+            if problem is .Some(_) { return problem; }
+            if message.at == message.frame.view_of().len() { return .None; }
+        }
+        o.size += message.frame.view_of().len();
+        if message.call == 0 && o.size > MAX_WAITING { return .Some("write |1: too many answers wait"); }
+        o.waiting.push_back(message);
+        if o.waiting.len() == 1 { c.choose_writer(mut o); }
+        .None
+    })
+}
+
+/// Says who writes the message that is the first now.
+priv fn AsyncConn.choose_writer(c: AsyncConn, mut o: Outgoing) needs { std.os.Libc } {
+    let number = if o.waiting.front() is .Some(message) { message.call } else { 0 };
+    let has_turn = number != 0 && std.sync.Mutex.with(c.calls, { mut calls =>
+        let .Some(at) = calls.open.find_index({ call => call.number == number }) else { return false };
+        std.sync.Sink.try_send(calls.open[at].answer, Answer.Turn) is .Ok(_)
+    });
+    if has_turn { o.writer = number; } else { o.leave_to_run(); }
+}
+
+priv fn Outgoing.leave_to_run(mut o: Outgoing) needs { std.os.Libc } {
+    o.writer = 0;
+    if !o.waiting.is_empty() { o.wake_reader(); }
+}
+
+/// Writes as much of the first message that waits as the pipe takes now, if that is up to the thread of the call `writer`, or to `run` for 0.
+priv fn AsyncConn.write_first(c: AsyncConn, writer: u64) -> Written needs { std.os.Libc, std.sys.Process } {
+    std.sync.Mutex.with(c.outgoing, { mut o =>
+        if o.writer != writer { return .NotMine; }
+        let .Some(message) = o.waiting.pop_front() else { return .NotMine };
+        let problem = o.write(mut message);
+        let size = message.frame.view_of().len();
+        if problem.is_none() && message.at < size {
+            o.waiting.push_front(message);
+            return .Part;
+        }
+        o.size -= size;
+        c.choose_writer(mut o);
+        if problem is .Some(text) { .Failed { call: message.call, text: "${message.problem}$text" } } else { .All }
+    })
+}
+
+/// Writes as much of `message` as the pipe takes now.
+priv fn Outgoing.write(mut o: Outgoing, mut message: Waiting) -> Option<str> needs { std.os.Libc, std.sys.Process } {
+    if o.output < 0 { return .Some("write |1: file already closed"); }
+    if !o.needs_guard {
+        let problem = write_some(o.output, message.frame.view_of(), mut message.at);
+        return if problem == 0 { .None } else { .Some("write |1: ${errno_text(problem)}") };
+    }
+    // Without this, the write to a child that is gone would end the program.
+    let guard = try { std.sys.ignore_sigpipe_scoped()? } catch { std.os.Errno { code } => return .Some("write |1: ${errno_text(code)}") };
+    let problem = write_some(o.output, message.frame.view_of(), mut message.at);
+    guard.restore();
+    if problem == 0 { .None } else { .Some("write |1: ${errno_text(problem)}") }
+}
+
+/// Moves `at` forward until the pipe is full or `bytes` ends. Returns the number of an error, or 0.
+priv fn write_some(output: i32, bytes: [u8], mut at: u64) -> i32 needs { std.os.Libc } {
+    while at < bytes.len() {
+        try {
+            at += std.os.Libc.write(output, bytes[at..])?.to_u64();
+            return 0; // all of it, or the pipe is full now
+        } catch { std.os.Errno { code } => {
+            if code == std.os.EAGAIN { return 0; }
+            if code != std.os.EINTR { return code; }
+        } };
+    }
+    0
+}
+
+priv fn Outgoing.wake_reader(mut o: Outgoing) needs { std.os.Libc } {
+    // A full pipe wakes it, too.
+    if o.wake >= 0 { let _ = try { std.os.Libc.write(o.wake, "!")? } catch { std.os.Errno { .. } => 0 }; }
+}
+
+/// Go's text for an error number: what C says, in lower case.
+pub fn errno_text(code: i32) -> str {
+    // The standard library has no text for what only the start of a program gives. These numbers are the same on Linux and macOS.
+    match code {
+        7 => "argument list too long"
+        8 => "exec format error"
+        26 => "text file busy"
+        _ => std.os.Errno { code }.message().lower()
+    }
+}
+
+// ── The thread of the connection ──────────────────────────────────────────────
+
+/// Go `Run`: reads messages until the child or this side ends the conversation, and writes what waits. Returns the reason, which is empty for a normal end.
+pub fn AsyncConn.run(c: AsyncConn, mut t: Transport) -> str needs { std.os.Libc, std.sys.Process } {
+    let reader = jsonrpc.Reader.new();
+    while !c.is_stopping.load(.Acquire) {
+        let batch = std.os.poll_batch(t.input.borrow().raw_fd(), std.os.POLLIN);
+        batch.items[1] = std.os.PollFd { fd: t.wake.borrow().raw_fd(), events: std.os.POLLIN, revents: 0 };
+        // A negative number is a place that `poll` skips.
+        batch.items[2] = std.os.PollFd { fd: c.waiting_output(), events: std.os.POLLOUT, revents: 0 };
+        batch.items[3] = std.os.PollFd { fd: if t.errors is .Some(fd) { fd.borrow().raw_fd() } else { -1 }, events: std.os.POLLIN, revents: 0 };
+        try { let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(4), -1)?; } catch { std.os.Errno { code } => {
+            if code == std.os.EINTR || code == std.os.EAGAIN { continue; }
+            return "poll: ${errno_text(code)}";
+        } };
+        if batch.items[3].revents != 0 && !t.read_errors(c.log) { t.close_errors(); }
+        if batch.items[1].revents != 0 { t.read_wake(); }
+        if batch.items[2].revents != 0 && c.flush() is .Some(cause) { return cause; }
+        if batch.items[0].revents != 0 && c.read(mut reader, t.input) is .Some(cause) { return cause; }
+    }
+    ""
+}
+
+/// Ends what `run` leaves: closes the pipe to the child and gives every caller the error.
+pub fn AsyncConn.finish(c: AsyncConn, cause: str) needs { std.os.Libc } {
+    std.sync.Mutex.with(c.outgoing, { mut o =>
+        if o.output >= 0 { std.os.close_quiet(std.os.from_raw(o.output)); }
+        if o.wake >= 0 { std.os.close_quiet(std.os.from_raw(o.wake)); }
+        o.output = -1;
+        o.wake = -1;
+        o.waiting.clear();
+        o.writer = 0;
+    });
+    c.end_calls(.Closed { cause: cause.clone() });
+}
+
+/// The pipe to the child if `run` has something to write, and otherwise -1.
+priv fn AsyncConn.waiting_output(c: AsyncConn) -> i32 { std.sync.Mutex.with(c.outgoing, { mut o => if o.waiting.is_empty() || o.writer != 0 { -1 } else { o.output } }) }
+
+/// Writes what waits. Returns the error if an answer could not be written: Go ends the connection then.
+priv fn AsyncConn.flush(c: AsyncConn) -> Option<str> needs { std.os.Libc, std.sys.Process } {
+    while true {
+        let (number, text) = match c.write_first(0) {
+            .All => continue
+            .Part | .NotMine => return .None
+            .Failed { call, text } => (call, text.clone())
+        };
+        if number == 0 { return .Some(text); }
+        let call = std.sync.Mutex.with(c.calls, { mut calls => calls.take(number) });
+        if move call is .Some(call) { call.finish(.Failed(.Write { text })); }
+    }
+    .None
+}
+
+/// Reads once and handles every message that is complete. Returns the reason if the conversation is over.
+priv fn AsyncConn.read(c: AsyncConn, mut reader: jsonrpc.Reader, input: std.os.Fd) -> Option<str> needs { std.os.Libc, std.sys.Process } {
+    let count = try { reader.read_from(input)? } catch { std.os.Errno { code } => {
+        if code == std.os.EINTR || code == std.os.EAGAIN { return .None; }
+        return .Some("jsonrpc: read header: read |0: ${errno_text(code)}");
+    } };
+    if count == 0 { return .Some(if reader.error_at_end() is .Some(error) { error.text.clone() } else { "" }); }
+    while true {
+        let message = try {
+            let .Some(text) = reader.next()? else { return .None };
+            jsonrpc.Message.decode(move text)?
+        } catch {
+            jsonrpc.ReadError { text } => return .Some(text)
+            jsonrpc.DecodeError { text } => return .Some(text)
+        };
+        if c.handle(move message) is .Some(cause) { return .Some(cause); }
+    }
+    .None
+}
+
+/// Returns the reason if an answer could not be written.
+priv fn AsyncConn.handle(c: AsyncConn, move m: jsonrpc.Message) -> Option<str> needs { std.os.Libc, std.sys.Process } {
+    if !c.log.logger.is_none() {
+        let text: Vec<u8> = [];
+        m.push_to(mut text);
+        c.log.write("receive", text);
+    }
+    let .Some(id) = m.id else { return .None }; // a notification, which Go's handler ignores
+    if m.method.is_empty() {
+        // Go looks the whole id up. Only its own text matches: `api7` and not `api07`.
+        let call: Option<Call> = std.sync.Mutex.with(c.calls, { mut calls =>
+            let .Some(at) = calls.open.find_index({ call => id.text.view_of().eq("api${call.number}") }) else { return .None };
+            calls.open.try_remove(at)
+        });
+        if move call is .Some(call) { call.finish(.Message(m)); }
+        return .None;
+    }
+    c.refuse(id, m.method)
+}
+
+/// Go `handleRequest` with the handler of the content mapper host, which knows no requests. The two about times are answered before a handler sees them.
+priv fn AsyncConn.refuse(c: AsyncConn, id: jsonrpc.Id, method: [u8]) -> Option<str> needs { std.os.Libc, std.sys.Process } {
+    let frame = jsonrpc.Frame.new();
+    let problem = "ipc: failed to write response: ";
+    if method.eq("getServerTiming") {
+        jsonrpc.push_response(mut frame.bytes, id, NO_TIMING);
+        problem = "ipc: failed to write server timing response: ";
+    } else if method.eq("resetServerTiming") {
+        jsonrpc.push_response(mut frame.bytes, id, "null");
+        problem = "ipc: failed to write reset server timing response: ";
+    } else {
+        let message: Vec<u8> = [];
+        message.push_bytes("content mapper sent an unexpected request: ");
+        message.push_bytes(method);
+        jsonrpc.push_error(mut frame.bytes, id, jsonrpc.ResponseError { code: jsonrpc.CODE_INTERNAL_ERROR, message });
+    }
+    frame.close();
+    if !c.log.logger.is_none() { c.log.write("send", frame.body()); }
+    let text = c.send(Waiting { frame, at: 0, call: 0, problem: problem.clone() });
+    if text is .Some(text) { .Some("$problem$text") } else { .None }
+}
+
+/// What Go answers about times when nobody collects them.
+const NO_TIMING: str = "{\"enabled\":false,\"totals\":{\"requestCount\":0,\"totalProcessingTimeMs\":0},\"recentRequests\":[]}";

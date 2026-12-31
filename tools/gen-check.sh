@@ -20,6 +20,8 @@ generators=(
   "node tools/gen-ast/gen-blood.mjs"
   "node tools/gen-tsoptions/gen-blood.mjs"
   "node tools/gen-locale/gen-blood.mjs"
+  "node tools/gen-libs/gen-blood.mjs"
+  "node tools/gen-contentmapper/gen-blood.mjs"
   "node crates/tsrs_api_codec/gen/gen-codec.ts"
   "cargo run --quiet --locked -p tsrs_generate_stringutil -- --write"
   "node tools/gen-diagnostics/gen.mjs"

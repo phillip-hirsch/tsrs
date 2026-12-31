@@ -1,0 +1,87 @@
+/// What no comparison with Go in `tools/oracle/program` reaches: programs that share a host at the same time, and thousands of edits.
+namespace program;
+
+priv fn new_test_host() -> CompilerHost needs { std.os.Libc } {
+    let host = CompilerHost.new(vfs.FS.with_bundled(vfs.FS.from_map([], .CaseSensitive)), vfs.BUNDLED_LIB_PATH);
+    std.sync.Shared.with(host.fs, { fs =>
+        for i in 0..60 {
+            let next = (i + 1) % 60;
+            fs.write_file("/p/f$i.ts", "import \"./f$next\";\nimport \"pkg\";\nexport const v$i = $i;\n") ?? core.unreachable();
+        }
+        fs.write_file("/p/node_modules/pkg/index.d.ts", "export declare const x: number;\n") ?? core.unreachable();
+        fs.write_file("/p/base.json", "{\"compilerOptions\": {\"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"lib\": [\"es5\"]}}") ?? core.unreachable();
+        for name in ["a", "b"] { fs.write_file("/p/$name.json", "{\"extends\": \"./base.json\", \"files\": [\"f0.ts\"]}") ?? core.unreachable(); }
+    });
+    move host
+}
+
+priv fn load_test_program(host: CompilerHost, config: str, threads: u32) -> Program needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads, std.tasks.Tasks } {
+    let parsed = std.sync.Shared.with(host.fs, { fs => std.sync.Shared.with(host.extended_config_cache, { cache =>
+        tsoptions.get_parsed_command_line_of_config_file(config, core.CompilerOptions {}, .Null, tsoptions.ParseConfigHost { fs }, .Some(cache))
+    }) });
+    let .Ok(c) = move parsed else { return core.unreachable() };
+    Program.new(ProgramOptions { host: host.share(), config: std.sync.Shared.new(move c), threads })
+}
+
+priv fn names_of(p: Program) -> Vec<Vec<u8>> { [p.name_of(file.file).to_vec() for file in p.files] }
+
+linear struct TestJob { host: CompilerHost, config: str }
+
+priv fn load_in_thread(move job: TestJob) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads, std.tasks.Tasks } {
+    let TestJob { host, config } = move job;
+    let p = load_test_program(host, config, 2);
+    let names = names_of(p);
+    p.release();
+    host.release();
+    names
+}
+
+test "programs that share a host load at the same time" {
+    provide { std.os.Libc, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let host = new_test_host();
+        let alone = load_test_program(host, "/p/a.json", 1);
+        let expected = names_of(alone);
+        alone.release();
+        host.release();
+        assert expected.len() > 61;
+
+        for _ in 0..20 {
+            let host = new_test_host(); // with empty caches
+            let threads: Vec<std.sys.Thread<Vec<Vec<u8>>>> = Vec.new_linear();
+            for config in ["/p/a.json", "/p/b.json"] {
+                match std.sys.Thread.spawn(TestJob { host: host.share(), config: config.clone() }, .{ stack_bytes: .Some(STACK_BYTES) }, load_in_thread) {
+                    .Ok(t) => threads.push_linear(move t)
+                    .Err(e) => {
+                        let std.sys.Thread.SpawnError { arg, error: _ } = move e;
+                        let TestJob { host: own, config: _ } = move arg;
+                        own.release();
+                    }
+                }
+            }
+            assert threads.len() == 2;
+            threads.drain_with({ move t => { assert(std.sys.Thread.join(move t) == expected); } });
+            host.release();
+        }
+    }
+}
+
+test "thousands of edits of a file take no new ids" {
+    provide { std.os.Libc, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let host = new_test_host();
+        let p = load_test_program(host, "/p/a.json", 1);
+        let expected = names_of(p);
+        let after_first: Option<ast.IdRange> = .None;
+        for i in 0..3000 {
+            std.sync.Shared.with(host.fs, { fs => fs.write_file("/p/f7.ts", "import \"./f8\";\nimport \"pkg\";\nexport const edited$i = $i;\n") ?? core.unreachable() });
+            let (updated, kept) = p.update("/p/f7.ts", host.share());
+            p = updated;
+            assert kept;
+            if i == 2 { after_first = p.ids.take(1); }
+        }
+        // Nothing took a range between these two.
+        let (first, last) = (core.unwrap(after_first), core.unwrap(p.ids.take(1)));
+        assert last.base == first.base + first.len().to_u32() && names_of(p) == expected;
+        p.release();
+        host.release();
+    }
+}

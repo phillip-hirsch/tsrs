@@ -1,6 +1,6 @@
 namespace core;
 
-/// Go `collections.SyncMap` for byte-string keys and numbers: threads share one, and each key belongs to one of 256 tables with a lock
+/// Go `collections.SyncMap` for byte-string keys and numbers: threads share one, and each key belongs to one of many tables with a lock
 /// of its own. A lookup costs four cache misses at most: the lock, the slot, the chunk and the bytes of the key.
 pub struct SyncMap {
     priv generation: std.sync.Atomic<u32> // counts the calls of `clear`
@@ -24,7 +24,6 @@ priv struct Slot {
     value: u32
 }
 
-const SHARD_BITS: u64 = 8;
 const ALL: u32 = 0xffff_ffff;
 
 /// A place is the number of a chunk, and in the low bits the offset in it.
@@ -33,7 +32,7 @@ const CHUNK_SIZE: u64 = 1024;
 
 /// The slot has the low half of the hash.
 @inline(always)
-fn shard_of(hash: u64) -> u64 { hash >> 32 & (1 << SHARD_BITS) - 1 }
+fn shard_of(hash: u64, shards: u64) -> u64 { hash >> 32 & shards - 1 }
 
 /// A key in two parts, so that a lookup needs no buffer. `head` must tell where the first part ends.
 @derive(Copy)
@@ -152,9 +151,13 @@ fn Shard.grow(mut shard: Shard) {
     shard.slots = slots;
 }
 
-pub fn SyncMap.new() -> SyncMap {
-    let shards: Vec<std.sync.CachePadded<std.sync.Mutex<Shard>>> = Vec.new_linear();
-    for _ in 0..1u64 << SHARD_BITS { shards.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(Shard.new(0)))); }
+pub fn SyncMap.new() -> SyncMap { SyncMap.with_tables(64) }
+
+/// A map with `count` tables, a power of two. More of them help threads that do nothing but ask, and cost time when the map is made.
+pub fn SyncMap.with_tables(count: u64) -> SyncMap {
+    assert(count > 0 && count & count - 1 == 0);
+    let shards: Vec<std.sync.CachePadded<std.sync.Mutex<Shard>>> = Vec.with_capacity(count);
+    for _ in 0..count { shards.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(Shard.new(0)))); }
     SyncMap { generation: std.sync.Atomic.new(0u32), shards }
 }
 
@@ -169,20 +172,20 @@ pub fn SyncMap.generation(m: SyncMap) -> u32 { m.generation.load(.SeqCst) }
 /// The value of `key`, whose `hash_bytes` is `hash`.
 pub fn SyncMap.load(m: SyncMap, hash: u64, key: [u8]) -> Option<u32> {
     let shards = m.shards.view_linear();
-    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => if shard.generation == m.generation() { shard.load(hash, key) } else { Option<u32>.None } })
+    std.sync.Mutex.with(shards[shard_of(hash, shards.len())].value, { mut shard => if shard.generation == m.generation() { shard.load(hash, key) } else { Option<u32>.None } })
 }
 
 /// `load` for a key in two parts.
 pub fn SyncMap.load_pair(m: SyncMap, hash: u64, key: PairKey) -> Option<u32> {
     let shards = m.shards.view_linear();
-    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => if shard.generation == m.generation() { shard.load_pair(hash, key) } else { Option<u32>.None } })
+    std.sync.Mutex.with(shards[shard_of(hash, shards.len())].value, { mut shard => if shard.generation == m.generation() { shard.load_pair(hash, key) } else { Option<u32>.None } })
 }
 
 /// `store` or `load_or_store` for a key in two parts. `hash` is that of the `PairKey`.
 pub fn SyncMap.store_pair(m: SyncMap, hash: u64, key: PairKey, value: u32, overwrite: bool) -> u32 {
     let bytes = key.to_bytes();
     let shards = m.shards.view_linear();
-    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard =>
+    std.sync.Mutex.with(shards[shard_of(hash, shards.len())].value, { mut shard =>
         shard.renew(m.generation());
         shard.store(hash, bytes, value, if overwrite { ALL } else { 0 })
     })
@@ -194,7 +197,7 @@ pub fn SyncMap.store(m: SyncMap, generation: u32, hash: u64, key: [u8], value: u
 /// Replaces only the bits in `mask`, for a map that keeps several answers for a key. A new key gets all of `value`.
 pub fn SyncMap.store_bits(m: SyncMap, generation: u32, hash: u64, key: [u8], value: u32, mask: u32) {
     let shards = m.shards.view_linear();
-    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard =>
+    std.sync.Mutex.with(shards[shard_of(hash, shards.len())].value, { mut shard =>
         if m.generation() == generation {
             shard.renew(generation);
             let _ = shard.store(hash, key, value, mask);
@@ -208,13 +211,13 @@ const NONE: u32 = 0xffff_ffff;
 /// For a map whose values are byte strings that are often equal to the key. `.Some(.None)` is a key without a value.
 pub fn SyncMap.load_bytes(m: SyncMap, hash: u64, key: [u8]) -> Option<Option<Vec<u8>>> {
     let shards = m.shards.view_linear();
-    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => if shard.generation == m.generation() { shard.load_bytes(hash, key) } else { Option<Option<Vec<u8>>>.None } })
+    std.sync.Mutex.with(shards[shard_of(hash, shards.len())].value, { mut shard => if shard.generation == m.generation() { shard.load_bytes(hash, key) } else { Option<Option<Vec<u8>>>.None } })
 }
 
 /// Without `overwrite` a key that is there keeps its value.
 pub fn SyncMap.store_bytes(m: SyncMap, generation: u32, hash: u64, key: [u8], value: Option<[u8]>, overwrite: bool) {
     let shards = m.shards.view_linear();
-    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard =>
+    std.sync.Mutex.with(shards[shard_of(hash, shards.len())].value, { mut shard =>
         if m.generation() == generation {
             shard.renew(generation);
             if overwrite || shard.load(hash, key).is_none() { shard.store_bytes(hash, key, value); }

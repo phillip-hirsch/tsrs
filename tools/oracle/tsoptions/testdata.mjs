@@ -3,12 +3,12 @@
 import path from "node:path";
 import { read, requireValue, ROOT, walk } from "../../lib/cli.mjs";
 
-const TSC = path.join(ROOT, "ts-ref/tsc");
-const BASELINES = path.join(TSC, "testdata/baselines/reference");
-const relative = (file) => path.relative(TSC, file);
+export const TSC = path.join(ROOT, "ts-ref/tsc");
+export const BASELINES = path.join(TSC, "testdata/baselines/reference");
+export const relative = (file) => path.relative(TSC, file);
 
 /// The files in a text with a line `//// [name]` before each. `end` starts what comes after the last one.
-function filesIn(text, end) {
+export function filesIn(text, end) {
     const files = {};
     let current, lines;
     const finish = () => {
@@ -33,7 +33,7 @@ function filesIn(text, end) {
 }
 
 /// A tree in memory can't have a file below a link or below another file.
-function possible(files) {
+export function possible(files) {
     const names = new Set(Object.keys(files));
     const above = (file) => file.split("/").slice(1, -1).map((_, i, parts) => file.split("/")[0] + "/" + parts.slice(0, i + 1).join("/"));
     return Object.fromEntries(Object.entries(files).filter(([file]) => /^(\/|[a-zA-Z]:\/)/.test(file) && !above(file).some((folder) => names.has(folder))));

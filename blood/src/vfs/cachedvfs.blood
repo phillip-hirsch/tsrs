@@ -9,6 +9,7 @@ pub struct CachedFS {
     priv entries: core.SyncMap // the number of a list in `lists`
     priv lists: std.sync.Mutex<Lists>
     priv stats: core.SyncMap
+    priv has_removed: std.sync.Atomic<u32> // 1 after a file went, so the lists may name one that is gone
 }
 
 /// Numbers are not used again after `clear_cache`: a thread may have read one just before.
@@ -27,11 +28,12 @@ pub fn FS.cached(move fs: FS) -> FS {
         entries: core.SyncMap.new(),
         lists: std.sync.Mutex.new(Lists { first: 0, items: Vec.new_linear() }),
         stats: core.SyncMap.new(),
+        has_removed: std.sync.Atomic.new(0u32),
     }))
 }
 
 fn CachedFS.release(move c: CachedFS) {
-    let CachedFS { fs, enabled: _, kinds, realpaths, entries, lists, stats } = move c;
+    let CachedFS { fs, enabled: _, kinds, realpaths, entries, lists, stats, has_removed: _ } = move c;
     fs.release();
     kinds.release();
     realpaths.release();
@@ -65,6 +67,7 @@ priv fn CachedFS.clear_cache(c: CachedFS) {
         while lists.items.len() > 0 { std.sync.Shared.release(lists.items.pop_linear() ?? core.unreachable()); }
     });
     c.entries.clear();
+    c.has_removed.store(0, .SeqCst);
     c.realpaths.clear();
     c.stats.clear();
 }
@@ -75,6 +78,8 @@ const FILE_BITS: u32 = 3;
 const IS_DIRECTORY: u32 = 4;
 const NO_DIRECTORY: u32 = 8;
 const DIRECTORY_BITS: u32 = 12;
+/// A directory in which the system has found a file: some can be listed, but nobody may use what is in them.
+const IS_OPEN: u32 = 16;
 
 /// Zero for a question that nobody asked yet.
 @inline(always)
@@ -87,9 +92,31 @@ fn CachedFS.file_exists(c: CachedFS, path: [u8]) -> bool needs { std.os.Libc } {
     let known = if c.is_enabled() { c.known(hash, path, FILE_BITS) } else { 0 };
     if known != 0 { return known == IS_FILE; }
     let generation = c.kinds.generation();
-    let found = c.fs.file_exists(path);
+    let found = c.is_listed(generation, path) || c.fs.file_exists(path);
     if c.is_enabled() { c.kinds.store_bits(generation, hash, path, if found { IS_FILE } else { NO_FILE }, FILE_BITS); }
     found
+}
+
+/// Whether the file is in the list of its directory. The files of `include` all are, and Go asks the system for each once more. Here that is only for the first
+/// one in each directory.
+priv fn CachedFS.is_listed(c: CachedFS, generation: u32, path: [u8]) -> bool needs { std.os.Libc } {
+    let slash = path.rfind_byte('/') ?? 0;
+    if slash == 0 || !c.is_enabled() || c.has_removed.load(.SeqCst) == 1 { return false; }
+    let directory = path[..slash];
+    let hash = core.hash_bytes(directory);
+    let .Some(number) = c.entries.load(hash, directory) else { return false };
+    let is_listed = std.sync.Mutex.with(c.lists, { mut lists => number >= lists.first && std.sync.Shared.with(lists.items.view_linear()[(number - lists.first).to_u64()], { e => e.files.has(path[slash + 1..]) }) });
+    if !is_listed || c.known(hash, directory, IS_OPEN) != 0 { return is_listed; }
+    let is_open = c.fs.file_exists(path);
+    if is_open { c.kinds.store_bits(generation, hash, directory, IS_OPEN, IS_OPEN); }
+    is_open
+}
+
+/// As in Go, what the cache knows about the file stays until the cache is cleared.
+fn CachedFS.remove(c: CachedFS, path: [u8]) needs { std.os.Libc } fails { Error } {
+    c.has_removed.store(1, .SeqCst);
+    c.fs.remove(path)?;
+    c.has_removed.store(1, .SeqCst); // another thread may have cleared the cache in between and listed the directory before the file went
 }
 
 fn CachedFS.directory_exists(c: CachedFS, path: [u8]) -> bool needs { std.os.Libc } {
@@ -130,7 +157,7 @@ fn CachedFS.get_accessible_entries(c: CachedFS, path: [u8]) -> std.sync.Shared<E
         if move found is .Some(entries) { return entries; }
     }
     let generation = c.entries.generation();
-    let entries = c.read_entries(path);
+    let entries = c.fs.read_entries(path);
     if !c.is_enabled() { return entries; }
     let kept = std.sync.Shared.share(entries);
     let number = std.sync.Mutex.with(c.lists, { mut lists =>
@@ -141,16 +168,27 @@ fn CachedFS.get_accessible_entries(c: CachedFS, path: [u8]) -> std.sync.Shared<E
     entries
 }
 
-priv fn CachedFS.read_entries(c: CachedFS, path: [u8]) -> std.sync.Shared<Entries> needs { std.os.Libc } {
-    std.sync.Shared.new(match c.fs {
+priv fn FS.read_entries(fs: FS, path: [u8]) -> std.sync.Shared<Entries> needs { std.os.Libc } {
+    std.sync.Shared.new(match fs {
         .Os(f) => f.get_accessible_entries(path)
         .Map(f) => f.view().get_accessible_entries(path)
         .Cached(f) => return f.view().get_accessible_entries(path)
+        .Bundled(f) => if is_bundled(path) { bundled_entries(path) } else { return f.view().fs.read_entries(path) }
+        .ProjectReferences(_) => core.unreachable() // no resolver asks
     })
 }
 
+/// Whether `path` is one of the disk.
+priv fn FS.is_os_at(fs: FS, path: [u8]) -> bool {
+    match fs {
+        .Os(_) => true
+        .Bundled(f) => !is_bundled(path) && f.view().fs.is_os_at(path)
+        _ => false
+    }
+}
+
 fn CachedFS.realpath(c: CachedFS, path: [u8]) -> Vec<u8> needs { std.os.Libc } {
-    let is_os = c.fs is .Os(_);
+    let is_os = c.fs.is_os_at(path);
     if is_os && nativepath.is_network_path(path) { return path.to_vec(); }
     let .Some(real) = c.try_realpath(path, 0, true) else { return path.to_vec() };
     // The answer of another file system is already a path of TypeScript.
@@ -167,7 +205,7 @@ priv fn CachedFS.try_realpath(c: CachedFS, path: [u8], links: u32, is_asked: boo
     let is_enabled = c.is_enabled();
     if is_enabled && c.realpaths.load_bytes(hash, path) is .Some(found) && (is_asked || found.is_some()) { return found; }
     let generation = c.realpaths.generation();
-    let result = if c.fs is .Os(_) {
+    let result = if c.fs.is_os_at(path) {
         if is_enabled { c.realpath_by_directory(path, links) } else { nativepath.realpath(path) }
     } else { .Some(c.fs.realpath(path)) };
     if (is_asked || result.is_some()) && c.is_enabled() { c.realpaths.store_bytes(generation, hash, path, if result is .Some(real) { .Some(real.view_of()) } else { .None }, is_asked); }

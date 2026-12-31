@@ -159,6 +159,8 @@ pub struct Trees {
     adopt_mask: u32 // `mask`, or 0 if new nodes do not become the parent of their children
     pub node_count: u64 // with those that Go makes and drops and this parser can do without
     source: Vec<u8>
+    is_library: bool // the source is `library`, and `source` stays empty
+    library: str // `bundled.LIB_TEXT`, which nobody copies
     pool: Vec<u8>
     pub text_count: u64
     pub lists: FileLists
@@ -185,6 +187,8 @@ pub fn Ast.new_in(range: IdRange) -> Ast {
         start: 0,
         node_count: 0,
         source: [],
+        is_library: false,
+        library: "",
         pool: [],
         text_count: 0,
         lists: FileLists.new(),
@@ -212,6 +216,30 @@ pub fn Ast.reserve(mut a: Ast, count: u64) {
     a.store.source.reserve_u8(count * 2); // with room for `core.PADDING` after each file
     a.store.pool.reserve_u8(count / 2);
 }
+
+/// Room for texts of `count` bytes in total, which costs nothing until it is used.
+pub fn Ast.reserve_source(mut a: Ast, count: u64) { a.store.source.reserve_u8(core.min(count, core.Text.POOLED.to_u64())); }
+
+/// Gives back the words that are left over, for a small tree that stays for long and does not change.
+pub fn Ast.trim(mut a: Ast) {
+    let words = a.store.words[..a.store.used.to_u64()].to_vec();
+    a.store.words = words;
+}
+
+/// How long a file may be that still fits, as `reserve` counts, so that no words have to move. There are ids for the binder too if they are at least 12 for each byte.
+pub fn Ast.room_for_source(a: Ast) -> u64 {
+    let end = core.min(a.store.words.len(), a.max_words());
+    let used = a.store.used.to_u64() + 64;
+    if end > used { (end - used) / 8 } else { 0 }
+}
+
+/// The ids that nobody else hands out. Once this `Ast` is gone, another can take them.
+pub fn Ast.id_range(a: Ast) -> IdRange { IdRange { base: a.store.base, mask: a.store.mask } }
+
+pub fn IdRange.len(r: IdRange) -> u64 { r.mask.to_u64() + 1 }
+
+/// How many files it has.
+pub fn Ast.file_count(a: Ast) -> u64 { a.store.files.len() }
 
 /// The words its ids can reach, at most 16 GB.
 fn Ast.max_words(a: Ast) -> u64 { a.store.mask.to_u64() }
@@ -278,6 +306,26 @@ pub fn Ast.put_source(mut a: Ast, move source: Vec<u8>, start: u64) -> core.Text
     a.end_source(start)
 }
 
+/// The words that all library files together need. Most of them are for one file, `lib.dom.d.ts`.
+priv const LIBRARY_WORDS: u64 = 1 << 21;
+priv const LARGE_LIBRARY_FILE: u64 = 1 << 19;
+
+/// Makes a new `Ast` one for bundled library files. Their texts are in the program itself, so this one takes no copy of them, and no other files.
+pub fn Ast.hold_library(mut a: Ast) {
+    a.store.is_library = true;
+    a.store.library = bundled.LIB_TEXT;
+}
+
+/// Makes room for a library file of `count` bytes, so that the words move at most a few times. A thread that never gets a large file needs little memory.
+pub fn Ast.reserve_library_file(mut a: Ast, count: u64) {
+    let least = if count >= LARGE_LIBRARY_FILE { LIBRARY_WORDS } else { LIBRARY_WORDS / 16 };
+    if a.store.words.len() < least { a.grow(least - a.store.used.to_u64()); }
+}
+
+/// The text of all files, one after the other.
+@inline(always)
+fn Trees.source_bytes(t: Trees) -> [u8] { if t.is_library { t.library } else { t.source.view_of() } }
+
 priv fn Ast.end_source(mut a: Ast, start: u64) -> core.Text {
     let end = a.store.source.len();
     assert(end <= core.Text.POOLED.to_u64()); // an `Ast` holds 2 GB of source
@@ -293,7 +341,11 @@ pub fn Ast.padded_source(a: Ast, text: core.Text) -> [u8] { a.store.padded_sourc
 @overflow(wrap)
 fn Trees.padded_source(t: Trees, text: core.Text) -> [u8] {
     let start = text.at.to_u64();
-    t.source.view_of()[start..start + text.count.to_u64() + core.PADDING.len()]
+    let end = start + text.count.to_u64() + core.PADDING.len();
+    // The parser asks for each token. With library files, `source` is empty, so the check of the bounds is the only one.
+    if end <= t.source.len() { return t.source.view_of()[start..end]; }
+    let library: [u8] = t.library;
+    library[start..end]
 }
 
 // ── Text ──────────────────────────────────────────────────────────────────────
@@ -315,7 +367,7 @@ fn Trees.raw_text(t: Trees, id: NameId) -> core.Text {
     core.Text { at: t.words[at], count: t.words[at + 1] }
 }
 
-fn Trees.raw_bytes(t: Trees, text: core.Text) -> [u8] { text.bytes_in(t.source, t.pool) }
+fn Trees.raw_bytes(t: Trees, text: core.Text) -> [u8] { text.bytes_in(t.source_bytes(), t.pool) }
 pub fn Ast.intern(mut a: Ast, bytes: [u8]) -> core.Text { core.intern(mut a.store.pool, bytes) }
 pub fn Ast.new_texts(mut a: Ast, ts: [core.Text]) -> Texts {
     let start = a.next_id();
@@ -888,7 +940,7 @@ pub fn Ast.same_text<S: TreeStore>(a: Ast<S>, t: NameId, u: NameId) -> bool {
 
 /// The bytes that a text which starts at `at` is in.
 @inline(always)
-priv fn Trees.text_store(t: Trees, at: u32) -> [u8] { if at & core.Text.POOLED != 0 { t.pool.view_of() } else { t.source.view_of() } }
+priv fn Trees.text_store(t: Trees, at: u32) -> [u8] { if at & core.Text.POOLED != 0 { t.pool.view_of() } else { t.source_bytes() } }
 
 pub fn Ast.first<S: TreeStore>(a: Ast<S>, ns: Nodes) -> Option<NodeId> {
     if ns.count == 0 { return .None; }

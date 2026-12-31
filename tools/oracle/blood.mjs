@@ -11,7 +11,7 @@ const driver = (go, blood, ...argv) =>
         env: { ...process.env, ORACLE_GO: go, ORACLE_RS: blood },
     });
 
-/// Builds the Go oracle in `tools/oracle/NAME`.
+/// Builds the Go oracle in `tools/oracle/NAME`. The files can also be in another folder.
 export function buildGo(name, files) {
     const git = (...argv) => run(["git", "-C", path.join(ROOT, "ts-ref"), ...argv]).stdout.trim();
     const { commit } = referencePin();
@@ -21,7 +21,7 @@ export function buildGo(name, files) {
     const binary = path.join(OUT, `bin/tsrs-oracle-${name}`);
     const source = path.join(ROOT, `ts-ref/tsc/cmd/tsrs-oracle-${name}`);
     fs.mkdirSync(source, { recursive: true });
-    for (const file of files) fs.copyFileSync(path.join(ROOT, "tools/oracle", name, file), path.join(source, file));
+    for (const file of files) fs.copyFileSync(path.join(ROOT, "tools/oracle", name, file), path.join(source, path.basename(file)));
     run(["go", "build", "-o", binary, `./cmd/tsrs-oracle-${name}`], { cwd: path.join(ROOT, "ts-ref/tsc") });
     return binary;
 }

@@ -9,6 +9,8 @@ pub enum FS {
     Os(OsFS)
     Map(Box<MapFS>)
     Cached(Box<CachedFS>)
+    Bundled(Box<BundledFS>)
+    ProjectReferences(Box<program.ProjectReferenceDtsFakingFS>)
 }
 
 /// Go `FileInfo`.
@@ -38,6 +40,8 @@ pub fn FS.release(move fs: FS) {
         .Os(_) => {}
         .Map(f) => f.into_inner().release()
         .Cached(f) => f.into_inner().release()
+        .Bundled(f) => f.into_inner().release()
+        .ProjectReferences(f) => f.into_inner().release()
     }
 }
 
@@ -46,16 +50,28 @@ pub fn FS.case_sensitivity(fs: FS) -> tspath.CaseSensitivity {
         .Os(f) => f.case_sensitivity
         .Map(f) => f.view().case_sensitivity
         .Cached(f) => f.view().fs.case_sensitivity()
+        .Bundled(f) => f.view().fs.case_sensitivity()
+        .ProjectReferences(f) => f.view().case_sensitivity()
     }
 }
 
 pub fn FS.file_exists(fs: FS, path: [u8]) -> bool needs { std.os.Libc } {
-    if fs is .Cached(f) { return f.view().file_exists(path); }
+    match fs {
+        .Cached(f) => return f.view().file_exists(path)
+        .Bundled(f) => if !is_bundled(path) { return f.view().fs.file_exists(path); }
+        .ProjectReferences(f) => return f.view().file_exists(path)
+        _ => {}
+    }
     if fs.stat(path) is .Some(info) { info.kind != .Dir } else { false }
 }
 
 pub fn FS.directory_exists(fs: FS, path: [u8]) -> bool needs { std.os.Libc } {
-    if fs is .Cached(f) { return f.view().directory_exists(path); }
+    match fs {
+        .Cached(f) => return f.view().directory_exists(path)
+        .Bundled(f) => if !is_bundled(path) { return f.view().fs.directory_exists(path); }
+        .ProjectReferences(f) => return f.view().directory_exists(path)
+        _ => {}
+    }
     if fs.stat(path) is .Some(info) { info.kind == .Dir } else { false }
 }
 
@@ -64,6 +80,8 @@ pub fn FS.stat(fs: FS, path: [u8]) -> Option<FileInfo> needs { std.os.Libc } {
         .Os(f) => f.stat(path)
         .Map(f) => f.view().stat(path)
         .Cached(f) => f.view().stat(path)
+        .Bundled(f) => if is_bundled(path) { stat_bundled(path) } else { f.view().fs.stat(path) }
+        .ProjectReferences(_) => core.unreachable() // no resolver asks
     }
 }
 
@@ -83,14 +101,44 @@ pub fn FS.read_file_if_exists(fs: FS, path: [u8]) -> Option<Vec<u8>> needs { std
     }
 }
 
-/// What came of reading a file. After `Failed` it may be there or not.
-priv enum Read { Text(Vec<u8>), Missing, Failed }
+/// `read_file` onto the end of `text`, so that a caller who keeps many texts in one vector needs no copy. It does not read a file with more than `most` bytes.
+pub fn FS.read_file_onto(fs: FS, path: [u8], mut text: Vec<u8>, most: u64) -> ReadOnto needs { std.os.Libc } {
+    match fs {
+        .Os(f) => return f.read_file_onto(path, mut text, most)
+        .Cached(f) => return f.view().fs.read_file_onto(path, mut text, most)
+        .Bundled(f) => {
+            let .Some(place) = place_of(path) else { return if is_bundled(path) { .Missing } else { f.view().fs.read_file_onto(path, mut text, most) } };
+            if place.count.to_u64() > most { return .TooLong(place.count.to_u64()); }
+            push_library_text(mut text, place);
+            return .Done;
+        }
+        _ => {}
+    }
+    let .Some(other) = fs.read_file(path) else { return .Missing };
+    text.push_bytes(other);
+    .Done
+}
 
-priv fn FS.try_read_file(fs: FS, path: [u8]) -> Read needs { std.os.Libc } {
+/// The same as `Read`, without the text.
+@derive(Copy) pub enum ReadOnto { Done, Missing, Failed, TooLong(u64) } // `TooLong` has the size
+pub const ANY_SIZE: u64 = 0xffff_ffff_ffff_ffff;
+
+/// What came of reading a file. After `Failed` it may be there or not.
+enum Read { Text(Vec<u8>), Missing, Failed }
+
+fn FS.try_read_file(fs: FS, path: [u8]) -> Read needs { std.os.Libc } {
     match fs {
         .Os(f) => f.read_file(path)
         .Map(f) => if f.view().read_file(path) is .Some(text) { .Text(text) } else { .Failed }
         .Cached(f) => f.view().fs.try_read_file(path)
+        .Bundled(f) => {
+            if !is_bundled(path) { return f.view().fs.try_read_file(path); }
+            let .Some(place) = place_of(path) else { return .Missing };
+            let text: Vec<u8> = [];
+            push_library_text(mut text, place);
+            .Text(text)
+        }
+        .ProjectReferences(f) => f.view().try_read_file(path)
     }
 }
 
@@ -105,6 +153,8 @@ pub fn FS.with_accessible_entries<R: std.Storable>(fs: FS, path: [u8], body: |En
             std.sync.Shared.release(move entries);
             result
         }
+        .Bundled(f) => if is_bundled(path) { body(bundled_entries(path)) } else { f.view().fs.with_accessible_entries(path, body) }
+        .ProjectReferences(_) => core.unreachable() // no resolver asks
     }
 }
 
@@ -114,6 +164,8 @@ pub fn FS.realpath(fs: FS, path: [u8]) -> Vec<u8> needs { std.os.Libc } {
         .Os(f) => f.realpath(path)
         .Map(f) => f.view().realpath(path)
         .Cached(f) => f.view().realpath(path)
+        .Bundled(f) => if is_bundled(path) { path.to_vec() } else { f.view().fs.realpath(path) }
+        .ProjectReferences(f) => f.view().realpath(path)
     }
 }
 
@@ -123,6 +175,8 @@ pub fn FS.write_file(fs: FS, path: [u8], text: [u8]) needs { std.os.Libc } fails
         .Os(f) => f.write_file(path, text)?
         .Map(f) => f.view().write_file(path, text)?
         .Cached(f) => f.view().fs.write_file(path, text)?
+        .Bundled(f) => f.view().writable(path).write_file(path, text)?
+        .ProjectReferences(_) => core.unreachable() // no resolver writes
     }
 }
 
@@ -131,6 +185,8 @@ pub fn FS.append_file(fs: FS, path: [u8], text: [u8]) needs { std.os.Libc } fail
         .Os(f) => f.append_file(path, text)?
         .Map(f) => f.view().append_file(path, text)?
         .Cached(f) => f.view().fs.append_file(path, text)?
+        .Bundled(f) => f.view().writable(path).append_file(path, text)?
+        .ProjectReferences(_) => core.unreachable() // no resolver writes
     }
 }
 
@@ -139,7 +195,9 @@ pub fn FS.remove(fs: FS, path: [u8]) needs { std.os.Libc } fails { Error } {
     match fs {
         .Os(f) => f.remove(path)?
         .Map(f) => f.view().remove(path)
-        .Cached(f) => f.view().fs.remove(path)?
+        .Cached(f) => f.view().remove(path)?
+        .Bundled(f) => f.view().writable(path).remove(path)?
+        .ProjectReferences(_) => core.unreachable() // no resolver writes
     }
 }
 
@@ -149,5 +207,7 @@ pub fn FS.change_times(fs: FS, path: [u8], accessed: i64, modified: i64) needs {
         .Os(f) => f.change_times(path, accessed, modified)?
         .Map(f) => f.view().change_times(path, modified)?
         .Cached(f) => f.view().fs.change_times(path, accessed, modified)?
+        .Bundled(f) => f.view().writable(path).change_times(path, accessed, modified)?
+        .ProjectReferences(_) => core.unreachable() // no resolver writes
     }
 }
