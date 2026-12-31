@@ -11,7 +11,7 @@ priv const TEMP_I: u32 = 0x1000_0000 // Use/preference flag for '_i'
 priv struct NameScope {
     priv temp_flags: u32
     priv formatted_name_temp_flags: core.ByteMap<u32>
-    priv reserved_names: core.ByteMap<bool> // Names reserved in nested name generation scopes.
+    priv reserved_names: core.ByteMap<()> // Names reserved in nested name generation scopes.
 }
 
 /// Go has a list of scopes. A scope that is left keeps its memory here for the next one.
@@ -28,7 +28,7 @@ pub struct NameGenerator {
     priv auto_generated_id_to_generated_name: core.IdMap // Map of generated names for temp and loop variables, by 4 times the id because an `IdMap` has one number for 4 ids
     priv scopes: NameScopes
     priv private_scopes: NameScopes
-    priv generated_names: core.ByteMap<bool> // NOTE: Used to match Strada, but should be moved to NameScope after port is complete.
+    priv generated_names: core.ByteMap<()> // NOTE: Used to match Strada, but should be moved to NameScope after port is complete.
 }
 
 priv fn NameScopes.new() -> NameScopes { NameScopes { items: [], depth: 0 } }
@@ -53,9 +53,9 @@ priv fn NameScopes.current(mut s: NameScopes) -> u64 {
 /// `key` is empty for the names without prefix and suffix.
 priv fn NameScopes.get_temp_flags(s: NameScopes, key: [u8]) -> u32 {
     if s.depth == 0 { return TEMP_AUTO }
-    if key.is_empty() { return s.items[s.depth - 1].temp_flags }
-    if s.items[s.depth - 1].formatted_name_temp_flags.find(key) is .Some(i) { return s.items[s.depth - 1].formatted_name_temp_flags.value_at(i).to_owned() }
-    TEMP_AUTO
+    let scope = s.items[s.depth - 1]
+    if key.is_empty() { return scope.temp_flags }
+    scope.formatted_name_temp_flags.get_hashed(core.hash_bytes(key), key) ?? TEMP_AUTO
 }
 
 priv fn NameScopes.set_temp_flags(mut s: NameScopes, key: [u8], flags: u32) {
@@ -63,10 +63,7 @@ priv fn NameScopes.set_temp_flags(mut s: NameScopes, key: [u8], flags: u32) {
     if key.is_empty() { s.items[at].temp_flags = flags } else { s.items[at].formatted_name_temp_flags.insert(key, flags) }
 }
 
-priv fn NameScopes.is_reserved(s: NameScopes, name: [u8]) -> bool {
-    for i in 0..s.depth { if s.items[i].reserved_names.contains(name) { return true } }
-    false
-}
+priv fn NameScopes.is_reserved(s: NameScopes, name: [u8]) -> bool { s.items[..s.depth].any({ scope => scope.reserved_names.contains(name) }) }
 
 pub fn NameGenerator.new() -> NameGenerator {
     NameGenerator {
@@ -97,7 +94,8 @@ pub fn NameGenerator.clear(mut g: NameGenerator) {
 @inline
 pub fn NameGenerator.text(g: NameGenerator, name: core.Text) -> [u8] { g.names[name.at.to_u64()..(name.at + name.count).to_u64()] }
 
-pub fn NameGenerator.add(mut g: NameGenerator, name: [u8]) -> core.Text {
+/// Copies the text and returns where it is.
+pub fn NameGenerator.push_name(mut g: NameGenerator, name: [u8]) -> core.Text {
     let at = g.names.len().to_u32()
     g.names.push_bytes(name)
     core.Text { at, count: name.len().to_u32() }
@@ -128,14 +126,14 @@ priv fn NameGenerator.set_temp_flags(mut g: NameGenerator, private_name: bool, k
 priv fn NameGenerator.reserve_name(mut g: NameGenerator, name: [u8], private_name: bool, scoped: bool, temp: bool) {
     if private_name {
         let at = g.private_scopes.current()
-        g.private_scopes.items[at].reserved_names.insert(name, true)
+        g.private_scopes.items[at].reserved_names.insert(name, ())
         return
     }
     let at = g.scopes.current()
     if scoped {
-        g.scopes.items[at].reserved_names.insert(name, true)
+        g.scopes.items[at].reserved_names.insert(name, ())
     } else if !temp {
-        g.generated_names.insert(name, true) // NOTE: Matches Strada, but is incorrect.
+        g.generated_names.insert(name, ()) // NOTE: Matches Strada, but is incorrect.
     }
 }
 
@@ -207,7 +205,7 @@ priv fn Printer.generate_name_for_module_or_enum(mut p: Printer, mut e: EmitCont
     let text: Vec<u8> = []
     p.push_text_of_node(mut e, f, core.unwrap(e.at(f).name(node)), mut text)
     // Use module/enum name itself if it is unique, otherwise make a unique variation
-    if is_unique_local_name(mut e, f, text, node) { return p.names.add(text) }
+    if is_unique_local_name(mut e, f, text, node) { return p.names.push_name(text) }
     p.make_plain_unique_name(mut e, f, text)
 }
 
@@ -229,7 +227,7 @@ priv fn Printer.make_name(mut p: Printer, mut e: EmitContext, f: ast.ForestReade
         return p.make_temp_variable_name(mut e, f, TEMP_I, reserved_in_nested_scopes, false, prefix, suffix)
     }
     let text = e.at(f).bytes(e.at(f).text(name)).to_vec()
-    if kind != GeneratedIdentifierFlags.Unique { return p.names.add(text) }
+    if kind != GeneratedIdentifierFlags.Unique { return p.names.push_name(text) }
     p.make_unique_name(mut e, f, text, info.flags & GeneratedIdentifierFlags.FileLevel != 0, info.flags & GeneratedIdentifierFlags.Optimistic != 0, reserved_in_nested_scopes, private_name, prefix, suffix)
 }
 
@@ -252,7 +250,7 @@ priv fn Printer.make_temp_variable_name(mut p: Printer, mut e: EmitContext, f: a
         if p.is_unique_name(mut e, f, full_name, private_name) {
             p.names.reserve_name(full_name, private_name, reserved_in_nested_scopes, true)
             p.names.set_temp_flags(private_name, key, temp_flags | flags)
-            return p.names.add(full_name)
+            return p.names.push_name(full_name)
         }
     }
 
@@ -268,7 +266,7 @@ priv fn Printer.make_temp_variable_name(mut p: Printer, mut e: EmitContext, f: a
         if p.is_unique_name(mut e, f, full_name, private_name) {
             p.names.reserve_name(full_name, private_name, reserved_in_nested_scopes, true)
             p.names.set_temp_flags(private_name, key, temp_flags)
-            return p.names.add(full_name)
+            return p.names.push_name(full_name)
         }
     }
 }
@@ -289,7 +287,7 @@ priv fn Printer.make_unique_name(mut p: Printer, mut e: EmitContext, f: ast.Fore
         push_generated_name(private_name, prefix, base, suffix, mut full_name)
         if p.check_unique_name(mut e, f, full_name, private_name, file_level) {
             p.names.reserve_name(full_name, private_name, scoped, false)
-            return p.names.add(full_name)
+            return p.names.push_name(full_name)
         }
     }
 
@@ -305,7 +303,7 @@ priv fn Printer.make_unique_name(mut p: Printer, mut e: EmitContext, f: ast.Fore
         push_generated_name(private_name, prefix, base, suffix, mut full_name)
         if p.check_unique_name(mut e, f, full_name, private_name, file_level) {
             p.names.reserve_name(full_name, private_name, scoped, false)
-            return p.names.add(full_name)
+            return p.names.push_name(full_name)
         }
         i += 1
     }
@@ -338,7 +336,7 @@ priv fn Printer.is_unique_name(mut p: Printer, mut e: EmitContext, f: ast.Forest
     p.is_file_level_unique_name_in_current_file(mut e, f, name) && !p.names.is_reserved_name(name, private_name)
 }
 
-priv fn remove_leading_hash(text: [u8]) -> [u8] { if text.len() > 0 && text[0] == '#' { text[1..text.len()] } else { text } }
+priv fn remove_leading_hash(text: [u8]) -> [u8] { if text.starts_with("#") { text[1..] } else { text } }
 
 priv fn format_generated_name(private_name: bool, prefix: [u8], base: [u8], suffix: [u8]) -> Vec<u8> {
     let name: Vec<u8> = []

@@ -1,4 +1,5 @@
-// What a visitor changes in a tree without the printer showing it.
+/// What no comparison with Go sees of an `EmitContext`: what a visitor changes without the printer showing it, what
+/// `mark` and `reset_to` keep, and files made by code.
 namespace printer
 
 /// Changes a class in the ways that no comparison with Go sees.
@@ -28,7 +29,7 @@ test "a changed tree has the modifier flags, hashes, ends and children of its ne
     // The call is too long for the word that has the kind and the length.
     let text: Vec<u8> = []
     text.push_bytes("export abstract class C { x = 1 }\nabstract class D {}\nf(a,")
-    for _ in 0..(1u32 << 21) + 5 { text.push(' ') }
+    text.resize_u8(text.len() + (1 << 21) + 5, ' ')
     text.push_bytes("b);")
     let (tree, root) = parse_and_bind("/a.ts", core.display(text), core.unwrap(ids.take(1 << 25)))
     let forest = ast.Forest.new([tree])
@@ -72,7 +73,7 @@ test "a changed tree has the modifier flags, hashes, ends and children of its ne
 priv fn print_statement(mut e: EmitContext, mut p: Printer, f: ast.ForestReader, node: ast.NodeId) -> str { print_in(mut e, mut p, f, node, .None) }
 
 priv fn print_in(mut e: EmitContext, mut p: Printer, f: ast.ForestReader, node: ast.NodeId, file: Option<ast.NodeId>) -> str {
-    p.reset(Options.DEFAULT) // as Go makes a printer for each text
+    p.reset(Options {}) // as Go makes a printer for each text
     let w = new_text_writer(.LF, 0)
     p.write(mut e, f, node, file, mut w)
     core.display(w.string())
@@ -85,7 +86,7 @@ test "kept nodes outlive the texts after them" {
     let forest = ast.Forest.new([tree])
     let f = forest.open()
     let e = EmitContext.new(core.unwrap(ids.take(1 << 16)))
-    let p = Printer.new(Options.DEFAULT)
+    let p = Printer.new(Options {})
     let a = f.as_ast()
     let statements = a.copy_nodes(a.nodes_of(a.source_file_statements(root)))
     let cache: Vec<(ast.NodeId, str)> = []
@@ -119,20 +120,24 @@ test "kept nodes outlive the texts after them" {
     assert cache.len() == 20
 }
 
-/// Nodes of a file are older than any mark, so what is known about them can change after one.
-test "what became known about an old node since a mark is forgotten" {
+/// A file with two statements, both statements, and a context for the nodes that code makes. Nodes of a file are older
+/// than any mark, so what is known about them can change after one.
+priv fn two_statements() -> (ast.Forest, ast.NodeId, ast.NodeId, EmitContext) {
     let ids = ast.IdSpace.new()
     let (tree, root) = parse_and_bind("/a.ts", "a; b;", core.unwrap(ids.take(1 << 16)))
-    let forest = ast.Forest.new([tree])
+    let statements = tree.nodes_of(tree.source_file_statements(root))
+    let (first, second) = (tree.at(statements, 0), tree.at(statements, 1))
+    (ast.Forest.new([tree]), first, second, EmitContext.new(core.unwrap(ids.take(1 << 16))))
+}
+
+test "what became known about an old node since a mark is forgotten" {
+    let (forest, first, second, e) = two_statements()
     let f = forest.open()
-    let e = EmitContext.new(core.unwrap(ids.take(1 << 16)))
-    let p = Printer.new(Options.DEFAULT)
-    let (first, second) = (f.as_ast().at(f.as_ast().nodes_of(f.as_ast().source_file_statements(root)), 0), f.as_ast().at(f.as_ast().nodes_of(f.as_ast().source_file_statements(root)), 1))
+    let p = Printer.new(Options {})
     e.set_emit_flags(first, EmitFlags.SingleLine)
     e.set_emit_flags(second, EmitFlags.SingleLine)
     e.add_synthetic_leading_comment(second, .MultiLineCommentTrivia, "old", false)
     let kept = e.mark()
-    let oldest = kept.number
     for _ in 0..3 {
         for node in [first, second] {
             e.set_snippet_element(node, SnippetElement { kind: .TabStop, order: 1 })
@@ -148,12 +153,14 @@ test "what became known about an old node since a mark is forgotten" {
         assert print_statement(mut e, mut p, f, first) == "a;"
         assert print_statement(mut e, mut p, f, second) == "/*old*/ b;"
     }
+}
 
-    // What moves from an old node to a new one, or is cleared, comes back too.
+test "what moved from an old node or was cleared since a mark comes back" {
+    let (_, first, _, e) = two_statements()
     let types = e.new_node_list([])
     e.set_display_type_arguments(first, .Some(types))
     e.add_emit_helper(first, [.Rest])
-    kept = e.mark()
+    let kept = e.mark()
     let target = e.new_identifier("target")
     e.move_emit_helpers(first, target, { _ => true })
     e.clear_display_type_arguments()
@@ -164,9 +171,14 @@ test "what became known about an old node since a mark is forgotten" {
     assert e.display_type_arguments(first) == .Some(types)
     e.clear_display_type_arguments()
     assert e.display_type_arguments(first).is_none()
+}
 
-    // The list of nodes with type arguments for display doesn't grow, and has none that lost them again.
-    e.reset_to(kept)
+/// It also has no node that lost them again.
+test "the list of nodes with type arguments for display doesn't grow" {
+    let (_, first, second, e) = two_statements()
+    let types = e.new_node_list([])
+    e.set_display_type_arguments(first, .Some(types))
+    let _ = e.mark()
     let third = e.new_identifier("third")
     let mark = e.mark()
     for _ in 0..100 {
@@ -177,21 +189,31 @@ test "what became known about an old node since a mark is forgotten" {
         assert e.display_type_arguments(first) == .Some(types)
         assert e.display_type_arguments(second).is_none()
     }
+}
 
-    // A cache moves its mark again and again.
+/// A cache moves its mark again and again.
+test "moving a mark forward keeps no old changes" {
+    let (_, first, _, e) = two_statements()
     for i in 0..1000u32 {
         e.set_emit_flags(first, i)
         e.set_token_source_map_range(first, .SemicolonToken, core.new_text_range(i, i))
-        kept = e.mark()
+        let _ = e.mark()
     }
-    assert e.changed_links.is_empty() && e.changed_extras.is_empty()
+    assert e.changed_links.is_empty()
+    assert e.changed_extras.is_empty()
     assert e.extras.len() < 5
     assert e.emit_flags(first) == 999
+}
 
-    // A mark of before `reset` is never the same as one after it.
+test "a mark from before a reset is never the same as one after it" {
+    let ids = ast.IdSpace.new()
+    let e = EmitContext.new(core.unwrap(ids.take(1000)))
+    let oldest = e.mark().number
+    let kept = e.mark()
     e.reset()
     let next = e.mark()
-    assert next.number > kept.number && next.number != oldest
+    assert next.number > kept.number
+    assert next.number != oldest
 }
 
 test "a copy of a file made by code has its own diagnostics" {
@@ -229,7 +251,7 @@ test "a name in a file made by code is printed as it is in the file" {
     let forest = ast.Forest.new([ast.Ast.new_in(core.unwrap(ids.take(1000)))])
     let f = forest.open()
     let e = EmitContext.new(core.unwrap(ids.take(1 << 16)))
-    let p = Printer.new(Options.DEFAULT)
+    let p = Printer.new(Options {})
     let old = e.own.add_source("old")
     let name = e.own.new_identifier(old)
     let file = e.create_synthetic_source_file("new", "/a.ts", .{ jsx: false, force: false })
@@ -251,11 +273,18 @@ test "an updated declaration from JSDoc keeps its kind" {
     let (from, to) = (e.new_string_literal("a"), e.new_string_literal("b"))
     let imported = e.own.new_js_import_declaration(.None, .None, from, .None)
     assert e.own.kind(e.update_import_declaration(f, imported, .None, .None, to, .None)) == .JSImportDeclaration
+    let ordinary = e.own.new_import_declaration(.None, .None, from, .None)
+    assert e.own.kind(e.update_import_declaration(f, ordinary, .None, .None, to, .None)) == .ImportDeclaration
+}
+
+test "a list with the same children at another place is not updated" {
+    let ids = ast.IdSpace.new()
+    let forest = ast.Forest.new([ast.Ast.new_in(core.unwrap(ids.take(1000)))])
+    let f = forest.open()
+    let e = EmitContext.new(core.unwrap(ids.take(1 << 16)))
     let empty = e.own.new_nodes([])
     let list = e.own.new_syntax_list(empty)
     let other = e.own.new_nodes([])
     assert other.start != empty.start
-    assert e.update_syntax_list(f, list, other) == list // nothing changed
-    let ordinary = e.own.new_import_declaration(.None, .None, from, .None)
-    assert e.own.kind(e.update_import_declaration(f, ordinary, .None, .None, to, .None)) == .ImportDeclaration
+    assert e.update_syntax_list(f, list, other) == list
 }

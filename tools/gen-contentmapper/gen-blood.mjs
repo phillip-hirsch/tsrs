@@ -149,7 +149,7 @@ function properties(name) {
 function bloodType(s, isPointer = false) {
     const name = reference(s);
     const target = name ? definitions[name] : s;
-    if (name === "SpanMapSegment") return ["spanmap.SegmentTuple", "spanmap.SegmentTuple.EMPTY", "read_segment(text, mut at)?"];
+    if (name === "SpanMapSegment") return ["spanmap.SegmentTuple", "spanmap.SegmentTuple {}", "read_segment(text, mut at)?"];
     if (name && (target.properties || target.allOf || isTuple(name) || target.$ref)) {
         const type = target.$ref ? reference(target) : name;
         const read = `read_${snake(type)}(text, mut at)?`;

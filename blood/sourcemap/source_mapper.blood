@@ -9,7 +9,7 @@ pub trait Host {
 }
 
 /// Similar to `Mapping`, but position-based. Go keeps the index of the name too, and never reads it.
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct MappedPosition {
     priv generated_position: i32
     priv source_position: i32
@@ -19,10 +19,6 @@ priv struct MappedPosition {
 priv const MISSING_POSITION: i32 = -1
 
 priv fn MappedPosition.is_source_mapped_position(m: MappedPosition) -> bool { m.source_index != MISSING_SOURCE && m.source_position != MISSING_POSITION }
-
-priv fn MappedPosition.same(a: MappedPosition, b: MappedPosition) -> bool {
-    a.generated_position == b.generated_position && a.source_index == b.source_index && a.source_position == b.source_position
-}
 
 priv fn compare_source_positions(left: MappedPosition, right: MappedPosition) -> std.Ordering { left.source_position.cmp(right.source_position) }
 
@@ -72,7 +68,7 @@ priv fn create_document_position_mapper<H: Host>(mut host: H, source_map: Parsed
     // established consumers treat it as absent. Preserve that compatibility.
     let source_url_prefix = source_map.source_root.clone()
     if source_url_prefix.len() > 0 && !source_url_prefix.view_of().ends_with("/") { source_url_prefix.push('/') }
-    let .Some(generated_absolute_file_path) = try_resolve_source_map_path(source_map.file, map_directory) else { return .None }
+    let generated_absolute_file_path = try_resolve_source_map_path(source_map.file, map_directory)?
     let source_file_absolute_paths: Vec<Option<Vec<u8>>> = Vec.with_capacity(source_map.sources.len())
     for source in source_map.sources {
         let .Some(source) = source else {
@@ -126,7 +122,7 @@ priv fn create_document_position_mapper<H: Host>(mut host: H, source_map: Parsed
     for i in 0..source_mappings.len() {
         let .Some(path) = source_file_absolute_paths[i] else { continue }
         core.sort_func(mut source_mappings[i], { a, b => compare_source_positions(a, b) })
-        source_mappings[i].dedup_by { a, b => a.same(b) }
+        source_mappings[i].dedup()
         let list = std.mem.take(mut source_mappings[i])
         let key = case_sensitivity.path_key(path)
         if source_mappings_by_path.find(key) is .Some(index) {
@@ -146,13 +142,13 @@ priv fn create_document_position_mapper<H: Host>(mut host: H, source_map: Parsed
 
     // getGeneratedMappings()
     core.sort_func(mut decoded_mappings, { a, b => a.generated_position.cmp(b.generated_position) })
-    decoded_mappings.dedup_by { a, b => a.same(b) }
+    decoded_mappings.dedup()
 
     .Some(DocumentPositionMapper { case_sensitivity, source_file_absolute_paths, source_mappings_by_path, generated_absolute_file_path, generated_mappings: decoded_mappings })
 }
 
 priv fn try_resolve_source_map_path(path: [u8], directory: [u8]) -> Option<Vec<u8>> {
-    if path.len() == 0 { return .None }
+    if path.is_empty() { return .None }
     if tspath.path_is_absolute(path) { return tspath.try_rooted_path_from_absolute(path) }
     tspath.try_rooted_path_from_absolute(tspath.combine_paths(directory, path))
 }
@@ -172,7 +168,7 @@ pub fn DocumentPositionMapper.get_source_position(d: DocumentPositionMapper, pos
 
 /// The place in the generated file of a position in a source.
 pub fn DocumentPositionMapper.get_generated_position(d: DocumentPositionMapper, file_name: [u8], pos: i64) -> Option<([u8], i64)> {
-    let .Some(index) = d.source_mappings_by_path.find(d.case_sensitivity.path_key(file_name)) else { return .None }
+    let index = d.source_mappings_by_path.find(d.case_sensitivity.path_key(file_name))?
     let source_mappings = d.source_mappings_by_path.value_at(index).view_of()
     let target_index = first_from(source_mappings, { m => m.source_position.to_i64() < pos })
     if target_index >= source_mappings.len() { return .None }
@@ -181,7 +177,8 @@ pub fn DocumentPositionMapper.get_generated_position(d: DocumentPositionMapper, 
     .Some((d.generated_absolute_file_path, source_mappings[target_index].generated_position.to_i64()))
 }
 
-/// The first one that isn't before the place. Go calls `slices.BinarySearchFunc`.
+/// The first one that isn't before the place. Go calls `slices.BinarySearchFunc`. `std.slice.partition_point` gives the
+/// same, but with it a mapper that answers many questions took 6% more instructions.
 priv fn first_from(mappings: [MappedPosition], is_before: MappedPosition -> bool) -> u64 {
     let (low, high) = (0u64, mappings.len())
     while low < high {
@@ -219,11 +216,11 @@ priv enum MapLocation {
 priv fn read_source_mapping_url<H: Host>(host: H, file_name: [u8]) -> MapLocation {
     let .Some((text, line_starts)) = host.get_ecma_line_info(file_name) else { return .Unknown }
     let url = try_get_source_mapping_url(create_ecma_line_info(text, line_starts))
-    if url.len() == 0 { return .Unknown }
+    if url.is_empty() { return .Unknown }
     let (base64_object, matched) = try_parse_base64_url(url)
     if !matched { return .File(url.to_vec()) }
     // Not a data URL we can parse, skip it
-    if base64_object.len() == 0 { return .Unknown }
+    if base64_object.is_empty() { return .Unknown }
     if decode_base64(base64_object) is .Some(decoded) { .Inline(decoded) } else { .Unknown }
 }
 
@@ -237,7 +234,7 @@ priv fn decode_base64(text: [u8]) -> Option<Vec<u8>> {
 }
 
 priv fn convert_document_to_source_mapper<H: Host>(mut host: H, contents: [u8], map_file_name: [u8], load: (mut H, move Vec<u8>) -> ()) -> Option<DocumentPositionMapper> {
-    let .Some(parsed) = try_parse_raw_source_map(contents) else { return .None }
+    let parsed = try_parse_raw_source_map(contents)?
     // invalid map
     if parsed.sources.is_empty() || parsed.file.is_empty() || parsed.mappings.is_empty() { return .None }
 
@@ -260,7 +257,7 @@ priv const FIELDS: [str; 7] = ["version", "file", "sourceRoot", "sources", "name
 
 priv fn try_parse_raw_source_map(contents: [u8]) -> Option<ParsedRawSourceMap> {
     if !json.is_valid_utf8(contents) { return .None }
-    try { read_raw_source_map(contents)? } catch { json.SyntaxError {} => .None }
+    read_raw_source_map(contents) catch { json.SyntaxError {} => .None }
 }
 
 /// `.None` for another version.
@@ -324,7 +321,8 @@ priv fn read_strings(text: [u8], mut at: u64) -> bool fails { json.SyntaxError }
     found
 }
 
-// Equivalent to /^data:(?:application\/json;(?:charset=[uU][tT][fF]-8;)?base64,([A-Za-z0-9+/=]+)$)?/
+/// The base64 text of a data URL, and whether `url` is one. The text is empty if it can't be parsed. Equivalent to
+/// /^data:(?:application\/json;(?:charset=[uU][tT][fF]-8;)?base64,([A-Za-z0-9+/=]+)$)?/
 priv fn try_parse_base64_url(url: [u8]) -> ([u8], bool) {
     let none = url[..0]
     if !url.starts_with("data:") { return (none, false) }
@@ -338,6 +336,6 @@ priv fn try_parse_base64_url(url: [u8]) -> ([u8], bool) {
     }
     if !rest.starts_with("base64,") { return (none, true) }
     rest = rest[7..]
-    for b in rest { if DIGITS[b.to_u64()] == NOT_A_DIGIT && b != '=' { return (none, true) } }
+    if rest.any({ b => DIGITS[b.to_u64()] == NOT_A_DIGIT && b != '=' }) { return (none, true) }
     (rest, true)
 }

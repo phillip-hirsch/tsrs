@@ -2,7 +2,7 @@
 /// from outside can have any number in it. Characters count UTF-16 units.
 namespace sourcemap
 
-priv const NOT_SET: i64 = -1 // for a source, a name, a line and a character
+priv const NOT_SET: i64 = -1 // Go's `nameIndexNotSet`: a mapping without a name
 
 pub struct Generator {
     pub case_sensitivity: tspath.CaseSensitivity
@@ -14,26 +14,15 @@ pub struct Generator {
     pub sources_content: Vec<Option<Vec<u8>>>
     pub names: core.ByteMap<()>
     pub mappings: Vec<u8>
-    pub last: Position
+    pub last: Mapping // Go has six fields for it, and six more for the pending one
     priv has_last: bool
-    priv pending: Position
+    priv pending: Mapping
     priv has_pending: bool
     priv has_pending_source: bool
     priv has_pending_name: bool
 }
 
-/// The fields that Go has once for the last and once for the pending mapping.
-@derive(Copy)
-priv struct Position {
-    pub generated_line: i64
-    pub generated_character: i64
-    pub source_index: i64
-    pub source_line: i64
-    pub source_character: i64
-    pub name_index: i64
-}
-
-priv const START: Position = Position { generated_line: 0, generated_character: 0, source_index: 0, source_line: 0, source_character: 0, name_index: 0 }
+priv const START: Mapping = Mapping { generated_line: 0, generated_character: 0, source_index: 0, source_line: 0, source_character: 0, name_index: 0 }
 
 priv struct RawSourceMap {
     pub version: i64
@@ -47,7 +36,7 @@ priv struct RawSourceMap {
 
 /// What Go returns as an error.
 @derive(Copy, Eq, Show)
-pub enum MappingError {
+pub enum Generator.Error {
     GeneratedLineBacktracks
     GeneratedCharacterNegative
     SourceIndexOutOfRange
@@ -57,7 +46,7 @@ pub enum MappingError {
 }
 
 /// Go `Error`.
-pub fn MappingError.message(e: MappingError) -> str {
+pub fn Generator.Error.message(e: Generator.Error) -> str {
     match e {
         .GeneratedLineBacktracks => "generatedLine cannot backtrack"
         .GeneratedCharacterNegative => "generatedCharacter cannot be negative"
@@ -92,7 +81,7 @@ pub fn Generator.new(file: [u8], source_root: [u8], sources_directory_path: [u8]
 /// The file names that `add_source` got, without repetitions.
 pub fn Generator.sources(gen: Generator) -> [Vec<u8>] { gen.raw_sources }
 
-/// Adds a source to the source map
+/// Returns the index of the source. A source that is there already keeps its index.
 pub fn Generator.add_source(mut gen: Generator, file_name: [u8]) -> i64 {
     let source = tspath.get_relative_path_to_directory_or_url(gen.sources_directory_path, file_name, true, gen.case_sensitivity)
     let hash = core.hash_bytes(source)
@@ -101,8 +90,7 @@ pub fn Generator.add_source(mut gen: Generator, file_name: [u8]) -> i64 {
     gen.sources.insert_new_hashed(hash, source, ()).to_i64()
 }
 
-/// Sets the content for a source
-pub fn Generator.set_source_content(mut gen: Generator, source_index: i64, content: [u8]) fails { MappingError } {
+pub fn Generator.set_source_content(mut gen: Generator, source_index: i64, content: [u8]) fails { Generator.Error } {
     if source_index < 0 || source_index >= gen.sources.len().to_i64() { fail .SourceIndexOutOfRange }
     let index = source_index.to_u64()
     gen.sources_content.reserve(gen.sources.len() - gen.sources_content.len())
@@ -110,7 +98,7 @@ pub fn Generator.set_source_content(mut gen: Generator, source_index: i64, conte
     gen.sources_content[index] = .Some(content.to_vec())
 }
 
-/// Declares a name in the source map, returning the index of the name
+/// Returns the index of the name. A name that is there already keeps its index.
 pub fn Generator.add_name(mut gen: Generator, name: [u8]) -> i64 {
     let hash = core.hash_bytes(name)
     if gen.names.find_hashed(hash, name) is .Some(index) { return index.to_i64() }
@@ -130,14 +118,7 @@ priv fn Generator.is_backtracking_source_position(gen: Generator, source_index: 
 
 @inline(always)
 priv fn Generator.should_commit_mapping(gen: Generator) -> bool {
-    gen.has_pending
-        && (!gen.has_last
-            || gen.last.generated_line != gen.pending.generated_line
-            || gen.last.generated_character != gen.pending.generated_character
-            || gen.last.source_index != gen.pending.source_index
-            || gen.last.source_line != gen.pending.source_line
-            || gen.last.source_character != gen.pending.source_character
-            || gen.last.name_index != gen.pending.name_index)
+    gen.has_pending && (!gen.has_last || gen.last != gen.pending)
 }
 
 priv const BASE64: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -229,13 +210,13 @@ priv fn Generator.start_mapping(mut gen: Generator, generated_line: i64, generat
 }
 
 @inline(always)
-priv fn Generator.check_generated(gen: Generator, generated_line: i64, generated_character: i64) fails { MappingError } {
+priv fn Generator.check_generated(gen: Generator, generated_line: i64, generated_character: i64) fails { Generator.Error } {
     if generated_line < gen.pending.generated_line { fail .GeneratedLineBacktracks }
     if generated_character < 0 { fail .GeneratedCharacterNegative }
 }
 
 @inline(always)
-priv fn Generator.check_source(gen: Generator, source_index: i64, source_line: i64, source_character: i64) fails { MappingError } {
+priv fn Generator.check_source(gen: Generator, source_index: i64, source_line: i64, source_character: i64) fails { Generator.Error } {
     if source_index < 0 || source_index >= gen.sources.len().to_i64() { fail .SourceIndexOutOfRange }
     if source_line < 0 { fail .SourceLineNegative }
     if source_character < 0 { fail .SourceCharacterNegative }
@@ -257,32 +238,28 @@ priv fn Generator.add_checked_mapping(mut gen: Generator, generated_line: i64, g
     }
 }
 
-/// Adds a mapping without source information
-pub fn Generator.add_generated_mapping(mut gen: Generator, generated_line: i64, generated_character: i64) fails { MappingError } {
+pub fn Generator.add_generated_mapping(mut gen: Generator, generated_line: i64, generated_character: i64) fails { Generator.Error } {
     gen.check_generated(generated_line, generated_character)?
     gen.start_mapping(generated_line, generated_character, gen.is_new_generated_position(generated_line, generated_character))
     gen.has_pending_source = false
     gen.has_pending_name = false
 }
 
-/// Adds a mapping with source information
-pub fn Generator.add_source_mapping(mut gen: Generator, generated_line: i64, generated_character: i64, source_index: i64, source_line: i64, source_character: i64) fails { MappingError } {
+pub fn Generator.add_source_mapping(mut gen: Generator, generated_line: i64, generated_character: i64, source_index: i64, source_line: i64, source_character: i64) fails { Generator.Error } {
     gen.check_generated(generated_line, generated_character)?
     gen.check_source(source_index, source_line, source_character)?
     gen.add_checked_mapping(generated_line, generated_character, source_index, source_line, source_character, NOT_SET)
 }
 
-/// Adds a mapping with source and name information
 pub fn Generator.add_named_source_mapping(
     mut gen: Generator, generated_line: i64, generated_character: i64, source_index: i64, source_line: i64, source_character: i64, name_index: i64,
-) fails { MappingError } {
+) fails { Generator.Error } {
     gen.check_generated(generated_line, generated_character)?
     gen.check_source(source_index, source_line, source_character)?
     if name_index < 0 || name_index >= gen.names.len().to_i64() { fail .NameIndexOutOfRange }
     gen.add_checked_mapping(generated_line, generated_character, source_index, source_line, source_character, name_index)
 }
 
-/// Gets the source map as a `RawSourceMap` object
 pub fn Generator.raw_source_map(mut gen: Generator) -> RawSourceMap {
     gen.commit_pending_mapping()
     RawSourceMap {
@@ -298,8 +275,8 @@ pub fn Generator.raw_source_map(mut gen: Generator) -> RawSourceMap {
 
 priv fn keys_of(map: core.ByteMap<()>) -> Vec<Vec<u8>> { [map.key_at(i).to_vec() for i in 0..map.len()] }
 
-/// Go `bytes`: the JSON after `prefix`, straight from the fields of the generator.
-priv fn Generator.write_json(mut gen: Generator) -> Vec<u8> {
+/// The source map as JSON, straight from the fields of the generator.
+pub fn Generator.string(mut gen: Generator) -> Vec<u8> {
     gen.commit_pending_mapping()
     let content_size: u64 = 0
     for content in gen.sources_content { if content is .Some(text) { content_size += text.len() + text.len() / 16 + 8 } }
@@ -347,13 +324,10 @@ priv fn push_keys(mut out: Vec<u8>, map: core.ByteMap<()>) {
     out.push(']')
 }
 
-/// Gets the string representation of the source map
-pub fn Generator.string(mut gen: Generator) -> Vec<u8> { gen.write_json() }
-
 priv const PREFIX: str = "data:application/json;base64,"
 
 pub fn Generator.base64_data_url(mut gen: Generator) -> Vec<u8> {
-    let data = gen.write_json()
+    let data = gen.string()
     let length = std.enc.base64_encoded_len(data.len(), .Standard)
     let out: Vec<u8> = Vec.with_capacity(PREFIX.len() + length)
     out.push_bytes(PREFIX)
