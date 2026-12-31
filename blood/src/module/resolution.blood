@@ -388,7 +388,7 @@ fn Request.load_module_from_target_string(r: Request, mut s: State, extensions: 
             resolved_using_ts_extension: found.resolved_using_ts_extension,
         });
     }
-    if has_forbidden_part(text, 2) || has_forbidden_part(target.subpath, tspath.normalized_root_length(target.subpath)) {
+    if has_forbidden_part(text, true) || has_forbidden_part(target.subpath, false) {
         trace_invalid_target(mut s, directory, target);
         return .None;
     }
@@ -427,10 +427,11 @@ fn push_replaced(mut result: Vec<u8>, text: [u8], replacement: [u8], count: u64)
     result.push_bytes(text[start..]);
 }
 
-/// Whether a path has a part `.`, `..` or `node_modules` from `start` on.
-fn has_forbidden_part(path: [u8], start: u64) -> bool {
-    if path.count_byte('\\') > 0 { return has_forbidden_part(tspath.normalize_slashes(path), start); }
-    let start = start;
+/// Whether a path has a part `.`, `..` or `node_modules` after its root. `skip_first` leaves out the first part, which is the `.` of a target.
+fn has_forbidden_part(path: [u8], skip_first: bool) -> bool {
+    if path.count_byte('\\') > 0 { return has_forbidden_part(tspath.normalize_slashes(path), skip_first); }
+    let start = tspath.get_root_length(path); // even `./x://host/` is one
+    if skip_first { start = core.min(path.find_byte(start, path.len(), '/') + 1, path.len()); }
     loop {
         let end = path.find_byte(start, path.len(), '/');
         let part = path[start..end];
@@ -1034,14 +1035,20 @@ fn Request.get_package_json_info(r: Request, mut s: State, directory: [u8]) -> p
         }
         return known;
     }
-    if !r.has_directory(mut s, directory) { return r.packages.set(s.key, packagejson.Info.new(false, .None)); }
+    if !r.has_directory(mut s, directory) { return r.set_missing_package_json(s, directory, false); }
     let file_name = tspath.resolve(directory, "package.json");
     let .Some(text) = r.fs.read_file_if_exists(file_name) else {
         s.tracer.write1(diagnostics.FILE_0_DOES_NOT_EXIST, file_name);
-        return r.packages.set(s.key, packagejson.Info.new(true, .None));
+        return r.set_missing_package_json(s, directory, true);
     };
     s.tracer.write1(diagnostics.FOUND_PACKAGE_JSON_AT_0, file_name);
-    r.packages.set(s.key, packagejson.Info.new(true, .Some(packagejson.PackageJson.parse(text))))
+    r.packages.set(s.key, directory, packagejson.Info.new(true, .Some(packagejson.PackageJson.parse(text))))
+}
+
+/// Another thread may have found the file by now. This request goes on without it, as in Go.
+fn Request.set_missing_package_json(r: Request, s: State, directory: [u8], directory_exists: bool) -> packagejson.Info {
+    r.packages.set(s.key, directory, packagejson.Info.new(directory_exists, .None)).release();
+    packagejson.Info.new(directory_exists, .None)
 }
 
 /// The ID of the package in `node_modules` that a file is in. Go writes this out in three places.

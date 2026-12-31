@@ -32,7 +32,8 @@ pub struct MapFile {
     is_link: bool = false
 }
 
-/// Go `FromMap`. The paths are absolute, normalized and all different, also in their canonical form.
+/// Go `FromMap`. The paths are absolute, normalized and all different, also in their canonical form. None is below a link: a disk can't have that,
+/// and Go finds such a file but then can't open it.
 pub fn FS.from_map(move files: Vec<MapFile>, case_sensitivity: tspath.CaseSensitivity) -> FS {
     let state = MapState { case_sensitivity, files: core.ByteMap.new<u32>(), nodes: [], free: [], clock: 0 };
     // Parents before their children, when the caller gives both.
@@ -42,7 +43,11 @@ pub fn FS.from_map(move files: Vec<MapFile>, case_sensitivity: tspath.CaseSensit
         let file = files[i];
         let path = without_root(file.path);
         let parent = parent_of(path);
-        if !parent.is_empty() { assert(state.make_directories(parent)); }
+        if !parent.is_empty() {
+            assert(state.make_directories(parent));
+            let canonical = state.case_sensitivity.canonicalize(parent);
+            assert(state.get_following_symlinks(canonical).1 == canonical);
+        }
         assert(state.lookup(state.case_sensitivity.canonicalize(path)).is_none()); // Go: "duplicate path"
         let kind: std.sys.FileKind = if file.is_link { .Symlink } else { .File };
         state.set_entry(path, state.case_sensitivity.canonicalize(path), kind, if file.is_link { without_root(file.text).to_vec() } else { file.text.clone() });
@@ -84,14 +89,13 @@ priv fn MapState.lookup(s: MapState, canonical: [u8]) -> Option<u64> {
 }
 
 /// The file that a canonical path leads to, and its own canonical path. Go looks for a link above the path in the random order of a map;
-/// this takes the first one from the root, as a system does.
+/// this takes the first one from the root, as a system does. Links in a circle lead nowhere here, and overflow the stack in Go.
 priv fn MapState.get_following_symlinks(s: MapState, path: [u8]) -> (Option<u64>, Vec<u8>) {
     let path = path.to_vec();
-    for _ in 0..255u32 {
-        let found = s.lookup(path);
-        if found is .Some(node) && s.nodes[node].kind != .Symlink { return (found, path); }
-        let end: u64 = 0;
-        let link: Option<u64> = .None;
+    for _ in 0..10_000u32 {
+        let link = s.lookup(path);
+        if link is .Some(node) && s.nodes[node].kind != .Symlink { return (link, path); }
+        let end = if link.is_some() { path.len() } else { 0u64 };
         while end < path.len() {
             end = path.view_of().find_byte(end + 1, path.len(), '/');
             if s.lookup(path[..end]) is .Some(node) && s.nodes[node].kind == .Symlink {
@@ -157,17 +161,15 @@ priv fn MapState.open(s: MapState, path: [u8]) -> Option<u64> {
 }
 
 fn MapFS.stat(f: MapFS, path: [u8]) -> Option<FileInfo> {
-    if without_root(path).is_empty() { return .Some(FileInfo { kind: .Dir, size: 0, modified: 0 }); }
+    if without_root(path).is_empty() { return .Some(FileInfo { kind: .Dir, size: 0, modified: 0, name: b".".to_vec() }); }
     std.sync.Mutex.with(f.state, { mut s =>
         let .Some(node) = s.open(path) else { return Option<FileInfo>.None };
-        .Some(FileInfo { kind: s.nodes[node].kind, size: s.nodes[node].data.len(), modified: s.nodes[node].modified })
+        .Some(FileInfo { kind: s.nodes[node].kind, size: s.nodes[node].data.len(), modified: s.nodes[node].modified, name: name_of(s.nodes[node].realpath).to_vec() })
     })
 }
 
-fn MapFS.info_name(f: MapFS, path: [u8]) -> Vec<u8> {
-    if without_root(path).is_empty() { return b".".to_vec(); }
-    tspath.base_name(f.realpath(path)).to_vec()
-}
+priv fn name_of(path: [u8]) -> [u8] { path[if path.rfind_byte('/') is .Some(slash) { slash + 1 } else { 0 }..] }
+
 
 fn MapFS.read_file(f: MapFS, path: [u8]) -> Option<Vec<u8>> {
     let bytes = std.sync.Mutex.with(f.state, { mut s =>
@@ -204,13 +206,11 @@ priv fn MapState.get_accessible_entries(s: MapState, path: [u8]) -> Entries {
         let key = s.files.key_at(entry);
         if key.len() <= prefix.len() || !key.starts_with(prefix) || key[prefix.len()..].count_byte('/') > 0 { continue; }
         let .Some(node) = s.lookup(key) else { continue };
-        let real = s.nodes[node].realpath.view_of();
-        let name = real[if real.rfind_byte('/') is .Some(slash) { slash + 1 } else { 0 }..];
+        let name = name_of(s.nodes[node].realpath);
         let kind = s.nodes[node].kind;
         let is_link = kind == .Symlink;
         if is_link {
-            let (target, _) = s.get_following_symlinks(key);
-            kind = if target is .Some(target) { s.nodes[target].kind } else { .Other };
+            kind = if s.open(tspath.resolve(path, name)) is .Some(target) { s.nodes[target].kind } else { .Other };
         }
         if kind == .Dir { result.directories.push(name, is_link); } else if kind == .File { result.files.push(name, is_link); }
     }

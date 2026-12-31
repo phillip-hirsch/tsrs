@@ -14,7 +14,8 @@ const PACKAGES = ["a", "b", "c", "@s/a", "@s/b", "@types/a", "@types/b", "@types
 const CONDITIONS = ["import", "require", "types", "node", "default", "browser", "custom", "types@>=5", "types@<5", "types@>=99", "types@x"];
 const DIRECTORIES = ["", "/p", "/p", "/p", "/p/src", "/p/src/deep", "/q"];
 
-export function randomScenario(seed) {
+/// With `changes`, the requests also write and remove files, and ask again afterwards.
+export function randomScenario(seed, changes = false) {
     const next = random(seed);
     const below = (n) => Math.floor(next() * n);
     const chance = (p) => next() < p;
@@ -47,7 +48,7 @@ export function randomScenario(seed) {
             return "./" + (chance(0.4) ? name : chance(0.5) ? emitted(name) : chance(0.5) ? withoutExtension(name) : name.replace(/[^/]*?(\.[a-z.]+)?$/, "*$1"));
         }
         const name = pick([fileName, fileName, () => withoutExtension(fileName()), () => pick(FOLDERS), () => `${pick(FOLDERS)}*`, () => `${pick(FOLDERS)}*${pick(COMMON)}`])();
-        const start = pick(["./", "./", "./", "./", "", "../", "./../", "/", "./node_modules/", "././", "./lib/../"]);
+        const start = pick(["./", "./", "./", "./", "", "../", "./../", "/", "./node_modules/", "././", "./lib/../", "./x://a/../"]);
         return start + (chance(0.05) ? pick(["..\\", "a\\..\\", "lib\\", ".\\", "node_modules\\b\\", "\\"]) : "") + name;
     };
     /// A value for a member that has to be text, which it is most of the time.
@@ -197,16 +198,39 @@ export function randomScenario(seed) {
     const place = () => pick([...files.values()].map(([path]) => path).concat([...folders.values()].filter(Boolean), "/nowhere", "/p/link/a", "/p/node_modules/a/lib"));
     requests.push(...many(3, () => ({ kind: pick(["list", "stat", "read"]), name: "", file: chance(0.9) ? place() : place().toUpperCase(), mode: 0 })));
 
+    const cached = some(0.3, () => true);
+    next.shuffle(requests);
+    if (changes) {
+        // Go reads directories ahead when it looks for entry points, also ones that it then has no use for. So the cache knows more in Go.
+        if (cached) requests.splice(0, requests.length, ...requests.filter(({ kind }) => kind !== "entrypoints"));
+        const lookups = requests.filter(({ kind }) => kind !== "glob");
+        const known = [...files.values()].map(([file]) => file).concat([...folders.values()].filter(Boolean));
+        const otherCase = (file) => (chance(0.2) ? file.replace(/[^/]*$/, (name) => (chance(0.5) ? name.toUpperCase() : name.toLowerCase())) : file);
+        for (let i = 0; i < 12; i++) {
+            requests.push(...many(3, () => pick(lookups)));
+            if (cached && chance(0.2)) requests.push({ kind: "cache", name: pick(["clear", "clear", "disable", "enable"]), file: "/", mode: 0 });
+            const file = otherCase(chance(0.7) ? pick(known) : `${pick([...folders.values()]) ?? ""}/${pick(["new", "a", "lib"])}/${pick(["a.ts", "index.d.ts", "package.json"])}`);
+            const again = { file, name: "", mode: 0 };
+            // Go's file system in memory differs from a disk in three ways: it can't write to a file at the root, a file that is written through a link gets
+            // the name of the link, and a file info in the cache gets the new time of its file.
+            const isLink = typeof files.get(canonical(file))?.[1] === "object";
+            const kind = pick(["write", "write", "append", "remove", "remove", "times"]);
+            const isOdd = kind === "times" ? cached : kind !== "remove" && (isLink || file.lastIndexOf("/") === 0);
+            requests.push({ ...again, kind: isOdd ? "remove" : kind, mode: below(9), text: pick(["", "text", '{"main":"./lib"}', '{"types":"a"}']) });
+            requests.push({ ...again, kind: pick(["stat", "read"]) }, { ...again, kind: pick(["list", "walk"]), file: chance(0.5) ? file : path.posix.dirname(file) });
+        }
+    }
+
     const references = chance(0.15) ? Array.from({ length: 1 + below(2) }, (_, i) => ({ config: `/q/tsconfig${i}.json`, options: compilerOptions(), mappers: some(0.5, mapping) })) : [];
     for (const request of requests) if (references.length && ["module", "type", "package"].includes(request.kind) && chance(0.5)) request.redirect = 1 + below(references.length);
     return {
         name: `random/${seed}`,
         cwd: pick(["/", "/p", "/p", "/p/src"]),
         caseSensitive,
-        cached: some(0.3, () => true),
+        cached,
         files: Object.fromEntries(files.values()),
         options: compilerOptions(),
-        requests: next.shuffle(requests) ?? requests,
+        requests,
         mappers: some(0.2, () => ({ ...mapping(), sources: some(0.5, () => [...files.values()].map(([path]) => path).filter((path) => /\.(vue|css)$/.test(path) && chance(0.6))), sourceExtensions: some(0.5, () => pickSome([".vue", ".css", ".x.vue"], 2)) })),
         references: references.length ? references : undefined,
         typings: some(0.1, () => pick(["/q", "/typings", "/p/node_modules"])),
@@ -214,7 +238,7 @@ export function randomScenario(seed) {
     };
 }
 
-export const randomScenarios = (seed, count) => Array.from({ length: count }, (_, i) => JSON.stringify(randomScenario(seed * 1_000_000 + i))).join("\n") + "\n";
+export const randomScenarios = (seed, count, changes) => Array.from({ length: count }, (_, i) => JSON.stringify(randomScenario(seed * 1_000_000 + i, changes))).join("\n") + "\n";
 
 if (isMain(import.meta.url))
     main(() => {

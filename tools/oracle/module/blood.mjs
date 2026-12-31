@@ -23,7 +23,9 @@ const byNumber = (trace) => trace.replace(/^[^|]*?(\d+)(?=\||$)/, "$1");
 
 function comparable(output, traced) {
     const results = (output.results ?? []).map(({ traces, list = [], ...result }) => ({ ...result, list, ...(traced && { traces: traces.map(byNumber) }) }));
-    return { results, automaticTypes: output.automaticTypesInOrder ?? [] };
+    // Which request comes first and names the directory depends on the threads.
+    const packageJsons = (output.packageJsons ?? []).map((line) => (traced ? line : line.split("|").slice(0, 3).join("|")));
+    return { results, automaticTypes: output.automaticTypesInOrder ?? [], packageJsons };
 }
 
 /// Prints the first differences and returns how many scenarios differ.
@@ -36,7 +38,8 @@ export function compare(name, scenarios, go, blood, traced) {
         const [a, b] = [comparable(go[i], traced), comparable(blood[i], traced)];
         const at = a.results.findIndex((result, j) => !isDeepStrictEqual(result, b.results[j]));
         if (at < 0) {
-            console.log(`go:    ${JSON.stringify(a.automaticTypes)}\nblood: ${JSON.stringify(b.automaticTypes)}`);
+            const key = isDeepStrictEqual(a.automaticTypes, b.automaticTypes) ? "packageJsons" : "automaticTypes";
+            console.log(`${key}\n  go:    ${JSON.stringify(a[key].filter((line) => !b[key].includes(line)))}\n  blood: ${JSON.stringify(b[key].filter((line) => !a[key].includes(line)))}`);
             continue;
         }
         console.log(JSON.stringify(scenarios[i].requests[at]));
@@ -52,8 +55,8 @@ export function compare(name, scenarios, go, blood, traced) {
 }
 
 /// Compares the scenarios in each way. `reset` runs before each program, for scenarios with files on the disk; what the programs leave there has to
-/// be the same if `writes`.
-export function compareScenarios(name, go, blood, text, { reset = () => {}, writes = false } = {}) {
+/// be the same if `writes`. Requests that change files have an order, so these run without threads.
+export function compareScenarios(name, go, blood, text, { reset = () => {}, writes = false, disk = writes } = {}) {
     const file = path.join(OUT, `${name}.jsonl`);
     write(file, text);
     reset();
@@ -68,7 +71,7 @@ export function compareScenarios(name, go, blood, text, { reset = () => {}, writ
     requireValue(scenarios.length, `${name}: no scenarios`);
     write(file, lines.join("\n") + "\n");
     let left;
-    if (writes) {
+    if (disk) {
         if (refused.length) {
             reset();
             run([go], { stdio: [fs.openSync(file), "pipe", "inherit"] });
@@ -77,7 +80,7 @@ export function compareScenarios(name, go, blood, text, { reset = () => {}, writ
     }
     reset();
     let different = compare(name, scenarios, expected, parse(run([blood, "resolve", file]).stdout), true);
-    if (writes) {
+    if (disk) {
         const found = snapshot(DISK);
         const at = left.findIndex((line, i) => line !== found[i]);
         if (at >= 0 || left.length !== found.length) {
@@ -86,6 +89,7 @@ export function compareScenarios(name, go, blood, text, { reset = () => {}, writ
         }
         return different;
     }
+    if (writes) return different;
     for (const threads of ["1", "4"]) {
         reset();
         const found = parse(run([blood, "resolve", file, threads]).stdout);
@@ -106,7 +110,10 @@ if (isMain(import.meta.url))
         else if (options.project) check("project", projectScenarios(options.project, Number(options.names), seed));
         else {
             check("testdata", run(["node", path.join(ROOT, "tools/oracle/module/gen.mjs")]).stdout);
-            if (count) check("random", randomScenarios(seed, count));
+            if (count) {
+                check("random", randomScenarios(seed, count));
+                check("random with changes", randomScenarios(seed + 0.5, Math.ceil(count / 3), true), { writes: true, disk: false });
+            }
             for (const writes of disk ? [false, true] : []) {
                 const { text, reset } = diskScenarios(DISK, seed, disk, writes);
                 check(writes ? "disk with changes" : "disk", text, { reset, writes });

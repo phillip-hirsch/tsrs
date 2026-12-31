@@ -60,6 +60,14 @@ function diskScenario(seed, root, writes) {
         times(4, () => add("file", `${root}/${pick(["a\\z", "z", "a\\.b", ".x\\y", "é", "b"])}/${pick(["index.d.ts", "package.json"])}`, pick(['{"typings":null}', "{}", ""])));
         scenario.options.types = pick([["*"], ["b", "*", "a"], ["*", "z"]]);
     }
+    if (chance(0.3)) {
+        // Names that TypeScript reads as a drive or a URL, and names of links that lead elsewhere once their `\` is a `/`.
+        const [folder, other] = [pick(folders), pick(folders)];
+        add("file", `${folder}/d:/a.ts`, "");
+        add("file", `${folder}/x:/a/b.ts`, "");
+        add("link", `${folder}/${pick(["index.ts", "a.ts", "lib.ts"])}`, pick(["d:/a.ts", "x://a/b.ts", "./d:/a.ts", "d:"]));
+        add("link", `${other}/${pick(["missing\\..\\a.ts", "lib\\a.ts", "..\\index.ts", "a\\"])}`, pick([pick(known), "a.ts", "nowhere"]));
+    }
     if (chance(0.1)) add("pipe", `${pick(folders)}/pipe.ts`);
     times(3, () => steps.push(chance(0.5) ? ["mode", pick(known), pick([0, 0, 0o200, 0o444])] : ["mode", pick(folders), pick([0, 0o111, 0o444, 0o555])]));
 
@@ -74,6 +82,8 @@ function diskScenario(seed, root, writes) {
     };
     for (let i = 0; i < 12; i++) ask(pick(["list", "stat", "read", "read"]));
     ask("walk");
+    // Go reads directories ahead when it looks for entry points, also ones that it then has no use for. So the cache knows more in Go.
+    if (writes && scenario.cached) scenario.requests = scenario.requests.filter(({ kind }) => kind !== "entrypoints");
     const lookups = scenario.requests.filter(({ kind }) => ["module", "type", "stat", "list", "read", "config"].includes(kind));
     const links = steps.filter(([operation]) => operation === "link").map(([, file]) => file.toLowerCase());
     if (writes)

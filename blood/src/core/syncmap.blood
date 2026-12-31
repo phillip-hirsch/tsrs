@@ -2,7 +2,10 @@ namespace core;
 
 /// Go `collections.SyncMap` for byte-string keys and numbers: threads share one, and each key belongs to one of 256 tables with a lock
 /// of its own. A lookup costs four cache misses at most: the lock, the slot, the chunk and the bytes of the key.
-pub struct SyncMap { priv shards: Vec<std.sync.CachePadded<std.sync.Mutex<Shard>>> }
+pub struct SyncMap {
+    priv generation: std.sync.Atomic<u32> // counts the calls of `clear`
+    priv shards: Vec<std.sync.CachePadded<std.sync.Mutex<Shard>>>
+}
 
 priv struct Shard {
     /// The keys of all entries, one after another. A chunk is never moved once it is full, so a map that grows leaves no freed copies behind.
@@ -150,13 +153,16 @@ fn Shard.grow(mut shard: Shard) {
 pub fn SyncMap.new() -> SyncMap {
     let shards: Vec<std.sync.CachePadded<std.sync.Mutex<Shard>>> = Vec.new_linear();
     for _ in 0..1u64 << SHARD_BITS { shards.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(Shard.new()))); }
-    SyncMap { shards }
+    SyncMap { generation: std.sync.Atomic.new(0u32), shards }
 }
 
 pub fn SyncMap.release(move m: SyncMap) {
-    let SyncMap { shards } = move m;
+    let SyncMap { generation: _, shards } = move m;
     shards.drain_with({ move shard => let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move shard)); });
 }
+
+/// Read this before you work out a value to store. If someone clears the map in the meantime, the value may be old, and the map doesn't take it.
+pub fn SyncMap.generation(m: SyncMap) -> u32 { m.generation.load(.SeqCst) }
 
 /// The value of `key`, whose `hash_bytes` is `hash`.
 pub fn SyncMap.load(m: SyncMap, hash: u64, key: [u8]) -> Option<u32> {
@@ -177,21 +183,14 @@ pub fn SyncMap.store_pair(m: SyncMap, hash: u64, key: PairKey, value: u32, overw
     std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.store(hash, bytes, value, if overwrite { ALL } else { 0 }) })
 }
 
-pub fn SyncMap.store(m: SyncMap, hash: u64, key: [u8], value: u32) {
-    let shards = m.shards.view_linear();
-    let _ = std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.store(hash, key, value, ALL) });
-}
+/// Stores a value from `generation`.
+pub fn SyncMap.store(m: SyncMap, generation: u32, hash: u64, key: [u8], value: u32) { m.store_bits(generation, hash, key, value, ALL); }
 
 /// Replaces only the bits in `mask`, for a map that keeps several answers for a key. A new key gets all of `value`.
-pub fn SyncMap.store_bits(m: SyncMap, hash: u64, key: [u8], value: u32, mask: u32) {
+pub fn SyncMap.store_bits(m: SyncMap, generation: u32, hash: u64, key: [u8], value: u32, mask: u32) {
     let shards = m.shards.view_linear();
-    let _ = std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.store(hash, key, value, mask) });
-}
-
-/// Stores `value` unless the key has one, and returns the value that the map then has.
-pub fn SyncMap.load_or_store(m: SyncMap, hash: u64, key: [u8], value: u32) -> u32 {
-    let shards = m.shards.view_linear();
-    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.store(hash, key, value, 0) })
+    // `clear` counts first and then takes each lock, so it removes what comes in before that.
+    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => if m.generation() == generation { let _ = shard.store(hash, key, value, mask); } });
 }
 
 const SAME: u32 = 0;
@@ -203,9 +202,9 @@ pub fn SyncMap.load_bytes(m: SyncMap, hash: u64, key: [u8]) -> Option<Option<Vec
     std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.load_bytes(hash, key) })
 }
 
-pub fn SyncMap.store_bytes(m: SyncMap, hash: u64, key: [u8], value: Option<[u8]>) {
+pub fn SyncMap.store_bytes(m: SyncMap, generation: u32, hash: u64, key: [u8], value: Option<[u8]>) {
     let shards = m.shards.view_linear();
-    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.store_bytes(hash, key, value) });
+    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => if m.generation() == generation { shard.store_bytes(hash, key, value); } });
 }
 
 /// The bytes of a value are among those of the keys, after four with their count. The number of the entry is their place, and one more.
@@ -236,6 +235,7 @@ fn Shard.store_bytes(mut shard: Shard, hash: u64, key: [u8], value: Option<[u8]>
 
 /// Forgets everything and frees the memory, so that a cache can be dropped while its owner lives on.
 pub fn SyncMap.clear(m: SyncMap) {
+    let _ = m.generation.fetch_add(1, .SeqCst);
     let shards = m.shards.view_linear();
     for i in 0..shards.len() { std.sync.Mutex.with(shards[i].value, { mut shard => shard = Shard.new(); }); }
 }

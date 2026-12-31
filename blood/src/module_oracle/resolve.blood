@@ -46,6 +46,7 @@ struct Output {
     @std.Json(rename_all: "camelCase") name: str
     results: Vec<Answer>
     automatic_types_in_order: Vec<str>
+    package_jsons: Vec<str>
 }
 
 fn text(v: [u8]) -> str { std.bytes.to_str(v) catch { std.Malformed { .. } => "<not UTF-8>" } }
@@ -247,6 +248,12 @@ fn World.automatic_types(w: World) -> Vec<str> needs { std.os.Libc } {
     [text(t) for t in module.get_automatic_type_directive_names(w.resolver.options.compiler_options, w.resolver.base_directory, w.fs)]
 }
 
+fn World.package_jsons(w: World) -> Vec<str> {
+    let lines = ["${text(e.key)}|${e.directory_exists}|${e.has_file}|${text(e.directory)}" for e in w.packages.list_entries()];
+    lines.sort();
+    lines
+}
+
 fn Answer.set_module(mut a: Answer, m: module.Resolution) {
     a.resolved_file_name = text(m.resolved_file_name());
     a.original_path = text(m.original_path());
@@ -369,8 +376,11 @@ fn resolve_file(file: str, threads: u64) needs { std.os.Libc, std.sys.Fs, std.sy
         let doc = std.json.Doc.parse_bytes(input.view_of()[at..end])?;
         at = end + 1;
         let world = new_world(doc.root(), threads == 0)?;
+        // The threads have no order in which files could change.
+        for r in world.requests { assert(threads == 0 || r.kind != "write" && r.kind != "append" && r.kind != "remove" && r.kind != "times" && r.kind != "cache"); }
         let results: Vec<Answer> = [];
         let automatic_types: Vec<str> = [];
+        let package_jsons: Vec<str> = [];
         let name = text(bytes_of(doc.root(), "name"));
         if threads == 0 {
             let reader = module.ResultReader.new();
@@ -380,6 +390,7 @@ fn resolve_file(file: str, threads: u64) needs { std.os.Libc, std.sys.Fs, std.sy
             }
             reader.release();
             automatic_types = world.automatic_types();
+            package_jsons = world.package_jsons();
             world.release();
         } else {
             let shared = std.sync.Shared.new(move world);
@@ -392,16 +403,21 @@ fn resolve_file(file: str, threads: u64) needs { std.os.Libc, std.sys.Fs, std.sy
                 let reader = module.ResultReader.new();
                 for i in 0..w.requests.len() {
                     let answer = w.answer(mut reader, i, numbers[0][i], []);
-                    for others in numbers { assert(answer.diagnostics.len() > 0 || others[i] == numbers[0][i]); }
+                    // The same number, or another one for the same answer, which only happens if it has diagnostics.
+                    for others in numbers {
+                        if others[i] == numbers[0][i] { continue; }
+                        assert(answer.diagnostics.len() > 0 && std.json.encode(w.answer(mut reader, i, others[i], [])) == std.json.encode(answer));
+                    }
                     results.push(answer);
                 }
                 reader.release();
                 automatic_types = w.automatic_types();
+                package_jsons = w.package_jsons();
                 results
             });
             std.sync.Shared.release_with(move shared, { move w => w.release() });
         }
-        out.push_str(std.json.encode(Output { name, results, automatic_types_in_order: automatic_types }));
+        out.push_str(std.json.encode(Output { name, results, automatic_types_in_order: automatic_types, package_jsons }));
         out.push_byte('\n');
     }
     let _ = std.sys.Stdio.write_out_or_broken_pipe(out.view_of())?;

@@ -26,6 +26,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/contentmapper"
 	"github.com/microsoft/TypeScript/tsc/internal/core"
 	"github.com/microsoft/TypeScript/tsc/internal/module"
+	"github.com/microsoft/TypeScript/tsc/internal/packagejson"
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
 	"github.com/microsoft/TypeScript/tsc/internal/vfs"
 	"github.com/microsoft/TypeScript/tsc/internal/vfs/cachedvfs"
@@ -137,7 +138,9 @@ type output struct {
 	Results               []result `json:"results"`
 	AutomaticTypes        []string `json:"automaticTypes"`
 	AutomaticTypesInOrder []string `json:"automaticTypesInOrder"`
-	Error                 string   `json:"error,omitempty"`
+	// What the resolver remembers of package.json files, sorted.
+	PackageJsons []string `json:"packageJsons"`
+	Error        string   `json:"error,omitempty"`
 }
 
 type host struct {
@@ -507,6 +510,11 @@ func run(s scenario) (out output) {
 	out.AutomaticTypes = module.GetAutomaticTypeDirectiveNames(opts, resolver.BaseDirectory(), h.fs)
 	out.AutomaticTypesInOrder = slices.Clone(out.AutomaticTypes)
 	sort.Strings(out.AutomaticTypes)
+	resolver.PackageJsonCacheEntries(func(key tspath.PathKey, value *packagejson.InfoCacheEntry) bool {
+		out.PackageJsons = append(out.PackageJsons, fmt.Sprintf("%s|%v|%v|%s", key, value.DirectoryExists, value.Exists(), value.PackageDirectory))
+		return true
+	})
+	sort.Strings(out.PackageJsons)
 	return out
 }
 
