@@ -11,7 +11,7 @@ Line counts are Go lines without tests, at the pinned commit. "Same as Go" means
 | --- | --- | --- | --- | --- |
 | 1 | Scanner and parser | | Trees same as Go | Merged (PR 1) |
 | 2a | How trees, symbols and types are shared by threads; binder | 4k | `tools/oracle/binder` same as Go | Merged (PR 2) |
-| 2b | File system, `package.json`, semver, module resolution | 12k | `tools/oracle/module` same as Go | |
+| 2b | File system, `package.json`, semver, module resolution | 12k | `tools/oracle/module` same as Go | In review |
 | 2b2 | Content mappers, tsconfig and command-line parsing, loading a program | 15k | File lists, their order and the config diagnostics same as Go; every project in `bench/projects.json` that is tried loads the same files | |
 | 2c | What the checker imports: printer, source maps, evaluator, pseudochecker, astnav, module specifiers | 18k | `tools/oracle/printer` and `modulespecifiers` same as Go | |
 | 2d | Checker, first half, and the test runner | 30k | Every conformance test that reaches no unported function matches its baselines; the others are listed; walks to ancestors measured again ([why](PORTING.md#numbers)) | |
