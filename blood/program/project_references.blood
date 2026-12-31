@@ -40,7 +40,7 @@ priv struct ParsedReference {
     priv declaration_directory: Vec<u8> = [] // as a path key
     pub names: Vec<Vec<u8>> = [] // of the references
     pub references: Vec<u32> = [] // their places in the list of these
-    pub number: u32 = NOT_WALKED // of its `ReferencedProject`
+    pub number: Option<u32> = .None // of its `ReferencedProject`, once the walk has met it
 }
 
 priv struct FoundReference {
@@ -48,7 +48,6 @@ priv struct FoundReference {
     priv reference: ParsedReference
 }
 
-priv const NOT_WALKED: u32 = 0xffff_ffff
 
 /// Go `projectReferenceParser.parse`. Configs are parsed on several threads, one round for the references of the configs before.
 pub fn ProjectReferenceFileMapper.new(root: tsoptions.ParsedCommandLine, use_source_of_project_reference: bool, host: CompilerHost, threads: u32) -> ProjectReferenceFileMapper needs { std.os.Libc, std.tasks.Tasks } {
@@ -71,7 +70,7 @@ pub fn ProjectReferenceFileMapper.new(root: tsoptions.ParsedCommandLine, use_sou
 
     let known = KnownReferences { case_sensitivity: c, numbers: core.ByteMap.new<u32>() }
     let parsed: Vec<ParsedReference> = Vec.new_linear()
-    let root_places = known.number(names)
+    let root_places = known.intern(names)
     while parsed.len() < known.names.len() {
         let start = parsed.len()
         let round = known.names[start..].to_vec()
@@ -84,11 +83,10 @@ pub fn ProjectReferenceFileMapper.new(root: tsoptions.ParsedCommandLine, use_sou
         }
         std.sync.Mutex.into_inner(move found).drain_with({ move item =>
             let FoundReference { place, reference } = move item
-            std.mem.swap(mut parsed[place], mut reference)
-            reference.release()
+            std.mem.replace(mut parsed[place], move reference).release()
         })
         // In a fixed order, whichever was parsed first.
-        for place in start..parsed.len() { parsed[place].references = known.number(parsed.view_linear()[place].names) }
+        for place in start..parsed.len() { parsed[place].references = known.intern(parsed.view_linear()[place].names) }
     }
     if known.has_two_names { known.settle_names(host, names, mut parsed) }
     mapper.make_room(parsed)
@@ -100,9 +98,8 @@ pub fn ProjectReferenceFileMapper.new(root: tsoptions.ParsedCommandLine, use_sou
 /// The maps would copy themselves again and again for thousands of files.
 priv fn ProjectReferenceFileMapper.make_room(mut m: ProjectReferenceFileMapper, parsed: Vec<ParsedReference>) {
     let (count, source_bytes, output_bytes): (u64, u64, u64) = (0, 0, 0)
-    let all = parsed.view_linear()
-    for i in 0..all.len() {
-        for file in all[i].files {
+    for reference in parsed.view_linear() {
+        for file in reference.files {
             count += 1
             source_bytes += file.source_path.len()
             output_bytes += file.output_dts_path.len()
@@ -127,7 +124,7 @@ priv struct KnownReferences {
 }
 
 /// The numbers of the configs with these names. New ones go to the end.
-priv fn KnownReferences.number(mut k: KnownReferences, names: [Vec<u8>]) -> Vec<u32> {
+priv fn KnownReferences.intern(mut k: KnownReferences, names: [Vec<u8>]) -> Vec<u32> {
     let result: Vec<u32> = []
     for name in names {
         let key = k.case_sensitivity.path_key(name)
@@ -151,7 +148,7 @@ priv fn KnownReferences.settle_names(mut k: KnownReferences, host: CompilerHost,
     let waiting: Vec<(u32, Vec<u8>)> = []
     let names = root_names.to_vec()
     loop {
-        let numbers = k.number(names)
+        let numbers = k.intern(names)
         // The key of a reference may be new, if the name of the config that has it changed.
         while parsed.len() < k.names.len() {
             let name = k.names[parsed.len()].clone()
@@ -164,17 +161,15 @@ priv fn KnownReferences.settle_names(mut k: KnownReferences, host: CompilerHost,
             is_seen[number] = true
             waiting.push((numbers[i], names[i].clone()))
         }
-        if waiting.is_empty() { return }
-        let (number, name) = waiting.pop() ?? core.unreachable()
+        let .Some((number, name)) = waiting.try_pop() else { return }
         let place = number.to_u64()
         if k.names[place] != name {
             let reference = parse_reference(host, name, k.case_sensitivity)
-            std.mem.swap(mut parsed[place], mut reference)
-            reference.release()
+            std.mem.replace(mut parsed[place], move reference).release()
             k.names[place] = name
         }
         names = parsed.view_linear()[place].names.clone()
-        parsed[place].references = k.number(names)
+        parsed[place].references = k.intern(names)
     }
 }
 
@@ -204,12 +199,12 @@ priv fn ProjectReferenceFileMapper.add_references(mut m: ProjectReferenceFileMap
     let result: Vec<u32> = []
     for place in places {
         let i = place.to_u64()
-        if parsed.view_linear()[i].number != NOT_WALKED {
-            result.push(parsed.view_linear()[i].number)
+        if parsed.view_linear()[i].number is .Some(number) {
+            result.push(number)
             continue
         }
         let number = m.configs.len().to_u32()
-        parsed[i].number = number
+        parsed[i].number = .Some(number)
         result.push(number)
         let path = std.mem.take(mut parsed[i].path)
         m.config_by_path.insert(path, number)
@@ -246,8 +241,8 @@ pub fn ProjectReferenceFileMapper.fakes_declaration_files(m: ProjectReferenceFil
 pub fn ProjectReferenceFileMapper.resolved_project_references(m: ProjectReferenceFileMapper) -> Vec<module.ResolvedProjectReference> {
     let configs = m.configs.view_linear()
     let result: Vec<module.ResolvedProjectReference> = Vec.with_capacity(configs.len())
-    for i in 0..configs.len() {
-        result.push(if configs[i].config is .Some(config) {
+    for project in configs {
+        result.push(if project.config is .Some(config) {
             std.sync.Shared.with(config, { p => module.ResolvedProjectReference {
                 config_name: p.config_name().to_vec(),
                 options: module.ResolutionOptions.new(p.compiler_options.clone()),
@@ -255,7 +250,7 @@ pub fn ProjectReferenceFileMapper.resolved_project_references(m: ProjectReferenc
                 content_mapper_file_matcher: if p.content_mappers().is_empty() { .None } else { .Some(p.content_mapper_file_matcher().to_owned()) },
             } })
         } else {
-            module.ResolvedProjectReference { config_name: configs[i].path.clone(), options: module.ResolutionOptions.new(core.CompilerOptions {}) }
+            module.ResolvedProjectReference { config_name: project.path.clone(), options: module.ResolutionOptions.new(core.CompilerOptions {}) }
         })
     }
     result
@@ -266,16 +261,12 @@ pub fn ProjectReferenceFileMapper.with_config<R>(m: ProjectReferenceFileMapper, 
     if m.configs.view_linear()[number.to_u64()].config is .Some(config) { .Some(std.sync.Shared.with(config, body)) } else { .None }
 }
 
-priv fn find_source(map: core.ByteMap<u32>, path: [u8]) -> Option<u32> {
-    if map.len() == 0 { return .None }
-    let source: u32 = map.value_at(map.find(path)?)
-    .Some(source)
-}
+priv fn find_number(map: core.ByteMap<u32>, path: [u8]) -> Option<u32> { if map.len() == 0 { .None } else { map.get_hashed(core.hash_bytes(path), path) } }
 
 /// Go `getProjectReferenceFromSource`: the place in `sources`.
-pub fn ProjectReferenceFileMapper.get_project_reference_from_source(m: ProjectReferenceFileMapper, path: [u8]) -> Option<u32> { find_source(m.source_to_project_reference, path) }
+pub fn ProjectReferenceFileMapper.get_project_reference_from_source(m: ProjectReferenceFileMapper, path: [u8]) -> Option<u32> { find_number(m.source_to_project_reference, path) }
 
-pub fn ProjectReferenceFileMapper.get_project_reference_from_output_dts(m: ProjectReferenceFileMapper, path: [u8]) -> Option<u32> { find_source(m.output_dts_to_project_reference, path) }
+pub fn ProjectReferenceFileMapper.get_project_reference_from_output_dts(m: ProjectReferenceFileMapper, path: [u8]) -> Option<u32> { find_number(m.output_dts_to_project_reference, path) }
 
 pub fn ProjectReferenceFileMapper.is_source_from_project_reference(m: ProjectReferenceFileMapper, path: [u8]) -> bool {
     m.use_source_of_project_reference && m.get_project_reference_from_source(path).is_some()
@@ -329,7 +320,7 @@ pub fn ProjectReferenceFileMapper.resolve_symlink(m: ProjectReferenceFileMapper,
 }
 
 /// Go `getResolvedReferenceFor`: the number of the config with this path key.
-priv fn ProjectReferenceFileMapper.get_resolved_reference_for(m: ProjectReferenceFileMapper, path: [u8]) -> Option<u32> { find_source(m.config_by_path, path) }
+priv fn ProjectReferenceFileMapper.get_resolved_reference_for(m: ProjectReferenceFileMapper, path: [u8]) -> Option<u32> { find_number(m.config_by_path, path) }
 
 /// A config, the one that refers to it (`.None` is the root), and the place of the reference there.
 @derive(Copy)
@@ -349,8 +340,8 @@ priv fn ProjectReferenceFileMapper.references_below(m: ProjectReferenceFileMappe
     let result: Vec<ReferenceStep> = []
     let seen = Vec.filled(m.configs.len(), false)
     // A reference back to where the walk started is none.
-    let own = start ?? m.get_resolved_reference_for(m.root_path) ?? NO_SOURCE
-    if own != NO_SOURCE { seen[own.to_u64()] = true }
+    let own = if start.is_some() { start } else { m.get_resolved_reference_for(m.root_path) }
+    if own is .Some(config) { seen[config.to_u64()] = true }
     let first: [u32] = if start is .Some(config) { m.configs.view_linear()[config.to_u64()].references.view_of() } else { m.root_references.view_of() }
     m.add_steps(first, .None, mut seen, mut result)
     result
@@ -374,7 +365,7 @@ pub fn ProjectReferenceFileMapper.content_mapped_sources(m: ProjectReferenceFile
         let _ = m.with_config(step.config, { config =>
             let own = config.content_mapper_extensions()
             if own.is_empty() { return () }
-            for extension in own { extensions.push(extension.clone()) }
+            extensions.append_move(own)
             for source in m.sources {
                 if source.config == step.config && config.get_content_mapper_for_file_name(source.output.source).is_some() { sources.insert(source.output.source_path, ()) }
             }

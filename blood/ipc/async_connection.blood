@@ -18,14 +18,14 @@ priv struct Outgoing {
     pub wake: i32 // a byte here makes `run` look
     pub waiting: std.VecDeque<Waiting>
     pub size: u64 // of all in `waiting`
-    pub writer: u64 // the call whose thread writes the first of `waiting`, or 0 for `run`
+    pub writer: Option<u64> // the call whose thread writes the first of `waiting`. `.None` is `run`
     priv needs_guard: bool // a write to a child that is gone gives a signal
 }
 
 priv struct Waiting {
     priv frame: jsonrpc.Frame
     pub at: u64 // the bytes before this are written
-    pub call: u64 // 0 for an answer
+    pub call: Option<u64> // `.None` for an answer
     priv problem: str // what Go writes before the error
 }
 
@@ -51,7 +51,7 @@ priv enum Written {
     All
     Part
     NotMine
-    Failed { call: u64, text: str }
+    Failed { call: Option<u64>, text: str }
 }
 
 /// How often a thread that waits for the pipe looks whether its call is over, in milliseconds.
@@ -60,20 +60,23 @@ priv const LOOK_AGAIN: i32 = 20
 /// A child that asks without end and never reads would fill the memory with answers. Go has no limit here.
 priv const MAX_WAITING: u64 = 16 << 20
 
+/// The command of `fcntl` on macOS that turns the signal off for one pipe. The standard library has no name for it.
+priv const F_SETNOSIGPIPE: i32 = 73
+
 /// `output` and `wake` are descriptors for writing that don't wait. They belong to the connection now.
 pub fn AsyncConn.new(output: i32, wake: i32, move log: Log) -> AsyncConn needs { std.os.Libc } {
-    // macOS can turn the signal off for one pipe (F_SETNOSIGPIPE), which is cheaper than to do it around each write.
-    let needs_guard = if std.os.target() is .MacOs { try { std.os.Libc.fcntl(output, 73, 1)? < 0 } catch { std.os.Errno { .. } => true } } else { true }
+    // macOS can turn the signal off for one pipe, which is cheaper than to do it around each write.
+    let needs_guard = if std.os.target() is .MacOs { (std.os.Libc.fcntl(output, F_SETNOSIGPIPE, 1) ?? -1) < 0 } else { true }
     AsyncConn {
         log,
-        outgoing: std.sync.Mutex.new(Outgoing { output, wake, waiting: std.VecDeque.new(), size: 0, writer: 0, needs_guard }),
+        outgoing: std.sync.Mutex.new(Outgoing { output, wake, waiting: std.VecDeque.new(), size: 0, writer: .None, needs_guard }),
         calls: std.sync.Mutex.new(Calls { open: Vec.new_linear(), terminal: .None }),
         last_call: std.sync.Atomic.new(0u64),
         is_stopping: std.sync.Atomic.new(false),
     }
 }
 
-/// After the end of `run`.
+/// Call it only after `run` has returned.
 pub fn AsyncConn.release(move c: AsyncConn) {
     let AsyncConn { log, outgoing, calls, .. } = move c
     log.release()
@@ -99,8 +102,8 @@ pub fn AsyncConn.call(c: AsyncConn, method: str, number: u64, move frame: jsonrp
         fail error
     }
     if !c.log.logger.is_silent() { c.log.write("send", frame.body()) }
-    let problem = c.send(Waiting { frame, at: 0, call: number, problem: "" })
-    let answer: Answer = if problem is .Some(text) { .Failed(.Write { text: text.clone() }) } else {
+    let problem = c.send(Waiting { frame, at: 0, call: .Some(number), problem: "" })
+    let answer: Answer = if problem is .Some(text) { .Failed(.Write { text }) } else {
         let received = std.sync.Channel.recv_timeout(answers, limit)
         if received is .Ok(.Turn) {
             received = match c.write_turn(number, answers, end) {
@@ -120,7 +123,7 @@ pub fn AsyncConn.call(c: AsyncConn, method: str, number: u64, move frame: jsonrp
     }
     std.sync.Mutex.with(c.calls, { mut calls => if move calls.take(number) is .Some(call) { call.release() } })
     // After the entry is gone nobody gives this thread a turn anymore.
-    std.sync.Mutex.with(c.outgoing, { mut o => if o.writer == number { o.leave_to_run() } })
+    std.sync.Mutex.with(c.outgoing, { mut o => if o.writer == .Some(number) { o.leave_to_run() } })
     std.sync.Channel.release(move answers)
     match move answer {
         .Message(m) => {
@@ -136,8 +139,8 @@ pub fn AsyncConn.call(c: AsyncConn, method: str, number: u64, move frame: jsonrp
 priv fn AsyncConn.write_turn(c: AsyncConn, number: u64, answers: std.sync.Channel<Answer>, end: u64) -> Option<Answer> needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
     // A descriptor of its own, since `finish` can close the other one at any time.
     let copied = std.sync.Mutex.with(c.outgoing, { mut o =>
-        let fd = if o.writer != number { -1 } else { try { std.os.Libc.fcntl(o.output, if std.os.target() is .Linux { 1030 } else { 67 }, 3)? } catch { std.os.Errno { .. } => -1 } } // F_DUPFD_CLOEXEC
-        if fd < 0 && o.writer == number { o.leave_to_run() }
+        let fd = if o.writer != .Some(number) { -1 } else { copy_descriptor(o.output) ?? -1 }
+        if fd < 0 && o.writer == .Some(number) { o.leave_to_run() }
         fd
     })
     if copied < 0 { return .None }
@@ -145,12 +148,12 @@ priv fn AsyncConn.write_turn(c: AsyncConn, number: u64, answers: std.sync.Channe
     let early: Option<Answer> = .None
     while std.sys.Clock.now() < end {
         let batch = std.os.poll_batch(output.borrow().raw_fd(), std.os.POLLOUT)
-        let _ = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), LOOK_AGAIN)? } catch { std.os.Errno { .. } => 0 }
-        match c.write_first(number) {
+        let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), LOOK_AGAIN) ?? 0
+        match c.write_first(.Some(number)) {
             .Part => ()
             .All | .NotMine => break
             .Failed { text, .. } => {
-                early = .Some(.Failed(.Write { text: text.clone() }))
+                early = .Some(.Failed(.Write { text }))
                 break
             }
         }
@@ -162,6 +165,9 @@ priv fn AsyncConn.write_turn(c: AsyncConn, number: u64, answers: std.sync.Channe
     std.os.close_quiet(move output)
     early
 }
+
+/// A copy of a descriptor for this process only (F_DUPFD_CLOEXEC). Its number is at least 3.
+pub fn copy_descriptor(fd: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } { std.os.Libc.fcntl(fd, if std.os.target() is .Linux { 1030 } else { 67 }, 3)? }
 
 /// The number for a new call and the frame of its request, in which only the parameters are missing.
 pub fn AsyncConn.open_request(c: AsyncConn, method: str) -> (u64, jsonrpc.Frame) {
@@ -187,7 +193,7 @@ priv fn Calls.add(mut calls: Calls, move call: Call) -> Option<CallError> {
 }
 
 priv fn Calls.take(mut calls: Calls, number: u64) -> Option<Call> {
-    let .Some(at) = calls.open.find_index({ call => call.number == number }) else { return .None }
+    let at = calls.open.find_index({ call => call.number == number })?
     calls.open.try_remove(at)
 }
 
@@ -228,7 +234,7 @@ pub fn AsyncConn.send(c: AsyncConn, move message: Waiting) -> Option<str> needs 
             if message.at == message.frame.view_of().len() { return .None }
         }
         o.size += message.frame.view_of().len()
-        if message.call == 0 && o.size > MAX_WAITING { return .Some("write |1: too many answers wait") }
+        if message.call.is_none() && o.size > MAX_WAITING { return .Some("write |1: too many answers wait") }
         o.waiting.push_back(message)
         if o.waiting.len() == 1 { c.choose_writer(mut o) }
         .None
@@ -237,21 +243,22 @@ pub fn AsyncConn.send(c: AsyncConn, move message: Waiting) -> Option<str> needs 
 
 /// Says who writes the message that is the first now.
 priv fn AsyncConn.choose_writer(c: AsyncConn, mut o: Outgoing) needs { std.os.Libc } {
-    let number = if o.waiting.front() is .Some(message) { message.call } else { 0 }
-    let has_turn = number != 0 && std.sync.Mutex.with(c.calls, { mut calls =>
+    let writer: Option<u64> = if o.waiting.front() is .Some(message) { message.call } else { .None }
+    let has_turn = writer is .Some(number) && std.sync.Mutex.with(c.calls, { mut calls =>
         let .Some(at) = calls.open.find_index({ call => call.number == number }) else { return false }
         std.sync.Sink.try_send(calls.open[at].answer, .Turn) is .Ok(_)
     })
-    if has_turn { o.writer = number } else { o.leave_to_run() }
+    if has_turn { o.writer = writer } else { o.leave_to_run() }
 }
 
 priv fn Outgoing.leave_to_run(mut o: Outgoing) needs { std.os.Libc } {
-    o.writer = 0
+    o.writer = .None
     if !o.waiting.is_empty() { o.wake_reader() }
 }
 
-/// Writes as much of the first message that waits as the pipe takes now, if that is up to the thread of the call `writer`, or to `run` for 0.
-priv fn AsyncConn.write_first(c: AsyncConn, writer: u64) -> Written needs { std.os.Libc, std.sys.Process } {
+/// Writes as much of the first message that waits as the pipe takes now, if that is up to the thread of the call
+/// `writer`, or to `run` for `.None`.
+priv fn AsyncConn.write_first(c: AsyncConn, writer: Option<u64>) -> Written needs { std.os.Libc, std.sys.Process } {
     std.sync.Mutex.with(c.outgoing, { mut o =>
         if o.writer != writer { return .NotMine }
         let .Some(message) = o.waiting.pop_front() else { return .NotMine }
@@ -270,34 +277,31 @@ priv fn AsyncConn.write_first(c: AsyncConn, writer: u64) -> Written needs { std.
 /// Writes as much of `message` as the pipe takes now.
 priv fn Outgoing.write(mut o: Outgoing, mut message: Waiting) -> Option<str> needs { std.os.Libc, std.sys.Process } {
     if o.output < 0 { return .Some("write |1: file already closed") }
-    if !o.needs_guard {
-        let problem = write_some(o.output, message.frame.view_of(), mut message.at)
-        return if problem == 0 { .None } else { .Some("write |1: ${errno_text(problem)}") }
-    }
+    if !o.needs_guard { return write_some(o.output, message.frame.view_of(), mut message.at) }
     // Without this, the write to a child that is gone would end the program.
-    let guard = try { std.sys.ignore_sigpipe_scoped()? } catch { std.os.Errno { code } => return .Some("write |1: ${errno_text(code)}") }
+    let guard = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { code } => return .Some("write |1: ${errno_text(code)}") }
     let problem = write_some(o.output, message.frame.view_of(), mut message.at)
     guard.restore()
-    if problem == 0 { .None } else { .Some("write |1: ${errno_text(problem)}") }
+    problem
 }
 
-/// Moves `at` forward until the pipe is full or `bytes` ends. Returns the number of an error, or 0.
-priv fn write_some(output: i32, bytes: [u8], mut at: u64) -> i32 needs { std.os.Libc } {
+/// Moves `at` forward until the pipe is full or `bytes` ends. Returns Go's text for an error.
+priv fn write_some(output: i32, bytes: [u8], mut at: u64) -> Option<str> needs { std.os.Libc } {
     while at < bytes.len() {
         try {
             at += std.os.Libc.write(output, bytes[at..])?.to_u64()
-            return 0 // all of it, or the pipe is full now
+            return .None // all of it, or the pipe is full now
         } catch { std.os.Errno { code } => {
-            if code == std.os.EAGAIN { return 0 }
-            if code != std.os.EINTR { return code }
+            if code == std.os.EAGAIN { return .None }
+            if code != std.os.EINTR { return .Some("write |1: ${errno_text(code)}") }
         } }
     }
-    0
+    .None
 }
 
 priv fn Outgoing.wake_reader(mut o: Outgoing) needs { std.os.Libc } {
     // A full pipe wakes it, too.
-    if o.wake >= 0 { let _ = try { std.os.Libc.write(o.wake, "!")? } catch { std.os.Errno { .. } => 0 } }
+    if o.wake >= 0 { let _ = std.os.Libc.write(o.wake, "!") ?? 0 }
 }
 
 /// Go's text for an error number: what C says, in lower case.
@@ -340,37 +344,36 @@ pub fn AsyncConn.finish(c: AsyncConn, cause: str) needs { std.os.Libc } {
         o.output = -1
         o.wake = -1
         o.waiting.clear()
-        o.writer = 0
+        o.writer = .None
     })
     c.end_calls(.Closed { cause: cause.clone() })
 }
 
 /// The pipe to the child if `run` has something to write, and otherwise -1.
-priv fn AsyncConn.waiting_output(c: AsyncConn) -> i32 { std.sync.Mutex.with(c.outgoing, { mut o => if o.waiting.is_empty() || o.writer != 0 { -1 } else { o.output } }) }
+priv fn AsyncConn.waiting_output(c: AsyncConn) -> i32 { std.sync.Mutex.with(c.outgoing, { mut o => if o.waiting.is_empty() || o.writer.is_some() { -1 } else { o.output } }) }
 
 /// Writes what waits. Returns the error if an answer could not be written: Go ends the connection then.
 priv fn AsyncConn.flush(c: AsyncConn) -> Option<str> needs { std.os.Libc, std.sys.Process } {
-    while true {
-        let (number, text) = match c.write_first(0) {
+    loop {
+        let (call, text) = match c.write_first(.None) {
             .All => continue
             .Part | .NotMine => return .None
-            .Failed { call, text } => (call, text.clone())
+            .Failed { call, text } => (call, text)
         }
-        if number == 0 { return .Some(text) }
+        let .Some(number) = call else { return .Some(text) }
         let call = std.sync.Mutex.with(c.calls, { mut calls => calls.take(number) })
         if move call is .Some(call) { call.finish(.Failed(.Write { text })) }
     }
-    .None
 }
 
 /// Reads once and handles every message that is complete. Returns the reason if the conversation is over.
 pub fn AsyncConn.read(c: AsyncConn, mut reader: jsonrpc.Reader, input: std.os.Fd) -> Option<str> needs { std.os.Libc, std.sys.Process } {
-    let count = try { reader.read_from(input)? } catch { std.os.Errno { code } => {
+    let count = reader.read_from(input) catch { std.os.Errno { code } => {
         if code == std.os.EINTR || code == std.os.EAGAIN { return .None }
         return .Some("jsonrpc: read header: read |0: ${errno_text(code)}")
     } }
-    if count == 0 { return .Some(if reader.error_at_end() is .Some(error) { error.text.clone() } else { "" }) }
-    while true {
+    if count == 0 { return .Some(if reader.error_at_end() is .Some(error) { error.text } else { "" }) }
+    loop {
         let message = try {
             let .Some(text) = reader.next()? else { return .None }
             jsonrpc.Message.decode(move text)?
@@ -380,7 +383,6 @@ pub fn AsyncConn.read(c: AsyncConn, mut reader: jsonrpc.Reader, input: std.os.Fd
         }
         if c.handle(move message) is .Some(cause) { return .Some(cause) }
     }
-    .None
 }
 
 /// Returns the reason if an answer could not be written.
@@ -421,7 +423,7 @@ priv fn AsyncConn.refuse(c: AsyncConn, id: jsonrpc.Id, method: [u8]) -> Option<s
     }
     frame.close()
     if !c.log.logger.is_silent() { c.log.write("send", frame.body()) }
-    let text = c.send(Waiting { frame, at: 0, call: 0, problem: problem.clone() })
+    let text = c.send(Waiting { frame, at: 0, call: .None, problem: problem.clone() })
     if text is .Some(text) { .Some("$problem$text") } else { .None }
 }
 

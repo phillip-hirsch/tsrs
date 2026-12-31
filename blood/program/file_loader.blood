@@ -42,7 +42,7 @@ priv struct Loaded {
     pub root: ast.NodeId = ast.NodeId.NONE
     pub redirect: u32 = NONE // its number in `Names`
     pub meta: ast.SourceFileMetaData = ast.SourceFileMetaData {}
-    // Each is a part of the vector with this name in `Output`.
+    // Each is a part of the vector with this name in `Made`.
     pub references: ast.Run
     pub resolutions: ast.Run
     priv type_resolutions: ast.Run
@@ -152,7 +152,7 @@ pub struct Loader {
 priv fn all_extensions(options: core.CompilerOptions, content_mapper_extensions: [Vec<u8>]) -> Vec<str> {
     let result: Vec<str> = []
     let groups = tsoptions.get_supported_extensions_with_json_if_resolve_json_module(options, tsoptions.get_supported_extensions(options, content_mapper_extensions))
-    for group in move groups { for extension in move group { result.push(extension) } }
+    for group in move groups { result.append_move(group) }
     result
 }
 
@@ -319,7 +319,8 @@ pub fn Loader.release(move l: Loader) needs { std.os.Libc, std.sys.Clock, std.sy
 
 pub fn Session.path_key(s: Session, file_name: [u8]) -> Vec<u8> { s.loader.case_sensitivity.path_key(file_name) }
 
-pub fn Session.name(s: Session, file_name: [u8]) -> u32 {
+/// The number of a file name in `Names`. A new name is added.
+pub fn Session.intern_name(s: Session, file_name: [u8]) -> u32 {
     let hash = core.hash_bytes(file_name)
     std.sync.Mutex.with(s.loader.board, { mut b => b.names.add(hash, file_name, s.loader.case_sensitivity) })
 }
@@ -329,8 +330,7 @@ pub fn Worker.load(mut w: Worker, s: Session, file_name: [u8], is_lib: bool) -> 
     let .Some(place) = s.fs.bundled_place(file_name) else { return w.load_file(s, file_name, is_lib, .None) }
     if !w.has_library {
         w.has_library = true
-        let library = new_library_ast(s.loader.ids)
-        std.mem.swap(mut w.library, mut library)
+        w.library = new_library_ast(s.loader.ids)
     }
     std.mem.swap(mut w.parser.ast, mut w.library)
     w.parser.ast.reserve_library_file(place.count.to_u64())
@@ -348,7 +348,7 @@ priv fn Worker.load_file(mut w: Worker, s: Session, file_name: [u8], is_lib: boo
     s.mapper.resolve_symlink(s.config.compiler_options, s.host.fs, w.out.path, file_name)
     if s.mapper.get_parse_file_redirect(w.out.path) is .Some(redirect) {
         loaded.outcome = .Redirected
-        loaded.redirect = s.name(redirect)
+        loaded.redirect = s.intern_name(redirect)
         return loaded
     }
     if tspath.has_extension(file_name) && s.refusal(file_name, w.out.path) is .Some(explanation) {
@@ -388,7 +388,7 @@ priv fn Worker.resolve_file(mut w: Worker, s: Session, file_name: [u8], root: as
 priv fn Worker.add_supplemental_files(mut w: Worker, s: Session, file_name: [u8], root: ast.NodeId, mut loaded: Loaded) needs { std.os.Libc } {
     let roots = w.supplemental_files(root)
     if roots.is_empty() { return }
-    let owner = s.name(file_name)
+    let owner = s.intern_name(file_name)
     let made: Vec<(u32, Loaded)> = []
     for tree in roots {
         let name = w.parser.ast.file_name(w.parser.ast.file(tree)).to_vec()
@@ -397,11 +397,11 @@ priv fn Worker.add_supplemental_files(mut w: Worker, s: Session, file_name: [u8]
         extra.owner = owner
         extra.meta = w.out.load_source_file_meta_data(s, name)
         w.resolve_file(s, name, tree, mut extra)
-        made.push((s.name(name), extra))
+        made.push((s.intern_name(name), extra))
     }
 
     loaded.supplementals = ast.Run.at_end_of(w.out.made.supplementals)
-    for one in move made { w.out.made.supplementals.push(one) }
+    w.out.made.supplementals.append_move(made)
     loaded.supplementals.close(w.out.made.supplementals)
 }
 
@@ -438,7 +438,7 @@ priv fn Session.unsupported_extension(s: Session, path: [u8], shown: [u8]) -> Ex
 
 priv fn Loader.quoted_extensions(l: Loader) -> str {
     let all: Vec<str> = []
-    for group in l.supported_extensions { for extension in group { all.push(extension.clone()) } }
+    for group in l.supported_extensions { all.append_cloned(group) }
     "'${std.text.join(all, "', '")}'"
 }
 
@@ -453,14 +453,10 @@ priv fn Output.load_source_file_meta_data(mut o: Output, s: Session, file_name: 
     let directory = tspath.directory(file_name)
     if !o.scope_directory.view_of().eq(directory) {
         let (info, length) = s.loader.resolver.get_package_scope_for_path(s.host, directory)
-        let kind = ast.PackageJsonType.Absent
-        let exists = info.holds({ p =>
-            if p.fields.kind.valid { kind = ast.PackageJsonType.parse(p.fields.text(p.fields.kind.value)) }
-            true
-        })
+        let kind = package_type(info)
         info.release()
-        o.scope_type = kind
-        o.scope_length = if exists { length.to_u32() } else { 0 }
+        o.scope_type = kind ?? .Absent
+        o.scope_length = if kind.is_some() { length.to_u32() } else { 0 }
         o.scope_directory.clear()
         o.scope_directory.push_bytes(directory)
     }
@@ -469,6 +465,16 @@ priv fn Output.load_source_file_meta_data(mut o: Output, s: Session, file_name: 
     let uses_kind = (resolution == .Node16 || resolution == .NodeNext) && !tspath.file_extension_is_one_of(file_name, [".mts", ".cts", ".mjs", ".cjs"]) || tspath.is_in_node_modules(file_name)
     let package_json_type: ast.PackageJsonType = if uses_kind { o.scope_type } else { .Absent }
     ast.SourceFileMetaData { package_json_type, package_json_directory_length: o.scope_length, implied_node_format: ast.get_implied_node_format_for_file(file_name, package_json_type) }
+}
+
+/// The "type" of a `package.json`. `.None` if there is no such file.
+priv fn package_type(info: packagejson.Info) -> Option<ast.PackageJsonType> {
+    let kind = ast.PackageJsonType.Absent
+    let exists = info.holds({ p =>
+        if p.fields.kind.valid { kind = ast.PackageJsonType.parse(p.fields.text(p.fields.kind.value)) }
+        true
+    })
+    if exists { .Some(kind) } else { .None }
 }
 
 /// The options for the names in a file, and the file that they are resolved from.
@@ -581,7 +587,7 @@ priv fn Output.resolve_tripleslash_path_references(mut o: Output, s: Session, a:
                 if s.path_key(found) == s.path_key(file_name) {
                     o.made.diagnostics.push(LoadDiagnostic { kind: .ReferenceFile, index, explanation: .Some(Explanation { message: diagnostics.A_FILE_CANNOT_HAVE_A_REFERENCE_TO_ITSELF, args: [] }) })
                 } else {
-                    o.made.references.push(Reference { file: s.name(found), index, kind: .ReferenceFile })
+                    o.made.references.push(Reference { file: s.intern_name(found), index, kind: .ReferenceFile })
                 }
             }
         }
@@ -631,7 +637,7 @@ priv fn Output.learn(mut o: Output, s: Session, result: u32) -> Learned {
             is_js: !r.resolved_using_extra_extensions() && !tspath.file_extension_is_one_of(file, tspath.SUPPORTED_TS_EXTENSIONS_WITH_JSON_FLAT),
             is_in_node_modules: tspath.is_in_node_modules(file),
             has_package: r.package_name().len() > 0,
-            file: if r.is_resolved() { s.name(file) } else { NONE },
+            file: if r.is_resolved() { s.intern_name(file) } else { NONE },
             is_refused: [module.get_resolution_diagnostic(root, r, false).is_some(), module.get_resolution_diagnostic(root, r, true).is_some()],
         }
     })
@@ -776,7 +782,7 @@ priv fn create_synthetic_import(mut a: ast.Ast, text: [u8], root: ast.NodeId) ->
 pub fn Output.path_for_lib_file(mut o: Output, s: Session, lib: u32) -> LibFile needs { std.os.Libc } {
     if o.made.libs[lib.to_u64()] is .Some(known) { return known }
     let name = bundled.LIB_NAMES[lib.to_u64()]
-    let result = LibFile { file: s.name(tspath.resolve(s.loader.host.default_library_path, name)) }
+    let result = LibFile { file: s.intern_name(tspath.resolve(s.loader.host.default_library_path, name)) }
     if !s.loader.skip_module_resolution && s.config.compiler_options.lib_replacement == .True && name != "lib.d.ts" {
         let importer_name = get_inferred_library_name_resolve_from(s.config.base_directory(), name)
         let traces: Vec<diagnostics.Trace> = []

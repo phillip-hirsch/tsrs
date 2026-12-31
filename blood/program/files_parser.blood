@@ -78,7 +78,7 @@ pub struct Assembly {
     pub mappers: MapperCounts = MapperCounts {}
 }
 
-pub fn Session.path_number(s: Session, mut a: Assembly, file: u32) -> u32 {
+pub fn Assembly.path_number(mut a: Assembly, s: Session, file: u32) -> u32 {
     if file.to_u64() >= a.path_of_file.len() {
         std.sync.Mutex.with(s.loader.board, { mut b => for i in a.path_of_file.len()..b.names.files.len() { a.path_of_file.push(b.names.path_of(i.to_u32())) } })
     }
@@ -88,7 +88,7 @@ pub fn Session.path_number(s: Session, mut a: Assembly, file: u32) -> u32 {
 /// Go `filesParser.start`. The tasks are the ones of `run`.
 pub fn Assembly.start(mut a: Assembly, s: Session, run: ast.Run, depth: u32) {
     for task in run.start..run.start + run.count {
-        let path = s.path_number(mut a, a.tasks[task.to_u64()].file).to_u64()
+        let path = a.path_number(s, a.tasks[task.to_u64()].file).to_u64()
         core.pad_to(mut a.paths, path + 1, PathState {})
         let path_is_known = a.paths[path].first != NONE
         a.tasks[task.to_u64()].depth = depth
@@ -109,11 +109,7 @@ priv fn Assembly.add_state(mut a: Assembly, path: u64, task: u32) -> u32 {
 
 /// Go's work group with one thread.
 pub fn Assembly.run(mut a: Assembly, s: Session, mut w: Worker, others: [Made]) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } {
-    while a.waiting.len() > 0 {
-        let task = a.waiting[a.waiting.len() - 1]
-        a.waiting.truncate(a.waiting.len() - 1)
-        a.run_task(s, mut w, others, task)
-    }
+    while a.waiting.try_pop() is .Some(task) { a.run_task(s, mut w, others, task) }
 }
 
 /// The function that Go's `start` queues.
@@ -176,7 +172,7 @@ pub fn Assembly.load(mut a: Assembly, s: Session, mut w: Worker, others: [Made],
         loaded = task.preloaded
     } else {
         let is_lib = task.lib != NONE
-        let at = (task.file * 2 + if is_lib { 1 } else { 0 }).to_u64()
+        let at = claim_place(task.file, is_lib)
         if at < a.loaded_by_file.len() { loaded = a.loaded_by_file[at] }
         if loaded != NONE {
             // A thread may have asked a content mapper that can't be used any more in this order.
@@ -199,17 +195,20 @@ pub fn Assembly.load(mut a: Assembly, s: Session, mut w: Worker, others: [Made],
         let made: view Made = made_by(w.out.made, others, l.worker) // an `if` with both as its values would copy all trees
         if l.failure != NONE && a.mappers.add(made.failures[l.failure.to_u64()], l.mapper, s.loader.mappers[l.mapper.to_u64()].label) { w.unusable_mappers[l.mapper.to_u64()] = true }
         for r in l.references.of(made.references) {
-            let reason = a.reasons.len().to_u32()
-            a.reasons.push(IncludeReason { kind: r.kind, synthetic: r.synthetic, index: r.index, file: path })
+            let reason = a.add_reason(IncludeReason { kind: r.kind, synthetic: r.synthetic, index: r.index, file: path })
             a.tasks.push(Task { file: r.file, reason, lib: r.lib, package: r.package, increase_depth: r.increase_depth, elide_on_depth: r.elide_on_depth })
         }
         for (file, extra) in l.supplementals.of(made.supplementals) {
-            let reason = a.reasons.len().to_u32()
-            a.reasons.push(IncludeReason { kind: .ContentMapperSupplemental, file: path })
+            let reason = a.add_reason(IncludeReason { kind: .ContentMapperSupplemental, file: path })
             a.tasks.push(Task { file, reason, preloaded: a.add_loaded(extra.clone()) })
         }
     }
     a.states[number.to_u64()].tasks = ast.Run { start, count: a.tasks.len().to_u32() - start }
+}
+
+pub fn Assembly.add_reason(mut a: Assembly, reason: IncludeReason) -> u32 {
+    a.reasons.push(reason)
+    a.reasons.len().to_u32() - 1
 }
 
 pub fn Assembly.add_loaded(mut a: Assembly, move loaded: Loaded) -> u32 {
@@ -220,7 +219,7 @@ pub fn Assembly.add_loaded(mut a: Assembly, move loaded: Loaded) -> u32 {
 /// Makes what a thread loaded ahead known.
 pub fn Assembly.add_results(mut a: Assembly, results: [(u32, bool, Loaded)]) {
     for (file, is_lib, loaded) in results {
-        let at = file.to_u64() * 2 + if is_lib { 1 } else { 0 }
+        let at = claim_place(file, is_lib)
         core.pad_to(mut a.loaded_by_file, at + 1, NONE)
         a.loaded_by_file[at] = a.add_loaded(loaded.clone())
     }
@@ -384,12 +383,8 @@ priv fn Assembly.finish_state(mut a: Assembly, s: Session, mut p: ProcessedFiles
         for (owner, explanation) in a.failed_lookups { if owner == state.task { p.processing_diagnostics.push(ProcessingDiagnostic { reason: task.reason, explanation: .Some(explanation.clone()) }) } }
     }
     for d in loaded.diagnostics.of(made.diagnostics) {
-        let reason = task.reason
-        if !d.own_reason {
-            // Only the diagnostic has this reason.
-            reason = a.reasons.len().to_u32()
-            a.reasons.push(IncludeReason { kind: d.kind, index: d.index, file: path })
-        }
+        // Only the diagnostic has the new reason.
+        let reason = if d.own_reason { task.reason } else { a.add_reason(IncludeReason { kind: d.kind, index: d.index, file: path }) }
         p.processing_diagnostics.push(ProcessingDiagnostic { reason, explanation: d.explanation.clone() })
     }
     if loaded.outcome == .Directives {
@@ -459,8 +454,7 @@ priv fn Assembly.add_processing_diagnostics_for_file_casing(a: Assembly, mut p: 
 
 /// Go `sortLibs`.
 priv fn sort_libs(mut files: Vec<File>, names: Names, default_library_path: [u8]) {
-    let ordered: Vec<(u64, u64)> = []
-    for i in 0..files.len() { ordered.push((get_default_lib_file_priority(names.files.key_at(files[i].file.to_u64()), default_library_path), i)) }
+    let ordered = [(get_default_lib_file_priority(names.files.key_at(files[i].file.to_u64()), default_library_path), i) for i in 0..files.len()]
     core.sort_func(mut ordered, { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) })
     files = [files[i] for (_, i) in ordered]
 }

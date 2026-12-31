@@ -9,7 +9,8 @@ pub struct OpenProgram {
     pub mapper: view ProjectReferenceFileMapper
 }
 
-pub fn Program.open(p: Program, body: OpenProgram -> ()) {
+/// The result can't be a part of what is lent.
+pub fn Program.open<R: std.Storable>(p: Program, body: OpenProgram -> R from { body }) -> R {
     std.sync.Shared.with(p.config, { config => std.sync.Shared.with(p.mapper, { mapper => body(OpenProgram { program: p, config, mapper }) }) })
 }
 
@@ -92,7 +93,7 @@ pub fn Program.package_id_of(p: Program, result: u32) -> str {
 
 /// A file name as the user sees it: below or beside `relative_to`, if there is one.
 pub fn Program.shown_name(p: Program, file_name: [u8], relative_to: Option<[u8]>) -> str {
-    if relative_to is .Some(directory) { if p.case_sensitivity.relative_path_from_directory(directory, file_name) is .Some(relative) { return core.display(relative) } }
+    if relative_to is .Some(directory) && p.case_sensitivity.relative_path_from_directory(directory, file_name) is .Some(relative) { return core.display(relative) }
     core.display(file_name)
 }
 
@@ -100,34 +101,37 @@ pub fn Program.shown_name(p: Program, file_name: [u8], relative_to: Option<[u8]>
 pub fn OpenProgram.explain_reason(o: OpenProgram, r: IncludeReason, relative_to: Option<[u8]>) -> ast.FileDiagnostic {
     let p = o.program
     let options = o.config.compiler_options
-    if r.is_referenced_file() { return p.explain_reference(r, relative_to) }
-    if r.kind == .RootFile {
-        if o.config.config_source.is_none() { return ast.new_compiler_diagnostic(diagnostics.ROOT_FILE_SPECIFIED_FOR_COMPILATION, []) }
-        let file_name = o.config.file_names[r.index.to_u64()]
-        let file_spec = o.config.get_matched_file_spec(file_name)
-        if file_spec.len() > 0 { return ast.new_compiler_diagnostic(diagnostics.PART_OF_FILES_LIST_IN_TSCONFIG_JSON, [core.display(file_spec), p.shown_name(file_name, relative_to)]) }
-        let (include_spec, is_default) = o.config.get_matched_include_spec(file_name)
-        if include_spec.is_empty() { return ast.new_compiler_diagnostic(diagnostics.ROOT_FILE_SPECIFIED_FOR_COMPILATION, []) }
-        if is_default { return ast.new_compiler_diagnostic(diagnostics.MATCHED_BY_DEFAULT_INCLUDE_PATTERN_ASTERISK_ASTERISK_SLASH_ASTERISK, []) }
-        return ast.new_compiler_diagnostic(diagnostics.MATCHED_BY_INCLUDE_PATTERN_0_IN_1, [core.display(include_spec), p.shown_name(o.config.config_name(), relative_to)])
-    }
-    if r.kind == .AutomaticTypeDirectiveFile {
-        let (name, result) = p.automatic_type_directive(r.index)
-        let id = p.package_id_of(result)
-        let args: Vec<str> = [core.display(name)]
-        let message = if options.uses_wildcard_types() {
-            if id.is_empty() { diagnostics.ENTRY_POINT_FOR_IMPLICIT_TYPE_LIBRARY_0 } else { diagnostics.ENTRY_POINT_FOR_IMPLICIT_TYPE_LIBRARY_0_WITH_PACKAGE_ID_1 }
-        } else {
-            if id.is_empty() { diagnostics.ENTRY_POINT_OF_TYPE_LIBRARY_0_SPECIFIED_IN_COMPILER_OPTIONS } else { diagnostics.ENTRY_POINT_OF_TYPE_LIBRARY_0_SPECIFIED_IN_COMPILER_OPTIONS_WITH_PACKAGE_ID_1 }
+    match r.kind {
+        .Import | .ReferenceFile | .TypeReferenceDirective | .LibReferenceDirective => p.explain_reference(r, relative_to)
+        .RootFile => {
+            if o.config.config_source.is_none() { return ast.new_compiler_diagnostic(diagnostics.ROOT_FILE_SPECIFIED_FOR_COMPILATION, []) }
+            let file_name = o.config.file_names[r.index.to_u64()]
+            let file_spec = o.config.get_matched_file_spec(file_name)
+            if file_spec.len() > 0 { return ast.new_compiler_diagnostic(diagnostics.PART_OF_FILES_LIST_IN_TSCONFIG_JSON, [core.display(file_spec), p.shown_name(file_name, relative_to)]) }
+            let (include_spec, is_default) = o.config.get_matched_include_spec(file_name)
+            if include_spec.is_empty() { return ast.new_compiler_diagnostic(diagnostics.ROOT_FILE_SPECIFIED_FOR_COMPILATION, []) }
+            if is_default { return ast.new_compiler_diagnostic(diagnostics.MATCHED_BY_DEFAULT_INCLUDE_PATTERN_ASTERISK_ASTERISK_SLASH_ASTERISK, []) }
+            ast.new_compiler_diagnostic(diagnostics.MATCHED_BY_INCLUDE_PATTERN_0_IN_1, [core.display(include_spec), p.shown_name(o.config.config_name(), relative_to)])
         }
-        if id.len() > 0 { args.push(id) }
-        return ast.new_compiler_diagnostic(message, args)
+        .AutomaticTypeDirectiveFile => {
+            let (name, result) = p.automatic_type_directive(r.index)
+            let id = p.package_id_of(result)
+            let args: Vec<str> = [core.display(name)]
+            let message = if options.uses_wildcard_types() {
+                if id.is_empty() { diagnostics.ENTRY_POINT_FOR_IMPLICIT_TYPE_LIBRARY_0 } else { diagnostics.ENTRY_POINT_FOR_IMPLICIT_TYPE_LIBRARY_0_WITH_PACKAGE_ID_1 }
+            } else {
+                if id.is_empty() { diagnostics.ENTRY_POINT_OF_TYPE_LIBRARY_0_SPECIFIED_IN_COMPILER_OPTIONS } else { diagnostics.ENTRY_POINT_OF_TYPE_LIBRARY_0_SPECIFIED_IN_COMPILER_OPTIONS_WITH_PACKAGE_ID_1 }
+            }
+            if id.len() > 0 { args.push(id) }
+            ast.new_compiler_diagnostic(message, args)
+        }
+        .ContentMapperSupplemental => ast.new_compiler_diagnostic(diagnostics.SUPPLEMENTAL_VIRTUAL_FILE_PRODUCED_BY_THE_CONTENT_MAPPER_FOR_FILE_0, [p.shown_name(p.name_of(p.file_at(r.file).file), relative_to)])
+        .LibFile => if !r.is_default_lib && options.lib is .Some(libs) {
+            ast.new_compiler_diagnostic(diagnostics.LIBRARY_0_SPECIFIED_IN_COMPILER_OPTIONS, [core.display(libs[r.index.to_u64()])])
+        } else {
+            ast.new_compiler_diagnostic(diagnostics.DEFAULT_LIBRARY_FOR_TARGET_0, [options.get_emit_script_target().name()])
+        }
     }
-    if r.kind == .ContentMapperSupplemental {
-        return ast.new_compiler_diagnostic(diagnostics.SUPPLEMENTAL_VIRTUAL_FILE_PRODUCED_BY_THE_CONTENT_MAPPER_FOR_FILE_0, [p.shown_name(p.name_of(p.file_at(r.file).file), relative_to)])
-    }
-    if !r.is_default_lib { if options.lib is .Some(libs) { return ast.new_compiler_diagnostic(diagnostics.LIBRARY_0_SPECIFIED_IN_COMPILER_OPTIONS, [core.display(libs[r.index.to_u64()])]) } }
-    ast.new_compiler_diagnostic(diagnostics.DEFAULT_LIBRARY_FOR_TARGET_0, [options.get_emit_script_target().name()])
 }
 
 /// The name of an automatic type directive and its resolution.

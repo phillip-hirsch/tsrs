@@ -126,8 +126,7 @@ priv fn Operation.method(o: Operation) -> str {
 }
 
 priv fn TimingCollector.record(mut t: TimingCollector, identity: [u8], operation: Operation, nanoseconds: u64) {
-    let i: u64 = 0
-    while i < t.mappers.len() && !t.mappers[i].0.view_of().eq(identity) { i += 1 }
+    let i = t.mappers.find_index({ m => m.0.view_of().eq(identity) }) ?? t.mappers.len()
     if i == t.mappers.len() { t.mappers.push((identity.to_vec(), MapperTimings {})) }
     match operation {
         .Spawn => t.mappers[i].1.spawn.add(nanoseconds)
@@ -161,7 +160,7 @@ priv fn HostCore.ask(h: HostCore, identity: [u8], process: std.sync.Shared<Mappe
     let answer = std.sync.Shared.with(process, { p =>
         let (number, frame) = p.conn.open_request(operation.method())
         push(mut frame.bytes)
-        try { std.Result<jsonrpc.Message, ipc.CallError>.Ok(p.conn.call(operation.method(), number, move frame, limit)?) } catch { error => .Err(error) }
+        try p.conn.call(operation.method(), number, move frame, limit)
     })
     let end = std.sys.Clock.now()
     std.sync.Mutex.with(h.timing, { mut t =>
@@ -172,7 +171,7 @@ priv fn HostCore.ask(h: HostCore, identity: [u8], process: std.sync.Shared<Mappe
     match move answer { .Ok(message) => move message, .Err(error) => fail error }
 }
 
-/// The function that `NewHostWithOptions` gives to `newWithDial`: starts a mapper and shakes hands.
+/// The function that Go's `NewHostWithOptions` gives to `newWithDial`: starts a mapper and shakes hands.
 priv fn HostCore.dial(h: HostCore, mapper: Mapper, locale: [u8]) -> Connection needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
     let command = mapper.manifest.exec
     if command.is_empty() { fail .Message("content mapper ${json.quoted(mapper.package)} declares no command to run") }
@@ -234,8 +233,8 @@ priv enum HandshakeProblem {
 /// Go `handshake`.
 priv fn HostCore.handshake(h: HostCore, identity: [u8], process: std.sync.Shared<MapperProcess>, locale: [u8]) -> std.Result<(PositionEncoding, Vec<u8>), HandshakeProblem> needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
     let params = InitializeParams { locale, position_encodings: [.UTF8, .UTF16] }
-    let answer = try { h.ask(identity, process, .Initialize, INITIALIZE_TIMEOUT_SECONDS.to_u64() * 1_000_000_000, { mut out => params.push_to(mut out) })? } catch { error => return .Err(.Failed(error)) }
-    let result = try { decode_initialize_result(answer.result_text())? } catch { error => return .Err(.Refused(.InvalidResponse { detail: error.message() })) }
+    let answer = h.ask(identity, process, .Initialize, INITIALIZE_TIMEOUT_SECONDS.to_u64() * 1_000_000_000, { mut out => params.push_to(mut out) }) catch { error => return .Err(.Failed(error)) }
+    let result = decode_initialize_result(answer.result_text()) catch { error => return .Err(.Refused(.InvalidResponse { detail: error.message() })) }
     let encoding: PositionEncoding = if result.position_encoding.view_of().eq("utf-8") { .UTF8 } else if result.position_encoding.view_of().eq("utf-16") { .UTF16 } else {
         return .Err(.Refused(.PositionEncoding { position_encoding: result.position_encoding }))
     }
@@ -260,7 +259,7 @@ priv fn Tables.find_lease(t: Tables, number: u64) -> Option<u64> { t.leases.find
 priv fn conn_entry(mut conns: Vec<ConnEntry>, identity: [u8]) -> u64 {
     if conns.find_index({ c => c.identity.view_of().eq(identity) }) is .Some(i) { return i }
     conns.push_linear(ConnEntry { identity: identity.to_vec(), connection: .None, error: .None, refs: 0 })
-    conns.len_linear() - 1
+    conns.len() - 1
 }
 
 /// Go `connForLocked`: the place of the entry of a mapper that runs. Starts the mapper if nobody has needed it before.
@@ -268,7 +267,7 @@ priv fn HostCore.connect(h: HostCore, mut conns: Vec<ConnEntry>, mapper: Mapper,
     let i = conn_entry(mut conns, mapper.identity())
     if conns[i].connection.is_some() { return i }
     if conns[i].error is .Some(error) { fail error.clone() }
-    let connection = try { h.dial(mapper, locale)? } catch { error => {
+    let connection = h.dial(mapper, locale) catch { error => {
         conns[i].error = .Some(error.clone())
         fail error
     } }
@@ -276,7 +275,7 @@ priv fn HostCore.connect(h: HostCore, mut conns: Vec<ConnEntry>, mapper: Mapper,
     i
 }
 
-/// Go `openProjectLocked`. Returns the place of the connection of the mapper.
+/// Go `openProjectLocked`: opens the project for one mapper of a lease, unless it is open already.
 priv fn HostCore.open_project(h: HostCore, mut t: Tables, lease: u64, mapper: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
     if t.leases[lease].entries[mapper].is_opened { return }
     let conn = h.connect(mut t.conns, t.leases[lease].spec.mappers[mapper], t.locale)?
@@ -296,8 +295,8 @@ priv fn HostCore.ask_to_open(h: HostCore, conn: ConnEntry, lease: Lease, place: 
         options: if mapper.options is .Some(options) { options.view_of() } else { "" },
         compiler_options,
     }
-    let answer = try { h.ask(conn.identity, connection.process, .OpenProject, h.options.request_limit, { mut out => params.push_to(mut out) })? } catch { error => fail .Call(error) }
-    let result = try { decode_open_project_result(answer.result_text())? } catch { ResultError { .. } => fail .Project(.MalformedResponse) }
+    let answer = h.ask(conn.identity, connection.process, .OpenProject, h.options.request_limit, { mut out => params.push_to(mut out) }) catch { error => fail .Call(error) }
+    let result = decode_open_project_result(answer.result_text()) ?? fail .Project(.MalformedResponse)
     let is_dynamic = mapper.manifest.dynamic_config
     if is_dynamic && result.config_identity.is_empty() { fail .Project(.MissingConfigIdentity) }
     if !is_dynamic && result.config_identity.len() > 0 { fail .Project(.UnexpectedConfigIdentity) }
@@ -367,7 +366,7 @@ priv fn Tables.release(mut t: Tables, identities: [Vec<u8>]) -> Vec<Connection> 
 
 priv fn HostCore.end_all(h: HostCore, move connections: Vec<Connection>) needs { std.os.Libc } {
     // All at once, so that nobody waits for the sum of their last seconds.
-    for i in 0..connections.len_linear() { std.sync.Shared.with(connections[i].process, { p => p.conn.stop() }) }
+    for connection in connections.view_linear() { std.sync.Shared.with(connection.process, { p => p.conn.stop() }) }
     connections.drain_with({ move connection =>
         let Connection { process, number, .. } = move connection
         h.end_process(number, move process)
@@ -430,7 +429,7 @@ priv fn forget(move connection: Option<Connection>) {
 pub fn Host.close(h: Host) needs { std.os.Libc } {
     std.sync.Shared.with(h.core, { h =>
         h.is_closing.store(true, .Release)
-        std.sync.Mutex.with(h.live, { mut live => for i in 0..live.len_linear() { std.sync.Shared.with(live[i].process, { p => p.conn.cancel() }) } })
+        std.sync.Mutex.with(h.live, { mut live => for l in live.view_linear() { std.sync.Shared.with(l.process, { p => p.conn.cancel() }) } })
         h.lifecycle.start_writing()
         let conns = std.sync.Mutex.with(h.tables, { mut t =>
             t.is_closed = true
@@ -460,7 +459,7 @@ pub fn Host.set_locale(h: Host, locale: [u8]) needs { std.os.Libc } {
             let unused: Vec<Connection> = Vec.new_linear()
             if t.is_closed || t.locale.view_of().eq(locale) { return move unused }
             t.locale = locale.to_vec()
-            for i in 0..t.conns.len_linear() {
+            for i in 0..t.conns.len() {
                 if move std.Option.take(mut t.conns[i].connection) is .Some(connection) { unused.push_linear(move connection) }
                 t.conns[i].error = .None
             }
@@ -474,22 +473,22 @@ pub fn Host.set_locale(h: Host, locale: [u8]) needs { std.os.Libc } {
 
 /// Go `Project`: the project for `spec`, or `.None` if the host is closed. Every project must be released.
 pub fn Host.project(h: Host, spec: ProjectSpec) -> Option<Project> {
-    let lease = std.sync.Shared.with(h.core, { h =>
+    let .Some(lease) = std.sync.Shared.with(h.core, { h =>
         h.lifecycle.start_reading()
-        let lease = std.sync.Mutex.with(h.tables, { mut t => t.lease_of(spec) })
+        let lease = std.sync.Mutex.with(h.tables, { mut t => t.acquire_lease(spec) })
         h.lifecycle.stop_reading()
         lease
-    })
-    if lease == 0 { return .None }
+    }) else { return .None }
     .Some(Project { core: std.sync.Shared.share(h.core), lease, is_released: std.sync.Atomic.new(false) })
 }
 
-/// Returns the number of the lease, or 0 if the host is closed.
-priv fn Tables.lease_of(mut t: Tables, spec: ProjectSpec) -> u64 {
-    if t.is_closed { return 0 }
+/// Adds a use of the lease for `spec`, which is made if there is none. Returns its number, or `.None` if the host is
+/// closed.
+priv fn Tables.acquire_lease(mut t: Tables, spec: ProjectSpec) -> Option<u64> {
+    if t.is_closed { return .None }
     if t.leases.find_index({ l => l.spec.key == spec.key && l.spec.config_file_name == spec.config_file_name }) is .Some(i) {
         t.leases[i].refs += 1
-        return t.leases[i].number
+        return .Some(t.leases[i].number)
     }
     let entries: Vec<ProjectEntry> = []
     for i in 0..spec.mappers.len() {
@@ -503,7 +502,7 @@ priv fn Tables.lease_of(mut t: Tables, spec: ProjectSpec) -> u64 {
     let number = t.next_lease
     t.next_lease += 1
     t.leases.push(Lease { number, spec: spec.clone(), entries, refs: 1 })
-    number
+    .Some(number)
 }
 
 /// Go `Acquire`: keeps the processes of `mappers` alive between projects, but starts none.
@@ -511,7 +510,7 @@ pub fn Host.acquire(h: Host, mappers: [Mapper]) -> Acquisition {
     let identities: Vec<Vec<u8>> = []
     for mapper in mappers {
         let identity = mapper.identity()
-        if !identities.any({ i => i == identity }) { identities.push(identity) }
+        if !identities.contains(identity) { identities.push(identity) }
     }
     std.sync.Shared.with(h.core, { h => std.sync.Mutex.with(h.tables, { mut t =>
         if t.is_closed {
@@ -541,9 +540,9 @@ pub fn Acquisition.release(move a: Acquisition) needs { std.os.Libc } {
 /// Go `Transform`: one file with one mapper, outside of any project.
 pub fn Host.transform(h: Host, mapper: Mapper, request: Request) -> Result needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
     let .Some(project) = h.project(ProjectSpec.new([], [mapper.clone()], core.CompilerOptions {})) else { fail .Message("content mapper project is closed") }
-    let result = try { std.Result<Result, Error>.Ok(project.transform(0, request)?) } catch { error => .Err(error) }
+    let result = try project.transform(0, request)
     project.discard()
-    match move result { .Ok(result) => result, .Err(error) => fail error }
+    unwrap(move result)?
 }
 
 /// Go `Project`: the content mappers of one config. Threads can share it.
@@ -565,31 +564,29 @@ priv fn HostCore.refresh(h: HostCore, number: u64) -> Vec<Error> needs { std.os.
 }
 
 /// Go `Identities`: a fingerprint for each mapper with all of its configuration.
-pub fn Project.identities(p: Project) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } { unwrap(std.sync.Shared.with(p.core, { h => h.identities(p.lease) }))? }
+pub fn Project.identities(p: Project) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } { unwrap(std.sync.Shared.with(p.core, { h => try h.identities(p.lease) }))? }
 
-priv fn HostCore.identities(h: HostCore, number: u64) -> std.Result<Vec<Vec<u8>>, Error> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } {
+priv fn HostCore.identities(h: HostCore, number: u64) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
     h.lifecycle.start_reading()
     defer h.lifecycle.stop_reading()
     std.sync.Mutex.with(h.tables, { mut t =>
         let identities: Vec<Vec<u8>> = []
-        let .Some(lease) = t.find_lease(number) else { return .Ok(identities) }
-        for i in 0..t.leases[lease].entries.len() {
-            try { identities.push(h.identity(mut t, lease, i)?) } catch { error => return .Err(error) }
-        }
-        .Ok(identities)
+        let .Some(lease) = t.find_lease(number) else { return identities }
+        for i in 0..t.leases[lease].entries.len() { identities.push(h.identity(mut t, lease, i)?) }
+        identities
     })
 }
 
 /// Go `Identity`: the fingerprint for the mapper at a place in the spec. It is empty if the project is closed.
-pub fn Project.identity(p: Project, mapper: u64) -> Vec<u8> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } { unwrap(std.sync.Shared.with(p.core, { h => h.identity_at(p.lease, mapper) }))? }
+pub fn Project.identity(p: Project, mapper: u64) -> Vec<u8> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } { unwrap(std.sync.Shared.with(p.core, { h => try h.identity_at(p.lease, mapper) }))? }
 
-priv fn HostCore.identity_at(h: HostCore, number: u64, mapper: u64) -> std.Result<Vec<u8>, Error> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } {
+priv fn HostCore.identity_at(h: HostCore, number: u64, mapper: u64) -> Vec<u8> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
     h.lifecycle.start_reading()
     defer h.lifecycle.stop_reading()
     std.sync.Mutex.with(h.tables, { mut t =>
-        let .Some(lease) = t.find_lease(number) else { return .Ok([]) }
-        if mapper >= t.leases[lease].entries.len() { return .Ok([]) }
-        try { .Ok(h.identity(mut t, lease, mapper)?) } catch { error => .Err(error) }
+        let .Some(lease) = t.find_lease(number) else { return [] }
+        if mapper >= t.leases[lease].entries.len() { return [] }
+        h.identity(mut t, lease, mapper)?
     })
 }
 
@@ -608,23 +605,23 @@ priv fn HostCore.identity(h: HostCore, mut t: Tables, lease: u64, i: u64) -> Vec
 
 /// Go `WatchedFiles`: the files that the configuration of the mappers comes from, sorted.
 pub fn Project.watched_files(p: Project) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
-    let files = unwrap(std.sync.Shared.with(p.core, { h => h.watched_files(p.lease) }))?
+    let files = unwrap(std.sync.Shared.with(p.core, { h => try h.watched_files(p.lease) }))?
     files.sort()
     files.dedup()
     files
 }
 
-priv fn HostCore.watched_files(h: HostCore, number: u64) -> std.Result<Vec<Vec<u8>>, Error> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } {
+priv fn HostCore.watched_files(h: HostCore, number: u64) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
     h.lifecycle.start_reading()
     defer h.lifecycle.stop_reading()
     std.sync.Mutex.with(h.tables, { mut t =>
         let files: Vec<Vec<u8>> = []
-        let .Some(lease) = t.find_lease(number) else { return .Ok(files) }
+        let .Some(lease) = t.find_lease(number) else { return files }
         for i in 0..t.leases[lease].entries.len() {
-            if t.leases[lease].spec.mappers[i].manifest.dynamic_config { try { h.open_project(mut t, lease, i)? } catch { error => return .Err(error) } }
-            for file in t.leases[lease].entries[i].opened.watched_files { files.push(file.clone()) }
+            if t.leases[lease].spec.mappers[i].manifest.dynamic_config { h.open_project(mut t, lease, i)? }
+            files.append_cloned(t.leases[lease].entries[i].opened.watched_files)
         }
-        .Ok(files)
+        files
     })
 }
 
@@ -636,7 +633,7 @@ pub fn Project.diagnostics(p: Project) -> Vec<OptionDiagnostic> {
         std.sync.Mutex.with(h.tables, { mut t =>
             let diagnostics: Vec<OptionDiagnostic> = []
             let .Some(lease) = t.find_lease(p.lease) else { return diagnostics }
-            for entry in t.leases[lease].entries { if entry.is_opened { for d in entry.opened.option_diagnostics { diagnostics.push(d.clone()) } } }
+            for entry in t.leases[lease].entries { if entry.is_opened { diagnostics.append_cloned(entry.opened.option_diagnostics) } }
             diagnostics
         })
     })
@@ -646,7 +643,7 @@ pub fn Project.diagnostics(p: Project) -> Vec<OptionDiagnostic> {
 pub fn Project.transform(p: Project, mapper: u64, request: Request) -> Result needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
     unwrap(std.sync.Shared.with(p.core, { h =>
         h.lifecycle.start_reading()
-        let result = try { std.Result<Result, Error>.Ok(h.transform(p.lease, mapper, request)?) } catch { error => .Err(error) }
+        let result = try h.transform(p.lease, mapper, request)
         h.lifecycle.stop_reading()
         move result
     }))?
@@ -662,16 +659,13 @@ priv struct Target {
 }
 
 priv fn HostCore.transform(h: HostCore, lease: u64, mapper: u64, request: Request) -> Result needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
-    let target = match std.sync.Mutex.with(h.tables, { mut t => try { std.Result<Target, Error>.Ok(h.target(mut t, lease, mapper)?) } catch { error => .Err(error) } }) {
-        .Ok(target) => move target
-        .Err(error) => fail error
-    }
+    let target = std.sync.Mutex.with(h.tables, { mut t => h.target(mut t, lease, mapper)? })
     let params = TransformParams { file_name: request.file_name, content: request.content, project_handle: target.project_handle }
-    let answer = try { std.Result<jsonrpc.Message, ipc.CallError>.Ok(h.ask(target.identity, target.process, .Transform, h.options.request_limit, { mut out => params.push_to(mut out) })?) } catch { error => .Err(error) }
+    let answer = try h.ask(target.identity, target.process, .Transform, h.options.request_limit, { mut out => params.push_to(mut out) })
     let Target { process, position_encoding, diagnostic_source, .. } = move target
     release_process(move process)
     match answer {
-        .Ok(answer) => try { read_transform_answer(answer.result_text(), request.content, position_encoding, diagnostic_source)? } catch { error => fail error.in_transform(.Response) }
+        .Ok(answer) => read_transform_answer(answer.result_text(), request.content, position_encoding, diagnostic_source) catch { error => fail error.in_transform(.Response) }
         .Err(error) => fail Error.Call(error).in_transform(.Request)
     }
 }
@@ -679,11 +673,11 @@ priv fn HostCore.transform(h: HostCore, lease: u64, mapper: u64, request: Reques
 priv fn HostCore.target(h: HostCore, mut t: Tables, lease_number: u64, mapper: u64) -> Target needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
     let .Some(lease) = t.find_lease(lease_number) else { fail .Message("content mapper project is closed") }
     if mapper >= t.leases[lease].entries.len() { fail .Message("content mapper project is closed") }
-    try { h.open_project(mut t, lease, mapper)? } catch { error => {
+    h.open_project(mut t, lease, mapper) catch { error => {
         let kind: TransformErrorKind = if error.as_initialize().is_some() { .Initialize } else { .Project }
         fail error.in_transform(kind)
     } }
-    let conn = try { h.connect(mut t.conns, t.leases[lease].spec.mappers[mapper], t.locale)? } catch { error => fail error.in_transform(.Initialize) }
+    let conn = h.connect(mut t.conns, t.leases[lease].spec.mappers[mapper], t.locale) catch { error => fail error.in_transform(.Initialize) }
     let .Some(connection) = t.conns[conn].connection else { fail .Message("content mapper host is closed") }
     Target {
         process: std.sync.Shared.share(connection.process),

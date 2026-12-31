@@ -114,9 +114,9 @@ pub fn Program.get_unresolved_imports(p: Program) -> Vec<Vec<u8>> {
         let a = p.tree_of(file)
         for entry in p.resolutions_of(file) {
             let name = a.bytes(a.text(entry.specifier))
-            if tspath.is_external_module_name_relative(name) || names.find(name).is_some() { continue }
+            if tspath.is_external_module_name_relative(name) || names.contains(name) { continue }
             let is_resolved = entry.result != LOCAL_MODULE && p.resolver.with_result(entry.result, { r => r.is_resolved() && tspath.is_one_of(r.extension(), tspath.SUPPORTED_TS_EXTENSIONS_WITH_JSON_FLAT) })
-            if !is_resolved { names.insert(name.to_vec(), ()) }
+            if !is_resolved { names.insert(name, ()) }
         }
     }
     let result = [names.key_at(i).to_vec() for i in 0..names.len()]
@@ -138,7 +138,7 @@ priv fn Program.add_package(p: Program, mut packages: core.ByteMap<bool>, result
         let name = r.package_name()
         if name.is_empty() { return }
         let has_types = r.extension().eq(".d.ts")
-        if packages.find(name) is .Some(i) { if has_types { packages.insert(name.to_vec(), true) } } else { packages.insert(name.to_vec(), has_types) }
+        if has_types || !packages.contains(name) { packages.insert(name, has_types) }
     })
 }
 
@@ -192,7 +192,7 @@ pub fn Program.symbol_count(p: Program) -> u64 {
 }
 
 /// Go `HasTSFile`.
-pub fn Program.has_ts_file(p: Program) -> bool { p.files.view_of().any({ f => tspath.has_implementation_ts_file_extension(p.name_of(f.file)) }) }
+pub fn Program.has_ts_file(p: Program) -> bool { p.files.any({ f => tspath.has_implementation_ts_file_extension(p.name_of(f.file)) }) }
 
 /// Go `SkipTypeChecking`.
 pub fn OpenProgram.skip_type_checking(o: OpenProgram, file: File, ignore_no_check: bool) -> bool {
@@ -206,10 +206,9 @@ pub fn OpenProgram.skip_type_checking(o: OpenProgram, file: File, ignore_no_chec
 
 /// Go `GetIncludeProcessorDiagnostics`: the errors in a file about what it brings into the program.
 pub fn OpenProgram.get_include_processor_diagnostics(o: OpenProgram, file: File) -> Vec<ast.FileDiagnostic> {
-    let result: Vec<ast.FileDiagnostic> = []
-    if o.skip_type_checking(file, false) { return result }
+    if o.skip_type_checking(file, false) { return [] }
     let name = o.program.name_of(file.file)
-    for d in o.program.include_diagnostics { if name.eq(d.file) { result.push(d.clone()) } }
+    let result = [d.clone() for d in o.program.include_diagnostics if name.eq(d.file)]
     if result.is_empty() { return result }
     let WithoutIgnored { diagnostics, .. } = o.program.get_diagnostics_with_preceding_directives(file, move result)
     diagnostics
@@ -289,20 +288,22 @@ priv fn is_check_js_enabled_for_file(file: ast.FileInfo, options: core.CompilerO
 /// Go `getAdditionalJSSyntacticDiagnostics`: the checker says that decorators of parameters are not valid, but it doesn't see JavaScript that nobody asked to check. Go looks for them when
 /// it is asked for the errors. Here the thread that parsed the file does, since nothing may write to a tree later.
 priv fn add_js_decorator_diagnostics(mut a: ast.Ast, info: ast.FileInfo, options: core.CompilerOptions) {
-    if !info.has_decorators || info.script_kind != .JS && info.script_kind != .JSX || options.experimental_decorators == .True || is_check_js_enabled_for_file(info, options) { return }
+    if !info.has_decorators || !is_java_script_file(info) || options.experimental_decorators == .True || is_check_js_enabled_for_file(info, options) { return }
     let found: Vec<ast.Diagnostic> = []
     let waiting = a.children_of(info.root)
-    while waiting.len() > 0 {
-        let node = waiting[waiting.len() - 1]
-        waiting.truncate(waiting.len() - 1)
+    while waiting.try_pop() is .Some(node) {
         if a.subtree_facts(node) & ast.SubtreeFacts.ContainsDecorators == 0 { continue }
         if a.kind(node) == .Parameter {
             let modifiers = a.modifier_nodes(node)
-            let first = ast.NodeId.NONE
-            for i in 0..modifiers.count { if first == ast.NodeId.NONE && a.is_decorator(a.at(modifiers, i)) { first = a.at(modifiers, i) } }
-            if first != ast.NodeId.NONE { found.push(ast.new_diagnostic(a.loc(first), diagnostics.DECORATORS_ARE_NOT_VALID_HERE, [])) }
+            for i in 0..modifiers.count {
+                let modifier = a.at(modifiers, i)
+                if a.is_decorator(modifier) {
+                    found.push(ast.new_diagnostic(a.loc(modifier), diagnostics.DECORATORS_ARE_NOT_VALID_HERE, []))
+                    break
+                }
+            }
         }
-        for child in a.children_of(node) { waiting.push(child) }
+        waiting.append_move(a.children_of(node))
     }
     a.add_js_diagnostics(info.root, found)
 }
@@ -338,7 +339,7 @@ priv fn Program.add_bind_diagnostics(p: Program, mut result: Vec<ast.FileDiagnos
 }
 
 /// Go `IsEmitBlocked`: whether an output would overwrite a file of the program.
-priv fn Program.is_emit_blocked(p: Program, emit_file_name: [u8]) -> bool { p.has_emit_blocking_diagnostics.find(p.case_sensitivity.path_key(emit_file_name)).is_some() }
+priv fn Program.is_emit_blocked(p: Program, emit_file_name: [u8]) -> bool { p.has_emit_blocking_diagnostics.contains(p.case_sensitivity.path_key(emit_file_name)) }
 
 /// Go `IsMissingPath`: whether the program looked for this file and could not read it.
 priv fn Program.is_missing_path(p: Program, path_key: [u8]) -> bool { if p.path_number(path_key) is .Some(path) { p.paths[path.to_u64()].is_missing } else { false } }

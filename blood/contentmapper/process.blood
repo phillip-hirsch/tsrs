@@ -78,7 +78,7 @@ priv fn run_process(move runner: Runner) needs { std.os.Libc, std.sys.Clock, std
 /// Reaps the child. Returns Go's `ExitCode`, which is -1 after a signal.
 priv fn wait_for(pid: i32) -> i32 needs { std.sys.ProcSys } {
     let status = std.sys.SpawnStatus { value: 0 }
-    while true {
+    loop {
         try {
             let _ = std.sys.ProcSys.wait(pid, mut status, 0)?
             break
@@ -95,7 +95,7 @@ pub fn MapperProcess.close(p: MapperProcess) needs { std.os.Libc } {
     join_all(move threads)
 }
 
-/// After `close`.
+/// Gives up one share. The process must have ended before the last one goes.
 priv fn release_process(move p: std.sync.Shared<MapperProcess>) { std.sync.Shared.release_with(move p, { move process => drop_process(move process) }) }
 
 priv fn drop_process(move p: MapperProcess) {
@@ -186,12 +186,7 @@ priv fn spawn(command: Vec<Vec<u8>>, directory: [u8], wants_errors: bool) -> std
     let child = Child { pid: pid.value, input, output, wake_input, wake_output, errors }
     if code == 0 {
         // Nobody who writes ever waits. This can't fail for a pipe.
-        for fd in [raw(child.input), raw(child.wake_input), raw(child.wake_output)] {
-            let _ = try {
-                std.os.fcntl_nonblocking(fd, true)?
-                true
-            } catch { std.os.Errno { .. } => false }
-        }
+        for fd in [raw(child.input), raw(child.wake_input), raw(child.wake_output)] { std.os.fcntl_nonblocking(fd, true) ?? () }
         return .Ok(child)
     }
     let Child { input, output, wake_input, wake_output, errors, .. } = move child
@@ -218,7 +213,7 @@ priv fn find_command(name: [u8], environment: Vec<str>) -> std.Result<Vec<u8>, s
         start = end + 1
         if path.len() > 0 && path[path.len() - 1] != '/' { path.push('/') }
         path.push_bytes(name)
-        let stat = try { std.sys.stat_meta(std.os.stat_bytes(path)?) } catch { std.os.Errno { .. } => continue }
+        let stat = std.sys.stat_meta(std.os.stat_bytes(path) ?? continue)
         if stat.kind == .Dir || stat.mode & 0o111 == 0 { continue }
         if path[0] != '/' { return .Err("exec: ${json.quoted(name)}: cannot run executable found relative to current directory") }
         return .Ok(path)
@@ -248,9 +243,9 @@ priv fn with_directory(environment: Vec<str>, directory: [u8]) -> Vec<str> {
 /// `posix_spawnp` gives a file that is no program to the shell, and Go doesn't. So this looks at how the file starts. Other problems are left to the system.
 priv fn is_other_format(path: [u8]) -> bool needs { std.os.Libc } {
     if !(std.os.target() is .MacOs) { return false }
-    let stat = try { std.sys.stat_meta(std.os.stat_bytes(path)?) } catch { std.os.Errno { .. } => return false }
+    let stat = std.sys.stat_meta(std.os.stat_bytes(path) ?? return false)
     if stat.kind != .File || stat.mode & 0o111 == 0 { return false }
-    let fd = try { std.os.open_bytes(path, std.os.O_RDONLY, 0)? } catch { std.os.Errno { .. } => return false }
+    let fd = std.os.open_bytes(path, std.os.O_RDONLY, 0) ?? return false
     let start = std.bytes.Bytes.with_capacity(4)
     let could_read = try {
         let _ = start.read_from_fd_upto(fd, 4)?
@@ -263,7 +258,7 @@ priv fn is_other_format(path: [u8]) -> bool needs { std.os.Libc } {
 /// The first bytes of Mach-O files and of files with several of them.
 priv const PROGRAMS: [[u8; 4]; 6] = [[0xcf, 0xfa, 0xed, 0xfe], [0xce, 0xfa, 0xed, 0xfe], [0xfe, 0xed, 0xfa, 0xcf], [0xfe, 0xed, 0xfa, 0xce], [0xca, 0xfe, 0xba, 0xbe], [0xca, 0xfe, 0xba, 0xbf]]
 
-/// Returns the number of the error if there is none.
+/// A new pipe, or the number of the system's error.
 priv fn open_pipe() -> std.Result<Pipe, i32> needs { std.os.Libc, std.sys.ProcSys } {
     let pair = std.sys.PipePair { read: -1, write: -1 }
     let code = try {
@@ -288,7 +283,7 @@ priv fn open_pipe() -> std.Result<Pipe, i32> needs { std.os.Libc, std.sys.ProcSy
 
 priv fn above_standard(fd: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
     if fd > 2 { return fd }
-    let copy = std.os.Libc.fcntl(fd, if std.os.target() is .Linux { 1030 } else { 67 }, 3)? // F_DUPFD_CLOEXEC
+    let copy = ipc.copy_descriptor(fd)?
     std.os.close_quiet(std.os.from_raw(fd))
     copy
 }
@@ -318,20 +313,20 @@ priv fn spawn_with_actions(mut pid: std.sys.SpawnPid, path: str, actions: std.sy
         let set = std.sys.SigSet { words: [0; 16] }
         set.words[0] = held.sigdef
         code = std.sys.ProcSys.attrs_sigdefault(mut attributes, mut set)
-        flags = flags | std.sys.SPAWN_SETSIGDEF
+        flags |= std.sys.SPAWN_SETSIGDEF
     }
     if held.unblock != 0 {
         let none = std.sys.SigSet { words: [0; 16] }
         let mask = std.sys.SigSet { words: [0; 16] }
         let _ = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut none, mut mask)
-        mask.words[0] = mask.words[0] & ~held.unblock
+        mask.words[0] &= ~held.unblock
         if code == 0 { code = std.sys.ProcSys.attrs_sigmask(mut attributes, mut mask) }
-        flags = flags | std.sys.SPAWN_SETSIGMASK
+        flags |= std.sys.SPAWN_SETSIGMASK
     }
     if code == 0 { code = std.sys.ProcSys.attrs_flags(mut attributes, flags) }
     if code == 0 {
         // `posix_spawnp` returns its error, it doesn't set `errno`.
-        code = try { std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .Some(attributes), argv, environment)? } catch { std.os.Errno { code } => code }
+        code = std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .Some(attributes), argv, environment) catch { std.os.Errno { code } => code }
         // A signal to process 0 or -1 would reach other programs.
         assert(code != 0 || pid.value > 0)
     }

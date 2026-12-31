@@ -286,7 +286,7 @@ function genProtocol() {
     for (const name of results) {
         out.push(`/// Reads the whole \`text\`, which is one valid value in which no object has a name twice.`, `pub fn decode_${snake(name)}(text: [u8]) -> ${name} fails { ResultError } {`,
             "    let at: u64 = json.skip_space(text, 0)",
-            `    try { read_${snake(name)}(text, mut at)? } catch { json.SyntaxError {} => fail ResultError.new(text, ${numbers.get(`contentmapper.${name}`)}) }`,
+            `    read_${snake(name)}(text, mut at) catch { json.SyntaxError {} => fail ResultError.new(text, ${numbers.get(`contentmapper.${name}`)}) }`,
             "}", "");
     }
     out.push("/// What Go decodes the results into, for the text of an error.", `priv const GO_TYPES: [json.GoType; ${types.length}] = [`, ...types.map((t) => `    json.${t},`), "]", "",
