@@ -20,10 +20,11 @@ priv struct Slot {
 }
 
 const SHARD_BITS: u64 = 8;
+const ALL: u32 = 0xffff_ffff;
 
 /// A place is the number of a chunk, and in the low bits the offset in it.
-const CHUNK_BITS: u64 = 11;
-const CHUNK_SIZE: u64 = 2048;
+const CHUNK_BITS: u64 = 10;
+const CHUNK_SIZE: u64 = 1024;
 
 /// The slot has the low half of the hash.
 @inline(always)
@@ -115,12 +116,14 @@ fn Shard.load_pair(shard: Shard, hash: u64, key: PairKey) -> Option<u32> {
     }
 }
 
-/// Go's `overwrite` is `Store` and the other one `LoadOrStore`. Returns the value that the map then has.
-fn Shard.store(mut shard: Shard, hash: u64, key: [u8], value: u32, overwrite: bool) -> u32 {
+/// Replaces the bits in `mask` of a value that is there: all of them for Go's `Store` and none for `LoadOrStore`. Returns the value that the
+/// map then has.
+fn Shard.store(mut shard: Shard, hash: u64, key: [u8], value: u32, mask: u32) -> u32 {
     if (shard.len + 1) * 4 > shard.slots.len() * 3 { shard.grow(); }
     let slot = shard.find(hash, key);
     if shard.slots[slot].at != 0 {
-        if overwrite { shard.slots[slot].value = value; }
+        let old = shard.slots[slot].value;
+        shard.slots[slot].value = old ^ (old ^ value) & mask;
         return shard.slots[slot].value;
     }
     let at = shard.place(key.len());
@@ -171,18 +174,24 @@ pub fn SyncMap.load_pair(m: SyncMap, hash: u64, key: PairKey) -> Option<u32> {
 pub fn SyncMap.store_pair(m: SyncMap, hash: u64, key: PairKey, value: u32, overwrite: bool) -> u32 {
     let bytes = key.to_bytes();
     let shards = m.shards.view_linear();
-    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.store(hash, bytes, value, overwrite) })
+    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.store(hash, bytes, value, if overwrite { ALL } else { 0 }) })
 }
 
 pub fn SyncMap.store(m: SyncMap, hash: u64, key: [u8], value: u32) {
     let shards = m.shards.view_linear();
-    let _ = std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.store(hash, key, value, true) });
+    let _ = std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.store(hash, key, value, ALL) });
+}
+
+/// Replaces only the bits in `mask`, for a map that keeps several answers for a key. A new key gets all of `value`.
+pub fn SyncMap.store_bits(m: SyncMap, hash: u64, key: [u8], value: u32, mask: u32) {
+    let shards = m.shards.view_linear();
+    let _ = std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.store(hash, key, value, mask) });
 }
 
 /// Stores `value` unless the key has one, and returns the value that the map then has.
 pub fn SyncMap.load_or_store(m: SyncMap, hash: u64, key: [u8], value: u32) -> u32 {
     let shards = m.shards.view_linear();
-    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.store(hash, key, value, false) })
+    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.store(hash, key, value, 0) })
 }
 
 const SAME: u32 = 0;
@@ -222,7 +231,7 @@ fn Shard.store_bytes(mut shard: Shard, hash: u64, key: [u8], value: Option<[u8]>
             shard.append(bytes);
         }
     }
-    let _ = shard.store(hash, key, at, true);
+    let _ = shard.store(hash, key, at, ALL);
 }
 
 /// Forgets everything and frees the memory, so that a cache can be dropped while its owner lives on.

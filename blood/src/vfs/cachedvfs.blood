@@ -4,8 +4,7 @@ namespace vfs;
 pub struct CachedFS {
     fs: FS
     priv enabled: std.sync.Atomic<u32>
-    priv files: core.SyncMap // 1 for a path that is a file
-    priv directories: core.SyncMap
+    priv kinds: core.SyncMap // Go has a map for each question; here each has two bits, which are zero until someone asks
     priv realpaths: core.SyncMap
     priv entries: core.SyncMap // the number of a list in `lists`
     priv lists: std.sync.Mutex<Lists>
@@ -23,8 +22,7 @@ pub fn FS.cached(move fs: FS) -> FS {
     .Cached(Box.new(CachedFS {
         fs: move fs,
         enabled: std.sync.Atomic.new(1u32),
-        files: core.SyncMap.new(),
-        directories: core.SyncMap.new(),
+        kinds: core.SyncMap.new(),
         realpaths: core.SyncMap.new(),
         entries: core.SyncMap.new(),
         lists: std.sync.Mutex.new(Lists { first: 0, items: Vec.new_linear() }),
@@ -33,10 +31,9 @@ pub fn FS.cached(move fs: FS) -> FS {
 }
 
 fn CachedFS.release(move c: CachedFS) {
-    let CachedFS { fs, enabled: _, files, directories, realpaths, entries, lists, stats } = move c;
+    let CachedFS { fs, enabled: _, kinds, realpaths, entries, lists, stats } = move c;
     fs.release();
-    files.release();
-    directories.release();
+    kinds.release();
     realpaths.release();
     entries.release();
     let Lists { first: _, items } = std.sync.Mutex.into_inner(move lists);
@@ -61,8 +58,7 @@ priv fn CachedFS.enable(c: CachedFS) { c.enabled.store(1, .SeqCst); }
 priv fn CachedFS.is_enabled(c: CachedFS) -> bool { c.enabled.load(.SeqCst) == 1 }
 
 priv fn CachedFS.clear_cache(c: CachedFS) {
-    c.files.clear();
-    c.directories.clear();
+    c.kinds.clear();
     c.realpaths.clear();
     c.entries.clear();
     c.stats.clear();
@@ -72,32 +68,46 @@ priv fn CachedFS.clear_cache(c: CachedFS) {
     });
 }
 
+const IS_FILE: u32 = 1;
+const NO_FILE: u32 = 2;
+const FILE_BITS: u32 = 3;
+const IS_DIRECTORY: u32 = 4;
+const NO_DIRECTORY: u32 = 8;
+const DIRECTORY_BITS: u32 = 12;
+
+/// Zero for a question that nobody asked yet.
+@inline(always)
+priv fn CachedFS.known(c: CachedFS, hash: u64, path: [u8], bits: u32) -> u32 { (c.kinds.load(hash, path) ?? 0) & bits }
+
 // Each function asks again before it stores whether the cache is on, since it may have been switched off and cleared in between.
 
 fn CachedFS.file_exists(c: CachedFS, path: [u8]) -> bool needs { std.os.Libc } {
     if !c.is_enabled() { return c.fs.file_exists(path); }
     let hash = core.hash_bytes(path);
-    if c.files.load(hash, path) is .Some(found) { return found == 1; }
+    let known = c.known(hash, path, FILE_BITS);
+    if known != 0 { return known == IS_FILE; }
     let found = c.fs.file_exists(path);
-    if c.is_enabled() { c.files.store(hash, path, if found { 1 } else { 0 }); }
+    if c.is_enabled() { c.kinds.store_bits(hash, path, if found { IS_FILE } else { NO_FILE }, FILE_BITS); }
     found
 }
 
 fn CachedFS.directory_exists(c: CachedFS, path: [u8]) -> bool needs { std.os.Libc } {
     if !c.is_enabled() { return c.fs.directory_exists(path); }
     let hash = core.hash_bytes(path);
-    if c.directories.load(hash, path) is .Some(found) { return found == 1; }
+    let known = c.known(hash, path, DIRECTORY_BITS);
+    if known != 0 { return known == IS_DIRECTORY; }
     let found = c.fs.directory_exists(path);
-    if c.is_enabled() { c.directories.store(hash, path, if found { 1 } else { 0 }); }
+    if c.is_enabled() { c.kinds.store_bits(hash, path, if found { IS_DIRECTORY } else { NO_DIRECTORY }, DIRECTORY_BITS); }
     found
 }
 
 fn CachedFS.read_file_if_exists(c: CachedFS, path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
     if !c.is_enabled() { return c.fs.read_file_if_exists(path); }
     let hash = core.hash_bytes(path);
-    if c.files.load(hash, path) is .Some(found) { return if found == 1 { .Some(c.fs.read_file(path) ?? []) } else { .None }; }
+    let known = c.known(hash, path, FILE_BITS);
+    if known != 0 { return if known == IS_FILE { .Some(c.fs.read_file(path) ?? []) } else { .None }; }
     let text = c.fs.read_file_if_exists(path);
-    if c.is_enabled() { c.files.store(hash, path, if text.is_some() { 1 } else { 0 }); }
+    if c.is_enabled() { c.kinds.store_bits(hash, path, if text.is_some() { IS_FILE } else { NO_FILE }, FILE_BITS); }
     text
 }
 
