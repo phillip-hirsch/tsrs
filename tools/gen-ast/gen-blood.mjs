@@ -4,7 +4,7 @@
 //
 // Usage: node tools/gen-ast/gen-blood.mjs [--check]     --check fails when a file would change
 //
-// A Blood node is a fixed header plus a run of `u32` slots in `Ast.words` (blood/PORTING.md, "Tree"). This file
+// A Blood node is a fixed header plus a run of `u32` slots in `Trees.words` (blood/PORTING.md, "Tree"). This file
 // decides the slot order; everything that walks nodes generically (children, clones, the oracle's field dump)
 // reads the tables written here.
 import fs from "node:fs";
@@ -426,7 +426,7 @@ function genPredicates(out, n) {
     else for (const k of [n.syntaxKindName, ...n.kindAliases]) one(snake(k === n.syntaxKindName ? n.name : k), `a.kind(n) == .${k}`);
 }
 
-const CHILD = { node: 0, list: 1, nodes: 2 };
+const CHILD = { node: 0, list: 1, nodes: 2 }, CHILD_NAMES = { node: "NODE_CHILD", list: "LIST_CHILD", nodes: "RUN_CHILD" };
 
 // Go's visitor has a hook for some children. The generated Go code says which one a field uses.
 const VISITOR_HOOKS = { visitNode: "Node", visitNodes: "Nodes", visitModifiers: "Modifiers", visitParameters: "Parameters", visitToken: "Token",
@@ -491,7 +491,8 @@ function genNodes() {
     const range = (n) => (n ? [starts[tagIndex.get(n.name)], starts[tagIndex.get(n.name) + 1]] : [0, 0]);
     out.push("/// Each kind's run in `CHILD_SLOTS`: the child fields in Go's `ForEachChild` order. A JSDoc parameter tag has two", "/// runs of four, the second for `IsNameFirst`.");
     out.push(...table("CHILD_START", "u16", perKind((n) => range(n)[0])), ...table("CHILD_END", "u16", perKind((n) => range(n)[1])));
-    out.push("/// `slot * 4 + what`, where `what` is 0 for a node, 1 for a list and 2 for a run of nodes.");
+    out.push("// What `% 4` of a value of `CHILD_SLOTS` says about the child.", ...Object.entries(CHILD).map(([k, v]) => `pub const ${CHILD_NAMES[k]}: u32 = ${v}`), "");
+    out.push("/// `slot * 4 + what`, where `what` is `NODE_CHILD`, `LIST_CHILD` or `RUN_CHILD`.");
     out.push(...table("CHILD_SLOTS", "u8", childs));
     out.push("/// How Go's `VisitEachChild` visits a child.", "@derive(Copy, Eq)", "pub enum ChildHook {", ...Object.values(VISITOR_HOOKS).map((h) => `    ${h}`), "    Run // nodes that are not in a list", "}", "");
     out.push("@derive(Copy)", "pub struct ChildVisit {", "    pub slot: u8 // from the start of the node", "    pub hook: ChildHook", "    pub is_required: bool // a visitor may not take the child away", "}", "");
@@ -504,16 +505,17 @@ function genNodes() {
     genForEachChild(kindNames.map((k) => (byKind.has(k) ? childs.slice(...range(byKind.get(k))) : [])));
 
     const offsetTable = (value) => perKind((n) => (n ? value(n) ?? NO_SLOT : NO_SLOT));
-    out.push(`/// The slot of the \`name\` and \`modifiers\` fields, ${NO_SLOT} in a kind without one.`);
+    out.push("/// Stands in a table of slots for a kind that has none.", `pub const NO_SLOT: u8 = ${NO_SLOT}`, "");
+    out.push(`/// The slot of the \`name\` and \`modifiers\` fields, \`NO_SLOT\` in a kind without one.`);
     for (const [name, field] of [["NAME_SLOT", "name"], ["MODIFIERS_SLOT", "modifiers"]]) {
         out.push(...table(name, "u8", offsetTable((n) => (n.name === "SourceFile" ? undefined : layouts.get(n.name).byName.get(field)?.slot))));
     }
     for (const key of BASE_ACCESSORS) {
         const base = layoutOf(key, api.getBase(key).fields.filter((m) => isStored(m)), api.getBase(key).extendsKeys);
         const prefix = snake(key).replace(/_base$/, ""), upper = screamingSnakeCase(key);
-        out.push(`/// The first slot of Go's \`${key}\`, ${NO_SLOT} in a kind that does not embed it.`);
+        out.push(`/// The first slot of Go's \`${key}\`, \`NO_SLOT\` in a kind that does not embed it.`);
         out.push(...table(`${upper}_SLOT`, "u8", offsetTable((n) => layouts.get(n.name).offsets.get(key))));
-        fn(out, `has_${prefix}`, oneLine(`pub fn Ast.has_${prefix}<S: TreeStore>(a: Ast<S>, n: NodeId) -> bool`, `${upper}_SLOT[a.kind(n).to_u32()] != ${NO_SLOT}`));
+        fn(out, `has_${prefix}`, oneLine(`pub fn Ast.has_${prefix}<S: TreeStore>(a: Ast<S>, n: NodeId) -> bool`, `${upper}_SLOT[a.kind(n).to_u32()] != NO_SLOT`));
         let at = 0;
         const seen = new Set();
         for (const f of base.fields) {
