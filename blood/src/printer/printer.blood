@@ -64,13 +64,14 @@ pub struct Printer {
     next_list_element_pos: u32
     write_kind: WriteKind
     source_maps_disabled: bool
-    has_source_map_source: bool // the source is always the current file
+    source_map_source: Option<ast.NodeId>
+    finds_source: bool // whether `emit_other_pos` has to look for the source of a position, which else is in the current file
     source_map_source_index: i64
     source_map_source_is_json: bool
     most_recent_source_map_source: ast.NodeId
     most_recent_source_map_source_index: i64
     mapped_file: Option<ast.NodeId>
-    mapped_lines: LineCharacterCache
+    source_lines: LineCharacterCache // of the source that `emit_other_pos` finds, which stays the same in one `write`
     mapped_source_index: i64 // or one of the two below
 
     container_pos: u32
@@ -157,13 +158,14 @@ pub fn Printer.new(options: PrinterOptions) -> Printer {
         next_list_element_pos: 0,
         write_kind: .None,
         source_maps_disabled: true,
-        has_source_map_source: false,
+        source_map_source: .None,
+        finds_source: false,
         source_map_source_index: -1,
         source_map_source_is_json: false,
         most_recent_source_map_source: ast.NodeId.NONE,
         most_recent_source_map_source_index: 0,
         mapped_file: .None,
-        mapped_lines: LineCharacterCache.new(),
+        source_lines: LineCharacterCache.new(),
         mapped_source_index: NOT_ADDED,
         container_pos: core.NO_POS,
         container_end: core.NO_POS,
@@ -742,7 +744,7 @@ fn Printer.should_emit_on_new_line(p: Printer, e: EmitContext, node: ast.NodeId,
 
 @inline
 priv fn Printer.should_emit_source_maps(p: Printer, a: ast.Ast<ast.Both>, node: ast.NodeId) -> bool {
-    !p.source_maps_disabled && p.has_source_map_source && a.kind(node) != .SourceFile && !a.is_in_json_file(node)
+    !p.source_maps_disabled && p.source_map_source.is_some() && a.kind(node) != .SourceFile && !a.is_in_json_file(node)
 }
 
 priv fn should_emit_detached_comments(a: ast.Ast<ast.Both>, node: ast.NodeId) -> bool {
@@ -1219,6 +1221,7 @@ priv fn Printer.set_source_file(mut p: Printer, mut e: EmitContext, f: ast.Fores
 fn Printer.set_current_source_file(mut p: Printer, e: EmitContext, f: ast.ForestReader, source_file: Option<ast.NodeId>) {
     if source_file == p.current && source_file.is_some() { return; }
     p.current = source_file;
+    p.finds_source = p.mapped_file.is_some() || source_file != p.source_map_source;
     p.lines.clear();
     let .Some(file) = source_file else { return };
     let a = e.at(f);
@@ -1355,9 +1358,10 @@ priv fn Printer.emit_any(mut p: Printer, mut e: EmitContext, f: ast.ForestReader
 
 priv fn Printer.write_worker(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, source_file: Option<ast.NodeId>, mut writer: TextWriter) {
     p.source_maps_disabled = !p.has_generator;
-    p.has_source_map_source = false;
+    p.source_map_source = .None;
     p.source_map_source_index = -1;
     p.mapped_source_index = NOT_ADDED;
+    p.source_lines.clear();
     p.current = .None;
 
     p.set_source_file(mut e, f, source_file);
@@ -1373,7 +1377,7 @@ priv fn Printer.write_worker(mut p: Printer, mut e: EmitContext, f: ast.ForestRe
     p.current = .None;
     p.has_unique_helper_names = false;
     p.source_maps_disabled = true;
-    p.has_source_map_source = false;
+    p.source_map_source = .None;
 }
 
 //
@@ -1739,11 +1743,12 @@ priv fn Printer.emit_comment(mut p: Printer, e: EmitContext, f: ast.ForestReader
 // Source Maps
 //
 
-/// The source is always the current file. Go can have another one, but nothing asks for it.
+/// The source is the file that `write` got, also while another one is printed.
 priv fn Printer.set_source_map_source(mut p: Printer, e: EmitContext, f: ast.ForestReader, source: ast.NodeId) {
     if p.source_maps_disabled { return; }
 
-    p.has_source_map_source = true;
+    p.source_map_source = .Some(source);
+    p.finds_source = p.mapped_file.is_some() || p.current != p.source_map_source;
     // As in Go, `source_map_source_is_json` stays what it was here.
     if p.most_recent_source_map_source == source {
         p.source_map_source_index = p.most_recent_source_map_source_index;
@@ -1772,8 +1777,8 @@ priv fn Printer.add_source(mut p: Printer, file_name: [u8], text: [u8]) -> i64 {
 
 @inline
 fn Printer.emit_pos(mut p: Printer, e: EmitContext, f: ast.ForestReader, pos: u32) {
-    if p.source_maps_disabled || !p.has_source_map_source || p.source_map_source_is_json || ast.position_is_synthesized(pos) { return; }
-    if p.mapped_file.is_some() { return p.emit_mapped_pos(e, f, pos); }
+    if p.source_maps_disabled || p.source_map_source.is_none() || p.source_map_source_is_json || ast.position_is_synthesized(pos) { return; }
+    if p.finds_source { return p.emit_other_pos(e, f, pos); }
     let (line, character) = p.lines.get_line_and_character(text_of_file(e.at(f), p.text_file, p.source), pos);
     p.add_source_mapping(p.source_map_source_index, line, character);
 }
@@ -1788,12 +1793,13 @@ priv fn Printer.add_source_mapping(mut p: Printer, source_index: i64, line: u32,
 priv const NOT_ADDED: i64 = -1;
 priv const IS_JSON: i64 = -2; // Go adds no source for it, and maps to the one that is there
 
+/// `emit_pos` for a source that is not the current file, or that a content mapper may have made.
 @inline(never)
-priv fn Printer.emit_mapped_pos(mut p: Printer, e: EmitContext, f: ast.ForestReader, pos: u32) {
+priv fn Printer.emit_other_pos(mut p: Printer, e: EmitContext, f: ast.ForestReader, pos: u32) {
     let a = e.at(f);
-    let info = a.file(core.unwrap(p.mapped_file));
-    let is_mapped = a.file_name(info).eq(a.file_name(a.file(core.unwrap(p.current))));
-    if is_mapped && a.span_map(info) is .Some(map) {
+    let source = a.file(core.unwrap(p.source_map_source));
+    if p.mapped_file is .Some(file) && a.file_name(a.file(file)).eq(a.file_name(source)) && a.span_map(a.file(file)) is .Some(map) {
+        let info = a.file(file);
         let (mapped, ok) = map.virtual_to_original_position_exact(pos);
         if !ok {
             let line = p.writer.get_line().to_i64();
@@ -1803,7 +1809,6 @@ priv fn Printer.emit_mapped_pos(mut p: Printer, e: EmitContext, f: ast.ForestRea
         }
         let text = a.original_text(info);
         if p.mapped_source_index == NOT_ADDED {
-            p.mapped_lines.clear();
             if tspath.file_extension_is(a.original_file_name(info), ".json") {
                 p.mapped_source_index = IS_JSON;
             } else {
@@ -1813,11 +1818,11 @@ priv fn Printer.emit_mapped_pos(mut p: Printer, e: EmitContext, f: ast.ForestRea
             }
         }
         let index = if p.mapped_source_index == IS_JSON { p.source_map_source_index } else { p.mapped_source_index };
-        p.mapped_lines.forget_split_character(text);
-        let (line, character) = p.mapped_lines.get_line_and_character(text, mapped);
+        p.source_lines.forget_split_character(text);
+        let (line, character) = p.source_lines.get_line_and_character(text, mapped);
         return p.add_source_mapping(index, line, character);
     }
-    let (line, character) = p.lines.get_line_and_character(text_of_file(e.at(f), p.text_file, p.source), pos);
+    let (line, character) = p.source_lines.get_line_and_character(a.source(source), pos);
     p.add_source_mapping(p.source_map_source_index, line, character);
 }
 

@@ -64,7 +64,7 @@ fn options(mode: str) -> printer.PrinterOptions {
 }
 
 const MODES: [str; 13] = ["default", "nocomments", "omitsemi", "preserve", "synth", "synthflags", "synthmulti", "maps", "maps-plain", "maps-preserve", "jsdocstyle", "parts", "position"];
-const MORE_MODES: [str; 13] = ["position-clone", "change:1:1", "change:2:1", "change:4:1", "change:7:2", "change:0:1", "factory:1", "mapped:1", "nodes", "change:8:1", "change:8:2", "writer:1", "kept:1"];
+const MORE_MODES: [str; 14] = ["position-clone", "change:1:1", "change:2:1", "change:4:1", "change:7:2", "change:0:1", "factory:1", "mapped:1", "nodes", "change:8:1", "change:8:2", "writer:1", "kept:1", "source:1"];
 
 fn is_case(mode: str) -> bool { !(mode is "default" | "nocomments" | "omitsemi" | "preserve" | "synth" | "synthflags" | "synthmulti") }
 
@@ -105,8 +105,15 @@ fn Session.print_file(mut s: Session, f: ast.ForestReader, root: ast.NodeId, mod
                     let end = core.min(pos + c.below(5), len);
                     s.e.set_source_map_range(node, core.TextRange { pos, end });
                 }
-                return s.write_with_map(f, root, root, o, mut out);
+                let node = root;
+                if number(mode["mapped:".len()..]) % 8 >= 4 {
+                    // Another tree of the same name than the source of the map.
+                    let statements = s.e.own.copy_list(f, f.reader().source_file_statements(root));
+                    node = s.e.update_source_file(f, root, statements, f.reader().source_file_end_of_file_token(root));
+                }
+                return s.write_with_map(f, root, node, root, o, mut out);
             }
+            if mode.starts_with("source:") { return s.print_with_source(f, root, number(mode["source:".len()..]), mut out); }
             if mode.starts_with("factory:") { return s.print_factory(f, root, number(mode["factory:".len()..]), mut out); }
             if mode.starts_with("kept:") { return s.print_kept(f, root, number(mode["kept:".len()..]), mut out); }
             if mode.starts_with("writer:") { return print_writer(f, root, number(mode["writer:".len()..]), mut out); }
@@ -211,19 +218,35 @@ fn kind_name(kind: printer.WriteKind) -> str {
 /// `file` is the file to print, made from `original`.
 fn Session.print_with_map(mut s: Session, f: ast.ForestReader, original: ast.NodeId, file: ast.NodeId, options: printer.PrinterOptions, mut out: Vec<u8>) {
     s.p.reset(options);
-    s.write_with_map(f, original, file, options, mut out);
+    s.write_with_map(f, original, file, file, options, mut out);
 }
 
-fn Session.write_with_map(mut s: Session, f: ast.ForestReader, original: ast.NodeId, file: ast.NodeId, options: printer.PrinterOptions, mut out: Vec<u8>) {
+fn Session.write_with_map(mut s: Session, f: ast.ForestReader, original: ast.NodeId, file: ast.NodeId, source: ast.NodeId, options: printer.PrinterOptions, mut out: Vec<u8>) {
     let a = f.reader();
     let directory = tspath.get_directory_path(a.text_near(original, a.file(original).parse_options.file_name));
     let generator = sourcemap.Generator.new("out.js", "", directory, .CaseSensitive);
     let w = printer.new_text_writer(options.new_line, 0);
-    s.p.write_with_source_map(mut s.e, f, file, .Some(file), mut w, mut generator);
+    s.p.write_with_source_map(mut s.e, f, file, .Some(source), mut w, mut generator);
     out.push_bytes(w.string());
     out.push_bytes("\n//map ");
     out.append_copy(generator.string());
     out.push('\n');
+}
+
+/// Prints a file with another one as the source of the map, which has the text of the file in another order.
+fn Session.print_with_source(mut s: Session, f: ast.ForestReader, root: ast.NodeId, seed: u32, mut out: Vec<u8>) {
+    let c = Choices.of(f, root, seed);
+    let text = f.reader().source(f.reader().file(root));
+    let at = c.below(text.len().to_u32() + 1).to_u64();
+    while at < text.len() && text[at] & 0xc0 == 0x80 { at += 1; }
+    let turned = text[at..].to_vec();
+    turned.push_bytes(text[..at]);
+    let source = s.e.create_synthetic_source_file(turned, if seed % 4 == 0 { "/w/other.json" } else { "/w/other.ts" }, ast.ExternalModuleIndicatorOptions.NONE);
+    let o = printer.PrinterOptions.DEFAULT;
+    o.source_map = true;
+    o.inline_sources = true;
+    s.p.reset(o);
+    s.write_with_map(f, root, root, source, o, mut out);
 }
 
 fn statements_of(f: ast.ForestReader, root: ast.NodeId) -> Vec<ast.NodeId> {

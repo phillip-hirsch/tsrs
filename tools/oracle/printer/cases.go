@@ -34,7 +34,7 @@ import (
 var allModes = []string{
 	"default", "nocomments", "omitsemi", "preserve", "synth", "synthflags", "synthmulti", "maps", "maps-plain", "maps-preserve", "jsdocstyle",
 	"parts", "position", "position-clone", "change:1:1", "change:2:1", "change:4:1", "change:7:2", "change:0:1", "factory:1", "mapped:1", "nodes",
-	"change:8:1", "change:8:2", "writer:1", "kept:1",
+	"change:8:1", "change:8:2", "writer:1", "kept:1", "source:1",
 }
 
 func isCase(mode string) bool {
@@ -42,7 +42,7 @@ func isCase(mode string) bool {
 	case "maps", "maps-plain", "maps-preserve", "jsdocstyle", "parts", "nodes", "position", "position-clone", "all":
 		return true
 	}
-	return strings.HasPrefix(mode, "change:") || strings.HasPrefix(mode, "factory:") || strings.HasPrefix(mode, "mapped:") || strings.HasPrefix(mode, "writer:") || strings.HasPrefix(mode, "kept:")
+	return strings.HasPrefix(mode, "change:") || strings.HasPrefix(mode, "factory:") || strings.HasPrefix(mode, "mapped:") || strings.HasPrefix(mode, "writer:") || strings.HasPrefix(mode, "kept:") || strings.HasPrefix(mode, "source:")
 }
 
 // The same pseudo-random numbers as on the other side.
@@ -93,6 +93,8 @@ func printCase(mode string, file *ast.SourceFile) string {
 		return printContentMapped(file, uint32(atoi(strings.TrimPrefix(mode, "mapped:"))))
 	case strings.HasPrefix(mode, "writer:"):
 		return printWriter(file, uint32(atoi(strings.TrimPrefix(mode, "writer:"))))
+	case strings.HasPrefix(mode, "source:"):
+		return printWithSource(file, uint32(atoi(strings.TrimPrefix(mode, "source:"))))
 	case strings.HasPrefix(mode, "kept:"):
 		return printKept(file, uint32(atoi(strings.TrimPrefix(mode, "kept:"))))
 	default:
@@ -120,14 +122,15 @@ func printAny(mode string, file *ast.SourceFile) string {
 }
 
 func printWithMap(original *ast.SourceFile, file *ast.SourceFile, o printer.PrinterOptions, ec *printer.EmitContext) string {
-	return printMapped(original, file, o, printer.PrintHandlers{}, ec)
+	return printMapped(original, file, file, o, printer.PrintHandlers{}, ec)
 }
 
-func printMapped(original *ast.SourceFile, file *ast.SourceFile, o printer.PrinterOptions, handlers printer.PrintHandlers, ec *printer.EmitContext) string {
+// `source` is the source of the map.
+func printMapped(original *ast.SourceFile, file *ast.SourceFile, source *ast.SourceFile, o printer.PrinterOptions, handlers printer.PrintHandlers, ec *printer.EmitContext) string {
 	path := original.FileName()
 	generator := sourcemap.NewGenerator("out.js", "", path.Directory(), tspath.CaseSensitive)
 	w := printer.NewTextWriter(o.NewLine.GetNewLineCharacter(), 0)
-	printer.NewPrinter(o, handlers, ec).Write(file.AsNode(), file, w, generator)
+	printer.NewPrinter(o, handlers, ec).Write(file.AsNode(), source, w, generator)
 	return w.String() + "\n//map " + generator.String() + "\n"
 }
 
@@ -374,7 +377,29 @@ func printContentMapped(file *ast.SourceFile, seed uint32) string {
 		return node.ForEachChild(move)
 	}
 	move(file.AsNode())
-	return printMapped(file, file, printer.PrinterOptions{SourceMap: true, InlineSources: true, OmitBraceSourceMapPositions: true}, handlers, ec)
+	node := file
+	if seed%8 >= 4 {
+		// Another tree of the same name than the source of the map.
+		node = ec.Factory.UpdateSourceFile(file, file.Statements.Clone(ec.Factory), file.EndOfFileToken).AsSourceFile()
+	}
+	return printMapped(file, node, file, printer.PrinterOptions{SourceMap: true, InlineSources: true, OmitBraceSourceMapPositions: true}, handlers, ec)
+}
+
+// Prints a file with another one as the source of the map, which has the text of the file in another order.
+func printWithSource(file *ast.SourceFile, seed uint32) string {
+	c := choicesOf(file, seed)
+	text := file.Text()
+	at := int(c.below(uint32(len(text) + 1)))
+	for at < len(text) && text[at]&0xc0 == 0x80 {
+		at++
+	}
+	name := "/w/other.ts"
+	if seed%4 == 0 {
+		name = "/w/other.json"
+	}
+	ec := printer.NewEmitContext()
+	source := printer.CreateSyntheticSourceFile(ec.Factory.AsNodeFactory(), text[at:]+text[:at], ast.SourceFileParseOptions{FileName: tspath.RootedFilePath(name)})
+	return printMapped(file, file, source, printer.PrinterOptions{SourceMap: true, InlineSources: true}, printer.PrintHandlers{}, ec)
 }
 
 // A changer is a transformer without a purpose.

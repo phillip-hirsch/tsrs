@@ -49,7 +49,7 @@ main(async () => {
         const { different, panics } = await compare(go, blood, name, lines, a.mode, a.diffs);
         // Other changes and nodes for each seed.
         if (a.mode === "all" && name === "random")
-            for (const mode of [`change:7:${1000 + +a.seed}`, `factory:${1000 + +a.seed}`, `mapped:${4 * +a.seed}`, `mapped:${4 * +a.seed + 2}`]) different.push(...(await compare(go, blood, name, lines, mode, a.diffs)).different);
+            for (const mode of [`change:7:${1000 + +a.seed}`, `factory:${1000 + +a.seed}`, `mapped:${4 * +a.seed}`, `mapped:${4 * +a.seed + 2}`, `source:${1000 + +a.seed}`]) different.push(...(await compare(go, blood, name, lines, mode, a.diffs)).different);
         // One panic hides the other modes of a file.
         if (a.mode === "all" && panics.length) {
             const modes = run([go, "modes"]).stdout.trim().split("\n");
