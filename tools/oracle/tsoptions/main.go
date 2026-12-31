@@ -158,10 +158,14 @@ func marshal(value any) string {
 
 // fields prints the fields of a struct with options that are set.
 // What Go makes of a float that an integer type doesn't have depends on the processor: arm64 gives the nearest number, amd64 always the smallest one.
-// So the comparison doesn't tell the two ends of the type from each other.
+// So the comparison doesn't tell the two ends of the type from each other. Whether two configs are equal can depend on it, too, if one has a number above the type
+// and the other one below. The random configs with the same file name never do.
 const outOfRange = "out of range"
 
-var outOfRangeInConfig = strings.NewReplacer("\": 9223372036854775807", "\": "+outOfRange, "\": -9223372036854775808", "\": "+outOfRange)
+// The only such number in the text of --showConfig. No string in it has a line break.
+const depthInConfig = "\n        \"maxNodeModuleJsDepth\": "
+
+var outOfRangeInConfig = strings.NewReplacer(depthInConfig+"9223372036854775807", depthInConfig+outOfRange, depthInConfig+"-9223372036854775808", depthInConfig+outOfRange)
 
 func number(n, smallest, largest int64) any {
 	if n == smallest || n == largest {
