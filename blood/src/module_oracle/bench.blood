@@ -1,47 +1,134 @@
+/// Measures module resolution on a real project.
 namespace module_oracle;
 
-/// Measures `core.SyncMap`: every thread looks up all keys in an order of its own, `rounds` times.
-struct Lookup {
-    map: std.sync.Shared<core.SyncMap>
-    keys: std.sync.Shared<Vec<Vec<u8>>>
-    start: u64
-    rounds: u64
+struct BenchRequest {
+    is_module: bool
+    name: Vec<u8>
+    file: Vec<u8>
+    mode: core.ModuleKind
 }
 
-fn look_up(move job: Lookup) -> u64 {
-    let Lookup { map, keys, start, rounds } = move job;
-    let sum = std.sync.Shared.with(map, { m => std.sync.Shared.with(keys, { k =>
-        let sum: u64 = 0;
-        let at = start;
-        for _ in 0..rounds * k.len() {
-            at = (at + 7919) % k.len();
-            let key = k[at].view_of();
-            sum += (m.load(core.hash_bytes(key), key) ?? 0).to_u64();
+/// What the threads share.
+struct Bench {
+    fs: std.sync.Shared<vfs.FS>
+    packages: std.sync.Shared<packagejson.InfoCache>
+    resolver: std.sync.Shared<module.Resolver>
+    requests: std.sync.Shared<Vec<BenchRequest>>
+}
+
+struct BenchJob {
+    bench: Bench
+    thread: u64
+    threads: u64
+}
+
+fn Bench.share(b: Bench) -> Bench {
+    Bench { fs: std.sync.Shared.share(b.fs), packages: std.sync.Shared.share(b.packages), resolver: std.sync.Shared.share(b.resolver), requests: std.sync.Shared.share(b.requests) }
+}
+
+fn Bench.release(move b: Bench) {
+    let Bench { fs, packages, resolver, requests } = move b;
+    std.sync.Shared.release_with(move resolver, { move r => r.release() });
+    std.sync.Shared.release_with(move packages, { move p => p.release() });
+    std.sync.Shared.release_with(move fs, { move f => f.release() });
+    std.sync.Shared.release(move requests);
+}
+
+fn BenchJob.release(move job: BenchJob) {
+    let BenchJob { bench, .. } = move job;
+    bench.release();
+}
+
+/// Resolves the requests of one thread, and returns how many led to a file and the length of all their names.
+fn BenchJob.run(move job: BenchJob) -> (u64, u64) needs { std.os.Libc } {
+    let (thread, threads) = (job.thread, job.threads);
+    let answer = std.sync.Shared.with(job.bench.fs, { fs => std.sync.Shared.with(job.bench.packages, { packages => std.sync.Shared.with(job.bench.resolver, { resolver => std.sync.Shared.with(job.bench.requests, { requests =>
+        let host = module.ResolutionHost { fs, package_json_info_cache: packages };
+        let (found, bytes): (u64, u64) = (0, 0);
+        for i in 0..requests.len() {
+            if (i >> 4) % threads != thread { continue; }
+            let r: view BenchRequest = requests[i];
+            let length = if r.is_module {
+                let (number, _) = resolver.resolve_module_name(host, r.name, r.file, r.mode, .None);
+                resolver.with_result(number, { m => m.resolved_file_name().len() })
+            } else {
+                let (number, _) = resolver.resolve_type_reference_directive(host, r.name, r.file, r.mode, .None);
+                resolver.with_result(number, { m => m.resolved_file_name().len() })
+            };
+            if length > 0 { found += 1; }
+            bytes += length;
         }
-        sum
-    }) });
-    std.sync.Shared.release_with(move map, { move m => m.release() });
-    std.sync.Shared.release(move keys);
-    sum
+        (found, bytes)
+    }) }) }) });
+    job.release();
+    answer
 }
 
-fn bench_map(threads: u64) needs { std.sys.Threads, std.sys.Clock, std.sys.Stdio } {
-    let map = std.sync.Shared.new(core.SyncMap.new());
-    let list: Vec<Vec<u8>> = [];
-    for i in 0u64..100_000u64 { list.push(std.bytes.of_str("/Users/somebody/projects/thing/node_modules/.pnpm/package-${i % 700}/node_modules/dir/lib/file${i}.d.ts")); }
-    std.sync.Shared.with(map, { m => for i in 0..list.len() { m.store(core.hash_bytes(list[i]), list[i], 1); } });
+fn Bench.run(b: Bench, threads: u64) -> (u64, u64) needs { std.sys.Threads, std.os.Libc } {
+    let results = on_threads(threads, { i => BenchJob { bench: b.share(), thread: i, threads } }, { move job => job.run() }, { move job => job.release() });
+    let (found, bytes): (u64, u64) = (0, 0);
+    for (a, b) in results {
+        found += a;
+        bytes += b;
+    }
+    (found, bytes)
+}
+
+fn new_packages() -> std.sync.Shared<packagejson.InfoCache> { std.sync.Shared.new(packagejson.InfoCache.new(.CaseInsensitive)) }
+
+fn new_resolver(directory: [u8]) -> std.sync.Shared<module.Resolver> {
+    let options = module.ResolutionOptions.new(core.CompilerOptions { module: core.ModuleKind.ES_NEXT, module_resolution: .Bundler });
+    std.sync.Shared.new(module.Resolver.new(module.ResolverOptions { options, base_directory: directory.to_vec() }))
+}
+
+fn new_fs(computer: vfs.OsFS) -> std.sync.Shared<vfs.FS> { std.sync.Shared.new(vfs.FS.cached(.Os(computer))) }
+
+/// The requests in `file` are the directory of the project, and then on each line "module" or "type", the name, the file and the mode. `kind`
+/// tells what is full before the clock starts: nothing ("cold"), the cache of the file system ("fs"), also the one for `package.json`
+/// ("packages"), or everything ("all").
+fn bench(file: str, threads: u64, rounds: u64, kind: str) needs { std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read(file)?;
+    let directory: Vec<u8> = [];
+    let list: Vec<BenchRequest> = [];
+    let at: u64 = 0;
+    while at < text.len() {
+        let end = text.view_of().find_byte(at, text.len(), '\n');
+        let words: Vec<Vec<u8>> = [];
+        while at <= end {
+            let next = text.view_of().find_byte(at, end, '\t');
+            words.push(text[at..next].to_vec());
+            at = next + 1;
+        }
+        if directory.is_empty() { directory = words[0].clone(); continue; }
+        list.push(BenchRequest { is_module: words[0].view_of().eq("module"), name: words[1].clone(), file: words[2].clone(), mode: if words[3].view_of().eq("99") { core.ModuleKind.ES_NEXT } else { core.ModuleKind.COMMON_JS } });
+    }
     let count = list.len();
-    let keys = std.sync.Shared.new(move list);
+    let system = vfs.FS.os()?;
+    let computer = vfs.OsFS { case_sensitivity: system.case_sensitivity() };
+    system.release();
+    let bench = Bench { fs: new_fs(computer), packages: new_packages(), resolver: new_resolver(directory), requests: std.sync.Shared.new(move list) };
+    if kind != "cold" { let _ = bench.run(threads); }
+    let result: (u64, u64) = (0, 0);
     let started = std.sys.Clock.now();
-    let sums = on_threads(threads, { i => Lookup { map: std.sync.Shared.share(map), keys: std.sync.Shared.share(keys), start: i * 24_001, rounds: 40 } }, look_up, { move job =>
-        let Lookup { map, keys, .. } = move job;
-        std.sync.Shared.release_with(move map, { move m => m.release() });
-        std.sync.Shared.release(move keys);
-    });
-    let ns = std.sys.Clock.now() - started;
-    std.sys.Stdio.eprintln("$threads threads: ${ns / (40 * count)} ns per lookup and thread, ${sums[0]}");
-    std.sync.Shared.release_with(move map, { move m => m.release() });
-    std.sync.Shared.release(move keys);
+    for _ in 0..rounds {
+        if kind != "all" {
+            let Bench { fs, packages, resolver, requests } = move bench;
+            std.sync.Shared.release_with(move resolver, { move r => r.release() });
+            if kind != "packages" {
+                std.sync.Shared.release_with(move packages, { move p => p.release() });
+                packages = new_packages();
+            }
+            if kind == "cold" {
+                std.sync.Shared.release_with(move fs, { move f => f.release() });
+                fs = new_fs(computer);
+            }
+            bench = Bench { fs, packages, resolver: new_resolver(directory), requests };
+        }
+        result = bench.run(threads);
+    }
+    let ns = (std.sys.Clock.now() - started) / rounds;
+    bench.release();
+    std.sys.Stdio.eprintln("${ns / 1_000_000}.${ns / 100_000 % 10} ms, ${ns / count} ns per request, found ${result.0} bytes ${result.1}");
 }
 
 /// Runs `entry` on `count` threads, each with the job that `new_job` makes for it.

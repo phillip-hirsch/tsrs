@@ -38,34 +38,82 @@ pub fn PackageId.package_name(p: PackageId) -> Vec<u8> {
     result
 }
 
-/// Go `ResolvedModule`. The paths are empty if there is no such file.
-pub struct ResolvedModule {
-    pub resolution_diagnostics: Vec<ast.Diagnostic> = []
-    pub resolved_file_name: Vec<u8> = []
-    pub original_path: Vec<u8> = [] // the path before links were followed
-    pub extension: Vec<u8> = []
-    pub resolved_using_ts_extension: bool = false
-    pub resolved_using_extra_extensions: bool = false
-    pub is_external_library_import: bool = false
-    pub package_id: PackageId = PackageId {}
-    pub alternate_result: Vec<u8> = []
-    /// A file that a failed resolution found and skipped, because no content mapper includes it.
-    pub unclaimed_content_mapper_file: Vec<u8> = []
+/// Go `ResolvedModule` and `ResolvedTypeReferenceDirective` while they are made. The paths are empty if there is no such file.
+struct Draft {
+    resolution_diagnostics: Vec<ast.Diagnostic> = []
+    resolved_file_name: Vec<u8> = []
+    original_path: Vec<u8> = []
+    extension: Vec<u8> = []
+    resolved_using_ts_extension: bool = false
+    resolved_using_extra_extensions: bool = false
+    is_external_library_import: bool = false
+    primary: bool = false
+    package_id: PackageId = PackageId {}
+    alternate_result: Vec<u8> = []
+    unclaimed_content_mapper_file: Vec<u8> = []
 }
 
-pub fn ResolvedModule.is_resolved(r: ResolvedModule) -> bool { r.resolved_file_name.len() > 0 }
+fn Draft.is_resolved(d: Draft) -> bool { d.resolved_file_name.len() > 0 }
 
-/// Go `ResolvedTypeReferenceDirective`.
-pub struct ResolvedTypeReferenceDirective {
-    pub resolution_diagnostics: Vec<ast.Diagnostic> = []
-    pub primary: bool = false
-    pub resolved_file_name: Vec<u8> = []
-    pub original_path: Vec<u8> = []
-    pub package_id: PackageId = PackageId {}
-    pub is_external_library_import: bool = false
+/// Go `ResolvedModule` and `ResolvedTypeReferenceDirective`. A program keeps many of them, so all but the diagnostics is in one run of bytes: a
+/// set of flags, where each text ends, and the texts.
+pub struct Resolution {
+    pub resolution_diagnostics: Vec<ast.Diagnostic>
+    bytes: Vec<u8>
 }
 
-pub fn ResolvedTypeReferenceDirective.is_resolved(r: ResolvedTypeReferenceDirective) -> bool { r.resolved_file_name.len() > 0 }
+const TEXTS_AT: u64 = 37;
+
+fn Draft.pack(move d: Draft) -> Resolution {
+    let texts: [[u8]; 9] = [d.resolved_file_name, d.original_path, d.extension, d.package_id.name, d.package_id.sub_module_name, d.package_id.version, d.package_id.peer_dependencies, d.alternate_result, d.unclaimed_content_mapper_file];
+    let length = TEXTS_AT;
+    for text in texts { length += text.len(); }
+    let bytes: Vec<u8> = Vec.with_capacity(length);
+    bytes.push(bit(d.is_external_library_import, 0) | bit(d.resolved_using_ts_extension, 1) | bit(d.resolved_using_extra_extensions, 2) | bit(d.primary, 3));
+    let end: u64 = TEXTS_AT;
+    for text in texts {
+        end += text.len();
+        for shift in [0u64, 8, 16, 24] { bytes.push((end >> shift & 0xff).to_u8()); }
+    }
+    for text in texts { bytes.push_bytes(text); }
+    Resolution { resolution_diagnostics: move d.resolution_diagnostics, bytes }
+}
+
+priv fn bit(value: bool, number: u8) -> u8 { if value { 1u8 << number } else { 0 } }
+
+/// A result that somebody else found.
+pub fn Resolution.new(file_name: [u8]) -> Resolution { Draft { resolved_file_name: file_name.to_vec() }.pack() }
+
+@inline
+priv fn Resolution.end(r: Resolution, number: u64) -> u64 { std.bytes.load_u32_le(r.bytes, 1 + number * 4).to_u64() }
+
+@inline
+priv fn Resolution.text(r: Resolution, number: u64) -> [u8] { r.bytes[if number == 0 { TEXTS_AT } else { r.end(number - 1) }..r.end(number)] }
+
+/// Empty if there is no such file.
+pub fn Resolution.resolved_file_name(r: Resolution) -> [u8] { r.text(0) }
+/// The path before links were followed.
+pub fn Resolution.original_path(r: Resolution) -> [u8] { r.text(1) }
+pub fn Resolution.extension(r: Resolution) -> [u8] { r.text(2) }
+/// The parts of Go `PackageId`. A file outside of a package with a name and a version has none.
+pub fn Resolution.package_name(r: Resolution) -> [u8] { r.text(3) }
+pub fn Resolution.package_sub_module_name(r: Resolution) -> [u8] { r.text(4) }
+pub fn Resolution.package_version(r: Resolution) -> [u8] { r.text(5) }
+pub fn Resolution.package_peer_dependencies(r: Resolution) -> [u8] { r.text(6) }
+pub fn Resolution.alternate_result(r: Resolution) -> [u8] { r.text(7) }
+/// A file that a failed resolution found and skipped, because no content mapper includes it.
+pub fn Resolution.unclaimed_content_mapper_file(r: Resolution) -> [u8] { r.text(8) }
+
+pub fn Resolution.is_resolved(r: Resolution) -> bool { r.end(0) > TEXTS_AT }
+pub fn Resolution.is_external_library_import(r: Resolution) -> bool { r.bytes[0] & 1 != 0 }
+pub fn Resolution.resolved_using_ts_extension(r: Resolution) -> bool { r.bytes[0] & 2 != 0 }
+pub fn Resolution.resolved_using_extra_extensions(r: Resolution) -> bool { r.bytes[0] & 4 != 0 }
+/// Of a type reference directive: whether it was found in a type root.
+pub fn Resolution.primary(r: Resolution) -> bool { r.bytes[0] & 8 != 0 }
+
+pub fn Resolution.package_id(r: Resolution) -> PackageId {
+    PackageId { name: r.text(3).to_vec(), sub_module_name: r.text(4).to_vec(), version: r.text(5).to_vec(), peer_dependencies: r.text(6).to_vec() }
+}
 
 /// Go `extensions`, a set of bits: the kinds of files that a resolution looks for.
 const TYPE_SCRIPT: u32 = 1;
