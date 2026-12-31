@@ -49,7 +49,9 @@ func isCase(mode string) bool {
 type choices struct{ state uint32 }
 
 // Each file gets other numbers.
-func choicesOf(file *ast.SourceFile, seed uint32) choices { return choices{seed + uint32(file.End())*7919} }
+func choicesOf(file *ast.SourceFile, seed uint32) choices {
+	return choices{seed + uint32(file.End())*7919}
+}
 
 func (c *choices) below(n uint32) uint32 {
 	c.state = c.state*1664525 + 1013904223
