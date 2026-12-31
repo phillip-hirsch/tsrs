@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-// Checks that the Blood printer (blood/) prints the same text and the same source map as the pinned Go printer: every conformance test file and
-// every library file, in all modes of `main.go` and `cases.go`. Needs `blood`, `go` and `ts-ref`; writes only to target/blood-oracle.
+// Checks that the Blood printer (blood/) prints the same text and the same source map as the pinned Go printer: every conformance test file,
+// every library file and random ones, in all modes of `main.go` and `cases.go`. Needs `blood`, `go` and `ts-ref`; writes only to target/blood-oracle.
 //
-//   node tools/oracle/printer/blood.mjs [--mode all] [--list FILE] [--diffs 3] [--build true]
+//   node tools/oracle/printer/blood.mjs [--mode all] [--list FILE] [--seed 1] [--count 6000] [--diffs 3] [--build true]
 import path from "node:path";
 import { args, main, read, requireValue, ROOT, run, write } from "../../lib/cli.mjs";
 import { unified } from "../../lib/diff.mjs";
 import { buildBlood, buildGo, buildGoAst, listFiles } from "../blood.mjs";
 import { hashAll } from "../hash.mjs";
+import { writeTexts } from "./texts.mjs";
 
 const JOBS = 4;
 const OUT = path.join(ROOT, "target/blood-oracle");
@@ -31,15 +32,19 @@ async function compare(go, blood, name, lines, mode, diffs, isDetail = false) {
 }
 
 main(async () => {
-    const a = args("Compare the Blood printer with Go.", { mode: "all", list: null, diffs: 3, build: "true" });
+    const a = args("Compare the Blood printer with Go.", { mode: "all", list: null, seed: 1, count: 6000, diffs: 3, build: "true" });
     const bin = (name) => path.join(OUT, "bin", name);
     const [go, blood] = a.build === "true" ? [buildGo("printer", ["main.go", "cases.go"]), buildBlood("tsrs-blood-printer", "printer_oracle")] : [bin("tsrs-oracle-printer"), bin("tsrs-blood-printer")];
     const lists = a.list ? { list: read(a.list) } : listFiles(a.build === "true" ? buildGoAst() : bin("tsrs-oracle-ast"));
+    if (!a.list) lists.random = writeTexts(path.join(OUT, "printer-random"), lists.tests, +a.seed, +a.count);
     let count = 0;
     const failed = [];
     for (const [name, text] of Object.entries(lists)) {
         const lines = text.split("\n").filter(Boolean);
         const { different, panics } = await compare(go, blood, name, lines, a.mode, a.diffs);
+        // Other changes and nodes for each seed.
+        if (a.mode === "all" && name === "random")
+            for (const mode of [`change:7:${1000 + +a.seed}`, `factory:${1000 + +a.seed}`]) different.push(...(await compare(go, blood, name, lines, mode, a.diffs)).different);
         // One panic hides the other modes of a file.
         if (a.mode === "all" && panics.length) {
             const modes = run([go, "modes"]).stdout.trim().split("\n");
