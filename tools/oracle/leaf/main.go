@@ -420,8 +420,8 @@ func main() {
 			rootedPaths(args[0], args[1], args[2])
 		case "fold":
 			for r := range utf8.MaxRune + 1 {
-				if orbit(r) != r || unicode.ToLower(r) != r {
-					fmt.Fprintf(out, "%d:%d,%d ", r, orbit(r), unicode.ToLower(r))
+				if orbit(r) != r || unicode.ToLower(r) != r || unicode.ToUpper(r) != r {
+					fmt.Fprintf(out, "%d:%d,%d,%d ", r, orbit(r), unicode.ToLower(r), unicode.ToUpper(r))
 				}
 			}
 		case "version":
