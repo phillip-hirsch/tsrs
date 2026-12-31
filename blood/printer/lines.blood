@@ -14,7 +14,7 @@ priv fn Printer.get_lines_between_positions(mut p: Printer, text: [u8], pos1: u3
 }
 
 /// Go gives a negative count of lines to its callers. For nearly all of them it is the same as none.
-priv fn count_of_lines(lines: i64) -> u32 { if lines > 0 { lines.to_u32() } else { 0 } }
+priv fn lines_or_zero(lines: i64) -> u32 { std.num.max(lines, 0).to_u32() }
 
 /// Go `getStartPositionOfRange`.
 priv fn get_start_position_of_range(text: [u8], pos: u32, include_comments: bool) -> u32 {
@@ -22,11 +22,12 @@ priv fn get_start_position_of_range(text: [u8], pos: u32, include_comments: bool
     scanner.skip_trivia_ex(text, pos, scanner.SkipTriviaOptions { stop_at_comments: include_comments })
 }
 
-/// Go `RangeIsOnSingleLine` in the current file.
+/// Go `RangeStartPositionsAreOnSameLine` in the current file.
 pub fn Printer.range_starts_are_on_same_line(mut p: Printer, text: [u8], pos1: u32, pos2: u32) -> bool {
     p.positions_are_on_same_line(text, get_start_position_of_range(text, pos1, false), get_start_position_of_range(text, pos2, false))
 }
 
+/// Go `RangeIsOnSingleLine` in the current file.
 pub fn Printer.range_is_on_single_line(mut p: Printer, text: [u8], range: core.TextRange) -> bool {
     p.positions_are_on_same_line(text, get_start_position_of_range(text, range.pos, false), range.end)
 }
@@ -43,9 +44,9 @@ pub fn Printer.get_lines_between_nodes(mut p: Printer, e: EmitContext, f: ast.Fo
     if e.emit_flags(after) & EmitFlags.StartOnNewLine != 0 { return 1 }
 
     if p.current.is_some() && !a.node_is_synthesized(outer) && !a.node_is_synthesized(before) && !a.node_is_synthesized(after) {
-        let text = text_of_file(e.at(f), p.text_file, p.source)
+        let text = text_of_file(a, p.text_file, p.source)
         if p.options.preserve_source_newlines { return p.get_effective_lines_between(text, a.end(before), a.pos(after)) }
-        return if p.positions_are_on_same_line(text, a.end(before), get_start_position_of_range(text, a.pos(after), false)) { 0 } else { 1 }
+        return one_line_if(!p.positions_are_on_same_line(text, a.end(before), get_start_position_of_range(text, a.pos(after), false)))
     }
 
     0
@@ -73,9 +74,9 @@ pub fn Printer.get_lines_after_range(mut p: Printer, e: EmitContext, f: ast.Fore
 priv fn Printer.get_lines_between_ranges(mut p: Printer, e: EmitContext, f: ast.ForestReader, parent: ast.NodeId, range1: core.TextRange, range2: core.TextRange) -> u32 {
     let a = e.at(f)
     if p.current.is_none() || a.node_is_synthesized(skip_synthesized_parentheses(a, parent)) || ast.range_is_synthesized(range1) || ast.range_is_synthesized(range2) { return 0 }
-    let text = text_of_file(e.at(f), p.text_file, p.source)
+    let text = text_of_file(a, p.text_file, p.source)
     if p.options.preserve_source_newlines { return p.get_effective_lines_between(text, range1.end, range2.pos) }
-    if p.positions_are_on_same_line(text, range1.end, get_start_position_of_range(text, range2.pos, false)) { 0 } else { 1 }
+    one_line_if(!p.positions_are_on_same_line(text, range1.end, get_start_position_of_range(text, range2.pos, false)))
 }
 
 /// Go `getEffectiveLines` with `getLinesBetweenRangeEndAndRangeStart`.
@@ -96,7 +97,7 @@ priv fn Printer.get_lines_between_ranges(mut p: Printer, e: EmitContext, f: ast.
 /// a one-line difference, not zero.
 priv fn Printer.get_effective_lines_between(mut p: Printer, text: [u8], end: u32, pos: u32) -> u32 {
     let lines = p.get_lines_between_positions(text, end, get_start_position_of_range(text, pos, true))
-    count_of_lines(if lines == 0 { p.get_lines_between_positions(text, end, get_start_position_of_range(text, pos, false)) } else { lines })
+    lines_or_zero(if lines == 0 { p.get_lines_between_positions(text, end, get_start_position_of_range(text, pos, false)) } else { lines })
 }
 
 /// Go `getLinesBetweenPositionAndPrecedingNonWhitespaceCharacter`.
@@ -115,14 +116,14 @@ priv fn Printer.get_lines_to_next_character(mut p: Printer, text: [u8], pos: u32
     p.get_lines_between_positions(text, pos, std.num.min(stop_pos, next_pos))
 }
 
-priv fn line_count_of(is_on_new_line: bool) -> u32 { if is_on_new_line { 1 } else { 0 } }
+priv fn one_line_if(is_on_new_line: bool) -> u32 { if is_on_new_line { 1 } else { 0 } }
 
 /// Negative, as in Go, if the child is before its parent and there are lines between them.
 pub fn Printer.get_leading_line_terminator_count(mut p: Printer, e: EmitContext, f: ast.ForestReader, parent_node: ast.NodeId, first_child: Option<ast.NodeId>, format: u32) -> i64 {
     if format & ListFormat.PreserveLines != 0 || p.options.preserve_source_newlines {
         if format & ListFormat.PreferNewLine != 0 { return 1 }
         let a = e.at(f)
-        let .Some(given) = first_child else { return line_count_of(p.current.is_none() || !p.range_is_on_single_line(text_of_file(e.at(f), p.text_file, p.source), a.loc(parent_node))).to_i64() }
+        let .Some(given) = first_child else { return one_line_if(p.current.is_none() || !p.range_is_on_single_line(text_of_file(a, p.text_file, p.source), a.loc(parent_node))).to_i64() }
         // If this child starts at the beginning of a list item in a parent list, its leading
         // line terminators have already been written as the separating line terminators of the
         // parent list. Example:
@@ -142,13 +143,13 @@ pub fn Printer.get_leading_line_terminator_count(mut p: Printer, e: EmitContext,
         // JsxText will be written with its leading whitespace, so don't add more manually.
         if a.kind(given) == .JsxText { return 0 }
         if p.current.is_some() && !ast.position_is_synthesized(a.pos(parent_node)) && !a.node_is_synthesized(given) && a.parent(given).is_none() {
-            let text = text_of_file(e.at(f), p.text_file, p.source)
+            let text = text_of_file(a, p.text_file, p.source)
             if p.options.preserve_source_newlines {
                 let lines = p.get_lines_to_preceding_character(text, a.pos(given), a.pos(parent_node), true)
                 return if lines == 0 { p.get_lines_to_preceding_character(text, a.pos(given), a.pos(parent_node), false) } else { lines }
             }
             let start = get_start_position_of_range(text, a.pos(parent_node), false)
-            return line_count_of(!p.positions_are_on_same_line(text, start, get_start_position_of_range(text, a.pos(given), false))).to_i64()
+            return one_line_if(!p.positions_are_on_same_line(text, start, get_start_position_of_range(text, a.pos(given), false))).to_i64()
         }
         if p.should_emit_on_new_line(e, given, format) { return 1 }
     }
@@ -163,19 +164,19 @@ pub fn Printer.get_separating_line_terminator_count(mut p: Printer, e: EmitConte
         if a.kind(next_node) == .JsxText { return 0 }
         if p.current.is_some() && !a.node_is_synthesized(given) && !a.node_is_synthesized(next_node) {
             if p.options.preserve_source_newlines {
-                if sibling_node_positions_are_comparable(e, f, given, next_node) { return p.get_effective_lines_between(text_of_file(e.at(f), p.text_file, p.source), a.end(given), a.pos(next_node)) }
+                if sibling_node_positions_are_comparable(e, f, given, next_node) { return p.get_effective_lines_between(text_of_file(a, p.text_file, p.source), a.end(given), a.pos(next_node)) }
             } else if original_nodes_have_same_parent(e, f, given, next_node) {
                 // If `preserveSourceNewlines` is `false` we do not intend to preserve the effective lines between the
                 // previous and next node. Instead we naively check whether nodes are on separate lines within the
                 // same node parent. If so, we intend to preserve a single line terminator. This is less precise and
                 // expensive than checking with `preserveSourceNewlines` as above, but the goal is not to preserve the
                 // effective source lines between two sibling nodes.
-                let text = text_of_file(e.at(f), p.text_file, p.source)
-                return line_count_of(!p.positions_are_on_same_line(text, a.end(given), get_start_position_of_range(text, a.pos(next_node), false)))
+                let text = text_of_file(a, p.text_file, p.source)
+                return one_line_if(!p.positions_are_on_same_line(text, a.end(given), get_start_position_of_range(text, a.pos(next_node), false)))
             }
             // If the two nodes are not comparable, add a line terminator based on the format that can indicate
             // whether new lines are preferred or not.
-            return line_count_of(format & ListFormat.PreferNewLine != 0)
+            return one_line_if(format & ListFormat.PreferNewLine != 0)
         }
         if p.should_emit_on_new_line(e, given, format) || p.should_emit_on_new_line(e, next_node, format) { return 1 }
     } else if e.emit_flags(next_node) & EmitFlags.StartOnNewLine != 0 {
@@ -188,17 +189,17 @@ pub fn Printer.get_closing_line_terminator_count(mut p: Printer, e: EmitContext,
     if format & ListFormat.PreserveLines != 0 || p.options.preserve_source_newlines {
         if format & ListFormat.PreferNewLine != 0 { return 1 }
         let a = e.at(f)
-        let .Some(given) = last_child else { return line_count_of(p.current.is_none() || !p.range_is_on_single_line(text_of_file(e.at(f), p.text_file, p.source), a.loc(parent_node))) }
+        let .Some(given) = last_child else { return one_line_if(p.current.is_none() || !p.range_is_on_single_line(text_of_file(a, p.text_file, p.source), a.loc(parent_node))) }
         if p.current.is_some() && !ast.position_is_synthesized(a.pos(parent_node)) && !a.node_is_synthesized(given) && (a.parent(given).is_none() || a.parent(given) == .Some(parent_node)) {
-            let text = text_of_file(e.at(f), p.text_file, p.source)
+            let text = text_of_file(a, p.text_file, p.source)
             if p.options.preserve_source_newlines {
                 let end = greatest_end(a.end(given), children_text_range.end)
                 let lines = p.get_lines_to_next_character(text, end, a.end(parent_node), true)
-                return count_of_lines(if lines == 0 { p.get_lines_to_next_character(text, end, a.end(parent_node), false) } else { lines })
+                return lines_or_zero(if lines == 0 { p.get_lines_to_next_character(text, end, a.end(parent_node), false) } else { lines })
             }
-            return line_count_of(!p.positions_are_on_same_line(text, a.end(parent_node), a.end(given)))
+            return one_line_if(!p.positions_are_on_same_line(text, a.end(parent_node), a.end(given)))
         }
         if p.should_emit_on_new_line(e, given, format) { return 1 }
     }
-    line_count_of(format & ListFormat.MultiLine != 0 && format & ListFormat.NoTrailingNewLine == 0)
+    one_line_if(format & ListFormat.MultiLine != 0 && format & ListFormat.NoTrailingNewLine == 0)
 }
