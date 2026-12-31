@@ -147,7 +147,7 @@ export function parseTest(file) {
             for (const m of text.matchAll(/\/\/\/\s*<reference\s+types\s*=\s*['"]([^'"]+)['"]/g))
                 request("type", m[1], file);
         }
-    for (const type of options.types ?? []) request("type", type, cwd + "/__inferred type names__.ts");
+    for (const type of options.types ?? []) request("type", type, path.posix.join(cwd, "__inferred type names__.ts"));
     if (!requests.length) return [];
     return (variantValues.module?.length ? variantValues.module : [null]).flatMap((module) =>
         (variantValues.moduleResolution?.length ? variantValues.moduleResolution : [null]).map((resolution) => ({

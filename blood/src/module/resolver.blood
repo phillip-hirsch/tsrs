@@ -1,0 +1,465 @@
+namespace module;
+
+/// Go `ResolutionHost`, with the cache of `package.json` files that several programs may share.
+@derive(Copy)
+pub struct ResolutionHost {
+    pub fs: view vfs.FS
+    pub package_json_info_cache: view packagejson.InfoCache
+}
+
+/// Go `DefaultResolver` and `ResolutionData`: finds modules for one project, on any number of threads at once.
+pub struct Resolver {
+    pub options: ResolutionOptions
+    pub base_directory: Vec<u8>
+    pub typings_location: Vec<u8> // of the types that an editor installs by itself; mostly empty
+    pub project_name: Vec<u8>
+    pub content_mappers: ContentMapperResolution
+    pub project_references: Vec<ResolvedProjectReference>
+    /// The extensions of the mappers of this project and of the referenced ones.
+    all_content_mapper_extensions: Vec<Vec<u8>>
+    module_resolution_cache: core.SyncMap // to a number in `modules`
+    type_ref_directive_resolution_cache: core.SyncMap // to a number in `type_reference_directives`
+    modules: Results<ResolvedModule>
+    type_reference_directives: Results<ResolvedTypeReferenceDirective>
+}
+
+/// Go `ResolverOptions`.
+pub struct ResolverOptions {
+    pub options: ResolutionOptions
+    pub base_directory: Vec<u8> // Go asks the host for its current directory
+    pub typings_location: Vec<u8> = []
+    pub project_name: Vec<u8> = []
+    pub content_mappers: ContentMapperResolution = ContentMapperResolution {}
+    /// Requests name a referenced project by its place in this list.
+    pub project_references: Vec<ResolvedProjectReference> = []
+}
+
+pub fn Resolver.new(move o: ResolverOptions) -> Resolver {
+    assert(o.base_directory.len() > 0);
+    let all: Vec<Vec<u8>> = [];
+    for extension in o.content_mappers.extensions { if !all.contains(extension) { all.push(extension.clone()); } }
+    for extension in o.content_mappers.project_reference_extensions { if !all.contains(extension) { all.push(extension.clone()); } }
+    let ResolverOptions { options, base_directory, typings_location, project_name, content_mappers, project_references } = move o;
+    Resolver {
+        options,
+        base_directory,
+        typings_location,
+        project_name,
+        content_mappers,
+        project_references,
+        all_content_mapper_extensions: all,
+        module_resolution_cache: core.SyncMap.new(),
+        type_ref_directive_resolution_cache: core.SyncMap.new(),
+        modules: Results.new<ResolvedModule>(),
+        type_reference_directives: Results.new<ResolvedTypeReferenceDirective>(),
+    }
+}
+
+pub fn Resolver.release(move r: Resolver) {
+    let Resolver { module_resolution_cache, type_ref_directive_resolution_cache, modules, type_reference_directives, .. } = move r;
+    module_resolution_cache.release();
+    type_ref_directive_resolution_cache.release();
+    modules.release();
+    type_reference_directives.release();
+}
+
+/// Lends the result `number` of `resolve_module_name` to `body`.
+pub fn Resolver.with_module<R>(r: Resolver, number: u32, body: |ResolvedModule| -> R from { body }) -> R { r.modules.with(number, body) }
+
+/// The same for the results of `resolve_type_reference_directive`.
+pub fn Resolver.with_type_reference_directive<R>(r: Resolver, number: u32, body: |ResolvedTypeReferenceDirective| -> R from { body }) -> R {
+    r.type_reference_directives.with(number, body)
+}
+
+/// Go `resolutionState`, the part that stays as it is during a resolution.
+struct Request {
+    resolver: view Resolver
+    fs: view vfs.FS
+    packages: view packagejson.InfoCache
+    options: view core.CompilerOptions
+    name: [u8]
+    containing_directory: [u8]
+    conditions: view Vec<Vec<u8>>
+    content_mapper_extensions: view Vec<Vec<u8>>
+    content_mapper_file_matcher: view Option<contentmapper.FileMatcher>
+    containing_directory_has_trailing_separator: bool = false // for the trace
+    is_config_lookup: bool = false
+    resolve_package_directory_only: bool = false
+}
+
+/// Go `resolutionState`, the part that changes. It owns all it has, since the checker of borrows can't tell which borrowed value would end up in it.
+struct State {
+    tracer: diagnostics.Tracer = diagnostics.Tracer { on: false }
+    features: u32
+    extensions: u32
+    esm_mode: bool = false
+    /// The extension of the candidate comes from a `package.json` or `paths` and not from the module name, so the checker must not ask for it to
+    /// be removed there.
+    candidate_ending_is_from_config: bool = false
+    resolved_package_directory: bool = false
+    diagnostics: Vec<ast.Diagnostic> = []
+    /// The first file that was skipped because no content mapper includes it.
+    unclaimed_candidate: Vec<u8> = []
+    key: Vec<u8> = [] // for lookups in caches
+}
+
+/// Go `resolved`. `.None` in its place means that the search goes on, and an empty path that it ended without a file.
+struct Resolved {
+    path: Vec<u8> = []
+    extension: Vec<u8> = []
+    package_id: PackageId = PackageId {}
+    original_path: Vec<u8> = []
+    resolved_using_ts_extension: bool = false
+    resolved_using_extra_extensions: bool = false
+}
+
+fn is_resolved(r: Option<Resolved>) -> bool { if r is .Some(found) { found.path.len() > 0 } else { false } }
+
+/// The options of a project reference, or else those of the project.
+fn Resolver.options_for(r: Resolver, redirect: Option<u64>) -> view ResolutionOptions {
+    if redirect is .Some(index) { return r.project_references[index].options; }
+    r.options
+}
+
+/// Go `newResolutionState`.
+fn Resolver.request(r: Resolver, host: ResolutionHost, name: [u8], containing_directory: [u8], mode: core.ModuleKind, redirect: Option<u64>) -> Request {
+    let o: view ResolutionOptions = r.options_for(redirect);
+    if redirect is .Some(index) {
+        let reference: view ResolvedProjectReference = r.project_references[index];
+        return Request {
+            resolver: r,
+            fs: host.fs,
+            packages: host.package_json_info_cache,
+            options: o.compiler_options,
+            name,
+            containing_directory,
+            conditions: o.conditions_for(mode),
+            content_mapper_extensions: reference.content_mapper_extensions,
+            content_mapper_file_matcher: reference.content_mapper_file_matcher,
+        };
+    }
+    Request {
+        resolver: r,
+        fs: host.fs,
+        packages: host.package_json_info_cache,
+        options: o.compiler_options,
+        name,
+        containing_directory,
+        conditions: o.conditions_for(mode),
+        content_mapper_extensions: r.content_mappers.extensions,
+        content_mapper_file_matcher: r.content_mappers.file_matcher,
+    }
+}
+
+/// The rest of Go `newResolutionState`.
+fn ResolutionOptions.state(o: ResolutionOptions, is_type_reference_directive: bool, mode: core.ModuleKind, move tracer: diagnostics.Tracer) -> State {
+    State {
+        tracer: move tracer,
+        features: o.features,
+        extensions: if is_type_reference_directive { DECLARATION } else { o.extensions },
+        esm_mode: mode == core.ModuleKind.ES_NEXT && o.kind != .Bundler,
+    }
+}
+
+fn Resolver.new_tracer(r: Resolver) -> diagnostics.Tracer { diagnostics.Tracer { on: r.options.compiler_options.trace_resolution.is_true() } }
+
+/// Go `traceResolutionUsingProjectReference`.
+fn Resolver.trace_project_reference(r: Resolver, mut tracer: diagnostics.Tracer, redirect: Option<u64>) {
+    if redirect is .Some(index) { tracer.write1(diagnostics.USING_COMPILER_OPTIONS_OF_PROJECT_REFERENCE_REDIRECT_0, r.project_references[index].config_name); }
+}
+
+/// The bytes for Go's cache keys. No path has a zero byte, so the end of the directory is clear, and all after the name has a fixed length.
+fn cache_key(containing_directory: [u8], name: [u8], mode: core.ModuleKind, redirect: Option<u64>, from_inferred_types_containing_file: bool) -> Vec<u8> {
+    let key: Vec<u8> = Vec.with_capacity(containing_directory.len() + name.len() + 5);
+    key.push_bytes(containing_directory);
+    key.push(0);
+    key.push_bytes(name);
+    let project = if redirect is .Some(index) { index + 1 } else { 0 };
+    key.push((project & 0xff).to_u8());
+    key.push((project >> 8 & 0xff).to_u8());
+    key.push((project >> 16).to_u8());
+    key.push((mode.value & 0xff).to_u8() | (if from_inferred_types_containing_file { 0x80u8 } else { 0u8 }));
+    key
+}
+
+/// Go `ResolveTypeReferenceDirective`. Returns the number of the result, and the trace if the options ask for one.
+pub fn Resolver.resolve_type_reference_directive(
+    r: Resolver,
+    host: ResolutionHost,
+    name: [u8],
+    containing_file: [u8],
+    mode: core.ModuleKind,
+    redirect: Option<u64>,
+) -> (u32, Vec<diagnostics.Trace>) needs { std.os.Libc } {
+    let containing_directory = tspath.directory(containing_file);
+    let from_inferred_types_containing_file = tspath.base_name(containing_file).eq(INFERRED_TYPES_CONTAINING_FILE);
+    let key = cache_key(containing_directory, name, mode, redirect, from_inferred_types_containing_file);
+    let hash = core.hash_bytes(key);
+    let tracer = r.new_tracer();
+    if !tracer.on && r.type_ref_directive_resolution_cache.load(hash, key) is .Some(known) { return (known, []); }
+
+    let request = r.request(host, name, containing_directory, mode, redirect);
+    let (type_roots, from_config) = request.options.get_effective_type_roots(r.base_directory);
+    if tracer.on {
+        tracer.write3(diagnostics.RESOLVING_TYPE_REFERENCE_DIRECTIVE_0_CONTAINING_FILE_1_ROOT_DIRECTORY_2, name, containing_file, join(type_roots, ","));
+        r.trace_project_reference(mut tracer, redirect);
+    }
+    let state = r.options_for(redirect).state(true, mode, move tracer);
+    let result = request.resolve_type_reference_directive(mut state, type_roots, from_config, from_inferred_types_containing_file);
+    if state.tracer.on { trace_type_reference_directive_result(mut state.tracer, name, result); }
+    let number = r.type_reference_directives.add(result.hash(), move result, same_type_reference_directives);
+    r.type_ref_directive_resolution_cache.store(hash, key, number);
+    (number, move state.tracer.traces)
+}
+
+/// Go `ResolveModuleName`. Returns the number of the result, and the trace if the options ask for one.
+pub fn Resolver.resolve_module_name(
+    r: Resolver,
+    host: ResolutionHost,
+    name: [u8],
+    containing_file: [u8],
+    mode: core.ModuleKind,
+    redirect: Option<u64>,
+) -> (u32, Vec<diagnostics.Trace>) needs { std.os.Libc } {
+    r.resolve_module_name_worker(host, name, containing_file, tspath.directory(containing_file), mode, redirect)
+}
+
+pub fn Resolver.resolve_module_name_from_directory(
+    r: Resolver,
+    host: ResolutionHost,
+    name: [u8],
+    containing_directory: [u8],
+    mode: core.ModuleKind,
+) -> (u32, Vec<diagnostics.Trace>) needs { std.os.Libc } {
+    r.resolve_module_name_worker(host, name, containing_directory, containing_directory, mode, .None)
+}
+
+/// Go `resolveModuleName`.
+fn Resolver.resolve_module_name_worker(
+    r: Resolver,
+    host: ResolutionHost,
+    name: [u8],
+    containing_file: [u8],
+    containing_directory: [u8],
+    mode: core.ModuleKind,
+    redirect: Option<u64>,
+) -> (u32, Vec<diagnostics.Trace>) needs { std.os.Libc } {
+    let key = cache_key(containing_directory, name, mode, redirect, false);
+    let hash = core.hash_bytes(key);
+    let tracer = r.new_tracer();
+    if !tracer.on && r.module_resolution_cache.load(hash, key) is .Some(known) { return (known, []); }
+
+    let options: view ResolutionOptions = r.options_for(redirect);
+    if tracer.on {
+        tracer.write2(diagnostics.RESOLVING_MODULE_0_FROM_1, name, containing_file);
+        r.trace_project_reference(mut tracer, redirect);
+        let message = if options.compiler_options.module_resolution != options.kind { diagnostics.MODULE_RESOLUTION_KIND_IS_NOT_SPECIFIED_USING_0 } else { diagnostics.EXPLICITLY_SPECIFIED_MODULE_RESOLUTION_KIND_COLON_0 };
+        tracer.write1(message, options.kind.name());
+    }
+    let request = r.request(host, name, containing_directory, mode, redirect);
+    let state = options.state(false, mode, move tracer);
+    let result = request.resolve_node_like(mut state);
+    if !result.is_resolved() { result.unclaimed_content_mapper_file = move state.unclaimed_candidate; state.unclaimed_candidate = []; }
+    if state.tracer.on {
+        if !result.is_resolved() {
+            state.tracer.write1(diagnostics.MODULE_NAME_0_WAS_NOT_RESOLVED, name);
+        } else if result.package_id.name.len() > 0 {
+            state.tracer.write3(diagnostics.MODULE_NAME_0_WAS_SUCCESSFULLY_RESOLVED_TO_1_WITH_PACKAGE_ID_2, name, result.resolved_file_name, result.package_id.to_bytes());
+        } else {
+            state.tracer.write2(diagnostics.MODULE_NAME_0_WAS_SUCCESSFULLY_RESOLVED_TO_1, name, result.resolved_file_name);
+        }
+    }
+    let final_result = r.try_resolve_from_typings_location(host, name, containing_directory, move result, mut state.tracer);
+    let number = r.modules.add(final_result.hash(), move final_result, same_modules);
+    (r.module_resolution_cache.load_or_store(hash, key, number), move state.tracer.traces)
+}
+
+/// Go `ResolvePackageDirectory`: the directory of a package, as `resolved_file_name`. It isn't cached.
+pub fn Resolver.resolve_package_directory(
+    r: Resolver,
+    host: ResolutionHost,
+    name: [u8],
+    containing_file: [u8],
+    mode: core.ModuleKind,
+    redirect: Option<u64>,
+) -> Option<ResolvedModule> needs { std.os.Libc } {
+    let containing_directory = tspath.directory(containing_file);
+    let request = r.request(host, name, containing_directory, mode, redirect);
+    let state = r.options_for(redirect).state(false, mode, diagnostics.Tracer { on: false });
+    if tspath.is_external_module_name_relative(name) {
+        let directory = tspath.resolve(containing_directory, name);
+        if !host.fs.directory_exists(directory) { return .None; }
+        let resolved = if request.real_path_if_different(mut state, directory) is .Some(real) { Resolved { path: real, original_path: directory } } else { Resolved { path: directory } };
+        return .Some(request.create_resolved_module_handling_symlink(mut state, .Some(move resolved)));
+    }
+    request.resolve_package_directory_only = true;
+    let result = request.load_module_from_nearest_node_modules_directory(mut state, false);
+    if !is_resolved(result) { return .None; }
+    .Some(request.create_resolved_module_handling_symlink(mut state, move result))
+}
+
+/// Looks for types where an editor installs them, if the module has none.
+fn Resolver.try_resolve_from_typings_location(
+    r: Resolver,
+    host: ResolutionHost,
+    name: [u8],
+    containing_directory: [u8],
+    move original: ResolvedModule,
+    mut tracer: diagnostics.Tracer,
+) -> ResolvedModule needs { std.os.Libc } {
+    if r.typings_location.len() == 0 || tspath.is_external_module_name_relative(name) { return original; }
+    if original.is_resolved() && (tspath.is_one_of(original.extension, tspath.SUPPORTED_TS_EXTENSIONS_FLAT) || original.extension.view_of().eq(".json")) { return original; }
+    let request = r.request(host, name, containing_directory, core.ModuleKind.NONE, .None);
+    let state = r.options.state(false, core.ModuleKind.NONE, std.mem.replace(mut tracer, diagnostics.Tracer { on: false }));
+    state.tracer.write3(diagnostics.AUTO_DISCOVERY_FOR_TYPINGS_IS_ENABLED_IN_PROJECT_0_RUNNING_EXTRA_RESOLUTION_PASS_FOR_MODULE_1_USING_CACHE_LOCATION_2, r.project_name, name, r.typings_location);
+    let found = request.load_module_from_immediate_node_modules_directory(mut state, DECLARATION, r.typings_location, false);
+    if found.is_none() {
+        tracer = move state.tracer;
+        return original;
+    }
+    let result = create_resolved_module(state, move found, true);
+    let diagnostics = move original.resolution_diagnostics;
+    for d in result.resolution_diagnostics { diagnostics.push(d.clone()); }
+    result.resolution_diagnostics = diagnostics;
+    tracer = move state.tracer;
+    result
+}
+
+/// Go `resolveConfig`.
+fn Resolver.resolve_config(r: Resolver, host: ResolutionHost, name: [u8], containing_file: [u8]) -> ResolvedModule needs { std.os.Libc } {
+    let request = r.request(host, name, tspath.directory(containing_file), core.ModuleKind.COMMON_JS, .None);
+    request.is_config_lookup = true;
+    let state = r.options.state(false, core.ModuleKind.COMMON_JS, diagnostics.Tracer { on: false });
+    state.extensions = JSON;
+    request.resolve_node_like(mut state)
+}
+
+/// Go `ResolveConfig`: the file that `extends` in a `tsconfig.json` names.
+pub fn resolve_config(name: [u8], containing_file: [u8], fs: vfs.FS) -> ResolvedModule needs { std.os.Libc } {
+    let options = ResolutionOptions.new(core.CompilerOptions { module_resolution: .NodeNext });
+    let resolver = Resolver.new(ResolverOptions { options, base_directory: tspath.directory(containing_file).to_vec() });
+    let packages = packagejson.InfoCache.new(fs.case_sensitivity());
+    let result = resolver.resolve_config(ResolutionHost { fs, package_json_info_cache: packages }, name, containing_file);
+    resolver.release();
+    packages.release();
+    result
+}
+
+fn trace_type_reference_directive_result(mut tracer: diagnostics.Tracer, name: [u8], result: ResolvedTypeReferenceDirective) {
+    let primary = if result.primary { "true" } else { "false" };
+    if !result.is_resolved() {
+        tracer.write1(diagnostics.TYPE_REFERENCE_DIRECTIVE_0_WAS_NOT_RESOLVED, name);
+    } else if result.package_id.name.len() > 0 {
+        let args: Vec<Vec<u8>> = [name.to_vec(), result.resolved_file_name.clone(), result.package_id.to_bytes(), std.bytes.of_str(primary)];
+        tracer.traces.push(diagnostics.Trace { message: diagnostics.TYPE_REFERENCE_DIRECTIVE_0_WAS_SUCCESSFULLY_RESOLVED_TO_1_WITH_PACKAGE_ID_2_PRIMARY_COLON_3, args });
+    } else {
+        tracer.write3(diagnostics.TYPE_REFERENCE_DIRECTIVE_0_WAS_SUCCESSFULLY_RESOLVED_TO_1_PRIMARY_COLON_2, name, result.resolved_file_name, primary);
+    }
+}
+
+/// Go `strings.Join`.
+fn join(parts: [Vec<u8>], separator: [u8]) -> Vec<u8> {
+    let result: Vec<u8> = [];
+    for i in 0..parts.len() {
+        if i > 0 { result.push_bytes(separator); }
+        result.push_bytes(parts[i]);
+    }
+    result
+}
+
+fn get_conditions(options: core.CompilerOptions, mode: core.ModuleKind) -> Vec<Vec<u8>> {
+    let kind = options.get_module_resolution_kind();
+    let is_import = mode == core.ModuleKind.ES_NEXT || mode == core.ModuleKind.NONE && kind == .Bundler;
+    let conditions: Vec<Vec<u8>> = [std.bytes.of_str(if is_import { "import" } else { "require" })];
+    if options.no_dts_resolution != .True { conditions.push(b"types".to_vec()); }
+    if kind != .Bundler { conditions.push(b"node".to_vec()); }
+    for condition in options.custom_conditions { conditions.push(condition.clone()); }
+    conditions
+}
+
+fn get_node_resolution_features(options: core.CompilerOptions) -> u32 {
+    let features = match options.get_module_resolution_kind() {
+        .Node16 => FEATURES_NODE16
+        .NodeNext => FEATURES_NODE_NEXT
+        .Bundler => FEATURES_BUNDLER
+        _ => 0
+    };
+    match options.resolve_package_json_exports {
+        .True => features |= FEATURE_EXPORTS,
+        .False => features = features & (FEATURES_ALL ^ FEATURE_EXPORTS),
+        .Unknown => {}
+    }
+    match options.resolve_package_json_imports {
+        .True => features |= FEATURE_IMPORTS,
+        .False => features = features & (FEATURES_ALL ^ FEATURE_IMPORTS),
+        .Unknown => {}
+    }
+    features
+}
+
+/// Go `GetAutomaticTypeDirectiveNames`: what the option `types` stands for. A `*` in it means all packages of types in the usual directories.
+pub fn get_automatic_type_directive_names(options: core.CompilerOptions, base_directory: [u8], fs: vfs.FS) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    let .Some(types) = options.types else { return [] };
+    if !options.uses_wildcard_types() { return types.clone(); }
+    let wildcard_matches: Vec<Vec<u8>> = [];
+    let (type_roots, _) = options.get_effective_type_roots(base_directory);
+    for root in type_roots {
+        if !fs.directory_exists(root) { continue; }
+        let names = fs.with_accessible_entries(root, { entries => entries.directories.clone() });
+        for i in 0..names.len() {
+            let name = names.at(i);
+            // A package with `"typings": null` was made for a package that has its own types.
+            if !is_not_needed_package(tspath.resolve(tspath.resolve(root, name), "package.json"), fs) && !name.starts_with(".") { wildcard_matches.push(name.to_vec()); }
+        }
+    }
+    let result: core.ByteMap<()> = core.ByteMap.new();
+    for t in types {
+        if t.view_of().eq("*") { for name in wildcard_matches { result.set(name, ()); } } else { result.set(t, ()); }
+    }
+    [result.key_at(i).to_vec() for i in 0..result.len()]
+}
+
+priv fn is_not_needed_package(package_json: [u8], fs: vfs.FS) -> bool needs { std.os.Libc } {
+    if !fs.file_exists(package_json) { return false; }
+    let .Some(text) = fs.read_file(package_json) else { return false };
+    if packagejson.parse(text) is .Some(fields) { fields.typings.null } else { false }
+}
+
+fn hash_result(path: [u8], original_path: [u8], extension: [u8], package_id: PackageId, flags: u64) -> u64 {
+    let hash = std.hash.wyhash(path, flags);
+    hash = std.hash.wyhash(original_path, hash);
+    hash = std.hash.wyhash(extension, hash);
+    hash = std.hash.wyhash(package_id.name, hash);
+    hash = std.hash.wyhash(package_id.sub_module_name, hash);
+    hash = std.hash.wyhash(package_id.version, hash);
+    std.hash.wyhash(package_id.peer_dependencies, hash)
+}
+
+fn same_package_ids(a: PackageId, b: PackageId) -> bool {
+    a.name == b.name && a.sub_module_name == b.sub_module_name && a.version == b.version && a.peer_dependencies == b.peer_dependencies
+}
+
+priv fn bit(value: bool, number: u32) -> u64 { if value { 1u64 << number.to_u64() } else { 0 } }
+
+fn ResolvedModule.hash(m: ResolvedModule) -> u64 {
+    let flags = bit(m.is_external_library_import, 0) | bit(m.resolved_using_ts_extension, 1) | bit(m.resolved_using_extra_extensions, 2);
+    let hash = hash_result(m.resolved_file_name, m.original_path, m.extension, m.package_id, flags);
+    std.hash.wyhash(m.unclaimed_content_mapper_file, std.hash.wyhash(m.alternate_result, hash))
+}
+
+/// Results with diagnostics are rare, and are kept apart.
+fn same_modules(a: ResolvedModule, b: ResolvedModule) -> bool {
+    a.resolution_diagnostics.len() == 0 && b.resolution_diagnostics.len() == 0 && a.resolved_file_name == b.resolved_file_name && a.original_path == b.original_path
+        && a.extension == b.extension && a.is_external_library_import == b.is_external_library_import && a.resolved_using_ts_extension == b.resolved_using_ts_extension
+        && a.resolved_using_extra_extensions == b.resolved_using_extra_extensions && a.alternate_result == b.alternate_result
+        && a.unclaimed_content_mapper_file == b.unclaimed_content_mapper_file && same_package_ids(a.package_id, b.package_id)
+}
+
+fn ResolvedTypeReferenceDirective.hash(d: ResolvedTypeReferenceDirective) -> u64 {
+    hash_result(d.resolved_file_name, d.original_path, [], d.package_id, bit(d.is_external_library_import, 0) | bit(d.primary, 1))
+}
+
+fn same_type_reference_directives(a: ResolvedTypeReferenceDirective, b: ResolvedTypeReferenceDirective) -> bool {
+    a.resolution_diagnostics.len() == 0 && b.resolution_diagnostics.len() == 0 && a.resolved_file_name == b.resolved_file_name && a.original_path == b.original_path
+        && a.primary == b.primary && a.is_external_library_import == b.is_external_library_import && same_package_ids(a.package_id, b.package_id)
+}

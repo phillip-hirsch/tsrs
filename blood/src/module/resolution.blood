@@ -1,0 +1,1152 @@
+namespace module;
+
+/// Go calls it with `["/node_modules/"]` only.
+fn is_in_node_modules(path: [u8]) -> bool { path.find(0, path.len(), "/node_modules/") < path.len() }
+
+fn Request.containing_directory_path(r: Request) -> Vec<u8> {
+    if r.containing_directory_has_trailing_separator { return tspath.ensure_trailing_directory_separator(r.containing_directory); }
+    r.containing_directory.to_vec()
+}
+
+fn Request.directory_exists(r: Request, mut s: State, directory: [u8]) -> bool needs { std.os.Libc } {
+    if r.fs.directory_exists(directory) { return true; }
+    s.tracer.write1(diagnostics.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, directory);
+    false
+}
+
+fn Request.resolve_type_reference_directive(r: Request, mut s: State, type_roots: [Vec<u8>], from_config: bool, from_inferred_types_containing_file: bool) -> ResolvedTypeReferenceDirective needs { std.os.Libc } {
+    // Primary lookup
+    if type_roots.len() > 0 {
+        if s.tracer.on { s.tracer.write1(diagnostics.RESOLVING_WITH_PRIMARY_SEARCH_PATH_0, join(type_roots, ", ")); }
+        for root in type_roots {
+            let found = r.resolve_from_one_type_root(mut s, root, from_config);
+            if found.is_some() { return r.create_resolved_type_reference_directive(mut s, move found, true); }
+        }
+    } else {
+        s.tracer.write(diagnostics.ROOT_DIRECTORY_CANNOT_BE_DETERMINED_SKIPPING_PRIMARY_SEARCH_PATHS);
+    }
+
+    // Secondary lookup
+    let resolved: Option<Resolved> = .None;
+    if !from_config || !from_inferred_types_containing_file {
+        if s.tracer.on { s.tracer.write1(diagnostics.LOOKING_UP_IN_NODE_MODULES_FOLDER_INITIAL_LOCATION_0, r.containing_directory_path()); }
+        if !tspath.is_external_module_name_relative(r.name) {
+            resolved = r.load_module_from_nearest_node_modules_directory(mut s, false);
+        } else {
+            resolved = r.node_load_module_by_relative_name(mut s, DECLARATION, normalize_path_for_cjs_resolution(r.containing_directory, r.name), true);
+        }
+    } else {
+        s.tracer.write(diagnostics.RESOLVING_TYPE_REFERENCE_DIRECTIVE_FOR_PROGRAM_THAT_SPECIFIES_CUSTOM_TYPE_ROOTS_SKIPPING_LOOKUP_IN_NODE_MODULES_FOLDER);
+    }
+    r.create_resolved_type_reference_directive(mut s, move resolved, false)
+}
+
+/// The body of the loops in Go's `resolveTypeReferenceDirective` and `resolveFromTypeRoot`. Roots from the options have files and directories, as
+/// modules do, and the usual ones only directories.
+fn Request.resolve_from_one_type_root(r: Request, mut s: State, root: [u8], from_config: bool) -> Option<Resolved> needs { std.os.Libc } {
+    let candidate = r.get_candidate_from_type_root(mut s, root);
+    if !r.directory_exists(mut s, root) { return .None; }
+    if from_config && !candidate.directory_only {
+        if r.load_module_from_file(mut s, DECLARATION, candidate) is .Some(found) {
+            found.package_id = r.get_package_id_of_file(mut s, found.path);
+            return .Some(found);
+        }
+    }
+    r.load_node_module_from_directory(mut s, DECLARATION, candidate, true)
+}
+
+fn Request.get_candidate_from_type_root(r: Request, mut s: State, root: [u8]) -> ResolutionCandidate {
+    if tspath.base_name(root).eq("@types") && tspath.base_name(tspath.directory(root)).eq("node_modules") {
+        return resolution_candidate_from_directory_path(root, trace_mangled_name(mut s, r.name));
+    }
+    resolution_candidate_from_directory_path(root, r.name)
+}
+
+/// Go's `resolutionState.mangleScopedPackageName`.
+fn trace_mangled_name(mut s: State, name: [u8]) -> Vec<u8> {
+    let mangled = mangle_scoped_package_name(name);
+    if s.tracer.on && !mangled.view_of().eq(name) { s.tracer.write1(diagnostics.SCOPED_PACKAGE_DETECTED_LOOKING_IN_0, mangled); }
+    mangled
+}
+
+/// The option `typeRoots` also helps to find modules, after `node_modules` had none.
+fn Request.resolve_from_type_root(r: Request, mut s: State) -> Option<Resolved> needs { std.os.Libc } {
+    let .Some(roots) = r.options.type_roots else { return .None };
+    for root in roots {
+        let found = r.resolve_from_one_type_root(mut s, root, true);
+        if found.is_some() { return found; }
+    }
+    .None
+}
+
+/// The `package.json` that `directory` belongs to, and the length of its own directory, which is the start of `directory`.
+fn Request.get_package_scope_for_path(r: Request, mut s: State, directory: [u8]) -> (packagejson.Info, u64) needs { std.os.Libc } {
+    let length = directory.len();
+    loop {
+        let info = r.get_package_json_info(mut s, directory[..length]);
+        if info.exists() { return (move info, length); }
+        let parent_length = if tspath.next_ancestor(directory[..length], r.resolver.typings_location) is .Some(parent) { parent.len() } else { length };
+        if parent_length == length { return (move info, length); }
+        info.release();
+        length = parent_length;
+    }
+}
+
+fn Request.resolve_node_like(r: Request, mut s: State) -> ResolvedModule needs { std.os.Libc } {
+    if s.tracer.on {
+        let conditions: Vec<Vec<u8>> = [];
+        for condition in r.conditions {
+            let quoted = b"'".to_vec();
+            quoted.push_bytes(condition);
+            quoted.push('\'');
+            conditions.push(quoted);
+        }
+        s.tracer.write2(diagnostics.RESOLVING_IN_0_MODE_WITH_CONDITIONS_1, if s.esm_mode { "ESM" } else { "CJS" }, join(conditions, ", "));
+    }
+    let result = r.resolve_node_like_worker(mut s);
+    if s.resolved_package_directory && !r.is_config_lookup && s.features & FEATURE_EXPORTS != 0 && s.extensions & (TYPE_SCRIPT | DECLARATION) != 0
+        && !tspath.is_external_module_name_relative(r.name) && result.is_resolved() && result.is_external_library_import
+        && !extension_is_ok(TYPE_SCRIPT | DECLARATION, result.extension) && r.has_condition("import")
+    {
+        s.tracer.write(diagnostics.RESOLUTION_OF_NON_RELATIVE_NAME_FAILED_TRYING_WITH_MODERN_NODE_RESOLUTION_FEATURES_DISABLED_TO_SEE_IF_NPM_LIBR_6277);
+        s.features = s.features & (FEATURES_ALL ^ FEATURE_EXPORTS);
+        s.extensions = s.extensions & (TYPE_SCRIPT | DECLARATION);
+        let count = s.diagnostics.len();
+        let without_exports = r.resolve_node_like_worker(mut s);
+        if without_exports.is_resolved() && without_exports.is_external_library_import { result.alternate_result = move without_exports.resolved_file_name; }
+        s.diagnostics.truncate(count);
+    }
+    result
+}
+
+fn Request.resolve_node_like_worker(r: Request, mut s: State) -> ResolvedModule needs { std.os.Libc } {
+    let resolved = r.try_load_module_using_optional_resolution_settings(mut s);
+    if resolved.is_some() { return r.create_resolved_module_handling_symlink(mut s, move resolved); }
+
+    if tspath.is_external_module_name_relative(r.name) {
+        let found = r.node_load_module_by_relative_name(mut s, s.extensions, normalize_path_for_cjs_resolution(r.containing_directory, r.name), true);
+        let is_external = if found is .Some(f) { is_in_node_modules(f.path) } else { false };
+        return create_resolved_module(s, move found, is_external);
+    }
+    if s.features & FEATURE_IMPORTS != 0 && r.name.starts_with("#") {
+        let found = r.load_module_from_imports(mut s);
+        if found.is_some() { return r.create_resolved_module_handling_symlink(mut s, move found); }
+    }
+    if s.features & FEATURE_SELF_NAME != 0 {
+        let found = r.load_module_from_self_name_reference(mut s);
+        if found.is_some() { return r.create_resolved_module_handling_symlink(mut s, move found); }
+    }
+    if r.name.count_byte(':') > 0 {
+        if s.tracer.on { s.tracer.write2(diagnostics.SKIPPING_MODULE_0_THAT_LOOKS_LIKE_AN_ABSOLUTE_URI_TARGET_FILE_TYPES_COLON_1, r.name, extensions_text(s.extensions)); }
+        return create_resolved_module(s, .None, false);
+    }
+    if s.tracer.on { s.tracer.write2(diagnostics.LOADING_MODULE_0_FROM_NODE_MODULES_FOLDER_TARGET_FILE_TYPES_COLON_1, r.name, extensions_text(s.extensions)); }
+    let found = r.load_module_from_nearest_node_modules_directory(mut s, false);
+    if found.is_none() && s.extensions & DECLARATION != 0 { found = r.resolve_from_type_root(mut s); }
+    if found.is_some() { return r.create_resolved_module_handling_symlink(mut s, move found); }
+    create_resolved_module(s, .None, false)
+}
+
+fn Request.load_module_from_self_name_reference(r: Request, mut s: State) -> Option<Resolved> needs { std.os.Libc } {
+    let (scope, length) = r.get_package_scope_for_path(mut s, r.containing_directory);
+    let result = if scope.contents is .Some(p) { std.sync.Shared.with(p, { json => r.load_module_from_own_exports(mut s, json, r.containing_directory[..length]) }) } else { .None };
+    scope.release();
+    result
+}
+
+/// The rest of Go's `loadModuleFromSelfNameReference`.
+fn Request.load_module_from_own_exports(r: Request, mut s: State, json: packagejson.PackageJson, directory: [u8]) -> Option<Resolved> needs { std.os.Libc } {
+    if json.fields.exports.is_falsy() || !json.fields.name.valid { return .None; }
+    let .Some(subpath) = subpath_of(r.name, json.fields.text(json.fields.name.value)) else { return .None };
+    // With `allowJs` and `declaration`, a package that imports itself should find its own JavaScript before the declarations made from it. Otherwise
+    // the lookup has two passes, as in `node_modules`, where types higher up win over untyped packages.
+    if r.options.get_allow_js() && !is_in_node_modules(r.containing_directory) { return r.load_module_from_exports(mut s, json, directory, s.extensions, subpath); }
+    let extensions = s.extensions;
+    let found = r.load_module_from_exports(mut s, json, directory, extensions & (TYPE_SCRIPT | DECLARATION), subpath);
+    if found.is_some() { return found; }
+    r.load_module_from_exports(mut s, json, directory, extensions & (JAVA_SCRIPT | JSON), subpath)
+}
+
+/// What follows the package name in a module name, after a `.`. `.None` if the module name doesn't start with the parts of the package name.
+fn subpath_of(name: [u8], package_name: [u8]) -> Option<Vec<u8>> {
+    let parts = tspath.get_path_components(name);
+    let name_parts = tspath.get_path_components(package_name);
+    if parts.len() < name_parts.len() { return .None; }
+    for i in 0..name_parts.len() { if parts[i] != name_parts[i] { return .None; } }
+    let subpath = b".".to_vec();
+    for i in name_parts.len()..parts.len() { subpath = tspath.combine_paths(subpath, parts[i]); }
+    .Some(subpath)
+}
+
+fn Request.load_module_from_imports(r: Request, mut s: State) -> Option<Resolved> needs { std.os.Libc } {
+    if r.name.eq("#") || r.name.starts_with("#/") && s.features & FEATURE_IMPORTS_PATTERN_ROOT == 0 {
+        s.tracer.write1(diagnostics.INVALID_IMPORT_SPECIFIER_0_HAS_NO_POSSIBLE_RESOLUTIONS, r.name);
+        return .None;
+    }
+    let (scope, length) = r.get_package_scope_for_path(mut s, r.containing_directory);
+    let result: Option<Resolved> = .None;
+    if scope.contents is .Some(p) {
+        let directory = r.containing_directory[..length];
+        result = std.sync.Shared.with(p, { json =>
+            if json.fields.imports.kind != .Object {
+                s.tracer.write1(diagnostics.X_PACKAGE_JSON_SCOPE_0_HAS_NO_IMPORTS_DEFINED, directory);
+                return Option<Resolved>.None;
+            }
+            let found = r.load_module_from_exports_or_imports(mut s, s.extensions, r.name, json.fields.imports, json, directory, true);
+            if found.is_none() { s.tracer.write2(diagnostics.IMPORT_SPECIFIER_0_DOES_NOT_EXIST_IN_PACKAGE_JSON_SCOPE_AT_PATH_1, r.name, directory); }
+            found
+        });
+    } else {
+        s.tracer.write1(diagnostics.DIRECTORY_0_HAS_NO_CONTAINING_PACKAGE_JSON_SCOPE_IMPORTS_WILL_NOT_RESOLVE, r.containing_directory);
+    }
+    scope.release();
+    result
+}
+
+fn Request.load_module_from_exports(r: Request, mut s: State, json: packagejson.PackageJson, directory: [u8], extensions: u32, subpath: [u8]) -> Option<Resolved> needs { std.os.Libc } {
+    let exports = json.fields.exports;
+    if exports.is_falsy() { return .None; }
+    let kind = json.fields.object_kind(exports);
+    if subpath.eq(".") {
+        let main_export = packagejson.JsonValue.new_missing();
+        if exports.kind == .String || exports.kind == .Array || kind == .Conditions {
+            main_export = exports;
+        } else if exports.kind == .Object {
+            if json.fields.get(exports, ".") is .Some(dot) { main_export = dot; }
+        }
+        if main_export.is_present() {
+            let target = Target { value: main_export, is_imports: false, module_name: subpath, subpath: "", is_pattern: false, key: "." };
+            return r.load_module_from_target_export_or_import(mut s, extensions, json, directory, target);
+        }
+    } else if kind == .Subpaths {
+        let found = r.load_module_from_exports_or_imports(mut s, extensions, subpath, exports, json, directory, false);
+        if found.is_some() { return found; }
+    }
+    s.tracer.write2(diagnostics.EXPORT_SPECIFIER_0_DOES_NOT_EXIST_IN_PACKAGE_JSON_SCOPE_AT_PATH_1, subpath, directory);
+    .None
+}
+
+/// A part of `exports` or `imports`, and how the module name led to it.
+@derive(Copy)
+struct Target {
+    value: packagejson.JsonValue
+    is_imports: bool
+    module_name: [u8]
+    subpath: [u8] // what takes the place of `*`, or is put at the end
+    is_pattern: bool
+    key: [u8]
+}
+
+fn Request.load_module_from_exports_or_imports(
+    r: Request,
+    mut s: State,
+    extensions: u32,
+    module_name: [u8],
+    table: packagejson.JsonValue,
+    json: packagejson.PackageJson,
+    directory: [u8],
+    is_imports: bool,
+) -> Option<Resolved> needs { std.os.Libc } {
+    if !module_name.ends_with("/") && module_name.count_byte('*') == 0 {
+        if json.fields.get(table, module_name) is .Some(value) {
+            let target = Target { value, is_imports, module_name, subpath: "", is_pattern: false, key: module_name };
+            return r.load_module_from_target_export_or_import(mut s, extensions, json, directory, target);
+        }
+    }
+    // Go sorts the keys and takes the first one that matches. No two keys that match are equal in that order.
+    let best: Option<u64> = .None;
+    let trailers = s.features & FEATURE_EXPORTS_PATTERN_TRAILERS != 0;
+    for i in 0..table.len() {
+        let key = json.fields.key_of(table, i);
+        if match_pattern_key(key, module_name, trailers).is_none() { continue; }
+        if best is .Some(b) && compare_pattern_keys(json.fields.key_of(table, b), key) != .Greater { continue; }
+        best = .Some(i);
+    }
+    let .Some(index) = best else { return .None };
+    let key = json.fields.key_of(table, index);
+    let (start, end, is_pattern) = core.unwrap(match_pattern_key(key, module_name, trailers));
+    let target = Target { value: json.fields.element(table, index), is_imports, module_name, subpath: module_name[start..end], is_pattern, key };
+    r.load_module_from_target_export_or_import(mut s, extensions, json, directory, target)
+}
+
+/// Where in `name` the part is that a key with a `*`, or with a `/` at its end, leaves open, and whether it is a pattern.
+fn match_pattern_key(key: [u8], name: [u8], trailers: bool) -> Option<(u64, u64, bool)> {
+    let stars = key.count_byte('*');
+    if stars != 1 && !key.ends_with("/") { return .None; }
+    let star = key.find_byte(0, key.len(), '*');
+    // Go stops with an error if the parts around the star overlap in the name, as in `./a*a` for `./a`.
+    if trailers && star + 1 < key.len() && name.len() + 1 >= key.len() && name.starts_with(key[..star]) && name.ends_with(key[star + 1..]) {
+        return .Some((star, name.len() + star + 1 - key.len(), true));
+    }
+    if key.ends_with("*") && name.starts_with(key[..key.len() - 1]) { return .Some((key.len() - 1, name.len(), true)); }
+    if name.starts_with(key) { return .Some((key.len(), name.len(), false)); }
+    .None
+}
+
+fn trace_invalid_target(mut s: State, directory: [u8], target: Target) {
+    s.tracer.write2(diagnostics.X_PACKAGE_JSON_SCOPE_0_HAS_INVALID_TYPE_FOR_TARGET_OF_SPECIFIER_1, directory, target.module_name);
+}
+
+fn Request.load_module_from_target_export_or_import(r: Request, mut s: State, extensions: u32, json: packagejson.PackageJson, directory: [u8], target: Target) -> Option<Resolved> needs { std.os.Libc } {
+    let value = target.value;
+    match value.kind {
+        .String => return r.load_module_from_target_string(mut s, extensions, json, directory, target),
+        .Object => {
+            s.tracer.write(diagnostics.ENTERING_CONDITIONAL_EXPORTS);
+            for i in 0..value.len() {
+                let condition = json.fields.key_of(value, i);
+                if !r.condition_matches(condition) {
+                    s.tracer.write1(diagnostics.SAW_NON_MATCHING_CONDITION_0, condition);
+                    continue;
+                }
+                s.tracer.write2(diagnostics.MATCHED_0_CONDITION_1, if target.is_imports { "imports" } else { "exports" }, condition);
+                let inner = target.with_value(json.fields.element(value, i));
+                let found = r.load_module_from_target_export_or_import(mut s, extensions, json, directory, inner);
+                if found.is_some() {
+                    if is_resolved(found) { s.tracer.write1(diagnostics.RESOLVED_UNDER_CONDITION_0, condition); }
+                    s.tracer.write(diagnostics.EXITING_CONDITIONAL_EXPORTS);
+                    return found;
+                }
+                s.tracer.write1(diagnostics.FAILED_TO_RESOLVE_UNDER_CONDITION_0, condition);
+            }
+            s.tracer.write(diagnostics.EXITING_CONDITIONAL_EXPORTS);
+            return .None;
+        }
+        .Array => {
+            if value.len() == 0 {
+                trace_invalid_target(mut s, directory, target);
+                return .None;
+            }
+            for i in 0..value.len() {
+                let inner = target.with_value(json.fields.element(value, i));
+                let found = r.load_module_from_target_export_or_import(mut s, extensions, json, directory, inner);
+                if found.is_some() { return found; }
+            }
+        }
+        .Null => {
+            s.tracer.write2(diagnostics.X_PACKAGE_JSON_SCOPE_0_EXPLICITLY_MAPS_SPECIFIER_1_TO_NULL, directory, target.module_name);
+            return .Some(Resolved {});
+        }
+        _ => {}
+    }
+    trace_invalid_target(mut s, directory, target);
+    .None
+}
+
+fn Target.with_value(t: Target, value: packagejson.JsonValue) -> Target {
+    Target { value, is_imports: t.is_imports, module_name: t.module_name, subpath: t.subpath, is_pattern: t.is_pattern, key: t.key }
+}
+
+/// The first case of Go's `loadModuleFromTargetExportOrImport`.
+fn Request.load_module_from_target_string(r: Request, mut s: State, extensions: u32, json: packagejson.PackageJson, directory: [u8], target: Target) -> Option<Resolved> needs { std.os.Libc } {
+    let text = json.fields.string_of(target.value);
+    if !target.is_pattern && target.subpath.len() > 0 && !text.ends_with("/") {
+        trace_invalid_target(mut s, directory, target);
+        return .None;
+    }
+    let kind = if target.is_imports { "imports" } else { "exports" };
+    if !text.starts_with("./") {
+        if !target.is_imports || text.starts_with("../") || text.starts_with("/") || tspath.is_rooted_disk_path(text) {
+            trace_invalid_target(mut s, directory, target);
+            return .None;
+        }
+        // An import may lead to another package.
+        let name = target.fill(text);
+        if s.tracer.on {
+            s.tracer.write3(diagnostics.USING_0_SUBPATH_1_WITH_TARGET_2, kind, target.key, name);
+            s.tracer.write2(diagnostics.RESOLVING_MODULE_0_FROM_1, name, tspath.ensure_trailing_directory_separator(directory));
+        }
+        let inner = Request {
+            resolver: r.resolver,
+            fs: r.fs,
+            packages: r.packages,
+            options: r.options,
+            name: name.view_of(),
+            containing_directory: directory,
+            conditions: r.conditions,
+            content_mapper_extensions: r.content_mapper_extensions,
+            content_mapper_file_matcher: r.content_mapper_file_matcher,
+            containing_directory_has_trailing_separator: true,
+            is_config_lookup: r.is_config_lookup,
+            resolve_package_directory_only: r.resolve_package_directory_only,
+        };
+        let found = inner.resolve_node_like(mut s);
+        if !found.is_resolved() { return .None; }
+        return .Some(Resolved {
+            path: move found.resolved_file_name,
+            extension: move found.extension,
+            package_id: move found.package_id,
+            original_path: move found.original_path,
+            resolved_using_ts_extension: found.resolved_using_ts_extension,
+        });
+    }
+    if has_forbidden_part(text[2..]) || has_forbidden_part(target.subpath[tspath.get_root_length(target.subpath)..]) {
+        trace_invalid_target(mut s, directory, target);
+        return .None;
+    }
+    let target_path = target.fill(text);
+    s.tracer.write3(diagnostics.USING_0_SUBPATH_1_WITH_TARGET_2, kind, target.key, target_path);
+    let final_path = resolution_candidate_from_directory_path(directory, target_path);
+    let found = r.try_load_input_file_for_path(mut s, final_path, target.subpath, directory, target.is_imports);
+    if found.is_none() { found = r.load_file_name_from_package_json_field(mut s, extensions, final_path, text); }
+    let .Some(f) = move found else { return .None };
+    f.package_id = r.get_package_id(mut s, f.path, json, directory);
+    .Some(f)
+}
+
+/// The target with the open part of the module name in its place.
+fn Target.fill(t: Target, text: [u8]) -> Vec<u8> {
+    let result: Vec<u8> = [];
+    if !t.is_pattern {
+        result.push_bytes(text);
+        result.push_bytes(t.subpath);
+        return result;
+    }
+    push_replaced(mut result, text, t.subpath, text.len());
+    result
+}
+
+/// Go `strings.Replace` of `*`, at most `count` times.
+fn push_replaced(mut result: Vec<u8>, text: [u8], replacement: [u8], count: u64) {
+    let start: u64 = 0;
+    for _ in 0..count {
+        let star = text.find_byte(start, text.len(), '*');
+        if star == text.len() { break; }
+        result.push_bytes(text[start..star]);
+        result.push_bytes(replacement);
+        start = star + 1;
+    }
+    result.push_bytes(text[start..]);
+}
+
+/// Whether a relative path has a part `.`, `..` or `node_modules`.
+fn has_forbidden_part(path: [u8]) -> bool {
+    let start: u64 = 0;
+    loop {
+        let end = path.find_byte(start, path.len(), '/');
+        let part = path[start..end];
+        if part.eq(".") || part.eq("..") || part.eq("node_modules") { return true; }
+        if end == path.len() { return false; }
+        start = end + 1;
+    }
+}
+
+/// If the target is an output of this project, finds the source file that it is made from, so that a package can import itself before it is built.
+/// Unlike older versions, this doesn't guess the root.
+fn Request.try_load_input_file_for_path(r: Request, mut s: State, candidate: ResolutionCandidate, entry: [u8], package_directory: [u8], is_imports: bool) -> Option<Resolved> needs { std.os.Libc } {
+    if candidate.directory_only || r.is_config_lookup { return .None; }
+    let o: view core.CompilerOptions = r.options;
+    if o.declaration_dir.len() == 0 && o.out_dir.len() == 0 || is_in_node_modules(candidate.path) { return .None; }
+    let case_sensitivity = r.fs.case_sensitivity();
+    if o.config_file_path.len() > 0 && !case_sensitivity.contains_path(package_directory, o.config_file_path) { return .None; }
+    if o.root_dir.len() == 0 && o.config_file_path.len() == 0 {
+        let message = if is_imports { diagnostics.THE_PROJECT_ROOT_IS_AMBIGUOUS_BUT_IS_REQUIRED_TO_RESOLVE_IMPORT_MAP_ENTRY_0_IN_FILE_1_SUPPLY_THE_ROOT_DIR_COMP_2210 } else { diagnostics.THE_PROJECT_ROOT_IS_AMBIGUOUS_BUT_IS_REQUIRED_TO_RESOLVE_EXPORT_MAP_ENTRY_0_IN_FILE_1_SUPPLY_THE_ROOT_DIR_COMP_2209 };
+        let package_path = tspath.resolve(package_directory, "package.json");
+        s.diagnostics.push(ast.new_diagnostic(core.new_text_range(0, 0), message, [if entry.len() == 0 { "." } else { core.display(entry) }, core.display(package_path)]));
+        return .Some(Resolved {});
+    }
+    // Without the option `rootDir`, the directory of the `tsconfig.json` is the root.
+    let root_dir = if o.root_dir.len() > 0 { o.root_dir.view_of() } else { tspath.directory(o.config_file_path) };
+    for output in [o.declaration_dir.view_of(), o.out_dir.view_of()] {
+        if output.len() == 0 { continue; }
+        let .Some(fragment) = case_sensitivity.relative_path_from_directory(output, candidate.path) else { continue };
+        let possible_input = tspath.resolve_relative(root_dir, fragment);
+        for extension in [".mjs", ".cjs", ".js", ".json", ".d.mts", ".d.cts", ".d.ts"] {
+            if !tspath.file_extension_is(possible_input, extension) { continue; }
+            for input_extension in tspath.get_possible_original_input_extension_for_extension(possible_input) {
+                if !extension_is_ok(s.extensions, input_extension) { continue; }
+                let input = tspath.change_extension(possible_input, input_extension);
+                if !r.fs.file_exists(input) { continue; }
+                let found = r.load_file_name_from_package_json_field(mut s, s.extensions, resolution_candidate_from_file_name(move input), "");
+                if found.is_some() { return found; }
+            }
+        }
+        if o.declaration_dir == o.out_dir { break; }
+    }
+    .None
+}
+
+fn Request.load_module_from_nearest_node_modules_directory(r: Request, mut s: State, types_scope_only: bool) -> Option<Resolved> needs { std.os.Libc } {
+    // Up to two passes. First the TypeScript files and declarations of the package, or else the declarations of its `@types` package, in each
+    // `node_modules` on the way up. Then its JavaScript in each of them.
+    let priority_extensions = s.extensions & (TYPE_SCRIPT | DECLARATION);
+    let secondary_extensions = s.extensions & (JAVA_SCRIPT | JSON);
+    if priority_extensions != 0 {
+        if s.tracer.on { s.tracer.write1(diagnostics.SEARCHING_ALL_ANCESTOR_NODE_MODULES_DIRECTORIES_FOR_PREFERRED_EXTENSIONS_COLON_0, extensions_text(priority_extensions)); }
+        let found = r.load_module_from_nearest_node_modules_directory_worker(mut s, priority_extensions, types_scope_only);
+        if found.is_some() { return found; }
+    }
+    if secondary_extensions == 0 || types_scope_only { return .None; }
+    if s.tracer.on { s.tracer.write1(diagnostics.SEARCHING_ALL_ANCESTOR_NODE_MODULES_DIRECTORIES_FOR_FALLBACK_EXTENSIONS_COLON_0, extensions_text(secondary_extensions)); }
+    r.load_module_from_nearest_node_modules_directory_worker(mut s, secondary_extensions, types_scope_only)
+}
+
+fn Request.load_module_from_nearest_node_modules_directory_worker(r: Request, mut s: State, extensions: u32, types_scope_only: bool) -> Option<Resolved> needs { std.os.Libc } {
+    let directory = r.containing_directory;
+    loop {
+        if !tspath.base_name(directory).eq("node_modules") {
+            let found = r.load_module_from_immediate_node_modules_directory(mut s, extensions, directory, types_scope_only);
+            if found.is_some() { return found; }
+        }
+        let .Some(parent) = tspath.next_ancestor(directory, "") else { return .None };
+        directory = parent;
+    }
+}
+
+fn Request.load_module_from_immediate_node_modules_directory(r: Request, mut s: State, extensions: u32, directory: [u8], types_scope_only: bool) -> Option<Resolved> needs { std.os.Libc } {
+    let node_modules = tspath.resolve(directory, "node_modules");
+    if !r.directory_exists(mut s, node_modules) { return .None; }
+    if !types_scope_only {
+        let found = r.load_module_from_specific_node_modules_directory(mut s, extensions, r.name, node_modules);
+        if found.is_some() { return found; }
+    }
+    if extensions & DECLARATION == 0 { return .None; }
+    let at_types = tspath.resolve(node_modules, "@types");
+    if !r.directory_exists(mut s, at_types) { return .None; }
+    let mangled = trace_mangled_name(mut s, r.name);
+    r.load_module_from_specific_node_modules_directory(mut s, DECLARATION, mangled, at_types)
+}
+
+/// A module name with its package, in one `node_modules`.
+struct PackageRequest {
+    candidate: ResolutionCandidate
+    package_directory: Vec<u8>
+    rest: [u8] // the name without that of the package
+}
+
+fn Request.load_module_from_specific_node_modules_directory(r: Request, mut s: State, extensions: u32, module_name: [u8], node_modules: [u8]) -> Option<Resolved> needs { std.os.Libc } {
+    let candidate = resolution_candidate_from_directory_path(node_modules, module_name);
+    let (package_name, rest) = parse_package_name(module_name);
+    let package_directory = if package_name.len() == 0 { candidate.as_directory_path().to_vec() } else { tspath.resolve(node_modules, path_for_dynamic_resolution(node_modules, package_name, true)) };
+    if r.resolve_package_directory_only {
+        return if r.fs.directory_exists(package_directory) { .Some(Resolved { path: package_directory }) } else { .None };
+    }
+    let p = PackageRequest { candidate, package_directory, rest };
+
+    // First a `package.json` inside of the package, as in `node_modules/foo/bar/package.json`.
+    let info = r.get_package_json_info(mut s, p.candidate.as_directory_path());
+    if rest.len() > 0 {
+        let root = packagejson.Info.new_missing();
+        if info.exists() {
+            // But only if the package has no `exports`, which may lead elsewhere.
+            if s.features & FEATURE_EXPORTS != 0 {
+                root.release();
+                root = r.get_package_json_info(mut s, p.package_directory);
+            }
+            if !root.holds({ json => json.fields.exports.is_present() }) {
+                let found = r.load_module_from_file(mut s, extensions, p.candidate);
+                if found.is_none() {
+                    found = r.load_node_module_from_directory_worker(mut s, extensions, p.candidate.as_directory_path(), info, p.candidate.as_directory_path());
+                    if move found is .Some(f) {
+                        f.package_id = r.get_package_id_from(mut s, f.path, info, p.candidate.as_directory_path());
+                        found = .Some(f);
+                    } else { found = .None; }
+                }
+                if found.is_some() {
+                    root.release();
+                    info.release();
+                    return found;
+                }
+            }
+        }
+        info.release();
+        info = move root;
+        // Go asks again if the package has none, which the trace shows.
+        if !info.exists() {
+            info.release();
+            info = r.get_package_json_info(mut s, p.package_directory);
+        }
+    }
+    let found = r.load_module_from_package(mut s, extensions, p, info);
+    info.release();
+    found
+}
+
+/// The rest of Go's `loadModuleFromSpecificNodeModulesDirectory`, where `info` is about the package itself.
+fn Request.load_module_from_package(r: Request, mut s: State, extensions: u32, p: PackageRequest, info: packagejson.Info) -> Option<Resolved> needs { std.os.Libc } {
+    let .Some(shared) = info.contents else { return r.load_package_candidate(mut s, extensions, p.candidate, p, info) };
+    s.resolved_package_directory = true;
+    // `exports` go before all other lookups and block them. A `null` there doesn't: https://github.com/microsoft/TypeScript/pull/49327
+    if s.features & FEATURE_EXPORTS != 0 && info.holds({ json => !json.fields.exports.is_falsy() }) {
+        return std.sync.Shared.with(shared, { json => r.load_module_from_exports(mut s, json, p.info_directory(), extensions, tspath.combine_paths(".", p.rest)) });
+    }
+    if p.rest.len() == 0 { return r.load_package_candidate(mut s, extensions, p.candidate, p, info); }
+    let found = std.sync.Shared.with(shared, { json =>
+        json.trace_version_paths(mut s.tracer);
+        let .Some(versions) = json.version_paths else { return Option<Resolved>.None };
+        let v: view packagejson.VersionPaths = versions.view();
+        s.tracer.write3(diagnostics.X_PACKAGE_JSON_HAS_A_TYPES_VERSIONS_ENTRY_0_THAT_MATCHES_COMPILER_VERSION_1_LOOKING_FOR_A_PATTERN_TO_MATCH_MODULE_NAME_2, v.version, core.VERSION, p.rest);
+        r.try_load_module_using_paths(mut s, extensions, p.rest, p.package_directory, v.paths, { mut s, extensions, candidate => r.load_package_candidate(mut s, extensions, candidate, p, info) })
+    });
+    if found.is_some() { return found; }
+    r.load_package_candidate(mut s, extensions, p.candidate, p, info)
+}
+
+/// The directory of the `package.json` that decides.
+fn PackageRequest.info_directory(p: PackageRequest) -> [u8] {
+    if p.rest.len() == 0 { return p.candidate.as_directory_path(); }
+    p.package_directory
+}
+
+/// Go's closure `loader` in `loadModuleFromSpecificNodeModulesDirectory`.
+fn Request.load_package_candidate(r: Request, mut s: State, extensions: u32, candidate: ResolutionCandidate, p: PackageRequest, info: packagejson.Info) -> Option<Resolved> needs { std.os.Libc } {
+    let found: Option<Resolved> = .None;
+    if p.rest.len() > 0 || !s.esm_mode { found = r.load_module_from_file(mut s, extensions, candidate); }
+    if found.is_none() { found = r.load_node_module_from_directory_worker(mut s, extensions, candidate.as_directory_path(), info, p.info_directory()); }
+    if found.is_none() && p.rest.len() == 0 && s.esm_mode && info.holds({ json => json.fields.exports.kind == .NotPresent || json.fields.exports.kind == .Null }) {
+        // An ES module finds no `index` elsewhere, but a package without `main` and `exports` still means its `index.js`.
+        found = r.load_module_from_file(mut s, extensions, resolution_candidate_from_directory_path(candidate.as_directory_path(), "index.js"));
+    }
+    let .Some(f) = move found else { return .None };
+    f.package_id = r.get_package_id_from(mut s, f.path, info, p.info_directory());
+    .Some(f)
+}
+
+fn Request.create_resolved_module_handling_symlink(r: Request, mut s: State, move resolved: Option<Resolved>) -> ResolvedModule needs { std.os.Libc } {
+    let .Some(f) = move resolved else { return create_resolved_module(s, .None, false) };
+    let is_external_library_import = is_in_node_modules(f.path);
+    if is_external_library_import && f.original_path.len() == 0 && r.should_resolve_symlink(f.path) {
+        if r.real_path_if_different(mut s, f.path) is .Some(real) { f.original_path = std.mem.replace(mut f.path, real); }
+    }
+    create_resolved_module(s, .Some(f), is_external_library_import)
+}
+
+/// Whether a file with this name is loaded from where its links lead.
+fn Request.should_resolve_symlink(r: Request, file_name: [u8]) -> bool {
+    r.options.preserve_symlinks != .True && is_in_node_modules(file_name) && !tspath.is_external_module_name_relative(r.name)
+}
+
+fn create_resolved_module(s: State, move resolved: Option<Resolved>, is_external_library_import: bool) -> ResolvedModule {
+    let result = ResolvedModule { resolution_diagnostics: s.diagnostics.clone() };
+    let .Some(found) = move resolved else { return result };
+    result.resolved_file_name = move found.path;
+    result.original_path = move found.original_path;
+    result.extension = move found.extension;
+    result.package_id = move found.package_id;
+    result.is_external_library_import = is_external_library_import;
+    result.resolved_using_ts_extension = found.resolved_using_ts_extension;
+    result.resolved_using_extra_extensions = found.resolved_using_extra_extensions;
+    result
+}
+
+fn Request.create_resolved_type_reference_directive(r: Request, mut s: State, move resolved: Option<Resolved>, primary: bool) -> ResolvedTypeReferenceDirective needs { std.os.Libc } {
+    let result = ResolvedTypeReferenceDirective { resolution_diagnostics: s.diagnostics.clone() };
+    let .Some(found) = move resolved else { return result };
+    if found.path.len() == 0 { return result; }
+    assert(tspath.extension_is_ts(found.extension));
+    result.primary = primary;
+    result.package_id = move found.package_id;
+    result.is_external_library_import = is_in_node_modules(found.path);
+    if r.options.preserve_symlinks != .True && r.real_path_if_different(mut s, found.path) is .Some(real) {
+        result.resolved_file_name = real;
+        result.original_path = move found.path;
+    } else {
+        result.resolved_file_name = move found.path;
+    }
+    result
+}
+
+/// Go `getOriginalAndResolvedFileName`: the real path of a file with links. If only the case differs, the name stays as it is, so that
+/// `forceConsistentCasingInFileNames` can report it.
+fn Request.real_path_if_different(r: Request, mut s: State, file_name: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let real = r.real_path(mut s, file_name);
+    if r.fs.case_sensitivity().compare_paths(file_name, real) == .Equal { .None } else { .Some(real) }
+}
+
+fn Request.try_load_module_using_optional_resolution_settings(r: Request, mut s: State) -> Option<Resolved> needs { std.os.Libc } {
+    let found = r.try_load_module_using_paths_if_eligible(mut s);
+    if found.is_some() || !tspath.is_external_module_name_relative(r.name) { return found; }
+    r.try_load_module_using_root_dirs(mut s)
+}
+
+fn Request.try_load_module_using_paths_if_eligible(r: Request, mut s: State) -> Option<Resolved> needs { std.os.Libc } {
+    if r.options.path_count() == 0 || tspath.path_is_relative(r.name) { return .None; }
+    let .Some(paths) = r.options.paths else { return .None };
+    s.tracer.write1(diagnostics.X_PATHS_OPTION_IS_SPECIFIED_LOOKING_FOR_A_PATTERN_TO_MATCH_MODULE_NAME_0, r.name);
+    let base_directory = r.options.get_paths_base_path(r.resolver.base_directory);
+    r.try_load_module_using_paths(mut s, s.extensions, r.name, base_directory, paths, { mut s, extensions, candidate => r.node_load_module_by_relative_name(mut s, extensions, candidate, true) })
+}
+
+/// Go's `loader` is `resolutionKindSpecificLoader`: how to look for the module that a pattern leads to.
+fn Request.try_load_module_using_paths(
+    r: Request,
+    mut s: State,
+    extensions: u32,
+    module_name: [u8],
+    containing_directory: [u8],
+    paths: core.PathMappings,
+    loader: |mut State, u32, ResolutionCandidate| -> Option<Resolved> from { loader },
+) -> Option<Resolved> needs { std.os.Libc } {
+    let .Some(index) = paths.match_pattern_or_exact(module_name) else { return .None };
+    let key = paths.key_at(index);
+    let matched_star = paths.pattern_at(index).matched_text(key, module_name);
+    s.tracer.write2(diagnostics.MODULE_NAME_0_MATCHED_PATTERN_1, module_name, key);
+    for substitution in paths.substitutions_at(index) {
+        let path: Vec<u8> = [];
+        push_replaced(mut path, substitution, matched_star, 1);
+        let candidate = resolution_candidate_from_directory_path(containing_directory, path);
+        s.tracer.write2(diagnostics.TRYING_SUBSTITUTION_0_CANDIDATE_MODULE_LOCATION_COLON_1, substitution, path);
+        // The extension may come from the substitution. Then it isn't in the module name, and the checker must not look for it there.
+        let extension = tspath.try_get_extension_from_path(substitution);
+        let saved = s.candidate_ending_is_from_config;
+        if extension.len() > 0 {
+            if r.try_file(mut s, candidate, extension) is .Some(file) { return .Some(Resolved { path: file, extension: extension.to_vec() }); }
+            s.candidate_ending_is_from_config = true;
+        }
+        let found = loader(mut s, extensions, candidate);
+        s.candidate_ending_is_from_config = saved;
+        if found.is_some() { return found; }
+    }
+    .None
+}
+
+fn Request.try_load_module_using_root_dirs(r: Request, mut s: State) -> Option<Resolved> needs { std.os.Libc } {
+    let root_dirs: view Vec<Vec<u8>> = r.options.root_dirs;
+    if root_dirs.len() == 0 { return .None; }
+    s.tracer.write1(diagnostics.X_ROOT_DIRS_OPTION_IS_SET_USING_IT_TO_RESOLVE_RELATIVE_MODULE_NAME_0, r.name);
+    let candidate = resolution_candidate_from_directory_path(r.containing_directory, r.name);
+    let matched: Option<u64> = .None;
+    for i in 0..root_dirs.len() {
+        let is_longest = candidate.has_directory_prefix(root_dirs[i]) && (if matched is .Some(m) { root_dirs[m].len() < root_dirs[i].len() } else { true });
+        if s.tracer.on {
+            let is_longest_text = if is_longest { "true" } else { "false" };
+            s.tracer.write3(diagnostics.CHECKING_IF_0_IS_THE_LONGEST_MATCHING_PREFIX_FOR_1_2, tspath.ensure_trailing_directory_separator(root_dirs[i]), candidate.to_bytes(), is_longest_text);
+        }
+        if is_longest { matched = .Some(i); }
+    }
+    let .Some(index) = matched else { return .None };
+    let matched_root_dir = root_dirs[index].view_of();
+    let suffix = candidate.relative_to_directory(matched_root_dir);
+    if s.tracer.on {
+        let root_text = tspath.ensure_trailing_directory_separator(matched_root_dir);
+        s.tracer.write2(diagnostics.LONGEST_MATCHING_PREFIX_FOR_0_IS_1, candidate.to_bytes(), root_text);
+        s.tracer.write3(diagnostics.LOADING_0_FROM_THE_ROOT_DIR_1_CANDIDATE_LOCATION_2, suffix, root_text, candidate.to_bytes());
+    }
+    let found = r.node_load_module_by_relative_name(mut s, s.extensions, candidate, true);
+    if found.is_some() { return found; }
+    s.tracer.write(diagnostics.TRYING_OTHER_ENTRIES_IN_ROOT_DIRS);
+    for root_dir in root_dirs {
+        if root_dir.view_of().eq(matched_root_dir) { continue; }
+        let .Some(other) = move_to_root_dir(suffix, matched_root_dir, root_dir) else { continue };
+        if s.tracer.on { s.tracer.write3(diagnostics.LOADING_0_FROM_THE_ROOT_DIR_1_CANDIDATE_LOCATION_2, suffix, root_dir, other.to_bytes()); }
+        let found = r.node_load_module_by_relative_name(mut s, s.extensions, other, true);
+        if found.is_some() { return found; }
+    }
+    s.tracer.write(diagnostics.MODULE_RESOLUTION_USING_ROOT_DIRS_HAS_FAILED);
+    .None
+}
+
+/// The candidate `suffix` under another root. `.None` if a name from an editor can't be one on a disk.
+fn move_to_root_dir(suffix: [u8], from: [u8], to: [u8]) -> Option<ResolutionCandidate> {
+    if tspath.is_encoded_dynamic_file_name(to) {
+        if tspath.is_encoded_dynamic_file_name(from) { return .Some(resolution_candidate_from_dynamic_logical_path(to, tspath.decode_dynamic_uri_path(suffix))); }
+        return .Some(resolution_candidate_from_dynamic_logical_path(to, suffix));
+    }
+    if tspath.is_encoded_dynamic_file_name(from) {
+        let .Some(path) = tspath.decode_dynamic_uri_path_for_disk(suffix) else { return .None };
+        return .Some(resolution_candidate_from_disk_logical_path(to, path, suffix.len() == 0 || tspath.has_trailing_directory_separator(suffix)));
+    }
+    .Some(resolution_candidate_from_relative_path(to, suffix))
+}
+
+fn Request.node_load_module_by_relative_name(r: Request, mut s: State, extensions: u32, candidate: ResolutionCandidate, consider_package_json: bool) -> Option<Resolved> needs { std.os.Libc } {
+    if s.tracer.on { s.tracer.write2(diagnostics.LOADING_MODULE_AS_FILE_SLASH_FOLDER_CANDIDATE_MODULE_LOCATION_0_TARGET_FILE_TYPES_COLON_1, candidate.to_bytes(), extensions_text(extensions)); }
+    if !candidate.directory_only {
+        if !r.directory_exists(mut s, tspath.directory(candidate.path)) { return .None; }
+        let found = r.load_module_from_file(mut s, extensions, candidate);
+        if move found is .Some(f) {
+            if consider_package_json { f.package_id = r.get_package_id_of_file(mut s, f.path); }
+            return .Some(f);
+        }
+    }
+    if !r.fs.directory_exists(candidate.as_directory_path()) {
+        if s.tracer.on { s.tracer.write1(diagnostics.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, candidate.to_bytes()); }
+        return .None;
+    }
+    // A relative import in an ES module never means a directory, neither by its `package.json` nor by an `index.js`.
+    if s.esm_mode { return .None; }
+    r.load_node_module_from_directory(mut s, extensions, candidate, consider_package_json)
+}
+
+fn Request.load_module_from_file(r: Request, mut s: State, extensions: u32, candidate: ResolutionCandidate) -> Option<Resolved> needs { std.os.Libc } {
+    // ./foo.js -> ./foo.ts
+    let found = r.load_module_from_file_no_implicit_extensions(mut s, extensions, candidate);
+    // ./foo -> ./foo.ts
+    if found.is_some() || s.esm_mode { return found; }
+    r.try_adding_extensions(mut s, candidate.path, tspath.directory(candidate.path), extensions, "")
+}
+
+fn Request.load_module_from_file_no_implicit_extensions(r: Request, mut s: State, extensions: u32, candidate: ResolutionCandidate) -> Option<Resolved> needs { std.os.Libc } {
+    if tspath.base_name(candidate.path).count_byte('.') == 0 { return .None; } // without an extension there is no such file
+    let all: view Vec<Vec<u8>> = r.resolver.all_content_mapper_extensions;
+    if s.extensions & TYPE_SCRIPT != 0 && all.len() > 0 {
+        let (extensionless, extension) = candidate.split_extension(all.view_of());
+        if !contains(r.content_mapper_extensions.view_of(), extension) && contains(all.view_of(), extension) {
+            // Only a referenced project has a mapper for this extension, so exactly its files resolve, and others as if there was no mapper.
+            let found = r.try_mapped_project_reference_source(mut s, extensionless, extension);
+            if found.is_some() { return found; }
+        }
+    }
+    let (extensionless, extension) = candidate.split_extension(r.content_mapper_extensions.view_of());
+    if s.tracer.on { s.tracer.write2(diagnostics.FILE_NAME_0_HAS_A_1_EXTENSION_STRIPPING_IT, candidate.to_bytes(), extension); }
+    r.try_adding_extensions(mut s, extensionless, tspath.directory(candidate.path), extensions, extension)
+}
+
+fn contains(list: [Vec<u8>], text: [u8]) -> bool {
+    for item in list { if item.view_of().eq(text) { return true; } }
+    false
+}
+
+/// The extensions to try for a name whose own extension was one of each group, in order.
+const TRY_FOR_MTS: [(u32, str); 3] = [(TYPE_SCRIPT, ".mts"), (DECLARATION, ".d.mts"), (JAVA_SCRIPT, ".mjs")];
+const TRY_FOR_CTS: [(u32, str); 3] = [(TYPE_SCRIPT, ".cts"), (DECLARATION, ".d.cts"), (JAVA_SCRIPT, ".cjs")];
+const TRY_FOR_JSON: [(u32, str); 2] = [(DECLARATION, ".d.json.ts"), (JSON, ".json")];
+const TRY_FOR_TSX: [(u32, str); 5] = [(TYPE_SCRIPT, ".tsx"), (TYPE_SCRIPT, ".ts"), (DECLARATION, ".d.ts"), (JAVA_SCRIPT, ".jsx"), (JAVA_SCRIPT, ".js")];
+const TRY_FOR_TS: [(u32, str); 5] = [(TYPE_SCRIPT, ".ts"), (TYPE_SCRIPT, ".tsx"), (DECLARATION, ".d.ts"), (JAVA_SCRIPT, ".js"), (JAVA_SCRIPT, ".jsx")];
+
+fn Request.try_adding_extensions(r: Request, mut s: State, extensionless: [u8], directory: [u8], extensions: u32, original: [u8]) -> Option<Resolved> needs { std.os.Libc } {
+    if directory.len() > 0 && !r.fs.directory_exists(directory) { return .None; }
+    if tspath.is_one_of(original, [".mjs", ".mts", ".d.mts"]) { return r.try_extensions(mut s, TRY_FOR_MTS, extensionless, extensions, !original.eq(".mjs")); }
+    if tspath.is_one_of(original, [".cjs", ".cts", ".d.cts"]) { return r.try_extensions(mut s, TRY_FOR_CTS, extensionless, extensions, !original.eq(".cjs")); }
+    if original.eq(".json") { return r.try_extensions(mut s, TRY_FOR_JSON, extensionless, extensions, false); }
+    if tspath.is_one_of(original, [".tsx", ".jsx"]) { return r.try_extensions(mut s, TRY_FOR_TSX, extensionless, extensions, original.eq(".tsx")); }
+    if original.len() == 0 || tspath.is_one_of(original, [".ts", ".d.ts", ".js"]) {
+        let found = r.try_extensions(mut s, TRY_FOR_TS, extensionless, extensions, original.eq(".ts") || original.eq(".d.ts"));
+        if found.is_some() || !r.is_config_lookup { return found; }
+        return r.try_extension(mut s, ".json", extensionless, false);
+    }
+    if s.extensions & TYPE_SCRIPT != 0 && contains(r.content_mapper_extensions.view_of(), original) {
+        if r.try_extension(mut s, original, extensionless, false) is .Some(found) {
+            found.resolved_using_extra_extensions = true;
+            return .Some(found);
+        }
+    }
+    let file_name = tspath.append_suffix(extensionless, original);
+    if extensions & DECLARATION == 0 || tspath.is_declaration_file_name(file_name) { return .None; }
+    // Several mappers may have extensions that end alike, and any of them may be in the name of the declarations.
+    let extension = original;
+    while extension.len() > 0 {
+        let declaration = b".d".to_vec();
+        declaration.push_bytes(extension);
+        declaration.push_bytes(".ts");
+        let found = r.try_extension(mut s, declaration, file_name[..file_name.len() - extension.len()], false);
+        if found.is_some() { return found; }
+        extension = tspath.get_longest_extension_from_path(extension[1..], r.content_mapper_extensions.view_of(), .CaseSensitive);
+    }
+    .None
+}
+
+fn Request.try_extensions(r: Request, mut s: State, attempts: [(u32, str)], extensionless: [u8], extensions: u32, original_is_ts: bool) -> Option<Resolved> needs { std.os.Libc } {
+    for (kind, extension) in attempts {
+        if extensions & kind == 0 { continue; }
+        let found = r.try_extension(mut s, extension, extensionless, original_is_ts && kind != JAVA_SCRIPT);
+        if found.is_some() { return found; }
+    }
+    .None
+}
+
+fn Request.try_extension(r: Request, mut s: State, extension: [u8], extensionless: [u8], resolved_using_ts_extension: bool) -> Option<Resolved> needs { std.os.Libc } {
+    let candidate = resolution_candidate_from_file_name(tspath.append_suffix(extensionless, extension));
+    let .Some(path) = r.try_file(mut s, candidate, extension) else { return .None };
+    .Some(Resolved { path, extension: extension.to_vec(), resolved_using_ts_extension: !s.candidate_ending_is_from_config && resolved_using_ts_extension })
+}
+
+/// The name of the file, which may have one of the option `moduleSuffixes` before its extension.
+fn Request.try_file(r: Request, mut s: State, candidate: ResolutionCandidate, extension: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if candidate.directory_only { return .None; }
+    let suffixes: view Vec<Vec<u8>> = r.options.module_suffixes;
+    if suffixes.len() == 0 { return if r.try_file_lookup(mut s, candidate.path) { .Some(candidate.path.clone()) } else { .None }; }
+    let extension = if contains(r.resolver.all_content_mapper_extensions, extension) { extension } else { tspath.try_get_extension_from_path(candidate.path) };
+    for suffix in suffixes {
+        let path = candidate.path[..candidate.path.len() - extension.len()].to_vec();
+        path.push_bytes(suffix);
+        path.push_bytes(extension);
+        if r.try_file_lookup(mut s, path) { return .Some(path); }
+    }
+    .None
+}
+
+fn Request.try_file_lookup(r: Request, mut s: State, file_name: [u8]) -> bool needs { std.os.Libc } {
+    if !r.fs.file_exists(file_name) {
+        s.tracer.write1(diagnostics.FILE_0_DOES_NOT_EXIST, file_name);
+        return false;
+    }
+    if r.unclaimed_content_mapper_file(mut s, file_name) is .Some(unclaimed) {
+        if r.content_mapper_file_matcher is .Some(matcher) && matcher.has_registered_extension(unclaimed) {
+            s.tracer.write1(diagnostics.FILE_0_HAS_A_REGISTERED_CONTENT_MAPPER_EXTENSION_BUT_DOES_NOT_MATCH_ANY_CONTENT_MAPPER_S_INCLUDE, unclaimed);
+            if s.unclaimed_candidate.len() == 0 { s.unclaimed_candidate = unclaimed; }
+        }
+        return false;
+    }
+    s.tracer.write1(diagnostics.FILE_0_EXISTS_USE_IT_AS_A_NAME_RESOLUTION_RESULT, file_name);
+    true
+}
+
+/// Like `try_extension` for source files with a mapper in a referenced project only.
+fn Request.try_mapped_project_reference_source(r: Request, mut s: State, extensionless: [u8], extension: [u8]) -> Option<Resolved> needs { std.os.Libc } {
+    let suffixes: Vec<Vec<u8>> = if r.options.module_suffixes.len() > 0 { r.options.module_suffixes.clone() } else { [[]] };
+    for suffix in suffixes {
+        let path = extensionless.to_vec();
+        path.push_bytes(suffix);
+        path.push_bytes(extension);
+        if !r.fs.file_exists(path) {
+            s.tracer.write1(diagnostics.FILE_0_DOES_NOT_EXIST, path);
+            continue;
+        }
+        if !r.is_mapped_project_reference_source(r.loaded_path(mut s, path)) { continue; }
+        s.tracer.write1(diagnostics.FILE_0_EXISTS_USE_IT_AS_A_NAME_RESOLUTION_RESULT, path);
+        return .Some(Resolved { path, extension: extension.to_vec(), resolved_using_extra_extensions: true });
+    }
+    .None
+}
+
+/// The path that an existing file is loaded under, if it has the extension of a content mapper but no mapper takes it.
+fn Request.unclaimed_content_mapper_file(r: Request, mut s: State, file_name: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let all: view Vec<Vec<u8>> = r.resolver.all_content_mapper_extensions;
+    if all.len() == 0 || tspath.get_longest_extension_from_path(file_name, all.view_of(), .CaseSensitive).len() == 0 { return .None; }
+    let loaded = r.loaded_path(mut s, file_name);
+    if r.content_mapper_file_matcher is .Some(matcher) {
+        if matcher.get_mapper_for_file_name(loaded).is_some() { return .None; }
+    } else if tspath.get_longest_extension_from_path(loaded, r.content_mapper_extensions.view_of(), .CaseSensitive).len() > 0 {
+        return .None;
+    }
+    if r.is_mapped_project_reference_source(loaded) { return .None; }
+    .Some(loaded)
+}
+
+/// The path that a file is loaded under: the real one if resolution follows links. The "include" of mappers and the files of referenced projects
+/// go by it.
+fn Request.loaded_path(r: Request, mut s: State, file_name: [u8]) -> Vec<u8> needs { std.os.Libc } {
+    if r.should_resolve_symlink(file_name) { r.real_path(mut s, file_name) } else { file_name.to_vec() }
+}
+
+fn Request.is_mapped_project_reference_source(r: Request, loaded_path: [u8]) -> bool {
+    r.resolver.content_mappers.project_reference_sources.has(r.fs.case_sensitivity().path_key(loaded_path))
+}
+
+fn Request.load_node_module_from_directory(r: Request, mut s: State, extensions: u32, candidate: ResolutionCandidate, consider_package_json: bool) -> Option<Resolved> needs { std.os.Libc } {
+    let directory = candidate.as_directory_path();
+    let info = if consider_package_json { r.get_package_json_info(mut s, directory) } else { packagejson.Info.new_missing() };
+    let found = r.load_node_module_from_directory_worker(mut s, extensions, directory, info, directory);
+    info.release();
+    found
+}
+
+/// `info` is about the `package.json` in `package_directory`, which may be another directory than `candidate`.
+fn Request.load_node_module_from_directory_worker(r: Request, mut s: State, extensions: u32, candidate: [u8], info: packagejson.Info, package_directory: [u8]) -> Option<Resolved> needs { std.os.Libc } {
+    if info.contents is .Some(p) {
+        let found = std.sync.Shared.with(p, { json => r.load_node_module_by_package_json(mut s, extensions, candidate, json, package_directory) });
+        if found.is_some() { return found; }
+    }
+    // An ES module finds no `index`.
+    if s.esm_mode || !r.fs.directory_exists(candidate) { return .None; }
+    r.load_module_from_file(mut s, extensions, r.index_path(candidate))
+}
+
+fn Request.index_path(r: Request, directory: [u8]) -> ResolutionCandidate {
+    resolution_candidate_from_file_name(tspath.resolve(directory, if r.is_config_lookup { "tsconfig" } else { "index" }))
+}
+
+/// The part of Go's `loadNodeModuleFromDirectoryWorker` for a `package.json`: its `typesVersions` and the file that it names.
+fn Request.load_node_module_by_package_json(r: Request, mut s: State, extensions: u32, candidate: [u8], json: packagejson.PackageJson, package_directory: [u8]) -> Option<Resolved> needs { std.os.Libc } {
+    json.trace_version_paths(mut s.tracer);
+    let package_file: Option<ResolutionCandidate> = .None;
+    if r.fs.case_sensitivity().compare_paths(candidate, package_directory) == .Equal { package_file = r.get_package_file(mut s, extensions, json, package_directory); }
+    let field = if package_file is .Some(f) { f.to_bytes() } else { [] };
+    if json.version_paths is .Some(versions) {
+        let v: view packagejson.VersionPaths = versions.view();
+        let module_path = if package_file is .Some(f) { f.path.clone() } else { r.index_path(candidate).path };
+        if package_file.is_none() || tspath.CaseSensitivity.CaseInsensitive.contains_path(candidate, module_path) {
+            let module_name = core.unwrap(tspath.CaseSensitivity.CaseInsensitive.relative_path_from_directory(candidate, module_path));
+            if tspath.is_encoded_dynamic_file_name(candidate) { module_name = tspath.decode_dynamic_uri_path(module_name); }
+            s.tracer.write3(diagnostics.X_PACKAGE_JSON_HAS_A_TYPES_VERSIONS_ENTRY_0_THAT_MATCHES_COMPILER_VERSION_1_LOOKING_FOR_A_PATTERN_TO_MATCH_MODULE_NAME_2, v.version, core.VERSION, module_name);
+            let found = r.try_load_module_using_paths(mut s, extensions, module_name, candidate, v.paths, { mut s, extensions, other => r.load_package_file(mut s, extensions, other, json, field) });
+            if found.is_some() { return found; }
+        }
+    }
+    let .Some(file) = package_file else { return .None };
+    r.load_package_file(mut s, extensions, file, json, field)
+}
+
+/// Go's closure `loader` in `loadNodeModuleFromDirectoryWorker`. `field` is the path that the `package.json` names.
+fn Request.load_package_file(r: Request, mut s: State, extensions: u32, candidate: ResolutionCandidate, json: packagejson.PackageJson, field: [u8]) -> Option<Resolved> needs { std.os.Libc } {
+    let found = r.load_file_name_from_package_json_field(mut s, extensions, candidate, field);
+    if found.is_some() { return found; }
+    // `types` may name a `.ts` file, even if only declarations are looked for.
+    let expanded = if extensions == DECLARATION { TYPE_SCRIPT | DECLARATION } else { extensions };
+    // The `main` of a CommonJS package may lack its extension, whoever imports it.
+    let saved_esm_mode = s.esm_mode;
+    let saved_ending = s.candidate_ending_is_from_config;
+    s.candidate_ending_is_from_config = true;
+    if !json.fields.text(json.fields.kind.value).eq("module") { s.esm_mode = false; }
+    found = r.node_load_module_by_relative_name(mut s, expanded, candidate, false);
+    s.esm_mode = saved_esm_mode;
+    s.candidate_ending_is_from_config = saved_ending;
+    found
+}
+
+/// Only for paths in a `package.json` and never for module names, so the path may end in an extension of TypeScript. It also tries the one of JavaScript
+/// instead.
+fn Request.load_file_name_from_package_json_field(r: Request, mut s: State, extensions: u32, candidate: ResolutionCandidate, package_json_value: [u8]) -> Option<Resolved> needs { std.os.Libc } {
+    if candidate.directory_only { return .None; }
+    let file_name = candidate.path.view_of();
+    if extensions & TYPE_SCRIPT != 0 && tspath.has_implementation_ts_file_extension(file_name) || extensions & DECLARATION != 0 && tspath.is_declaration_file_name(file_name) {
+        let .Some(path) = r.try_file(mut s, candidate, tspath.try_get_extension_from_path(file_name)) else { return .None };
+        let extension = tspath.try_extract_ts_extension(path).to_vec();
+        // If the pattern ends in `*`, the extension comes from the module name: `pkg/foo.ts` with `./*`, but not `pkg/foo` with `./*.ts`.
+        let resolved_using_ts_extension = package_json_value.ends_with("*") && extension.len() > 0;
+        return .Some(Resolved { path, extension, resolved_using_ts_extension });
+    }
+    if r.is_config_lookup && extensions & JSON != 0 && tspath.has_json_file_extension(file_name) {
+        if r.try_file(mut s, candidate, ".json") is .Some(path) { return .Some(Resolved { path, extension: b".json".to_vec() }); }
+    }
+    r.load_module_from_file_no_implicit_extensions(mut s, extensions, candidate)
+}
+
+fn Request.get_package_file(r: Request, mut s: State, extensions: u32, json: packagejson.PackageJson, directory: [u8]) -> Option<ResolutionCandidate> {
+    if r.is_config_lookup { return get_package_json_path_field(mut s, "tsconfig", json, json.fields.tsconfig, directory); }
+    if extensions & DECLARATION != 0 {
+        let found = get_package_json_path_field(mut s, "typings", json, json.fields.typings, directory);
+        if found.is_none() { found = get_package_json_path_field(mut s, "types", json, json.fields.types, directory); }
+        if found.is_some() { return found; }
+    }
+    if extensions & (IMPLEMENTATION_FILES | DECLARATION) != 0 { return get_package_json_path_field(mut s, "main", json, json.fields.main, directory); }
+    .None
+}
+
+/// Without contents if there is no such file. Release it after use.
+fn Request.get_package_json_info(r: Request, mut s: State, directory: [u8]) -> packagejson.Info needs { std.os.Libc } {
+    s.key.clear();
+    r.packages.case_sensitivity.push_path_key(mut s.key, directory);
+    if r.packages.get(s.key) is .Some(known) {
+        if s.tracer.on && known.directory_exists {
+            let message = if known.exists() { diagnostics.FILE_0_EXISTS_ACCORDING_TO_EARLIER_CACHED_LOOKUPS } else { diagnostics.FILE_0_DOES_NOT_EXIST_ACCORDING_TO_EARLIER_CACHED_LOOKUPS };
+            s.tracer.write1(message, tspath.resolve(directory, "package.json"));
+        }
+        return known;
+    }
+    if !r.fs.directory_exists(directory) { return r.packages.set(s.key, packagejson.Info.new(false, .None)); }
+    let file_name = tspath.resolve(directory, "package.json");
+    // A file that can't be read is there, and has no contents.
+    let text = r.fs.read_file(file_name);
+    if text.is_none() && r.fs.file_exists(file_name) { text = .Some([]); }
+    let .Some(t) = text else {
+        s.tracer.write1(diagnostics.FILE_0_DOES_NOT_EXIST, file_name);
+        return r.packages.set(s.key, packagejson.Info.new(true, .None));
+    };
+    s.tracer.write1(diagnostics.FOUND_PACKAGE_JSON_AT_0, file_name);
+    r.packages.set(s.key, packagejson.Info.new(true, .Some(packagejson.PackageJson.parse(t))))
+}
+
+/// The ID of the package in `node_modules` that a file is in. Go writes this out in three places.
+fn Request.get_package_id_of_file(r: Request, mut s: State, file_name: [u8]) -> PackageId needs { std.os.Libc } {
+    let directory = node_module_package_root_for_file(file_name);
+    if directory.len() == 0 { return PackageId {}; }
+    let info = r.get_package_json_info(mut s, directory);
+    let id = r.get_package_id_from(mut s, file_name, info, directory);
+    info.release();
+    id
+}
+
+fn Request.get_package_id_from(r: Request, mut s: State, file_name: [u8], info: packagejson.Info, directory: [u8]) -> PackageId needs { std.os.Libc } {
+    let .Some(p) = info.contents else { return PackageId {} };
+    std.sync.Shared.with(p, { json => r.get_package_id(mut s, file_name, json, directory) })
+}
+
+/// `json` is the `package.json` in `directory`.
+fn Request.get_package_id(r: Request, mut s: State, file_name: [u8], json: packagejson.PackageJson, directory: [u8]) -> PackageId needs { std.os.Libc } {
+    let fields: view packagejson.Fields = json.fields;
+    if !fields.name.valid || !fields.version.valid { return PackageId {}; }
+    let sub_module_name = if tspath.relative_to(file_name, directory) is .Some(relative) { relative.to_vec() } else { [] };
+    PackageId {
+        name: fields.text(fields.name.value).to_vec(),
+        version: fields.text(fields.version.value).to_vec(),
+        sub_module_name,
+        peer_dependencies: r.read_package_json_peer_dependencies(mut s, fields, directory),
+    }
+}
+
+/// The versions of the packages beside this one that it needs. Two copies of a package with different ones aren't the same package.
+fn Request.read_package_json_peer_dependencies(r: Request, mut s: State, fields: packagejson.Fields, directory: [u8]) -> Vec<u8> needs { std.os.Libc } {
+    let peers = fields.peer_dependencies;
+    if !validate_package_json_field(mut s, "peerDependencies", peers.is_present(), peers.valid, "object", peers.actual_json_type()) || peers.value.len() == 0 { return []; }
+    s.tracer.write(diagnostics.X_PACKAGE_JSON_HAS_A_PEER_DEPENDENCIES_FIELD);
+    let real = r.real_path(mut s, directory);
+    let .Some((_, node_modules)) = tspath.split_at_last_component(real, "node_modules") else { return [] };
+    let order: Vec<u64> = [i for i in 0..peers.value.len()];
+    order.sort_by { a, b => std.bytes.cmp(fields.pair(peers.value, a).0, fields.pair(peers.value, b).0) };
+    let result: Vec<u8> = [];
+    for i in order {
+        let (name, _) = fields.pair(peers.value, i);
+        let info = r.get_package_json_info(mut s, tspath.resolve(node_modules, path_for_dynamic_resolution(node_modules, name, true)));
+        if info.contents is .Some(p) {
+            let version = std.sync.Shared.with(p, { json => json.fields.text(json.fields.version.value).to_vec() });
+            result.push('+');
+            result.push_bytes(name);
+            result.push('@');
+            result.push_bytes(version);
+            s.tracer.write2(diagnostics.FOUND_PEER_DEPENDENCY_0_WITH_1_VERSION, name, version);
+        } else {
+            s.tracer.write1(diagnostics.FAILED_TO_FIND_PEER_DEPENDENCY_0, name);
+        }
+        info.release();
+    }
+    result
+}
+
+fn Request.real_path(r: Request, mut s: State, path: [u8]) -> Vec<u8> needs { std.os.Libc } {
+    let real = r.fs.realpath(path);
+    s.tracer.write2(diagnostics.RESOLVING_REAL_PATH_FOR_0_RESULT_1, path, real);
+    real
+}
+
+/// Go passes the field itself as a `TypeValidatedField`.
+fn validate_package_json_field(mut s: State, name: str, is_present: bool, is_valid: bool, expected_type: str, actual_type: str) -> bool {
+    if is_present {
+        if is_valid { return true; }
+        s.tracer.write3(diagnostics.EXPECTED_TYPE_OF_0_FIELD_IN_PACKAGE_JSON_TO_BE_1_GOT_2, name, expected_type, actual_type);
+    }
+    s.tracer.write1(diagnostics.X_PACKAGE_JSON_DOES_NOT_HAVE_A_0_FIELD, name);
+    false
+}
+
+fn get_package_json_path_field(mut s: State, name: str, json: packagejson.PackageJson, field: packagejson.Expected<packagejson.Text>, directory: [u8]) -> Option<ResolutionCandidate> {
+    if !validate_package_json_field(mut s, name, field.is_present(), field.valid, "string", field.actual_json_type()) { return .None; }
+    let value = json.fields.text(field.value);
+    if value.len() == 0 {
+        s.tracer.write1(diagnostics.X_PACKAGE_JSON_HAD_A_FALSY_0_FIELD, name);
+        return .None;
+    }
+    let path = resolution_candidate_from_directory_path(directory, value);
+    if s.tracer.on { s.tracer.write3(diagnostics.X_PACKAGE_JSON_HAS_0_FIELD_1_THAT_REFERENCES_2, name, value, path.to_bytes()); }
+    .Some(path)
+}
+
+/// Go `slices.Contains(r.conditions, …)`.
+fn Request.has_condition(r: Request, condition: [u8]) -> bool { contains(r.conditions.view_of(), condition) }
+
+fn Request.condition_matches(r: Request, condition: [u8]) -> bool {
+    if condition.eq("default") || r.has_condition(condition) { return true; }
+    // Conditions with a version count only where `types` does.
+    r.has_condition("types") && is_applicable_versioned_types_key(condition)
+}
+
+/// `.` and `..` mean a directory, which their normalized path doesn't show any more. Node treats them as `./`.
+fn normalize_path_for_cjs_resolution(containing_directory: [u8], module_name: [u8]) -> ResolutionCandidate {
+    let end = module_name.len();
+    while end > 0 && (module_name[end - 1] == '/' || module_name[end - 1] == '\\') { end -= 1; }
+    let start = end;
+    while start > 0 && module_name[start - 1] != '/' && module_name[start - 1] != '\\' { start -= 1; }
+    let last = module_name[start..end];
+    let candidate = resolution_candidate_from_directory_path(containing_directory, module_name);
+    candidate.directory_only = end < module_name.len() || last.eq(".") || last.eq("..") || tspath.has_trailing_directory_separator(candidate.path);
+    candidate
+}
+
+/// Whether files with `extension` are among those that `extensions` stands for.
+fn extension_is_ok(extensions: u32, extension: [u8]) -> bool {
+    extensions & JAVA_SCRIPT != 0 && tspath.is_one_of(extension, tspath.SUPPORTED_JS_EXTENSIONS_FLAT)
+        || extensions & TYPE_SCRIPT != 0 && tspath.is_one_of(extension, tspath.SUPPORTED_TS_IMPLEMENTATION_EXTENSIONS)
+        || extensions & DECLARATION != 0 && tspath.is_one_of(extension, tspath.SUPPORTED_DECLARATION_EXTENSIONS)
+        || extensions & JSON != 0 && extension.eq(".json")
+}
