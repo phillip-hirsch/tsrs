@@ -115,10 +115,13 @@ priv fn CachedFS.read_entries(c: CachedFS, path: [u8]) -> std.sync.Shared<Entrie
 
 fn CachedFS.realpath(c: CachedFS, path: [u8]) -> Vec<u8> needs { std.os.Libc } {
     if !c.is_enabled() { return c.fs.realpath(path); }
-    c.try_realpath(path, 0) ?? path.to_vec()
+    if nativepath.is_network_path(path) { return path.to_vec(); }
+    let .Some(real) = c.try_realpath(path, 0) else { return path.to_vec() };
+    if real.view_of().count_byte('\\') > 0 { tspath.rooted_path_from_absolute(real) } else { real }
 }
 
-/// `.None` for a path that leads nowhere; Go answers with the path itself.
+/// As the system knows it: a name may have a `\` in it, which would be a `/` in a path of TypeScript. `.None` for a path that leads nowhere;
+/// Go answers with the path itself.
 priv fn CachedFS.try_realpath(c: CachedFS, path: [u8], links: u32) -> Option<Vec<u8>> needs { std.os.Libc } {
     let hash = core.hash_bytes(path);
     if c.realpaths.load_bytes(hash, path) is .Some(found) { return found; }
@@ -132,11 +135,7 @@ priv fn CachedFS.try_realpath(c: CachedFS, path: [u8], links: u32) -> Option<Vec
 priv fn CachedFS.realpath_by_directory(c: CachedFS, path: [u8], links: u32) -> Option<Vec<u8>> needs { std.os.Libc } {
     let slash = path.rfind_byte('/') ?? 0;
     let name = path[core.min(slash + 1, path.len())..];
-    if path.len() < 2 || path[0] != '/' || name.is_empty() || name.eq(".") || name.eq("..") || path.count_byte('\\') > 0 || nativepath.is_network_path(path) || links > 32 {
-        let real = c.fs.realpath(path);
-        // Go's error is lost here. It matters only for a link that leads here, and those have been followed by the system.
-        return .Some(real);
-    }
+    if path.len() < 2 || path[0] != '/' || name.is_empty() || name.eq(".") || name.eq("..") || path.count_byte('\\') > 0 || links > 32 { return nativepath.realpath(path); }
     let real = if slash == 0 { b"/".to_vec() } else {
         let .Some(directory) = c.try_realpath(path[..slash], links) else { return .None };
         directory
@@ -147,10 +146,7 @@ priv fn CachedFS.realpath_by_directory(c: CachedFS, path: [u8], links: u32) -> O
     let kind = try { std.sys.stat_meta(std.os.lstat_bytes(real)?).kind } catch { std.os.Errno { .. } => return .None };
     if kind != .Symlink { return .Some(real); }
     let .Some(target) = nativepath.read_link(real) else { return .None };
-    if !is_simple_target(target) {
-        let .Some(found) = nativepath.realpath(real) else { return .None };
-        return .Some(tspath.rooted_path_from_absolute(found));
-    }
+    if !is_simple_target(target) || real.view_of().count_byte('\\') > 0 { return nativepath.realpath(real); }
     let next = if target[0] == '/' { target } else { tspath.combine_paths(real[..directory_len], target) };
     c.try_realpath(tspath.normalize_path(next), links + 1)
 }

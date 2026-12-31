@@ -5,6 +5,7 @@ struct World {
     fs: vfs.FS
     packages: packagejson.InfoCache
     resolver: module.Resolver
+    static_resolutions: Option<module.StaticResolutions>
     requests: Vec<Request>
 }
 
@@ -14,6 +15,10 @@ struct Request {
     file: str
     path: Vec<u8> // `file`, rooted
     mode: core.ModuleKind
+    redirect: Option<u64>
+    search: vfsmatch.Search
+    directory_search: bool
+    text: Vec<u8>
 }
 
 @derive(std.Json)
@@ -33,6 +38,7 @@ struct Answer {
     primary: bool = false
     diagnostics: Vec<str> = []
     traces: Vec<str> = []
+    list: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -126,30 +132,92 @@ fn new_world(n: std.json.DocNode, trace: bool) -> World needs { std.os.Libc, std
     for i in 0..list.len() {
         let r = core.unwrap(list.at(i));
         let file = text(bytes_of(r, "file"));
-        requests.push(Request { kind: text(bytes_of(r, "kind")), name: text(bytes_of(r, "name")), path: tspath.to_rooted_path(file, cwd), file, mode: core.ModuleKind { value: number(r, "mode").to_i32() } });
+        requests.push(Request {
+            kind: text(bytes_of(r, "kind")), name: text(bytes_of(r, "name")), path: tspath.to_rooted_path(file, cwd), file, mode: core.ModuleKind { value: number(r, "mode").to_i32() },
+            redirect: if number(r, "redirect") > 0 { .Some((number(r, "redirect") - 1).to_u64()) } else { .None },
+            search: vfsmatch.Search {
+                extensions: [text(e) for e in list_of(r, "extensions") ?? []],
+                excludes: list_of(r, "excludes") ?? [],
+                includes: list_of(r, "includes") ?? [],
+                depth: number(r, "depth").to_u64(),
+            },
+            directory_search: tristate(r, "search") == .True,
+            text: bytes_of(r, "text"),
+        });
     }
     let options = module.ResolutionOptions.new(compiler_options(core.unwrap(n.get("options")), cwd, trace));
     let fs = if tristate(n, "disk") == .True { vfs.FS.os()? } else { vfs.FS.from_map(files, case_sensitivity) };
     if !trace { fs = vfs.FS.cached(move fs); }
     let packages = packagejson.InfoCache.new(fs.case_sensitivity());
-    World { fs, packages, resolver: module.Resolver.new(module.ResolverOptions { options, base_directory: cwd }), requests }
+    let project_references: Vec<module.ResolvedProjectReference> = [];
+    if n.get("references") is .Some(references) {
+        for i in 0..references.len() {
+            let r = core.unwrap(references.at(i));
+            let (content_mapper_extensions, content_mapper_file_matcher) = file_matcher(r, cwd, fs.case_sensitivity());
+            let options = module.ResolutionOptions.new(compiler_options(core.unwrap(r.get("options")), cwd, trace));
+            project_references.push(module.ResolvedProjectReference { config_name: rooted(bytes_of(r, "config"), cwd), options, content_mapper_extensions, content_mapper_file_matcher });
+        }
+    }
+    let (extensions, matcher) = file_matcher(n, cwd, fs.case_sensitivity());
+    let content_mappers = module.ContentMapperResolution { extensions, file_matcher: matcher };
+    if n.get("mappers") is .Some(m) {
+        content_mappers.project_reference_extensions = list_of(m, "sourceExtensions") ?? [];
+        for source in list_of(m, "sources") ?? [] { content_mappers.project_reference_sources.set(fs.case_sensitivity().path_key(rooted(source, cwd)), ()); }
+    }
+    let static_resolutions = static_resolutions_of(n, cwd, fs.case_sensitivity());
+    let resolver = module.Resolver.new(module.ResolverOptions { options, base_directory: cwd, typings_location: rooted(bytes_of(n, "typings"), cwd), project_name: b"project".to_vec(), content_mappers, project_references });
+    World { fs, packages, resolver, static_resolutions, requests }
+}
+
+fn file_matcher(n: std.json.DocNode, cwd: [u8], case_sensitivity: tspath.CaseSensitivity) -> (Vec<Vec<u8>>, Option<contentmapper.FileMatcher>) {
+    let .Some(m) = n.get("mappers") else { return ([], .None) };
+    let extensions: Vec<Vec<u8>> = [];
+    let mappers: Vec<contentmapper.Mapper> = [];
+    if m.get("list") is .Some(list) {
+        for i in 0..list.len() {
+            let mapper = core.unwrap(list.at(i));
+            let own = list_of(mapper, "extensions") ?? [];
+            for extension in own { extensions.push(extension.clone()); }
+            mappers.push(contentmapper.Mapper { extensions: own, include: list_of(mapper, "include") });
+        }
+    }
+    (extensions, .Some(contentmapper.FileMatcher.new(mappers, cwd, case_sensitivity)))
+}
+
+fn static_resolutions_of(n: std.json.DocNode, cwd: [u8], case_sensitivity: tspath.CaseSensitivity) -> Option<module.StaticResolutions> {
+    let .Some(list) = n.get("static") else { return .None };
+    let entries: Vec<module.StaticResolutionEntry> = [];
+    for i in 0..list.len() {
+        let e = core.unwrap(list.at(i));
+        let mode: Option<core.ModuleKind> = if e.get("mode").is_some() { .Some(core.ModuleKind { value: number(e, "mode").to_i32() }) } else { .None };
+        let result = module.ResolvedModule { resolved_file_name: rooted(bytes_of(e, "file"), cwd) };
+        entries.push(module.StaticResolutionEntry { module_name: bytes_of(e, "name"), containing_directory: rooted(bytes_of(e, "directory"), cwd), resolution_mode: mode, result });
+    }
+    try { .Some(module.StaticResolutions.new(entries, true, case_sensitivity)?) } catch { module.StaticResolutionError.EmptyModuleName | module.StaticResolutionError.Duplicate { .. } => core.unreachable() }
 }
 
 fn World.release(move w: World) {
-    let World { fs, packages, resolver, requests: _ } = move w;
+    let World { fs, packages, resolver, .. } = move w;
     resolver.release();
     packages.release();
     fs.release();
 }
 
+/// Go's `StaticResolver` asks these before the resolver.
+fn World.static_result(w: World, r: Request) -> Option<module.ResolvedModule> {
+    if r.kind == "module" && w.static_resolutions is .Some(known) { known.lookup(r.name, tspath.directory(r.path), r.mode) } else { .None }
+}
+
 fn World.resolve(w: World, i: u64) -> (u32, Vec<diagnostics.Trace>) needs { std.os.Libc } {
     let r: view Request = w.requests[i];
     let host = module.ResolutionHost { fs: w.fs, package_json_info_cache: w.packages };
-    if r.kind == "module" { return w.resolver.resolve_module_name(host, r.name, r.path, r.mode, .None); }
-    w.resolver.resolve_type_reference_directive(host, r.name, r.path, r.mode, .None)
+    if w.static_result(r).is_some() { return (0, []); }
+    if r.kind == "module" { return w.resolver.resolve_module_name(host, r.name, r.path, r.mode, r.redirect); }
+    if r.kind == "type" { return w.resolver.resolve_type_reference_directive(host, r.name, r.path, r.mode, r.redirect); }
+    (0, [])
 }
 
-fn World.answer(w: World, i: u64, result: u32, traces: [diagnostics.Trace]) -> Answer {
+fn World.answer(w: World, i: u64, result: u32, traces: [diagnostics.Trace]) -> Answer needs { std.os.Libc, std.tasks.Tasks } {
     let r: view Request = w.requests[i];
     let a = Answer { kind: r.kind.clone(), name: r.name.clone(), file: r.file.clone(), mode: r.mode.value.to_i64() };
     for t in traces {
@@ -157,18 +225,15 @@ fn World.answer(w: World, i: u64, result: u32, traces: [diagnostics.Trace]) -> A
         for arg in t.args { line = "${line}|${text(arg)}"; }
         a.traces.push(line);
     }
+    let host = module.ResolutionHost { fs: w.fs, package_json_info_cache: w.packages };
     if r.kind == "module" {
-        w.resolver.with_module(result, { m =>
-            a.resolved_file_name = text(m.resolved_file_name);
-            a.original_path = text(m.original_path);
-            a.extension = text(m.extension);
-            if m.package_id.name.len() > 0 { a.package_id = text(m.package_id.to_bytes()); }
-            a.is_external_library_import = m.is_external_library_import;
-            a.resolved_using_ts_extension = m.resolved_using_ts_extension;
-            a.resolved_using_extra_extensions = m.resolved_using_extra_extensions;
-            a.alternate_result = text(m.alternate_result);
-            a.diagnostics = [diagnostic_text(d) for d in m.resolution_diagnostics];
-        });
+        if w.static_result(r) is .Some(m) { a.set_module(m); } else { w.resolver.with_module(result, { m => a.set_module(m) }); }
+    } else if r.kind == "package" {
+        if w.resolver.resolve_package_directory(host, r.name, r.path, r.mode, r.redirect) is .Some(m) { a.set_module(m); }
+    } else if r.kind == "config" {
+        a.set_module(module.resolve_config(r.name, r.path, w.fs));
+    } else if r.kind != "type" {
+        w.answer_list(mut a, r);
     } else {
         w.resolver.with_type_reference_directive(result, { m =>
             a.resolved_file_name = text(m.resolved_file_name);
@@ -180,6 +245,87 @@ fn World.answer(w: World, i: u64, result: u32, traces: [diagnostics.Trace]) -> A
         });
     }
     a
+}
+
+fn World.automatic_types(w: World) -> Vec<str> needs { std.os.Libc } {
+    let names = [text(t) for t in module.get_automatic_type_directive_names(w.resolver.options.compiler_options, w.resolver.base_directory, w.fs)];
+    names.sort();
+    names
+}
+
+fn Answer.set_module(mut a: Answer, m: module.ResolvedModule) {
+    a.resolved_file_name = text(m.resolved_file_name);
+    a.original_path = text(m.original_path);
+    a.extension = text(m.extension);
+    if m.package_id.name.len() > 0 { a.package_id = text(m.package_id.to_bytes()); }
+    a.is_external_library_import = m.is_external_library_import;
+    a.resolved_using_ts_extension = m.resolved_using_ts_extension;
+    a.resolved_using_extra_extensions = m.resolved_using_extra_extensions;
+    a.alternate_result = text(m.alternate_result);
+    a.diagnostics = [diagnostic_text(d) for d in m.resolution_diagnostics];
+    if m.unclaimed_content_mapper_file.len() > 0 { a.list.push("unclaimed ${text(m.unclaimed_content_mapper_file)}"); }
+}
+
+fn conditions_text(set: [Vec<u8>]) -> str {
+    let conditions = set.to_vec();
+    conditions.sort_by { a, b => std.bytes.cmp(a, b) };
+    let line = "";
+    for i in 0..conditions.len() { line = "${line}${if i > 0 { "," } else { "" }}${text(conditions[i])}"; }
+    line
+}
+
+/// Go's `answer`.
+fn World.answer_list(w: World, mut a: Answer, r: Request) needs { std.os.Libc, std.tasks.Tasks } {
+    let host = module.ResolutionHost { fs: w.fs, package_json_info_cache: w.packages };
+    if r.kind == "entrypoints" {
+        let directory = tspath.resolve(r.path, "node_modules/${r.name}");
+        let (info, length) = w.resolver.get_package_scope_for_path(host, directory);
+        defer info.release();
+        if !info.exists() {
+            a.list.push("no package.json");
+            return;
+        }
+        a.list.push("scope ${text(directory.view_of()[..length])}");
+        if length != directory.len() { return; }
+        for e in w.resolver.get_entrypoints_from_package_json_info(host, info, directory, r.name, r.directory_search) {
+            let ending = match e.ending { .Fixed => "0", .ExtensionChangeable => "1", .Changeable => "2" };
+            a.list.push("${text(e.original_file_name)}|${text(e.resolved_file_name)}|${text(e.module_specifier)}|${ending}|${conditions_text(e.include_conditions)}|${conditions_text(e.exclude_conditions)}");
+        }
+    } else if r.kind == "glob" {
+        a.list = [text(f) for f in vfsmatch.read_directory(w.fs, r.path, r.search.clone())];
+        assert(a.list == [text(f) for f in vfsmatch.read_directory_single_threaded(w.fs, r.path, r.search.clone())]);
+    } else if r.kind == "walk" {
+        w.fs.walk_dir(r.path, { entry =>
+            if entry.kind == .Missing {
+                a.list.push("missing ${text(entry.path)}");
+                return vfs.Walk.SkipAll;
+            }
+            a.list.push("${match entry.kind { .Directory => "directory", .Symlink => "link", _ => "file" }} ${text(tspath.base_name(entry.path))} ${text(entry.path)}");
+            if entry.name.starts_with("skip") { .SkipDir } else if entry.name.starts_with("stop") { .SkipAll } else { .Continue }
+        });
+    } else if r.kind == "list" {
+        w.fs.with_accessible_entries(r.path, { entries =>
+            for i in 0..entries.files.len() { a.list.push("file ${entries.files.is_link(i)} ${text(entries.files.at(i))}"); }
+            for i in 0..entries.directories.len() { a.list.push("directory ${entries.directories.is_link(i)} ${text(entries.directories.at(i))}"); }
+        });
+    } else if r.kind == "stat" {
+        a.list.push("file ${w.fs.file_exists(r.path)}, directory ${w.fs.directory_exists(r.path)}");
+        if w.fs.stat(r.path) is .Some(info) { a.list.push("directory ${info.kind == .Dir}, size ${if info.kind == .Dir { 0 } else { info.size }}"); }
+        a.list.push("real ${text(w.fs.realpath(r.path))}");
+    } else if r.kind == "read" {
+        let found = w.fs.read_file(r.path);
+        let content = if found is .Some(t) { t.clone() } else { [] };
+        let hash = std.bytes.Bytes.new();
+        hash.push_hex(oracle.fnv64a(content), 16, .Lower);
+        a.list.push("${found.is_some()} ${content.len()} ${text(hash.view_of())}");
+    } else if r.kind == "write" {
+        a.list.push(yes(try { w.fs.write_file(r.path, r.text)?; true } catch { vfs.Error { .. } => false }));
+    } else if r.kind == "append" {
+        a.list.push(yes(try { w.fs.append_file(r.path, r.text)?; true } catch { vfs.Error { .. } => false }));
+    } else {
+        assert(r.kind == "remove");
+        a.list.push(yes(try { w.fs.remove(r.path)?; true } catch { vfs.Error { .. } => false }));
+    }
 }
 
 fn diagnostic_text(d: ast.Diagnostic) -> str { "${d.message.code()}:${d.text()}" }
@@ -209,7 +355,7 @@ fn resolve_all(move job: ResolveJob) -> Vec<u32> needs { std.os.Libc } {
 
 /// Prints the answers to the scenarios in `file`, one on each line. Without threads there is a trace, and no cache is read. With them, there is
 /// a cache for everything, and all threads resolve all requests against it.
-fn resolve_file(file: str, threads: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads } fails { std.sys.IoError, std.json.Bad } {
+fn resolve_file(file: str, threads: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
     let input = std.sys.Fs.read(file)?;
     let out = std.bytes.Bytes.new();
     let at: u64 = 0;
@@ -219,14 +365,14 @@ fn resolve_file(file: str, threads: u64) needs { std.os.Libc, std.sys.Fs, std.sy
         at = end + 1;
         let world = new_world(doc.root(), threads == 0)?;
         let results: Vec<Answer> = [];
-        let automatic_types = [text(t) for t in module.get_automatic_type_directive_names(world.resolver.options.compiler_options, world.resolver.base_directory, world.fs)];
-        automatic_types.sort();
+        let automatic_types: Vec<str> = [];
         let name = text(bytes_of(doc.root(), "name"));
         if threads == 0 {
             for i in 0..world.requests.len() {
                 let (number, traces) = world.resolve(i);
                 results.push(world.answer(i, number, traces));
             }
+            automatic_types = world.automatic_types();
             world.release();
         } else {
             let shared = std.sync.Shared.new(move world);
@@ -241,6 +387,7 @@ fn resolve_file(file: str, threads: u64) needs { std.os.Libc, std.sys.Fs, std.sy
                     for others in numbers { assert(answer.diagnostics.len() > 0 || others[i] == numbers[0][i]); }
                     results.push(answer);
                 }
+                automatic_types = w.automatic_types();
                 results
             });
             std.sync.Shared.release_with(move shared, { move w => w.release() });

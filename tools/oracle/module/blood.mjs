@@ -1,23 +1,27 @@
 #!/usr/bin/env node
 // Checks that module resolution in the Blood version (blood/) gives the same results and traces as the pinned Go compiler for every scenario that
-// gen.mjs takes from the test suite and for the handcrafted ones. Then one thread and four at once resolve all requests of a scenario in another
-// order with one set of caches, which has to give the same results. Needs `blood`, `go` and `ts-ref`; writes only to target/blood-oracle.
+// gen.mjs takes from the test suite, for the handcrafted ones, for random trees of packages (trees.mjs), and for trees on the real file system
+// (disk.mjs). Then one thread and four at once resolve all requests of a scenario in another order with one set of caches, which has to give the
+// same results. Needs `blood`, `go` and `ts-ref`; writes only to target/blood-oracle.
 //
-//   node tools/oracle/module/blood.mjs [FILE.jsonl ...]     only the scenarios in these files
+//   node tools/oracle/module/blood.mjs [--count 3000] [--disk 150] [--seed 1] [--files FILE.jsonl ...]     --files: only the scenarios in these
 import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { isMain, main, requireValue, ROOT, run, write } from "../../lib/cli.mjs";
+import { args, isMain, main, requireValue, ROOT, run, write } from "../../lib/cli.mjs";
 import { buildBlood, buildGo } from "../blood.mjs";
+import { clear, diskScenarios, snapshot } from "./disk.mjs";
+import { randomScenarios } from "./trees.mjs";
 
 const OUT = path.join(ROOT, "target/blood-oracle/module");
+const DISK = path.join(OUT, "disk");
 const parse = (text) => text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
 
 /// Go names the message of a trace by its key, which ends in the number that Blood gives.
 const byNumber = (trace) => trace.replace(/^[^|]*?(\d+)(?=\||$)/, "$1");
 
 function comparable(output, traced) {
-    const results = (output.results ?? []).map(({ traces, ...result }) => (traced ? { ...result, traces: traces.map(byNumber) } : result));
+    const results = (output.results ?? []).map(({ traces, list = [], ...result }) => ({ ...result, list, ...(traced && { traces: traces.map(byNumber) }) }));
     return { results, automaticTypes: output.automaticTypes ?? [] };
 }
 
@@ -46,10 +50,12 @@ export function compare(name, scenarios, go, blood, traced) {
     return different.length;
 }
 
-/// Compares all of the scenarios in each way.
-export function compareScenarios(name, go, blood, text) {
+/// Compares the scenarios in each way. `reset` runs before each program, for scenarios with files on the disk; what the programs leave there has to
+/// be the same if `writes`.
+export function compareScenarios(name, go, blood, text, { reset = () => {}, writes = false } = {}) {
     const file = path.join(OUT, `${name}.jsonl`);
     write(file, text);
+    reset();
     const answers = parse(run([go], { stdio: [fs.openSync(file), "pipe", "inherit"] }).stdout);
     // Go panics where a path isn't rooted, for example. Blood stops, too, but can't go on with the next scenario.
     const refused = answers.filter((answer) => answer.error);
@@ -60,8 +66,27 @@ export function compareScenarios(name, go, blood, text) {
     const scenarios = lines.map((line) => JSON.parse(line));
     requireValue(scenarios.length, `${name}: no scenarios`);
     write(file, lines.join("\n") + "\n");
+    let left;
+    if (writes) {
+        if (refused.length) {
+            reset();
+            run([go], { stdio: [fs.openSync(file), "pipe", "inherit"] });
+        }
+        left = snapshot(DISK);
+    }
+    reset();
     let different = compare(name, scenarios, expected, parse(run([blood, "resolve", file]).stdout), true);
+    if (writes) {
+        const found = snapshot(DISK);
+        const at = left.findIndex((line, i) => line !== found[i]);
+        if (at >= 0 || left.length !== found.length) {
+            console.log(`the files that are left differ\n  go:    ${left[at]}\n  blood: ${found[at]}`);
+            different++;
+        }
+        return different;
+    }
     for (const threads of ["1", "4"]) {
+        reset();
         const found = parse(run([blood, "resolve", file, threads]).stdout);
         different += compare(`${name} with caches on ${threads} threads`, scenarios, expected, found, false);
     }
@@ -70,10 +95,21 @@ export function compareScenarios(name, go, blood, text) {
 
 if (isMain(import.meta.url))
     main(() => {
+        const options = args("Compare module resolution in Blood with Go", { count: 3000, disk: 150, seed: 1, files: [] });
+        const [count, disk, seed] = [options.count, options.disk, options.seed].map(Number);
         const go = buildGo("module", ["main.go"]);
         const blood = buildBlood("tsrs-blood-module", "module_oracle");
-        const given = process.argv.slice(2).map((file) => [path.basename(file, ".jsonl"), fs.readFileSync(file, "utf8")]);
-        const inputs = given.length ? given : [["testdata", run(["node", path.join(ROOT, "tools/oracle/module/gen.mjs")]).stdout]];
-        const different = inputs.reduce((sum, [name, text]) => sum + compareScenarios(name, go, blood, text), 0);
+        let different = 0;
+        const check = (...input) => (different += compareScenarios(input[0], go, blood, ...input.slice(1)));
+        if (options.files.length) for (const file of options.files) check(path.basename(file, ".jsonl"), fs.readFileSync(file, "utf8"));
+        else {
+            check("testdata", run(["node", path.join(ROOT, "tools/oracle/module/gen.mjs")]).stdout);
+            if (count) check("random", randomScenarios(seed, count));
+            for (const writes of disk ? [false, true] : []) {
+                const { text, reset } = diskScenarios(DISK, seed, disk, writes);
+                check(writes ? "disk with changes" : "disk", text, { reset, writes });
+                clear(DISK);
+            }
+        }
         requireValue(different === 0, `${different} scenarios differ from Go; they are in ${OUT}`);
     });

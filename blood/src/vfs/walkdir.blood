@@ -1,0 +1,93 @@
+namespace vfs;
+
+@derive(Copy, Eq)
+pub enum WalkKind { File, Directory, Symlink, Missing }
+
+/// Go's `DirEntry`, with the path.
+@derive(Copy)
+pub struct WalkEntry {
+    pub path: [u8]
+    pub name: [u8]
+    pub kind: WalkKind
+}
+
+/// What Go's `WalkDirFunc` says with its error.
+@derive(Copy, Eq)
+pub enum Walk {
+    Continue
+    /// Leaves out what is in this directory, or after a file what comes after it in its directory.
+    SkipDir
+    SkipAll
+}
+
+@derive(Copy)
+struct Walker {
+    fs: view FS
+    case_sensitivity: tspath.CaseSensitivity
+    root: [u8] // of the path it starts at
+}
+
+/// Go `WalkDir`: calls `visit` for `path` and all that is under it, in the order of the names. It names links but does not follow them. If there is
+/// nothing at `path`, it says so with `.Missing`.
+pub fn FS.walk_dir(fs: FS, path: [u8], visit: |WalkEntry| -> Walk) needs { std.os.Libc } {
+    let name = tspath.base_name(path);
+    let kind = fs.kind(path);
+    if kind == .Missing {
+        let _ = visit(WalkEntry { path, name, kind: .Missing });
+        return;
+    }
+    let w = Walker { fs, case_sensitivity: fs.case_sensitivity(), root: tspath.root_and_relative_path(path).0 };
+    let real = fs.realpath(path);
+    let what: WalkKind = if kind == .Directory { .Directory } else { .File };
+    if !path.eq(w.root) {
+        let expected = tspath.resolve(fs.realpath(tspath.directory(path)), name);
+        if w.case_sensitivity.compare_paths(real, expected) != .Equal { what = .Symlink; }
+    }
+    let visited: core.ByteMap<()> = core.ByteMap.new<()>();
+    let _ = w.walk(mut visited, WalkEntry { path, name, kind: what }, real, visit);
+}
+
+fn Walker.walk(w: Walker, mut visited: core.ByteMap<()>, entry: WalkEntry, real: [u8], visit: |WalkEntry| -> Walk) -> Walk needs { std.os.Libc } {
+    if entry.kind != .Directory { return visit(entry); }
+    let key = w.case_sensitivity.path_key(real);
+    if visited.has(key) { return .Continue; }
+    visited.set(key, ());
+    match visit(entry) {
+        .SkipDir => return .Continue
+        .SkipAll => return .SkipAll
+        .Continue => {}
+    }
+    let (names, kinds) = w.fs.with_accessible_entries(entry.path, { entries => merge_names(entries) });
+    for i in 0..names.len() {
+        let name = names.at(i);
+        let child = tspath.resolve(entry.path, name);
+        // A name such as `c:` leads elsewhere.
+        if w.case_sensitivity.compare_paths(tspath.root_and_relative_path(child).0, w.root) != .Equal { continue; }
+        match w.walk(mut visited, WalkEntry { path: child, name, kind: kinds[i] }, tspath.resolve(real, name), visit) {
+            .SkipDir => return .Continue
+            .SkipAll => return .SkipAll
+            .Continue => {}
+        }
+    }
+    .Continue
+}
+
+/// Files and directories together, in order.
+priv fn merge_names(entries: Entries) -> (Names, Vec<WalkKind>) {
+    let names = Names.new();
+    let kinds: Vec<WalkKind> = [];
+    let (file, directory): (u64, u64) = (0, 0);
+    while file < entries.files.len() || directory < entries.directories.len() {
+        let file_is_next = directory == entries.directories.len() || file < entries.files.len() && std.bytes.cmp(entries.files.at(file), entries.directories.at(directory)) == .Less;
+        if file_is_next {
+            kinds.push(if entries.files.is_link(file) { .Symlink } else { .File });
+            names.push(entries.files.at(file), false);
+            file += 1;
+        } else {
+            kinds.push(if entries.directories.is_link(directory) { .Symlink } else { .Directory });
+            names.push(entries.directories.at(directory), false);
+            directory += 1;
+        }
+    }
+    (names, kinds)
+}

@@ -345,58 +345,129 @@ pub struct Search {
     pub depth: u64 = UNLIMITED_DEPTH
 }
 
-/// Go `globVisitor`.
-struct GlobVisitor {
+/// Zero is no limit in Go either: it counts down before it compares.
+fn Search.known_depth(s: Search) -> u64 { if s.depth == 0 { UNLIMITED_DEPTH } else { s.depth } }
+
+/// What a search asks of each directory. Several threads share it.
+struct Matchers {
     file_matcher: GlobMatcher
     directory_matcher: GlobMatcher
+    extensions: Vec<str>
+}
+
+/// What a search finds in one directory.
+struct Listing {
+    files: Vec<(u64, Vec<u8>)> // with the number of the "include" pattern
+    directories: vfs.Names // to go on with
+}
+
+/// Go `globVisitor`.
+struct GlobVisitor {
+    matchers: Matchers
     case_sensitivity: tspath.CaseSensitivity
     visited: core.ByteMap<()>
+    prefetched: core.ByteMap<Option<Listing>> // by the path of the directory; each is taken once
     results: Vec<Vec<Vec<u8>>> // for each "include" pattern
 }
 
-/// Go `ReadDirectorySingleThreaded`: the files under `path` that match, those of the first pattern first. Go's `ReadDirectory` reads the
-/// directories with several threads before it goes through them, which changes nothing but the time; see `PORTING.md`.
-pub fn read_directory(fs: vfs.FS, path: [u8], search: Search) -> Vec<Vec<u8>> needs { std.os.Libc } {
+/// Go `ReadDirectorySingleThreaded`: the files under `path` that match, those of the first pattern first.
+pub fn read_directory_single_threaded(fs: vfs.FS, path: [u8], move search: Search) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    let base_paths = get_base_paths(path, search.includes, fs.case_sensitivity());
+    let depth = search.known_depth();
+    GlobVisitor.new(fs, path, move search).walk(fs, base_paths, depth)
+}
+
+/// Go `ReadDirectory`: the same with several threads, which read the directories before the walk goes through them in order.
+pub fn read_directory(fs: vfs.FS, path: [u8], move search: Search) -> Vec<Vec<u8>> needs { std.os.Libc, std.tasks.Tasks } {
+    let base_paths = get_base_paths(path, search.includes, fs.case_sensitivity());
+    let depth = search.known_depth();
+    let v = GlobVisitor.new(fs, path, move search);
+    v.prefetch_directories(fs, base_paths, depth);
+    v.walk(fs, base_paths, depth)
+}
+
+fn GlobVisitor.new(fs: vfs.FS, path: [u8], move search: Search) -> GlobVisitor {
     let case_sensitivity = fs.case_sensitivity();
     let file_matcher = GlobMatcher.new(search.includes, search.excludes, path, case_sensitivity, .Files);
     let directory_matcher = GlobMatcher.new(search.includes, search.excludes, path, case_sensitivity, .Directories);
     let results: Vec<Vec<Vec<u8>>> = [];
     for _ in 0..core.max(file_matcher.includes.len(), 1) { results.push([]); }
-    let v = GlobVisitor { file_matcher, directory_matcher, case_sensitivity, visited: core.ByteMap.new<()>(), results };
-    for base_path in get_base_paths(path, search.includes, case_sensitivity) { v.visit(fs, search.extensions, base_path, search.depth, fs.realpath(base_path)); }
+    let matchers = Matchers { file_matcher, directory_matcher, extensions: move search.extensions };
+    GlobVisitor { matchers, case_sensitivity, visited: core.ByteMap.new<()>(), prefetched: core.ByteMap.new<Option<Listing>>(), results }
+}
+
+fn GlobVisitor.walk(move v: GlobVisitor, fs: vfs.FS, base_paths: [Vec<u8>], depth: u64) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    for base_path in base_paths { v.visit(fs, base_path, depth, fs.realpath(base_path)); }
     let all: Vec<Vec<u8>> = [];
     for files in move v.results { for file in move files { all.push(file); } }
     all
 }
 
-fn GlobVisitor.visit(mut v: GlobVisitor, fs: vfs.FS, extensions: [str], path: [u8], depth: u64, real_path: [u8]) needs { std.os.Libc } {
+fn GlobVisitor.visit(mut v: GlobVisitor, fs: vfs.FS, path: [u8], depth: u64, real_path: [u8]) needs { std.os.Libc } {
     let key = v.case_sensitivity.path_key(real_path);
     if v.visited.has(key) { return; } // a circle of links
     v.visited.set(key, ());
-    // The list isn't borrowed while the visit goes on below, because that may read this directory again.
-    let children = fs.with_accessible_entries(path, { entries => v.add_files(entries, extensions, path, depth) });
+    let known = if v.prefetched.find(path) is .Some(entry) { v.prefetched.take_value_at(entry, .None) } else { Option<Listing>.None };
+    let listing = if move known is .Some(listing) { listing } else { v.matchers.list(fs, path) };
+    for (index, file) in move listing.files { v.results[index].push(file); }
+    if depth == 1 { return; }
+    let children: view vfs.Names = listing.directories;
     for i in 0..children.len() {
         let child = tspath.resolve(path, children.at(i));
         let real = if children.is_link(i) { fs.realpath(child) } else { tspath.resolve(real_path, children.at(i)) };
-        v.visit(fs, extensions, child, if depth == UNLIMITED_DEPTH { depth } else { depth - 1 }, real);
+        v.visit(fs, child, if depth == UNLIMITED_DEPTH { depth } else { depth - 1 }, real);
     }
 }
 
-/// Adds the files of a directory, and returns the directories in it to visit.
-fn GlobVisitor.add_files(mut v: GlobVisitor, entries: vfs.Entries, extensions: [str], path: [u8], depth: u64) -> vfs.Names {
+fn Matchers.list(m: Matchers, fs: vfs.FS, path: [u8]) -> Listing needs { std.os.Libc } { fs.with_accessible_entries(path, { entries => m.match_entries(entries, path) }) }
+
+fn Matchers.match_entries(m: Matchers, entries: vfs.Entries, path: [u8]) -> Listing {
     let prefix = tspath.ensure_trailing_directory_separator(path);
+    let result = Listing { files: [], directories: vfs.Names.new() };
     for i in 0..entries.files.len() {
         let file = entries.files.at(i);
-        if extensions.len() > 0 && !tspath.file_extension_is_one_of(file, extensions) { continue; }
-        if v.file_matcher.matches_file_parts(prefix, file) is .Some(index) { v.results[index].push(tspath.resolve(path, file)); }
+        if m.extensions.len() > 0 && !tspath.file_extension_is_one_of(file, m.extensions) { continue; }
+        if m.file_matcher.matches_file_parts(prefix, file) is .Some(index) { result.files.push((index, tspath.resolve(path, file))); }
     }
-    let children = vfs.Names.new();
-    if depth == 1 { return children; }
     for i in 0..entries.directories.len() {
         let name = entries.directories.at(i);
-        if v.directory_matcher.matches_directory_parts(prefix, name) { children.push(name, entries.directories.is_link(i)); }
+        if m.directory_matcher.matches_directory_parts(prefix, name) { result.directories.push(name, entries.directories.is_link(i)); }
     }
-    children
+    result
+}
+
+/// With fewer directories than this, threads cost more than they save.
+const DIRECTORIES_FOR_THREADS: u64 = 16;
+
+/// Go `prefetchDirectories`: lists what the walk is going to visit, all directories of a level at once. It lists none twice and follows no links,
+/// so it can't run in circles. The walk lists what is missing here.
+fn GlobVisitor.prefetch_directories(mut v: GlobVisitor, fs: vfs.FS, base_paths: [Vec<u8>], search_depth: u64) needs { std.os.Libc, std.tasks.Tasks } {
+    let depth = search_depth;
+    let level: Vec<Vec<u8>> = [];
+    for base_path in base_paths { if !v.prefetched.has(base_path) { v.prefetched.set(base_path, .None); level.push(base_path.clone()); } }
+    while level.len() > 0 {
+        let matchers: view Matchers = v.matchers;
+        let listings = if level.len() < DIRECTORIES_FOR_THREADS { [matchers.list(fs, path) for path in level] } else { std.tasks.par_map_dynamic(level, 4, { path => matchers.list(fs, path) }) };
+        let next: Vec<Vec<u8>> = [];
+        for i in 0..level.len() {
+            let directories: view vfs.Names = listings[i].directories;
+            if depth == 1 { break; }
+            for j in 0..directories.len() {
+                if directories.is_link(j) { continue; }
+                let child = tspath.resolve(level[i], directories.at(j));
+                if v.prefetched.has(child) { continue; }
+                v.prefetched.set(child, .None);
+                next.push(child);
+            }
+        }
+        let done: u64 = 0;
+        for listing in move listings {
+            v.prefetched.set(level[done], .Some(listing));
+            done += 1;
+        }
+        if depth != UNLIMITED_DEPTH { depth -= 1; }
+        level = next;
+    }
 }
 
 /// Go `SpecMatcher`: several patterns, of which any may match.
