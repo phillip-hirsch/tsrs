@@ -363,7 +363,7 @@ The time and the instructions are for one round over the list. The memory is the
 | Large files | update | 377 / 283 | 174 / 130 | 7,540 / 6,412 | 251 / 165 | 307 / 211 |
 
 - "Comments" and "plain" print with and without comments, "maps" with a source map too, "clone" copies the whole tree first, and "update" changes each name and prints the new tree with a source map.
-- With profiles of the other half of the files (PGO), Blood takes 0.40 to 0.90 of the time of Rust with its own profile, and 0.59 to 0.99 of the instructions. The closest is "update" on library files.
+- With profiles of the other half of the files (PGO), Blood takes 0.41 to 0.94 of the time of Rust with its own profile, and 0.60 to 0.9985 of the instructions. The closest is "update" on library files, where the instructions are as good as equal.
 - What helped most: one look for all that is known about a node, no copy of a text on its way to the output, places on a line counted from the place before, and copies of a node as words.
 - A walk that changes nothing pays for the search for children. `CHILD_VISITS` of the generator says for each child which hook it needs, so that there is one loop and no `match` on the kind.
 - Without gain: to copy the children of a node out before the visit. A view of the words of a node of a file stays valid while `own` grows, and is faster.
