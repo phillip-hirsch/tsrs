@@ -42,7 +42,7 @@ priv fn ast.Ast.skip_plain_parentheses<S: ast.TreeStore>(a: ast.Ast<S>, start: a
 /// Go `NewEvaluator(evaluateEntity, outerExpressionsToSkip)(expr, location)`. `evaluate_entity` finds the value of a name; its last argument is
 /// the location, which may be `NodeId.NONE`. `host` is the state of the caller, which `evaluate_entity` gets back. `a` can't be a view into it.
 pub fn evaluate<S: ast.TreeStore, T>(
-    a: ast.Ast<S>, mut host: T, evaluate_entity: (mut T, ast.NodeId, ast.NodeId) -> Result, outer_expressions_to_skip: u32, expr: ast.NodeId, location: ast.NodeId,
+    a: ast.Ast<S>, mut host: T, outer_expressions_to_skip: u32, expr: ast.NodeId, location: ast.NodeId, evaluate_entity: (mut T, ast.NodeId, ast.NodeId) -> Result,
 ) -> Result {
     // It's unclear when/whether we should consider skipping other kinds of outer expressions.
     // Type assertions intentionally break evaluation when evaluating literal types, such as:
@@ -58,10 +58,10 @@ pub fn evaluate<S: ast.TreeStore, T>(
     // on code that might break Babel.
     let inner = a.skip_plain_parentheses(expr, outer_expressions_to_skip)
     match a.kind(inner) {
-        .PrefixUnaryExpression => evaluate_prefix_unary_expression(a, mut host, evaluate_entity, outer_expressions_to_skip, inner, location)
-        .BinaryExpression => evaluate_binary_expression(a, mut host, evaluate_entity, outer_expressions_to_skip, inner, location)
+        .PrefixUnaryExpression => evaluate_prefix_unary_expression(a, mut host, outer_expressions_to_skip, inner, location, evaluate_entity)
+        .BinaryExpression => evaluate_binary_expression(a, mut host, outer_expressions_to_skip, inner, location, evaluate_entity)
         .StringLiteral | .NoSubstitutionTemplateLiteral => Result { value: .Some(.Literal(a.text(inner))), is_syntactically_string: true }
-        .TemplateExpression => evaluate_template_expression(a, mut host, evaluate_entity, outer_expressions_to_skip, inner, location)
+        .TemplateExpression => evaluate_template_expression(a, mut host, outer_expressions_to_skip, inner, location, evaluate_entity)
         .NumericLiteral => Result { value: .Some(.Number(jsnum.from_string(a.bytes(a.numeric_literal_text(inner))))) }
         .Identifier => evaluate_entity(mut host, inner, location)
         .ElementAccessExpression | .PropertyAccessExpression => {
@@ -74,14 +74,14 @@ pub fn evaluate<S: ast.TreeStore, T>(
 // These are not part of `evaluate`, so that its frame stays small for the literals.
 @inline(never)
 priv fn evaluate_prefix_unary_expression<S: ast.TreeStore, T>(
-    a: ast.Ast<S>, mut host: T, evaluate_entity: (mut T, ast.NodeId, ast.NodeId) -> Result, outer_expressions_to_skip: u32, expr: ast.NodeId, location: ast.NodeId,
+    a: ast.Ast<S>, mut host: T, outer_expressions_to_skip: u32, expr: ast.NodeId, location: ast.NodeId, evaluate_entity: (mut T, ast.NodeId, ast.NodeId) -> Result,
 ) -> Result {
-    let result = evaluate(a, mut host, evaluate_entity, outer_expressions_to_skip, a.prefix_unary_expression_operand(expr), location)
-    let value: Option<Value> = if result.value is .Some(.Number(value)) {
+    let result = evaluate(a, mut host, outer_expressions_to_skip, a.prefix_unary_expression_operand(expr), location, evaluate_entity)
+    let value: Option<Value> = if result.value is .Some(.Number(x)) {
         match a.prefix_unary_expression_operator(expr) {
-            .PlusToken => .Some(.Number(value))
-            .MinusToken => .Some(.Number(-value))
-            .TildeToken => .Some(.Number(jsnum.bitwise_not(value)))
+            .PlusToken => .Some(.Number(x))
+            .MinusToken => .Some(.Number(-x))
+            .TildeToken => .Some(.Number(jsnum.bitwise_not(x)))
             _ => .None
         }
     } else { .None }
@@ -90,10 +90,10 @@ priv fn evaluate_prefix_unary_expression<S: ast.TreeStore, T>(
 
 @inline(never)
 priv fn evaluate_binary_expression<S: ast.TreeStore, T>(
-    a: ast.Ast<S>, mut host: T, evaluate_entity: (mut T, ast.NodeId, ast.NodeId) -> Result, outer_expressions_to_skip: u32, expr: ast.NodeId, location: ast.NodeId,
+    a: ast.Ast<S>, mut host: T, outer_expressions_to_skip: u32, expr: ast.NodeId, location: ast.NodeId, evaluate_entity: (mut T, ast.NodeId, ast.NodeId) -> Result,
 ) -> Result {
-    let left = evaluate(a, mut host, evaluate_entity, outer_expressions_to_skip, a.binary_expression_left(expr), location)
-    let right = evaluate(a, mut host, evaluate_entity, outer_expressions_to_skip, a.binary_expression_right(expr), location)
+    let left = evaluate(a, mut host, outer_expressions_to_skip, a.binary_expression_left(expr), location, evaluate_entity)
+    let right = evaluate(a, mut host, outer_expressions_to_skip, a.binary_expression_right(expr), location, evaluate_entity)
     let operator = a.kind(a.binary_expression_operator_token(expr))
     Result {
         is_syntactically_string: (left.is_syntactically_string || right.is_syntactically_string) && operator == .PlusToken,
@@ -130,7 +130,7 @@ priv const ROOM: u64 = 32
 priv fn concatenate<S: ast.TreeStore>(a: ast.Ast<S>, move left: Option<Value>, move right: Option<Value>) -> Option<Value> {
     let .Some(first) = move left else { return .None }
     let .Some(second) = right else { return .None }
-    if !(first is .Number(_) | .Literal(_) | .String(_)) || !(second is .Number(_) | .Literal(_) | .String(_)) { return .None }
+    if first is .Boolean(_) | .BigInt(_) || second is .Boolean(_) | .BigInt(_) { return .None }
     // A chain of `+` goes on in the text of its left side.
     let text = match move first {
         .String(text) => text
@@ -146,7 +146,7 @@ priv fn concatenate<S: ast.TreeStore>(a: ast.Ast<S>, move left: Option<Value>, m
 
 @inline(never)
 priv fn evaluate_template_expression<S: ast.TreeStore, T>(
-    a: ast.Ast<S>, mut host: T, evaluate_entity: (mut T, ast.NodeId, ast.NodeId) -> Result, outer_expressions_to_skip: u32, expr: ast.NodeId, location: ast.NodeId,
+    a: ast.Ast<S>, mut host: T, outer_expressions_to_skip: u32, expr: ast.NodeId, location: ast.NodeId, evaluate_entity: (mut T, ast.NodeId, ast.NodeId) -> Result,
 ) -> Result {
     let head = a.bytes(a.text(a.template_expression_head(expr)))
     let text: Vec<u8> = Vec.with_capacity(head.len() + ROOM)
@@ -156,7 +156,7 @@ priv fn evaluate_template_expression<S: ast.TreeStore, T>(
     let spans = a.nodes_of(a.template_expression_template_spans(expr))
     for i in 0..spans.count {
         let span = a.at(spans, i)
-        let span_result = evaluate(a, mut host, evaluate_entity, outer_expressions_to_skip, a.template_span_expression(span), location)
+        let span_result = evaluate(a, mut host, outer_expressions_to_skip, a.template_span_expression(span), location, evaluate_entity)
         let .Some(value) = span_result.value else { return Result { is_syntactically_string: true } }
         push_any(a, value, mut text)
         text.push_bytes(a.bytes(a.text(a.template_span_literal(span))))

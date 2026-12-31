@@ -286,7 +286,7 @@ function genFunctions() {
     out.push("/// Go `getDefaultCompilerOptions`.", "priv fn get_default_compiler_options(config_file_name: [u8]) -> core.CompilerOptions {", `    if ${isJsconfig} {`, `        return core.CompilerOptions { ${defaults.map((o) => `${field(o)}: ${literal(o.jsconfigDefault)}`).join(", ")} }`, "    }", "    core.CompilerOptions {}", "}", "");
     out.push("/// Go `getDefaultTypeAcquisition`.", "priv fn get_default_type_acquisition(config_file_name: [u8]) -> core.TypeAcquisition {", `    if ${isJsconfig} { return core.TypeAcquisition { ${model.typeAcquisition.filter((o) => o.jsconfigDefault !== undefined).map((o) => `${snake(o.name)}: ${literal(o.jsconfigDefault)}`).join(", ")} } }`, "    core.TypeAcquisition {}", "}", "");
     for (const [name, list, before] of [["TypeAcquisition", acquisitionFields, []], ["BuildOptions", buildFields, ["    let name = if OptionMap.Build.get(key) is .Some(option) { option.name() } else { core.display(key) }"]]]) {
-        out.push(`/// Go \`Parse${name}\`.`, `pub fn parse_${snake(name)}(key: [u8], value: Value, mut options: core.${name}) {`, "    if value is .Null { return }", ...before, `    match ${before.length ? "name" : "core.display(key)"} {`, ...list.map((o) => `        ${str(o.name)} => { ${assign(o)} }`), "        _ => {}", "    }", "}", "");
+        out.push(`/// Go \`Parse${name}\`.`, `pub fn parse_${snake(name)}(key: [u8], value: Value, mut options: core.${name}) {`, "    if value is .Null { return }", ...before, `    match ${before.length ? "name" : "core.display(key)"} {`, ...list.map((o) => `        ${str(o.name)} => { ${assign(o)} }`), "        _ => ()", "    }", "}", "");
     }
 
     out.push("/// Go `mergeCompilerOptionFields`. `nulls` has the fields that the source sets to null.", "priv fn merge_compiler_option_fields(mut target: core.CompilerOptions, source: core.CompilerOptions, nulls: FieldSet) {");
@@ -327,13 +327,13 @@ function genFunctions() {
         let value = toValue(o, at);
         if (isEnum(o.type)) {
             const number = NUMERIC.has(o.type) ? `${at}.value` : `${at}.to_i32()`;
-            out.push(`    if EnumMap${enumMap(o.name)}.name_of(${number}) is .Some(name) { result.set(${str(o.name)}, .String(std.bytes.of_str(name))) }`);
+            out.push(`    if EnumMap${enumMap(o.name)}.name_of(${number}) is .Some(name) { result.insert(${str(o.name)}, .String(std.bytes.of_str(name))) }`);
             continue;
         }
         if (o.type === "string" && ["file", "directory", "fileOrDirectory"].includes(o.pathKind)) value = `.String(serialize_compiler_option_path(${at}, config_file_path, case_sensitivity))`;
         if (o.type === "[]string" && o.pathKind === "directory") value = `serialize_compiler_option_paths(${at}, config_file_path, case_sensitivity)`;
         if (o.type === "[]string" && model.elements[o.name]?.kind === "Enum") value = `serialize_compiler_option_enum_list(${at})`;
-        out.push(`    if ${isSet(o, at)} { result.set(${str(o.name)}, ${value}) }`);
+        out.push(`    if ${isSet(o, at)} { result.insert(${str(o.name)}, ${value}) }`);
     }
     out.push("    result", "}", "");
     write("tsoptions/options_generated.blood", out);

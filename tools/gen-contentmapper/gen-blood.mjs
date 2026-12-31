@@ -330,7 +330,7 @@ function genOptions() {
         }
         out.push("        },");
     }
-    out.push("        _ => {}", "    }", "    false", "}", "");
+    out.push("        _ => ()", "    }", "    false", "}", "");
     write("contentmapper/options_generated.blood", out);
 }
 

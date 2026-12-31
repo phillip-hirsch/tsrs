@@ -583,7 +583,7 @@ function genOracleFields() {
         }
         if (calls.length) out.push(`        .${n.name} => {`, ...calls, "        }");
     }
-    out.push("        _ => {}", "    }", "}");
+    out.push("        _ => ()", "    }", "}");
     write("oracle/parser/fields.blood", out);
 }
 

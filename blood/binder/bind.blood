@@ -34,7 +34,7 @@ pub struct Binder {
     priv parse_errors: u32 // how many nodes with a parse error in them it has seen
     priv seen_common_js_module_indicator: bool
     pub symbol_count: u32
-    priv not_const_enum_only_modules: Map<u32, bool> // by symbol
+    priv not_const_enum_only_modules: Set<u32> // the ids of symbols
     priv expando_assignments: Vec<ExpandoAssignmentInfo>
     priv labels: Vec<Label>
     // The marks of `contains_narrowable_reference` and `is_narrowable_reference`, with their results.
@@ -135,7 +135,7 @@ priv fn Binder.bind_file(mut b: Binder, root: ast.NodeId) {
     b.ast.set_bound(root, b.symbol_count, bind_diagnostics, pattern_ambient_modules, b.global_exports)
 }
 
-pub fn Binder.bind_opt(mut b: Binder, node: Option<ast.NodeId>) { if node is .Some(given) { b.bind(given) } }
+pub fn Binder.bind_if_some(mut b: Binder, node: Option<ast.NodeId>) { if node is .Some(given) { b.bind(given) } }
 
 /// What the binder does with a node of each kind. Most kinds need nothing but their children.
 priv const PLANS: [u32; 512] = ast.kind_table(0, plan_of)
@@ -155,7 +155,7 @@ priv const PLAN_BITS: u32 = 0xFF00_0000
 
 priv fn plan_of(kind: ast.Kind) -> u32 {
     let plan = container_flags_of(kind)
-    plan |= if kind >= ast.Kind.FIRST_STATEMENT && kind <= ast.Kind.LAST_STATEMENT { IS_STATEMENT } else { 0 }
+    if kind >= ast.Kind.FIRST_STATEMENT && kind <= ast.Kind.LAST_STATEMENT { plan |= IS_STATEMENT }
     if kind is .MetaProperty
         | .QualifiedName
         | .PropertyAccessExpression
@@ -282,7 +282,8 @@ pub fn Binder.bind(mut b: Binder, node: ast.NodeId) {
     b.bind_inline(node)
 }
 
-/// The part of Go's `bind` for the few terminal nodes that need more than nothing and are no identifiers.
+// The part of Go's `bind` for `this`, `super`, private identifiers and tokens with a parse error. `bind_of_kind` skips
+// all other tokens.
 @inline(never)
 pub fn Binder.bind_token(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
     if kind is .ThisKeyword | .SuperKeyword {
@@ -294,7 +295,7 @@ pub fn Binder.bind_token(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
     if b.ast.flags(node) & ast.NodeFlags.ThisNodeHasError != 0 { b.mark_parse_error(node) }
 }
 
-/// What is left for the few identifiers that may be reserved words or have an error.
+// What is left for the few identifiers that may be reserved words or have an error.
 @cold
 pub fn Binder.bind_special_identifier(mut b: Binder, node: ast.NodeId) {
     b.check_contextual_identifier(node)
@@ -307,7 +308,7 @@ priv fn Binder.mark_parse_error(mut b: Binder, node: ast.NodeId) {
     b.parse_errors += 1
 }
 
-/// The part of Go's `bind` for nodes that can have children.
+// The part of Go's `bind` for nodes that can have children.
 @inline(never)
 pub fn Binder.bind_node(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
     let plan = PLANS[kind.to_u32()]
@@ -331,7 +332,7 @@ pub fn Binder.bind_node(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
     if b.parse_errors != parse_errors_before { b.mark_parse_error(node) }
 }
 
-/// All of Go's `bind` for a block, in one small frame, because blocks can be nested deeply.
+// All of Go's `bind` for a block, in one small frame, because blocks can be nested deeply.
 @inline(never)
 pub fn Binder.bind_block(mut b: Binder, node: ast.NodeId) {
     let parse_errors_before = b.parse_errors
@@ -351,7 +352,7 @@ pub fn Binder.bind_block(mut b: Binder, node: ast.NodeId) {
     if b.parse_errors != parse_errors_before { b.mark_parse_error(node) }
 }
 
-/// The part of Go's `bind` that binds the node itself.
+// The part of Go's `bind` that binds the node itself.
 @inline(never)
 priv fn Binder.bind_worker(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
     match kind {
@@ -370,7 +371,7 @@ priv fn Binder.bind_worker(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
                 .ExportsProperty => b.bind_exports_or_object_define_property(node),
                 .Property => b.bind_expando_property_assignment(node),
                 .ThisProperty => b.bind_this_property_assignment(node),
-                _ => {}
+                _ => ()
             }
             b.check_strict_mode_binary_expression(node)
         }
@@ -417,7 +418,7 @@ priv fn Binder.bind_worker(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
             match b.ast.get_assignment_declaration_kind(node) {
                 .ObjectDefinePropertyValue => b.bind_expando_property_assignment(node),
                 .ObjectDefinePropertyExports => b.bind_exports_or_object_define_property(node),
-                _ => {}
+                _ => ()
             }
             b.bind_call_expression(node)
         }
@@ -444,7 +445,7 @@ priv fn Binder.bind_worker(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
         .JsxAttribute => {
             let _ = b.declare_symbol_and_add_to_symbol_table(node, ast.SymbolFlags.Property, ast.SymbolFlags.PropertyExcludes)
         }
-        _ => {}
+        _ => ()
     }
 }
 
@@ -475,8 +476,8 @@ priv fn Binder.bind_call_expression(mut b: Binder, node: ast.NodeId) {
     if !b.seen_common_js_module_indicator && b.ast.is_require_call(node, false) { let _ = b.set_common_js_module_indicator() }
 }
 
-// isExternalOrCommonJSModule is like ast.IsExternalOrCommonJSModule, but a CommonJS file only
-// counts as a module once the walk has reached its first CommonJS construct.
+/// Like `Ast.is_external_or_common_js_module`, but a CommonJS file only counts as a module once the walk has reached
+/// its first CommonJS construct.
 pub fn Binder.is_external_or_common_js_module(b: Binder) -> bool {
     b.external_module_indicator.is_some() || b.seen_common_js_module_indicator
 }
