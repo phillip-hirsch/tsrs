@@ -25,7 +25,6 @@ struct BenchJob {
     thread: u64
     threads: u64
     rounds: u64
-    reads_once: bool
 }
 
 fn Bench.share(b: Bench) -> Bench {
@@ -48,11 +47,10 @@ fn BenchJob.release(move job: BenchJob) {
 /// Resolves the requests of one thread, and returns how many led to a file and the length of all their names.
 fn BenchJob.run(move job: BenchJob) -> (u64, u64) needs { std.os.Libc } {
     let (thread, threads, rounds) = (job.thread, job.threads, job.rounds);
-    let reads_once = job.reads_once;
     let answer = std.sync.Shared.with(job.bench.fs, { fs => std.sync.Shared.with(job.bench.packages, { packages => std.sync.Shared.with(job.bench.resolver, { resolver => std.sync.Shared.with(job.bench.files, { files =>
         let host = module.ResolutionHost { fs, package_json_info_cache: packages };
         let (found, bytes): (u64, u64) = (0, 0);
-        let lengths: Vec<u32> = []; // of the results by number, and one more
+        let reader = module.ResultReader.new();
         for turn in 0..rounds * files.len() {
             let i = turn % files.len();
             if (i >> 2) % threads != thread { continue; }
@@ -60,23 +58,20 @@ fn BenchJob.run(move job: BenchJob) -> (u64, u64) needs { std.os.Libc } {
             let importer = module.Importer.new(file.name, .None);
             for r in file.requests {
                 let (number, _) = if r.is_module { resolver.resolve_module_name(host, importer, r.name, r.mode) } else { resolver.resolve_type_reference_directive(host, importer, r.name, r.mode) };
-                let length = if reads_once {
-                    while lengths.len() <= number.to_u64() { lengths.push(0); }
-                    if lengths[number.to_u64()] == 0 { lengths[number.to_u64()] = resolver.with_result(number, { m => m.resolved_file_name().len().to_u32() }) + 1; }
-                    (lengths[number.to_u64()] - 1).to_u64()
-                } else { resolver.with_result(number, { m => m.resolved_file_name().len() }) };
+                let length = reader.with(resolver, number, { m => m.resolved_file_name().len() });
                 if length > 0 { found += 1; }
                 bytes += length;
             }
         }
+        reader.release();
         (found, bytes)
     }) }) }) });
     job.release();
     answer
 }
 
-fn Bench.run(b: Bench, threads: u64, rounds: u64, reads_once: bool) -> (u64, u64) needs { std.sys.Threads, std.os.Libc } {
-    let results = on_threads(threads, { i => BenchJob { bench: b.share(), thread: i, threads, rounds, reads_once } }, { move job => job.run() }, { move job => job.release() });
+fn Bench.run(b: Bench, threads: u64, rounds: u64) -> (u64, u64) needs { std.sys.Threads, std.os.Libc } {
+    let results = on_threads(threads, { i => BenchJob { bench: b.share(), thread: i, threads, rounds } }, { move job => job.run() }, { move job => job.release() });
     let (found, bytes): (u64, u64) = (0, 0);
     for (a, b) in results {
         found += a;
@@ -121,13 +116,12 @@ fn bench(file: str, threads: u64, rounds: u64, kind: str) needs { std.sys.Thread
     let computer = vfs.OsFS { case_sensitivity: system.case_sensitivity() };
     system.release();
     let bench = Bench { fs: new_fs(computer), packages: new_packages(), resolver: new_resolver(directory), files: std.sync.Shared.new(move list) };
-    if kind != "cold" { let _ = bench.run(threads, 1, false); }
+    if kind != "cold" { let _ = bench.run(threads, 1); }
     let result: (u64, u64) = (0, 0);
     let started = std.sys.Clock.now();
     // With full caches a round is so short that starting the threads would take most of it.
-    let full = kind == "all" || kind == "numbers";
-    if full { result = bench.run(threads, rounds, kind == "numbers"); }
-    for _ in 0..if full { 0 } else { rounds } {
+    if kind == "all" { result = bench.run(threads, rounds); }
+    for _ in 0..if kind == "all" { 0 } else { rounds } {
         let Bench { fs, packages, resolver, files } = move bench;
         std.sync.Shared.release_with(move resolver, { move r => r.release() });
         if kind != "packages" {
@@ -139,11 +133,29 @@ fn bench(file: str, threads: u64, rounds: u64, kind: str) needs { std.sys.Thread
             fs = new_fs(computer);
         }
         bench = Bench { fs, packages, resolver: new_resolver(directory), files };
-        result = bench.run(threads, 1, false);
+        result = bench.run(threads, 1);
     }
     let ns = (std.sys.Clock.now() - started) / rounds;
     bench.release();
     std.sys.Stdio.eprintln("${ns / 1_000_000}.${ns / 100_000 % 10} ms, ${ns / count} ns per request, found ${result.0} bytes ${result.1}");
+}
+
+/// Finds the TypeScript files under `directory`: those of the project itself ("sources"), or also those of the packages that pnpm installed ("all").
+fn bench_list(directory: str, rounds: u64, kind: str) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let includes: Vec<Vec<u8>> = if kind == "all" { [b"**/*".to_vec(), b"node_modules/.pnpm/*/node_modules/**/*".to_vec()] } else { [b"**/*".to_vec()] };
+    let search = vfsmatch.Search { extensions: [".ts", ".tsx", ".d.ts"], includes };
+    let fs = vfs.FS.os()?;
+    for threads in [false, true] {
+        let count: u64 = 0;
+        let started = std.sys.Clock.now();
+        for _ in 0..rounds {
+            let files = if threads { vfsmatch.read_directory(fs, directory, search.clone()) } else { vfsmatch.read_directory_single_threaded(fs, directory, search.clone()) };
+            count = files.len();
+        }
+        let us = (std.sys.Clock.now() - started) / rounds / 1000;
+        std.sys.Stdio.eprintln("${if threads { "threads" } else { "single" }} ${us} us, ${count} files");
+    }
+    fs.release();
 }
 
 /// Runs `entry` on `count` threads, each with the job that `new_job` makes for it.
