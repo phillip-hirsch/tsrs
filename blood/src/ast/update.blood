@@ -1,0 +1,86 @@
+// Copies of nodes for the code that changes trees after they were parsed. The original may belong to another `Ast` and does not change.
+namespace ast;
+
+/// Whether this `Ast` handed out id `ix`.
+@inline(always)
+pub fn Ast.owns(a: Ast, ix: u32) -> bool { ix & ~a.store.mask == a.store.base }
+
+/// Go `node.Clone` without the hooks: a node like `n` with the same children, range and flags. What the binder knows about `n` does not come
+/// along, as in Go. The copy of a `SourceFile` stands for the same file.
+pub fn Ast.copy_node(mut own: Ast, f: ForestReader, n: NodeId) -> NodeId {
+    let a = own.with_forest(f);
+    let (kind, loc, flags) = (a.kind(n), a.loc(n), a.flags(n));
+    let number = kind.to_u32();
+    let slots = SLOT_COUNTS[number].to_u64();
+    let copy = own.push_empty_node(kind, slots);
+    let to = own.word_at(copy.ix) + HEADER;
+    if own.owns(n.ix) {
+        own.copy_words(own.word_at(n.ix) + HEADER, to, slots);
+    } else {
+        let from = f.reader().view_words(n.ix + HEADER.to_u32(), slots);
+        let words = own.store.words.slice_mut(to, to + slots);
+        for i in 0..slots { words[i] = from[i]; }
+        for i in TEXT_START[number]..TEXT_END[number] {
+            let slot = TEXT_SLOTS[i].to_u32();
+            let text = own.intern(f.reader().bytes(n.text_at(slot)));
+            own.set_any_slot(copy, slot, text.at);
+        }
+        if kind == .SourceFile {
+            let file = f.reader().file(n);
+            own.store.files.push(file.to_owned());
+        }
+    }
+    if kind == .SourceFile {
+        let slot = if own.owns(n.ix) { own.binder_slot(n, FILE_SLOT) } else { own.store.files.len().to_u32() << 1 | f.reader().binder_slot(n, FILE_SLOT) & 1 };
+        own.set_binder_slot(copy, FILE_SLOT, slot);
+    }
+    own.finish(copy, loc, 0);
+    own.set_flags(copy, flags);
+    copy
+}
+
+/// Writes slot `i` of `n`, whatever its kind. A child that it puts there keeps its parent.
+@inline(always)
+pub fn Ast.set_any_slot(mut a: Ast, n: NodeId, i: u32, v: u32) { a.store.words[slot_at(a, n, i)] = v; }
+
+/// Go `NodeList.Clone` and `ModifierList.Clone`.
+pub fn Ast.copy_list(mut own: Ast, f: ForestReader, l: ListId) -> ListId {
+    let a = own.with_forest(f);
+    let nodes = a.copy_nodes(a.nodes_of(l));
+    let copy = own.new_list_like(f, l, nodes);
+    if own.with_forest(f).is_missing_list(l) { own.mark_missing_list(copy); }
+    copy
+}
+
+/// A list with the range of `l` and other nodes. If `l` is a modifier list, so is the new one.
+pub fn Ast.new_list_like(mut own: Ast, f: ForestReader, l: ListId, nodes: [NodeId]) -> ListId {
+    let a = own.with_forest(f);
+    let loc = a.list_loc(l);
+    if !a.is_modifier_list(l) { return own.new_list(loc, nodes); }
+    let flags = a.modifiers_to_flags(nodes);
+    own.new_modifier_list_of(loc, nodes, flags)
+}
+
+/// Gives a list another range. For one that is not in use yet.
+pub fn Ast.set_list_loc(mut a: Ast, l: ListId, loc: core.TextRange) {
+    let at = a.word_at(l.ix);
+    a.store.words[at + LIST_POS] = loc.pos;
+    a.store.words[at + LIST_END] = loc.end;
+}
+
+/// Forgets all nodes, texts and files and keeps the memory. Only for an `Ast` that no other one refers to.
+pub fn Ast.drop_all(mut a: Ast) {
+    a.drop_since(a.store.start);
+    a.store.source.clear();
+    // The internal names stay. They are the first words and the start of the pool.
+    let last = a.store.start.to_u64() - 2;
+    a.store.pool.truncate(((a.store.words[last] & ~core.Text.POOLED) + a.store.words[last + 1]).to_u64());
+    a.store.files.clear();
+    a.store.parts.clear();
+    a.store.first_parts.clear();
+    a.store.facts.clear();
+    a.store.lists.jsdoc_cache.clear();
+    a.store.lists.long_ends.clear();
+    a.store.node_count = 0;
+    a.store.text_count = 0;
+}

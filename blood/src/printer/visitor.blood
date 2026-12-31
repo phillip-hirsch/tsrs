@@ -1,0 +1,398 @@
+// Go `ast/visitor.go` and `ast/deepclone.go`. They are here because a visitor makes its nodes in an `EmitContext`.
+namespace printer;
+
+/// Go's `NodeVisitor`. `Self` is a small value that says which of the visitors of a transformer this is, and `s` is the transformer. Go's
+/// transformers have several visitors with one state, and make a call with `tx.visitor.VisitEachChild(node)`. Here it is
+/// `e.visit_each_child(VISITOR, mut tx, f, node)`.
+pub trait NodeVisitor<T> {
+    /// Go's `Visit`.
+    fn visit(v: Self, mut s: T, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> Option<ast.NodeId>;
+
+    /// Whether it has the hooks of Go's `EmitContext.NewNodeVisitor`, which keep track of the scopes. False is for one of Go's `ast.NewNodeVisitor`.
+    fn has_scopes(v: Self) -> bool { true }
+
+    // Go's `NodeVisitorHooks`. Each one stands for what Go does without it, except that `has_scopes` puts in those of the emit context.
+
+    fn hook_node(v: Self, mut s: T, mut e: EmitContext, f: ast.ForestReader, node: Option<ast.NodeId>) -> Option<ast.NodeId> { e.visit_node(v, mut s, f, node) }
+
+    /// Whether `hook_node` is another one than here.
+    fn has_hook_node(v: Self) -> bool { false }
+
+    fn hook_token(v: Self, mut s: T, mut e: EmitContext, f: ast.ForestReader, node: Option<ast.NodeId>) -> Option<ast.NodeId> { e.visit_node(v, mut s, f, node) }
+
+    fn hook_nodes(v: Self, mut s: T, mut e: EmitContext, f: ast.ForestReader, nodes: Option<ast.ListId>) -> Option<ast.ListId> { e.visit_nodes(v, mut s, f, nodes) }
+
+    fn hook_modifiers(v: Self, mut s: T, mut e: EmitContext, f: ast.ForestReader, nodes: Option<ast.ListId>) -> Option<ast.ListId> { e.visit_nodes(v, mut s, f, nodes) }
+
+    fn hook_embedded_statement(v: Self, mut s: T, mut e: EmitContext, f: ast.ForestReader, node: Option<ast.NodeId>) -> Option<ast.NodeId> {
+        if v.has_scopes() { return e.visit_scoped_embedded_statement(v, mut s, f, node); }
+        if !v.has_hook_node() { return e.visit_embedded_statement(v, mut s, f, node); }
+        let visited = v.hook_node(mut s, mut e, f, node);
+        .Some(e.lift_to_block(f, visited))
+    }
+
+    fn hook_iteration_body(v: Self, mut s: T, mut e: EmitContext, f: ast.ForestReader, node: Option<ast.NodeId>) -> Option<ast.NodeId> {
+        if v.has_scopes() { return e.visit_iteration_body(v, mut s, f, node); }
+        v.hook_embedded_statement(mut s, mut e, f, node)
+    }
+
+    fn hook_parameters(v: Self, mut s: T, mut e: EmitContext, f: ast.ForestReader, nodes: Option<ast.ListId>) -> Option<ast.ListId> {
+        if v.has_scopes() { return e.visit_parameters(v, mut s, f, nodes); }
+        v.hook_nodes(mut s, mut e, f, nodes)
+    }
+
+    fn hook_function_body(v: Self, mut s: T, mut e: EmitContext, f: ast.ForestReader, node: Option<ast.NodeId>) -> Option<ast.NodeId> {
+        if v.has_scopes() { return e.visit_function_body(v, mut s, f, node); }
+        v.hook_node(mut s, mut e, f, node)
+    }
+
+    fn hook_top_level_statements(v: Self, mut s: T, mut e: EmitContext, f: ast.ForestReader, nodes: Option<ast.ListId>) -> Option<ast.ListId> {
+        if v.has_scopes() { return e.visit_variable_environment(v, mut s, f, nodes); }
+        v.hook_nodes(mut s, mut e, f, nodes)
+    }
+}
+
+/// Visits a Node, possibly returning a new Node in its place.
+///
+///   - If the input node is nil, then the output is nil.
+///   - If `visit` returns nil, then the output is nil.
+///   - If `visit` returns a SyntaxList Node, then the output is the only child of the SyntaxList Node.
+pub fn EmitContext.visit_node<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, node: Option<ast.NodeId>) -> Option<ast.NodeId> {
+    let .Some(n) = node else { return .None };
+    let visited = v.visit(mut s, mut e, f, n);
+    if visited is .Some(list) && e.at(f).is_syntax_list(list) {
+        let a = e.at(f);
+        let nodes = a.syntax_list_children(list);
+        assert(nodes.count == 1); // Expected only a single node to be written to output
+        visited = .Some(a.at(nodes, 0));
+        assert(!a.is_syntax_list(a.at(nodes, 0))); // The result of visiting and lifting a Node may not be SyntaxList
+    }
+    visited
+}
+
+/// Visits an embedded Statement (i.e., the single statement body of a loop, `if..else` branch, etc.), possibly returning a new Statement in its place.
+///
+///   - If the input node is nil, then the output is nil.
+///   - If `visit` returns nil, then the output is nil.
+///   - If `visit` returns a SyntaxList Node, then the output is either the only child of the SyntaxList Node, or a Block containing the nodes in the list.
+pub fn EmitContext.visit_embedded_statement<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, node: Option<ast.NodeId>) -> Option<ast.NodeId> {
+    let .Some(n) = node else { return .None };
+    let visited = v.visit(mut s, mut e, f, n);
+    if visited == .None { return .None; }
+    .Some(e.lift_to_block(f, visited))
+}
+
+fn EmitContext.lift_to_block(mut e: EmitContext, f: ast.ForestReader, node: Option<ast.NodeId>) -> ast.NodeId {
+    let a = e.at(f);
+    let nodes: Vec<ast.NodeId> = [];
+    if node is .Some(n) { if a.is_syntax_list(n) { nodes = a.copy_nodes(a.syntax_list_children(n)); } else { nodes.push(n); } }
+    if nodes.len() != 1 { return e.new_block_of(nodes, true); }
+    assert(!e.at(f).is_syntax_list(nodes[0])); // The result of visiting and lifting a Node may not be SyntaxList
+    nodes[0]
+}
+
+/// Visits a NodeList or ModifierList, possibly returning a new one in its place.
+///
+///   - If the input list is nil, the output is nil.
+///   - If `visit` returns nil, the visited Node will be absent in the output.
+///   - If `visit` returns a different Node than the input, a new list will be generated and returned.
+///   - If `visit` returns a SyntaxList Node, then the children of that node will be merged into the output and a new list will be returned.
+///   - If this method returns a new list for any reason, it will have the same Loc as the input list.
+pub fn EmitContext.visit_nodes<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, nodes: Option<ast.ListId>) -> Option<ast.ListId> {
+    let .Some(list) = nodes else { return .None };
+    let run = e.at(f).nodes_of(list);
+    let .Some(result) = e.visit_slice(v, mut s, f, run) else { return nodes };
+    .Some(e.own.new_list_like(f, list, result))
+}
+
+/// Visits a slice of Nodes. Returns the resulting slice, or `.None` if nothing changed.
+///
+///   - If `visit` returns nil, the visited Node will be absent in the output.
+///   - If `visit` returns a different Node than the input, a new slice will be generated and returned.
+///   - If `visit` returns a SyntaxList Node, then the children of that node will be merged into the output and a new slice will be returned.
+pub fn EmitContext.visit_slice<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, nodes: ast.Nodes) -> Option<Vec<ast.NodeId>> {
+    let i: u32 = 0;
+    let visited: Option<ast.NodeId> = .None;
+    while i < nodes.count {
+        let node = e.at(f).at(nodes, i);
+        visited = v.visit(mut s, mut e, f, node);
+        if visited != .Some(node) { break; }
+        i += 1;
+    }
+    if i == nodes.count { return .None; }
+    let updated: Vec<ast.NodeId> = Vec.with_capacity(nodes.count.to_u64());
+    for j in 0..i { updated.push(e.at(f).at(nodes, j)); }
+    loop {
+        if visited is .Some(n) {
+            let a = e.at(f);
+            if a.is_syntax_list(n) { for ix in a.view_nodes(a.syntax_list_children(n)) { updated.push(ast.NodeId { ix }); } } else { updated.push(n); }
+        }
+        i += 1;
+        if i == nodes.count { return .Some(updated); }
+        let node = e.at(f).at(nodes, i);
+        visited = v.visit(mut s, mut e, f, node);
+    }
+}
+
+/// Visits each child of a Node, possibly returning a new Node of the same kind in its place.
+/// Panics if visiting a non-nil required child returns nil.
+pub fn EmitContext.visit_each_child<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
+    // Go has a function for each kind. All that differs is in the tables. No kind has more than nine children.
+    let (start, end) = e.at(f).child_slots(node);
+    let children: [u32; 9] = [0; 9];
+    let changed = false;
+    for i in start..end {
+        let c = ast.CHILD_SLOTS[i].to_u32();
+        let old = e.at(f).any_slot(node, c / 4);
+        let new: u32 = if c % 4 == 0 {
+            let child = ast.NodeId.from_slot(old);
+            ast.NodeId.to_slot(match ast.CHILD_HOOKS[i] {
+                .EmbeddedStatement => v.hook_embedded_statement(mut s, mut e, f, child)
+                .IterationBody => v.hook_iteration_body(mut s, mut e, f, child)
+                .FunctionBody => v.hook_function_body(mut s, mut e, f, child)
+                .Token => v.hook_token(mut s, mut e, f, child)
+                _ => v.hook_node(mut s, mut e, f, child)
+            })
+        } else if c % 4 == 1 {
+            let list = ast.ListId.from_slot(old);
+            ast.ListId.to_slot(match ast.CHILD_HOOKS[i] {
+                .Modifiers => v.hook_modifiers(mut s, mut e, f, list)
+                .Parameters => v.hook_parameters(mut s, mut e, f, list)
+                .TopLevelStatements => v.hook_top_level_statements(mut s, mut e, f, list)
+                _ => v.hook_nodes(mut s, mut e, f, list)
+            })
+        } else {
+            e.visit_run(v, mut s, f, e.at(f).child_run(node, c))
+        };
+        assert(new != 0 || old == 0 || !ast.REQUIRED_CHILDREN[i]); // Visitor returned nil for a required child
+        children[i - start] = new;
+        changed = changed || new != old;
+    }
+    if !changed { return node; }
+    let updated = e.own.copy_node(f, node);
+    for i in start..end { e.own.set_any_slot(updated, ast.CHILD_SLOTS[i].to_u32() / 4, children[i - start]); }
+    e.set_original(updated, node);
+    updated
+}
+
+/// Go's `core.SameMap` over a run of nodes that is not a list. Returns where the new run starts, which has the same length.
+priv fn EmitContext.visit_run<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, nodes: ast.Nodes) -> u32 {
+    let updated: Vec<ast.NodeId> = [];
+    let changed = false;
+    for i in 0..nodes.count {
+        let node = e.at(f).at(nodes, i);
+        let visited = core.unwrap(v.hook_node(mut s, mut e, f, .Some(node)));
+        changed = changed || visited != node;
+        updated.push(visited);
+    }
+    if changed { e.own.new_nodes(updated).start } else { nodes.start }
+}
+
+//
+// The hooks of Go's `EmitContext.NewNodeVisitor`
+//
+
+pub fn EmitContext.visit_variable_environment<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, nodes: Option<ast.ListId>) -> Option<ast.ListId> {
+    e.start_variable_environment();
+    let visited = e.visit_nodes(v, mut s, f, nodes);
+    e.end_and_merge_variable_environment_list(f, visited)
+}
+
+pub fn EmitContext.visit_parameters<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, nodes: Option<ast.ListId>) -> Option<ast.ListId> {
+    e.start_variable_environment();
+    let scope = e.var_scopes.len() - 1;
+    let old_flags = e.var_scopes[scope].flags;
+    e.var_scopes[scope].flags |= IN_PARAMETERS;
+    let visited = e.visit_nodes(v, mut s, f, nodes);
+
+    // As of ES2015, any runtime execution of that occurs in for a parameter (such as evaluating an
+    // initializer or a binding pattern), occurs in its own lexical scope. As a result, any expression
+    // that we might transform that introduces a temporary variable would fail as the temporary variable
+    // exists in a different lexical scope. To address this, we move any binding patterns and initializers
+    // in a parameter list to the body if we detect a variable being hoisted while visiting a parameter list
+    // when the emit target is greater than ES2015. (Which is now all targets.)
+    if e.var_scopes[scope].flags & VARIABLES_HOISTED_IN_PARAMETERS != 0 { visited = e.add_default_value_assignments_if_needed(f, visited); }
+    e.var_scopes[scope].flags = old_flags;
+    // !!! c.suspendVariableEnvironment()
+    visited
+}
+
+priv fn EmitContext.add_default_value_assignments_if_needed(mut e: EmitContext, f: ast.ForestReader, node_list: Option<ast.ListId>) -> Option<ast.ListId> {
+    let .Some(list) = node_list else { return .None };
+    let a = e.at(f);
+    let nodes = a.copy_nodes(a.nodes_of(list));
+    let changed = false;
+    for i in 0..nodes.len() {
+        let updated = e.add_default_value_assignment_if_needed(f, nodes[i]);
+        changed = changed || updated != nodes[i];
+        nodes[i] = updated;
+    }
+    if !changed { return node_list; }
+    .Some(e.own.new_list_like(f, list, nodes))
+}
+
+priv fn EmitContext.add_default_value_assignment_if_needed(mut e: EmitContext, f: ast.ForestReader, parameter: ast.NodeId) -> ast.NodeId {
+    let a = e.at(f);
+    // A rest parameter cannot have a binding pattern or an initializer,
+    // so let's just ignore it.
+    if a.parameter_declaration_dot_dot_dot_token(parameter).is_some() { return parameter; }
+    if a.is_binding_pattern(a.parameter_declaration_name(parameter)) { return e.add_default_value_assignment_for_binding_pattern(f, parameter); }
+    if a.parameter_declaration_initializer(parameter) is .Some(initializer) { return e.add_default_value_assignment_for_initializer(f, parameter, a.parameter_declaration_name(parameter), initializer); }
+    parameter
+}
+
+priv fn EmitContext.add_default_value_assignment_for_binding_pattern(mut e: EmitContext, f: ast.ForestReader, parameter: ast.NodeId) -> ast.NodeId {
+    let a = e.at(f);
+    let (pattern, type_node, initializer) = (a.parameter_declaration_name(parameter), a.parameter_declaration_type(parameter), a.parameter_declaration_initializer(parameter));
+    let init_node = if initializer is .Some(initializer) {
+        let name = e.new_generated_name_for_node(f, parameter);
+        let zero = e.new_void_zero_expression();
+        let condition = e.new_strict_equality_expression(name, zero);
+        let (question, colon) = (e.own.new_token(.QuestionToken), e.own.new_token(.ColonToken));
+        let otherwise = e.new_generated_name_for_node(f, parameter);
+        e.own.new_conditional_expression(condition, question, initializer, colon, otherwise)
+    } else {
+        e.new_generated_name_for_node(f, parameter)
+    };
+    let declaration = e.own.new_variable_declaration(pattern, .None, type_node, .Some(init_node));
+    let declarations = e.new_node_list([declaration]);
+    let list = e.own.new_variable_declaration_list(declarations, ast.NodeFlags.None);
+    let statement = e.own.new_variable_statement(.None, list);
+    e.add_initialization_statement(statement);
+    let name = e.new_generated_name_for_node(f, parameter);
+    e.update_parameter_without_initializer(f, parameter, name)
+}
+
+priv fn EmitContext.update_parameter_without_initializer(mut e: EmitContext, f: ast.ForestReader, parameter: ast.NodeId, name: ast.NodeId) -> ast.NodeId {
+    let a = e.at(f);
+    let (modifiers, dots, question, type_node) = (a.parameter_declaration_modifiers(parameter), a.parameter_declaration_dot_dot_dot_token(parameter), a.parameter_declaration_question_token(parameter), a.parameter_declaration_type(parameter));
+    e.update_parameter_declaration(f, parameter, modifiers, dots, name, question, type_node, .None)
+}
+
+priv fn EmitContext.add_default_value_assignment_for_initializer(mut e: EmitContext, f: ast.ForestReader, parameter: ast.NodeId, name: ast.NodeId, initializer: ast.NodeId) -> ast.NodeId {
+    let loc = e.at(f).loc(parameter);
+    e.add_emit_flags(initializer, EmitFlags.NoSourceMap | EmitFlags.NoComments);
+    let name_clone = e.clone_node(f, name);
+    e.add_emit_flags(name_clone, EmitFlags.NoSourceMap);
+    let init_assignment = e.new_assignment_expression(name_clone, initializer);
+    e.own.set_loc(init_assignment, loc);
+    e.add_emit_flags(init_assignment, EmitFlags.NoComments);
+    let statement = e.own.new_expression_statement(init_assignment);
+    let init_block = e.new_block_of([statement], false);
+    e.own.set_loc(init_block, loc);
+    e.add_emit_flags(init_block, EmitFlags.SingleLine | EmitFlags.NoTrailingSourceMap | EmitFlags.NoTokenSourceMaps | EmitFlags.NoComments);
+    let value = e.clone_node(f, name);
+    let check = e.new_type_check(value, "undefined");
+    let if_statement = e.own.new_if_statement(check, init_block, .None);
+    e.add_initialization_statement(if_statement);
+    e.update_parameter_without_initializer(f, parameter, name)
+}
+
+pub fn EmitContext.add_initialization_statement(mut e: EmitContext, node: ast.NodeId) {
+    assert(!e.var_scopes.is_empty()); // Tried to add an initialization statement without a surrounding variable scope
+    e.add_emit_flags(node, EmitFlags.CustomPrologue);
+    let scope = e.var_scopes.len() - 1;
+    e.var_scopes[scope].initialization_statements.push(node);
+}
+
+pub fn EmitContext.convert_to_function_block(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, multi_line: bool) -> ast.NodeId {
+    if e.at(f).is_block(node) { return node; }
+    let loc = e.at(f).loc(node);
+    let return_statement = e.own.new_return_statement(.Some(node));
+    e.own.set_loc(return_statement, loc);
+    let statements = e.own.new_list(loc, [return_statement]);
+    let block = e.own.new_block(statements, multi_line);
+    e.own.set_loc(block, loc);
+    block
+}
+
+pub fn EmitContext.visit_function_body<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, node: Option<ast.NodeId>) -> Option<ast.NodeId> {
+    // !!! c.resumeVariableEnvironment()
+    let updated = e.visit_node(v, mut s, f, node);
+    let declarations = e.end_variable_environment();
+    if declarations.is_empty() { return updated; }
+    let .Some(body) = updated else { return .Some(e.new_block_of(declarations, true)) };
+    let block = body;
+    if !e.at(f).is_block(body) {
+        e.add_emit_flags(body, EmitFlags.NoComments);
+        block = e.convert_to_function_block(f, body, false);
+    }
+    let (statements, multi_line) = (e.at(f).block_statements(block), e.at(f).block_multi_line(block));
+    let merged = e.merge_environment_list(f, statements, declarations);
+    .Some(e.update_block(f, block, merged, multi_line))
+}
+
+pub fn EmitContext.visit_iteration_body<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, body: Option<ast.NodeId>) -> Option<ast.NodeId> {
+    if body == .None { return .None; }
+    e.start_lexical_environment();
+    let updated = core.unwrap(e.visit_scoped_embedded_statement(v, mut s, f, body)); // Expected visitor to return a statement.
+    let statements = e.end_lexical_environment();
+    if statements.is_empty() { return .Some(updated); }
+    let a = e.at(f);
+    if !a.is_block(updated) {
+        statements.push(updated);
+        return .Some(e.new_block_of(statements, true));
+    }
+    let (old, multi_line) = (a.block_statements(updated), a.block_multi_line(updated));
+    statements.append_copy(a.copy_nodes(a.nodes_of(old)));
+    let list = e.own.new_list_like(f, old, statements);
+    .Some(e.update_block(f, updated, list, multi_line))
+}
+
+/// Go `EmitContext.VisitEmbeddedStatement`.
+pub fn EmitContext.visit_scoped_embedded_statement<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, node: Option<ast.NodeId>) -> Option<ast.NodeId> {
+    let .Some(n) = node else { return .None };
+    let embedded_statement = e.visit_embedded_statement(v, mut s, f, node);
+    if embedded_statement is .Some(statement) && !e.at(f).is_not_emitted_statement(statement) { return embedded_statement; }
+    let empty_statement = e.own.new_empty_statement();
+    e.own.set_loc(empty_statement, e.at(f).loc(n));
+    e.set_original(empty_statement, n);
+    e.assign_comment_range(f, empty_statement, n);
+    .Some(empty_statement)
+}
+
+//
+// Deep clones
+//
+
+/// Go `NodeFactory.DeepCloneNode`: a copy of the whole tree without positions. The copy of a node that comes from a transformed tree knows its
+/// original. Go goes through a visitor that copies every node and list, whether something below it changed or not.
+pub fn EmitContext.deep_clone_node(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
+    let (start, end) = e.at(f).child_slots(node);
+    let children: [u32; 9] = [0; 9];
+    for i in start..end {
+        let c = ast.CHILD_SLOTS[i].to_u32();
+        let old = e.at(f).any_slot(node, c / 4);
+        if old == 0 { continue; }
+        children[i - start] = if c % 4 == 0 {
+            e.deep_clone_node(f, ast.NodeId { ix: old }).ix
+        } else if c % 4 == 1 {
+            e.deep_clone_list(f, ast.ListId { ix: old }).ix
+        } else {
+            let nodes = e.deep_clone_nodes(f, e.at(f).child_run(node, c));
+            e.own.new_nodes(nodes).start
+        };
+    }
+    let clone = e.clone_node(f, node);
+    for i in start..end { e.own.set_any_slot(clone, ast.CHILD_SLOTS[i].to_u32() / 4, children[i - start]); }
+    e.own.set_loc(clone, core.TextRange.UNDEFINED);
+    clone
+}
+
+priv fn EmitContext.deep_clone_nodes(mut e: EmitContext, f: ast.ForestReader, nodes: ast.Nodes) -> Vec<ast.NodeId> {
+    let clones: Vec<ast.NodeId> = Vec.with_capacity(nodes.count.to_u64());
+    for i in 0..nodes.count { clones.push(e.deep_clone_node(f, e.at(f).at(nodes, i))); }
+    clones
+}
+
+/// A position that says that the list which ends with this node had a comma after it.
+priv const TRAILING_COMMA: core.TextRange = core.TextRange { pos: 0xFFFF_FFFE, end: 0xFFFF_FFFE };
+
+priv fn EmitContext.deep_clone_list(mut e: EmitContext, f: ast.ForestReader, list: ast.ListId) -> ast.ListId {
+    let clones = e.deep_clone_nodes(f, e.at(f).nodes_of(list));
+    let copy = e.own.new_list_like(f, list, clones);
+    if e.at(f).has_trailing_comma(list) { e.own.set_loc(clones[clones.len() - 1], TRAILING_COMMA); }
+    if e.at(f).is_missing_list(list) { e.own.mark_missing_list(copy); }
+    e.own.set_list_loc(copy, core.TextRange.UNDEFINED);
+    copy
+}
