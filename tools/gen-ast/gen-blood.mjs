@@ -444,9 +444,9 @@ goVisitors.set("JSDocParameterOrPropertyTag", [["TagName", "Node", true], ["name
 function genNodes() {
     const out = ["namespace ast", ""];
     out.push("/// The struct a node's slots follow (Go: the type `node.AsX()` casts to).");
-    out.push("@repr(u8)", "@derive(Copy, Eq, Ord, Show)", "pub enum Tag {", ...nodes.map((n) => `    ${n.name}`), "    None // a kind no node has", "}", "");
+    out.push("@repr(u8)", "@derive(Copy, Eq, Ord, Show)", "pub enum Tag {", ...nodes.map((n) => `    ${n.name}`), "    Absent // a kind no node has", "}", "");
     const tagIndex = new Map(nodes.map((n, i) => [n.name, i]));
-    out.push(...table("TAGS", "Tag", kindNames.map((k) => `.${byKind.get(k)?.name ?? "None"}`)));
+    out.push(...table("TAGS", "Tag", kindNames.map((k) => `.${byKind.get(k)?.name ?? "Absent"}`)));
     out.push("pub fn tag_of(k: Kind) -> Tag { TAGS[k.to_u32()] }", "");
     const perKind = (value) => kindNames.map((k) => (byKind.has(k) ? value(byKind.get(k)) : value()));
     out.push("/// How many slots each kind's nodes have.");

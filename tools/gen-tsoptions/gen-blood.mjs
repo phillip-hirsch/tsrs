@@ -55,11 +55,11 @@ const TYPES = {
     "[]string": [LIST, ".None"],
     "[]PluginImport": [LIST, ".None"], // Go keeps a struct that only has the name
     "*collections.OrderedMap[string, []string]": ["Option<PathMappings>", ".None"],
-    JsxEmit: ["JsxEmit", ".None"],
+    JsxEmit: ["JsxEmit", ".Unset"],
     ModuleKind: ["ModuleKind", "ModuleKind.NONE"],
     ModuleResolutionKind: ["ModuleResolutionKind", ".Unknown"],
-    ModuleDetectionKind: ["ModuleDetectionKind", ".None"],
-    NewLineKind: ["NewLineKind", ".None"],
+    ModuleDetectionKind: ["ModuleDetectionKind", ".Unset"],
+    NewLineKind: ["NewLineKind", ".Unset"],
     ScriptTarget: ["ScriptTarget", "ScriptTarget.NONE"],
 };
 // These are structs around Go's number. The others are enums, where Go's numbers have gaps.
@@ -103,7 +103,8 @@ function genCore() {
     out.push(...stored("BuildOptions", "Go `BuildOptions`.", orderedBuildFields));
     for (const e of model.enums) {
         if (NUMERIC.has(e.name)) continue;
-        const members = e.members.filter((m) => typeof m.value === "number");
+        // A variant None would hide the one of Option.
+        const members = e.members.filter((m) => typeof m.value === "number").map((m) => (m.name === "None" ? { ...m, name: "Unset" } : m));
         out.push(`/// Go's number.`, `pub fn ${e.name}.to_i32(k: ${e.name}) -> i32 {`, "    match k {", ...members.map((m) => `        .${m.name} => ${m.value}`), "    }", "}", "");
         out.push(`/// The inverse of \`to_i32\`. A number that Go has no name for gives \`.${members[0].name}\`.`, `pub fn ${e.name}.from_i32(v: i32) -> ${e.name} {`, "    match v {", ...members.slice(1).map((m) => `        ${m.value} => .${m.name}`), `        _ => .${members[0].name}`, "    }", "}", "");
     }

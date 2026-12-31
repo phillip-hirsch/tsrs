@@ -57,7 +57,7 @@ function genSpanMap() {
     out.push("", ...doc(definitions.SpanMapFidelity), "@derive(Copy, Eq, Show)", "pub enum Fidelity {");
     members("SpanMapFidelity").forEach((m, i) => {
         assert(m.const === i, "the numbers of SpanMapFidelity have gaps");
-        out.push(...doc(m, "    "), `    ${m.title}`);
+        out.push(...doc(m, "    "), `    ${m.title === "None" ? "Synthesized" : m.title}`); // a variant None would hide the one of Option
     });
     out.push("}", "", ...doc(definitions.SpanMapFeature), "@derive(Copy, Eq)", "pub struct Feature { pub bits: i32 }", "");
     for (const m of members("SpanMapFeature")) out.push(`pub const Feature.${screamingSnakeCase(m.title)}: Feature = Feature { bits: ${m.const} }`);
