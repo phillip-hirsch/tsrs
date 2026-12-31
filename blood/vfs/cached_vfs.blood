@@ -3,13 +3,13 @@ namespace vfs
 
 pub struct CachedFS {
     pub fs: FS
-    pub enabled: std.sync.Atomic<u32>
+    pub enabled: std.sync.Atomic<bool>
     priv kinds: core.SyncMap // Go has a map for each question; here each has two bits, which are zero until someone asks
     priv realpaths: core.SyncMap
     pub entries: core.SyncMap // the number of a list in `lists`
     pub lists: std.sync.Mutex<Lists>
     priv stats: core.SyncMap
-    priv has_removed: std.sync.Atomic<u32> // 1 after a file went, so the lists may name one that is gone
+    priv has_removed: std.sync.Atomic<bool> // since a file went, the lists may name one that is gone
 }
 
 /// Numbers are not used again after `clear_cache`: a thread may have read one just before.
@@ -22,13 +22,13 @@ priv struct Lists {
 pub fn FS.cached(move fs: FS) -> FS {
     .Cached(Box.new(CachedFS {
         fs: move fs,
-        enabled: std.sync.Atomic.new(1u32),
+        enabled: std.sync.Atomic.new(true),
         kinds: core.SyncMap.new(),
         realpaths: core.SyncMap.new(),
         entries: core.SyncMap.new(),
         lists: std.sync.Mutex.new(Lists { first: 0, items: Vec.new_linear() }),
         stats: core.SyncMap.new(),
-        has_removed: std.sync.Atomic.new(0u32),
+        has_removed: std.sync.Atomic.new(false),
     }))
 }
 
@@ -43,19 +43,18 @@ pub fn CachedFS.release(move c: CachedFS) {
     stats.release()
 }
 
-/// The three of these do nothing to a file system without a cache.
-pub fn FS.disable_and_clear_cache(fs: FS) { if fs is .Cached(f) { f.view().disable() } }
+// These three do nothing to a file system without a cache.
 
+pub fn FS.disable_and_clear_cache(fs: FS) { if fs is .Cached(f) { f.view().disable() } }
 pub fn FS.enable_cache(fs: FS) { if fs is .Cached(f) { f.view().enable() } }
 pub fn FS.clear_cache(fs: FS) { if fs is .Cached(f) { f.view().clear_cache() } }
 
 priv fn CachedFS.disable(c: CachedFS) {
-    let (_, was_enabled) = c.enabled.compare_exchange(1, 0, .SeqCst, .SeqCst)
-    if was_enabled { c.clear_cache() }
+    if c.enabled.swap(false, .SeqCst) { c.clear_cache() }
 }
 
-pub fn CachedFS.enable(c: CachedFS) { c.enabled.store(1, .SeqCst) }
-priv fn CachedFS.is_enabled(c: CachedFS) -> bool { c.enabled.load(.SeqCst) == 1 }
+pub fn CachedFS.enable(c: CachedFS) { c.enabled.store(true, .SeqCst) }
+priv fn CachedFS.is_enabled(c: CachedFS) -> bool { c.enabled.load(.SeqCst) }
 
 pub fn CachedFS.clear_cache(c: CachedFS) {
     c.kinds.clear()
@@ -65,17 +64,17 @@ pub fn CachedFS.clear_cache(c: CachedFS) {
         while lists.items.len() > 0 { std.sync.Shared.release(lists.items.pop_linear() ?? core.unreachable()) }
     })
     c.entries.clear()
-    c.has_removed.store(0, .SeqCst)
+    c.has_removed.store(false, .SeqCst)
     c.realpaths.clear()
     c.stats.clear()
 }
 
 priv const IS_FILE: u32 = 1
 priv const NO_FILE: u32 = 2
-priv const FILE_BITS: u32 = 3
+priv const FILE_BITS: u32 = IS_FILE | NO_FILE
 priv const IS_DIRECTORY: u32 = 4
 priv const NO_DIRECTORY: u32 = 8
-priv const DIRECTORY_BITS: u32 = 12
+priv const DIRECTORY_BITS: u32 = IS_DIRECTORY | NO_DIRECTORY
 
 /// A directory in which the system has found a file: some can be listed, but nobody may use what is in them.
 priv const IS_OPEN: u32 = 16
@@ -100,11 +99,11 @@ pub fn CachedFS.file_exists(c: CachedFS, path: [u8]) -> bool needs { std.os.Libc
 /// one in each directory.
 priv fn CachedFS.is_listed(c: CachedFS, generation: u32, path: [u8]) -> bool needs { std.os.Libc } {
     let slash = path.rfind_byte('/') ?? 0
-    if slash == 0 || !c.is_enabled() || c.has_removed.load(.SeqCst) == 1 { return false }
+    if slash == 0 || !c.is_enabled() || c.has_removed.load(.SeqCst) { return false }
     let directory = path[..slash]
     let hash = core.hash_bytes(directory)
     let .Some(number) = c.entries.load(hash, directory) else { return false }
-    let is_listed = std.sync.Mutex.with(c.lists, { mut lists => number >= lists.first && std.sync.Shared.with(lists.items.view_linear()[(number - lists.first).to_u64()], { e => e.files.has(path[slash + 1..]) }) })
+    let is_listed = std.sync.Mutex.with(c.lists, { mut lists => number >= lists.first && std.sync.Shared.with(lists.items.view_linear()[(number - lists.first).to_u64()], { e => e.files.contains(path[slash + 1..]) }) })
     if !is_listed || c.known(hash, directory, IS_OPEN) != 0 { return is_listed }
     let is_open = c.fs.file_exists(path)
     if is_open { c.kinds.store_bits(generation, hash, directory, IS_OPEN, IS_OPEN) }
@@ -113,9 +112,9 @@ priv fn CachedFS.is_listed(c: CachedFS, generation: u32, path: [u8]) -> bool nee
 
 /// As in Go, what the cache knows about the file stays until the cache is cleared.
 pub fn CachedFS.remove(c: CachedFS, path: [u8]) needs { std.os.Libc } fails { Error } {
-    c.has_removed.store(1, .SeqCst)
+    c.has_removed.store(true, .SeqCst)
     c.fs.remove(path)?
-    c.has_removed.store(1, .SeqCst) // another thread may have cleared the cache in between and listed the directory before the file went
+    c.has_removed.store(true, .SeqCst) // another thread may have cleared the cache in between and listed the directory before the file went
 }
 
 pub fn CachedFS.directory_exists(c: CachedFS, path: [u8]) -> bool needs { std.os.Libc } {
@@ -140,10 +139,10 @@ pub fn CachedFS.read_file_if_exists(c: CachedFS, path: [u8]) -> Option<Vec<u8>> 
 
 pub fn CachedFS.stat(c: CachedFS, path: [u8]) -> Option<FileInfo> needs { std.os.Libc } {
     let hash = core.hash_bytes(path)
-    if c.is_enabled() && c.stats.load_bytes(hash, path) is .Some(found) { return if found is .Some(bytes) { .Some(FileInfo.unpack(bytes)) } else { .None } }
+    if c.is_enabled() && c.stats.load_bytes(hash, path) is .Some(found) { return if found is .Some(bytes) { .Some(FileInfo.decode(bytes)) } else { .None } }
     let generation = c.stats.generation()
     let info = c.fs.stat(path)
-    if c.is_enabled() { c.stats.store_bytes(generation, hash, path, if info is .Some(i) { .Some(i.pack().view_of()) } else { .None }, true) }
+    if c.is_enabled() { c.stats.store_bytes(generation, hash, path, if info is .Some(i) { .Some(i.encode().view_of()) } else { .None }, true) }
     info
 }
 
@@ -250,16 +249,16 @@ priv fn is_simple_target(target: [u8]) -> bool {
     true
 }
 
-pub fn FileInfo.pack(info: FileInfo) -> Vec<u8> {
+pub fn FileInfo.encode(info: FileInfo) -> Vec<u8> {
     let bytes = std.bytes.Bytes.new()
     bytes.push_byte(match info.kind { .File => 0, .Dir => 1, .Symlink => 2, .Other => 3 })
     bytes.push_u64_le(info.size)
-    bytes.push_u64_le((info.modified & 0xffff_ffff).to_u64() | (info.modified >> 32 & 0xffff_ffff).to_u64() << 32)
+    bytes.push_u64_le(info.modified.to_u64()) // `decode` reads it as an i64 again
     bytes.push_bytes(info.name)
     bytes.into_vec()
 }
 
-priv fn FileInfo.unpack(bytes: [u8]) -> FileInfo {
+priv fn FileInfo.decode(bytes: [u8]) -> FileInfo {
     FileInfo {
         kind: match bytes[0] { 0 => .File, 1 => .Dir, 2 => .Symlink, _ => .Other },
         size: std.bytes.load_u64_le(bytes, 1),

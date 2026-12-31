@@ -9,7 +9,7 @@ pub struct MapFS {
 
 priv struct MapState {
     pub case_sensitivity: tspath.CaseSensitivity
-    pub files: core.ByteMap<u32> // canonical path to the number of a node; `REMOVED` for one that is gone
+    pub files: core.ByteMap<Option<u32>> // canonical path to the number of a node; `.None` for one that is gone
     pub nodes: Vec<Node>
     pub free: Vec<u32> // nodes of removed files
     priv clock: i64 // counts the changes, so that later ones have later times
@@ -23,8 +23,6 @@ priv struct Node {
     pub modified: i64
 }
 
-priv const REMOVED: u32 = 0xffff_ffff
-
 /// A file for a new `MapFS`. Its text is the target when it is a link.
 pub struct MapFile {
     pub path: Vec<u8>
@@ -35,7 +33,7 @@ pub struct MapFile {
 /// Go `FromMap`. The paths are absolute, normalized and all different, also in their canonical form. None is below a link: a disk can't have that,
 /// and Go finds such a file but then can't open it.
 pub fn FS.from_map(move files: Vec<MapFile>, case_sensitivity: tspath.CaseSensitivity) -> FS {
-    let state = MapState { case_sensitivity, files: core.ByteMap.new<u32>(), nodes: [], free: [], clock: 0 }
+    let state = MapState { case_sensitivity, files: core.ByteMap.new<Option<u32>>(), nodes: [], free: [], clock: 0 }
     // Parents before their children, when the caller gives both.
     let order: Vec<u64> = [i for i in 0..files.len()]
     core.sort_func(mut order, { a, b => compare_paths_by_parts(without_root(files[a].path), without_root(files[b].path)) })
@@ -44,11 +42,11 @@ pub fn FS.from_map(move files: Vec<MapFile>, case_sensitivity: tspath.CaseSensit
         let path = without_root(file.path)
         let parent = parent_of(path)
         if !parent.is_empty() {
-            assert(state.make_directories(parent))
+            assert state.make_directories(parent)
             let canonical = state.case_sensitivity.canonicalize(parent)
-            assert(state.get_following_symlinks(canonical).1 == canonical)
+            assert state.get_following_symlinks(canonical).1 == canonical
         }
-        assert(state.lookup(state.case_sensitivity.canonicalize(path)).is_none()) // Go: "duplicate path"
+        assert state.lookup(state.case_sensitivity.canonicalize(path)).is_none() // Go: "duplicate path"
         let kind: std.sys.FileKind = if file.is_link { .Symlink } else { .File }
         state.set_entry(path, state.case_sensitivity.canonicalize(path), kind, if file.is_link { without_root(file.text).to_vec() } else { file.text.clone() })
     }
@@ -84,8 +82,9 @@ priv fn compare_paths_by_parts(a: [u8], b: [u8]) -> std.Ordering {
 
 priv fn MapState.lookup(s: MapState, canonical: [u8]) -> Option<u64> {
     let .Some(entry) = s.files.find(canonical) else { return .None }
-    let node: u32 = s.files.value_at(entry)
-    if node == REMOVED { .None } else { .Some(node.to_u64()) }
+    let number: Option<u32> = s.files.value_at(entry)
+    let .Some(node) = number else { return .None }
+    .Some(node.to_u64())
 }
 
 /// The file that a canonical path leads to, and its own canonical path. Go looks for a link above the path in the random order of a map;
@@ -121,18 +120,13 @@ priv fn MapState.follow(s: MapState, mut links: Links, path: [u8]) -> (Option<u6
             return (.None, walked)
         }
         let next: Vec<u8> = []
-        let is_done = false
-        for i in 0..links.done.len() {
-            if links.done[i].0 == node {
-                next = links.done[i].1.clone()
-                is_done = true
-            }
-        }
-        if !is_done {
+        if links.done.find_index({ entry => entry.0 == node }) is .Some(i) {
+            next = links.done[i].1.clone()
+        } else {
             links.open.push(node)
             next = s.follow(mut links, s.case_sensitivity.canonicalize(s.nodes[node].data)).1
             if links.is_circle { return (.None, walked) }
-            links.open.truncate(links.open.len() - 1)
+            core.drop_last(mut links.open)
             links.done.push((node, next.clone()))
         }
         next.push_bytes(walked[end..])
@@ -149,7 +143,7 @@ priv fn MapState.set_entry(mut s: MapState, realpath: [u8], canonical: [u8], kin
     }
     let number = s.free.pop() ?? s.nodes.len().to_u32()
     if number.to_u64() == s.nodes.len() { s.nodes.push(node) } else { s.nodes[number.to_u64()] = node }
-    s.files.insert(canonical, number)
+    s.files.insert(canonical, .Some(number))
 }
 
 /// Go `mkdirAll`. Says whether it could.
@@ -205,7 +199,7 @@ pub fn MapFS.read_file(f: MapFS, path: [u8]) -> Option<Vec<u8>> {
         let .Some(node) = s.open(path) else { return Option<Vec<u8>>.None }
         if s.nodes[node].kind == .File { .Some(s.nodes[node].data.clone()) } else { .None }
     })
-    if bytes is .Some(b) { .Some(decode_bytes(move b)) } else { .None }
+    .Some(decode_bytes(bytes?))
 }
 
 pub fn MapFS.realpath(f: MapFS, path: [u8]) -> Vec<u8> {
@@ -285,9 +279,9 @@ priv fn MapState.remove(mut s: MapState, path: [u8]) {
 
 /// Frees the text, too.
 priv fn MapState.remove_entry(mut s: MapState, entry: u64) {
-    let node: u32 = s.files.value_at(entry)
-    if node == REMOVED { return }
-    s.files.set_value_at(entry, REMOVED)
+    let number: Option<u32> = s.files.value_at(entry)
+    let .Some(node) = number else { return }
+    s.files.set_value_at(entry, .None)
     s.nodes[node.to_u64()] = Node { kind: .Other, data: [], realpath: [], modified: 0 }
     s.free.push(node)
 }

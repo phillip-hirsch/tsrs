@@ -1,8 +1,5 @@
 namespace module
 
-/// Go calls it with `["/node_modules/"]` only.
-priv fn is_in_node_modules(path: [u8]) -> bool { path.find(0, path.len(), "/node_modules/") < path.len() }
-
 priv fn Request.containing_directory_path(r: Request) -> Vec<u8> {
     if r.containing_directory_has_trailing_separator { return tspath.ensure_trailing_directory_separator(r.containing_directory) }
     r.containing_directory.to_vec()
@@ -65,13 +62,13 @@ priv fn Request.resolve_from_one_type_root(r: Request, mut s: State, root: [u8],
 
 priv fn Request.get_candidate_from_type_root(r: Request, mut s: State, root: [u8]) -> ResolutionCandidate {
     if tspath.base_name(root).eq("@types") && tspath.base_name(tspath.directory(root)).eq("node_modules") {
-        return resolution_candidate_from_directory_path(root, trace_mangled_name(mut s, r.name))
+        return resolution_candidate_from_directory_path(root, s.mangle_scoped_package_name(r.name))
     }
     resolution_candidate_from_directory_path(root, r.name)
 }
 
-/// Go's `resolutionState.mangleScopedPackageName`.
-priv fn trace_mangled_name(mut s: State, name: [u8]) -> Vec<u8> {
+/// Also writes the name to the trace if it is another one.
+pub fn State.mangle_scoped_package_name(mut s: State, name: [u8]) -> Vec<u8> {
     let mangled = mangle_scoped_package_name(name)
     if s.tracer.on && !mangled.view_of().eq(name) { s.tracer.write1(diagnostics.SCOPED_PACKAGE_DETECTED_LOOKING_IN_0, mangled) }
     mangled
@@ -93,10 +90,9 @@ pub fn Request.get_package_scope_for_path(r: Request, mut s: State, directory: [
     loop {
         let info = r.get_package_json_info(mut s, directory[..length])
         if info.exists() { return (move info, length) }
-        let parent_length = if tspath.next_ancestor(directory[..length], r.resolver.typings_location) is .Some(parent) { parent.len() } else { length }
-        if parent_length == length { return (move info, length) }
+        let .Some(parent) = tspath.next_ancestor(directory[..length], r.resolver.typings_location) else { return (move info, length) }
         info.release()
-        length = parent_length
+        length = parent.len()
     }
 }
 
@@ -117,8 +113,8 @@ pub fn Request.resolve_node_like(r: Request, mut s: State) -> Draft needs { std.
         && !extension_is_ok(TYPE_SCRIPT | DECLARATION, result.extension) && r.has_condition("import")
     {
         s.tracer.write(diagnostics.RESOLUTION_OF_NON_RELATIVE_NAME_FAILED_TRYING_WITH_MODERN_NODE_RESOLUTION_FEATURES_DISABLED_TO_SEE_IF_NPM_LIBR_6277)
-        s.features = s.features & (FEATURES_ALL ^ FEATURE_EXPORTS)
-        s.extensions = s.extensions & (TYPE_SCRIPT | DECLARATION)
+        s.features &= ~FEATURE_EXPORTS
+        s.extensions &= TYPE_SCRIPT | DECLARATION
         let count = s.diagnostics.len()
         let without_exports = r.resolve_node_like_worker(mut s)
         if without_exports.is_resolved() && without_exports.is_external_library_import { result.alternate_result = move without_exports.resolved_file_name }
@@ -133,7 +129,7 @@ priv fn Request.resolve_node_like_worker(r: Request, mut s: State) -> Draft need
 
     if tspath.is_external_module_name_relative(r.name) {
         let found = r.node_load_module_by_relative_name(mut s, s.extensions, normalize_path_for_cjs_resolution(r.containing_directory, r.name), true)
-        let is_external = if found is .Some(f) { is_in_node_modules(f.path) } else { false }
+        let is_external = found is .Some(f) && tspath.is_in_node_modules(f.path)
         return create_resolved_module(s, move found, is_external)
     }
     if s.features & FEATURE_IMPORTS != 0 && r.name.starts_with("#") {
@@ -157,7 +153,7 @@ priv fn Request.resolve_node_like_worker(r: Request, mut s: State) -> Draft need
 
 pub fn Request.create_resolved_module_handling_symlink(r: Request, mut s: State, move resolved: Option<Resolved>) -> Draft needs { std.os.Libc } {
     let .Some(f) = move resolved else { return create_resolved_module(s, .None, false) }
-    let is_external_library_import = is_in_node_modules(f.path)
+    let is_external_library_import = tspath.is_in_node_modules(f.path)
     if is_external_library_import && f.original_path.len() == 0 && r.should_resolve_symlink(f.path) {
         if r.real_path_if_different(mut s, f.path) is .Some(real) { f.original_path = std.mem.replace(mut f.path, real) }
     }
@@ -166,7 +162,7 @@ pub fn Request.create_resolved_module_handling_symlink(r: Request, mut s: State,
 
 /// Whether a file with this name is loaded from where its links lead.
 pub fn Request.should_resolve_symlink(r: Request, file_name: [u8]) -> bool {
-    r.options.preserve_symlinks != .True && is_in_node_modules(file_name) && !tspath.is_external_module_name_relative(r.name)
+    r.options.preserve_symlinks != .True && tspath.is_in_node_modules(file_name) && !tspath.is_external_module_name_relative(r.name)
 }
 
 priv fn create_resolved_module(s: State, move resolved: Option<Resolved>, is_external_library_import: bool) -> Draft {
@@ -186,10 +182,10 @@ priv fn Request.create_resolved_type_reference_directive(r: Request, mut s: Stat
     let result = Draft { resolution_diagnostics: s.diagnostics.clone() }
     let .Some(found) = move resolved else { return result }
     if found.path.len() == 0 { return result }
-    assert(tspath.extension_is_ts(found.extension))
+    assert tspath.extension_is_ts(found.extension)
     result.primary = primary
     result.package_id = move found.package_id
-    result.is_external_library_import = is_in_node_modules(found.path)
+    result.is_external_library_import = tspath.is_in_node_modules(found.path)
     if r.options.preserve_symlinks != .True && r.real_path_if_different(mut s, found.path) is .Some(real) {
         result.resolved_file_name = real
         result.original_path = move found.path
