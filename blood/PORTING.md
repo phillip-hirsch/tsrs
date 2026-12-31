@@ -388,7 +388,10 @@ run, which repeats the filled states 3 to 100 times (type references 20 times as
   - An "include" names the root, such as `/` or `../../..` in `/w`. Here its wildcard directory is `/`.
   - A list of globs without a match has a number that JSON can't write, such as `1e999`. Here error 18003 names no globs.
 - Numbers without a name for an enum option of the API (`moduleDetection`, `moduleResolution`, `newLine`, `jsx`) become the default. Go keeps them.
-- A number outside the range of an `int64`, or of an `int32` for an enum option of the API, becomes the nearest one that fits. In Go the result depends on the processor.
+- A number outside the range of an `int64`, or of an `int32` for an enum option of the API, becomes the nearest one that fits, as in Rust. In Go the result depends on the processor: arm64 gives the nearest
+  one, too, but amd64 always the smallest one of the type. The comparison counts the two as the same.
+- Where capitals don't count, a content mapper can have two `outputExtensions` that differ only in capitals, and neither may be written as its extension is. Go then takes a random one. Here it is
+  the first in the order of their bytes.
 - A file whose name ends in an extension of a content mapper that isn't UTF-8 isn't found. Go finds it, where a file can have such a name.
 - Two content mappers are equal if one manifest has no `compilerOptions` and the other has an empty list.
 
@@ -531,6 +534,8 @@ name. The rest are `target/suite` and small projects that each repeat one kind o
 - Limits of size that Go doesn't have: 16 MB of answers that wait for a mapper that asks and never reads, 1 MB for a line of a header or of standard error, 2 GB for a message. In Go a larger `Content-Length` ends the program.
 - `Host.close` ends at once. In Go it waits until a mapper has read all that threads are writing to it, which can take forever.
 - A mapper that ends before it answers `initialize` always gives "exited with code N". In Go chance decides between that and a closed connection, and with a logger the code is never known.
+- A mapper that answers `initialize` with something that is no message always gives the error of the reader. In Go one goroutine then kills the mapper while another asks for its exit code, so now and then the error is
+  "exited with code -1". Where an answer differs, the comparison asks Go up to 40 times more and wants Blood's answer once in full.
 - The locale must be the text of Go's `Locale.String()`. Nothing here makes that text yet: `zh-cn` goes out as it is, and Go sends `zh-CN`. The command line (3c) needs it.
 - A diagnostic of a mapper may have an empty text. Go panics when it writes one.
 - The same mapper twice in one spec counts as two. In Go one reference to its process is never given back.

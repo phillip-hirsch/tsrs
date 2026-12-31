@@ -85,19 +85,31 @@ const ENDED = [[/initialize request failed: ipc: connection closed/, /process ex
 const same = (go, blood) => go === blood || ENDED.some(([unknown, exit]) => exit.test(blood ?? "") && go?.replace(unknown, "") === blood.replace(exit, ""));
 const wrongCode = ({ code }, lines) => code !== undefined && !lines.some((line) => ENDED[0][1].exec(line)?.[1] === String(code));
 
-function compare(name, scenarios, go, blood, shown) {
+/// The first line where the two answers differ, and both lines. Nothing if they are the same.
+function difference(scenario, go, blood) {
+    const each = scenario.kind === "framing" ? foldFrame : scenario.kind === "message" ? (line) => foldData(fold(line)) : fold;
+    const a = go.lines.map(each);
+    const b = (blood?.lines ?? ["no answer"]).map(each);
+    const at = a.findIndex((line, j) => !same(line, b[j]));
+    if (at < 0 && a.length === b.length && !wrongCode(scenario, b)) return;
+    const line = at < 0 ? a.length : at;
+    return { line, go: a[line], blood: b[line] };
+}
+
+/// Compares the answers and prints some that differ. Returns how many do. When a mapper ends or prints nonsense, goroutines of Go race for what to say about it.
+/// So where the answers differ, `again` asks Go up to 40 times more, and one of its answers has to be the same as Blood's in full.
+async function compare(name, scenarios, go, blood, shown, again) {
     requireValue(go.length === scenarios.length, `${name}: ${go.length} answers of Go for ${scenarios.length} scenarios; it stopped at ${scenarios[go.length]?.name}`);
-    const different = [];
-    for (const [i, scenario] of scenarios.entries()) {
-        const each = scenario.kind === "framing" ? foldFrame : scenario.kind === "message" ? (line) => foldData(fold(line)) : fold;
-        const a = go[i].lines.map(each);
-        const b = (blood[i]?.lines ?? ["no answer"]).map(each);
-        const at = a.findIndex((line, j) => !same(line, b[j]));
-        if (at >= 0 || a.length !== b.length || wrongCode(scenario, b)) different.push([scenario, at < 0 ? a.length : at, a, b]);
+    const all = scenarios.map((scenario, i) => ({ scenario, blood: blood[i], found: difference(scenario, go[i], blood[i]) })).filter(({ found }) => found);
+    let different = all;
+    for (let round = 0; again && round < 40 && different.length > 0 && different.length < 20; round++) {
+        const more = await again(different.map(({ scenario }) => scenario));
+        different = different.filter(({ scenario, blood }, i) => !more[i] || difference(scenario, more[i], blood));
     }
     const lines = go.reduce((sum, { lines }) => sum + lines.length, 0);
-    console.log(`${name}: ${scenarios.length - different.length}/${scenarios.length} identical, ${lines} lines`);
-    for (const [scenario, at, a, b] of different.slice(0, shown)) console.log(`=== ${scenario.name}, line ${at}\n  go:    ${a[at]?.slice(0, 600)}\n  blood: ${b[at]?.slice(0, 600)}`);
+    const other = all.filter((one) => !different.includes(one));
+    console.log(`${name}: ${scenarios.length - different.length}/${scenarios.length} identical, ${lines} lines${other.length ? `; Go gave the answer only when asked again: ${other.map(({ scenario }) => scenario.name).join(", ")}` : ""}`);
+    for (const { scenario, found } of different.slice(0, shown)) console.log(`=== ${scenario.name}, line ${found.line}\n  go:    ${found.go?.slice(0, 600)}\n  blood: ${found.blood?.slice(0, 600)}`);
     return different.length;
 }
 
@@ -122,10 +134,11 @@ if (isMain(import.meta.url))
             const scenarios = withTables(selected(group, all));
             if (!scenarios.length) continue;
             const file = save(group, scenarios);
+            const again = (some) => answers([go, save(`${group} again`, some)]);
             // Both wait for mappers most of the time.
             const [expected, one] = await Promise.all([answers([go, file]), answers([blood, file])]);
-            different += compare(group, scenarios, expected, one, shown);
-            different += compare(`${group}, 4 threads`, scenarios, expected, await answers([blood, file, "4"]), shown);
+            different += await compare(group, scenarios, expected, one, shown, again);
+            different += await compare(`${group}, 4 threads`, scenarios, expected, await answers([blood, file, "4"]), shown, again);
         }
         for (const scenario of selected("own", ownScenarios())) {
             const { within, expect, ...rest } = scenario;
@@ -142,7 +155,7 @@ if (isMain(import.meta.url))
             if (!scenarios.length) continue;
             const file = save(group, scenarios);
             const [expected, actual] = await Promise.all([answers([go, file]), answers([blood, file])]);
-            different += compare(group, scenarios, expected, actual, shown);
+            different += await compare(group, scenarios, expected, actual, shown);
         }
         requireValue(different === 0, `${different} scenarios differ from Go; they are in ${OUT}`);
     });

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"reflect"
 	"runtime/debug"
@@ -156,6 +157,23 @@ func marshal(value any) string {
 }
 
 // fields prints the fields of a struct with options that are set.
+// What Go makes of a float that an integer type doesn't have depends on the processor: arm64 gives the nearest number, amd64 always the smallest one.
+// So the comparison doesn't tell the two ends of the type from each other. Whether two configs are equal can depend on it, too, if one has a number above the type
+// and the other one below. The random configs with the same file name never do.
+const outOfRange = "out of range"
+
+// The only such number in the text of --showConfig. No string in it has a line break.
+const depthInConfig = "\n        \"maxNodeModuleJsDepth\": "
+
+var outOfRangeInConfig = strings.NewReplacer(depthInConfig+"9223372036854775807", depthInConfig+outOfRange, depthInConfig+"-9223372036854775808", depthInConfig+outOfRange)
+
+func number(n, smallest, largest int64) any {
+	if n == smallest || n == largest {
+		return outOfRange
+	}
+	return n
+}
+
 func (o *output) fields(name string, options any) {
 	v := reflect.ValueOf(options)
 	if v.IsNil() {
@@ -170,7 +188,9 @@ func (o *output) fields(name string, options any) {
 		}
 		key, _, _ := strings.Cut(field.Tag.Get("json"), ",")
 		switch value.Kind() {
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Uint8:
+		case reflect.Int32:
+			o.add(name, key, number(value.Int(), math.MinInt32, math.MaxInt32))
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int64, reflect.Uint8:
 			if value.CanInt() {
 				o.add(name, key, value.Int())
 			} else {
@@ -183,6 +203,10 @@ func (o *output) fields(name string, options any) {
 					names = append(names, plugin.Name)
 				}
 				o.add(name, key, marshal(names))
+				continue
+			}
+			if n, ok := value.Interface().(*int); ok {
+				o.add(name, key, number(int64(*n), math.MinInt64, math.MaxInt64))
 				continue
 			}
 			o.add(name, key, marshal(value.Interface()))
@@ -320,7 +344,7 @@ func (o *output) commandLine(s *scenario, p *tsoptions.ParsedCommandLine, fs vfs
 	if err := tsjson.MarshalIndentWrite(&text, show, "", "    "); err != nil {
 		o.add("show", "no JSON")
 	} else {
-		o.add("show", text.String())
+		o.add("show", outOfRangeInConfig.Replace(text.String()))
 	}
 }
 
