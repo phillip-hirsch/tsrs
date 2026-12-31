@@ -703,6 +703,14 @@ impl Parser {
         self.jsdoc_has_common_js_construct = state.jsdoc_has_common_js_construct;
     }
 
+    /// Sets the parser's token to the scanner's, as every `rewind` does. At a lookahead the two differ only after a JSX
+    /// fragment without a closing tag. Code that answers in place of one of Go's lookaheads calls this where Go
+    /// rewinds; otherwise broken code parses to another tree than Go's.
+    #[inline]
+    pub(crate) fn take_scanner_token(&mut self) {
+        self.token = self.scanner.token();
+    }
+
     // Keep speculative scanner snapshots and rollback bookkeeping out of callers' common-path frames.
     #[inline(never)]
     pub(crate) fn look_ahead(&mut self, callback: impl FnOnce(&mut Parser) -> bool) -> bool {
@@ -1990,15 +1998,14 @@ impl Parser {
             }
             _ => {}
         }
-        if modifiers.is_some() {
-            // We reached this point because we encountered decorators and/or modifiers and assumed a declaration
-            // would follow. For recovery and error reporting purposes, return an incomplete declaration.
-            let node_pos = self.node_pos();
-            self.parse_error_at(node_pos, node_pos, &diagnostics::DECLARATION_EXPECTED, &[]);
-            let result = self.factory.new_missing_declaration(modifiers);
-            return self.finish_node(result, pos);
-        }
-        panic!("Unhandled case in parseDeclarationWorker");
+        // We reached this point because we encountered decorators and/or modifiers and assumed a declaration
+        // would follow. For recovery and error reporting purposes, return an incomplete declaration.
+        // tsrs-only: Go panics without modifiers, which `take_scanner_token` makes possible: `enum` before a conflict
+        // marker is the start of a declaration, and then the marker is the token.
+        let node_pos = self.node_pos();
+        self.parse_error_at(node_pos, node_pos, &diagnostics::DECLARATION_EXPECTED, &[]);
+        let result = self.factory.new_missing_declaration(modifiers);
+        self.finish_node(result, pos)
     }
 }
 
@@ -2998,17 +3005,12 @@ impl Parser {
             }
             return self.parse_property_or_method_declaration(pos, jsdoc, modifiers);
         }
-        if modifiers.is_some() {
-            // treat this as a property declaration with a missing name.
-            let node_pos = self.node_pos();
-            self.parse_error_at(node_pos, node_pos, &diagnostics::DECLARATION_EXPECTED, &[]);
-            let name = self.create_missing_identifier();
-            return self.parse_property_declaration(
-                pos, jsdoc, modifiers, name, None, /*questionToken*/
-            );
-        }
-        // 'isClassMemberStart' should have hinted not to attempt parsing.
-        panic!("Should not have attempted to parse class member declaration.");
+        // treat this as a property declaration with a missing name.
+        // tsrs-only: Go panics without modifiers; see `parse_declaration_worker`.
+        let node_pos = self.node_pos();
+        self.parse_error_at(node_pos, node_pos, &diagnostics::DECLARATION_EXPECTED, &[]);
+        let name = self.create_missing_identifier();
+        self.parse_property_declaration(pos, jsdoc, modifiers, name, None /*questionToken*/)
     }
 
     fn parse_class_static_block_declaration(
