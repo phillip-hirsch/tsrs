@@ -446,7 +446,7 @@ function genNodes() {
 
     // Children in Go's ForEachChild order. A JSDoc parameter tag visits its name first or last (`IsNameFirst`), so it
     // has a second run, right after the first.
-    const starts = [], childs = [], hooks = [], required = [], textStarts = [], texts = [];
+    const starts = [], childs = [], visited = [], textStarts = [], texts = [];
     for (const n of nodes) {
         starts.push(childs.length);
         const l = layouts.get(n.name);
@@ -464,10 +464,10 @@ function genNodes() {
             o.forEach((f, i) => {
                 const visit = visits.find((v) => v.field === f.name) ?? visits[i];
                 if (visit.field && visit.field !== f.name) throw new Error(`${n.name}.${f.name}: Go visits ${visit.field}`);
-                hooks.push(`.${visit.hook}`);
-                required.push(visit.required);
+                visited.push(`ChildVisit { slot: ${HEADER_WORDS + f.slot}, hook: .${CHILD[f.storage] === 2 ? "Run" : visit.hook}, is_required: ${visit.required} }`);
             });
         }
+        if (fields.length && l.fields.some((f) => f.storage === "string") && n.name !== "SourceFile") throw new Error(`${n.name} has texts and children, which copy_with_children does not expect`);
         textStarts.push(texts.length);
         texts.push(...l.fields.filter((f) => f.storage === "string").map((f) => f.slot));
     }
@@ -477,9 +477,10 @@ function genNodes() {
     out.push(...table("CHILD_START", "u16", perKind((n) => range(n)[0])), ...table("CHILD_END", "u16", perKind((n) => range(n)[1])));
     out.push("/// `slot * 4 + what`, where `what` is 0 for a node, 1 for a list and 2 for a run of nodes.");
     out.push(...table("CHILD_SLOTS", "u8", childs));
-    out.push("/// How Go's `VisitEachChild` visits a child.", "@derive(Copy, Eq)", "pub enum ChildHook {", ...Object.values(VISITOR_HOOKS).map((h) => `    ${h}`), "}", "");
-    out.push("/// The hook for each entry of `CHILD_SLOTS`, and whether a visitor may not take the child away.");
-    out.push(...table("CHILD_HOOKS", "ChildHook", hooks), ...table("REQUIRED_CHILDREN", "bool", required));
+    out.push("/// How Go's `VisitEachChild` visits a child.", "@derive(Copy, Eq)", "pub enum ChildHook {", ...Object.values(VISITOR_HOOKS).map((h) => `    ${h}`), "    Run // nodes that are not in a list", "}", "");
+    out.push("@derive(Copy)", "pub struct ChildVisit {", "    pub slot: u8 // from the start of the node", "    pub hook: ChildHook", "    pub is_required: bool // a visitor may not take the child away", "}", "");
+    out.push("/// How a visitor visits the child of each entry of `CHILD_SLOTS`.");
+    out.push(...table("CHILD_VISITS", "ChildVisit", visited));
     textStarts.push(texts.length);
     const textRange = (n) => (n ? [textStarts[tagIndex.get(n.name)], textStarts[tagIndex.get(n.name) + 1]] : [0, 0]);
     out.push("/// Each kind's run in `TEXT_SLOTS`: the slots with a `core.Text`, which says nothing in another `Ast`.");

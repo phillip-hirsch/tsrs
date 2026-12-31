@@ -52,7 +52,7 @@ fn Printer.emit_parameter(mut p: Printer, mut e: EmitContext, f: ast.ForestReade
 
     // The comment position has to fallback to any present node within the parameter declaration because as it turns
     // out, the parser can make parameter declarations with _just_ an initializer.
-    p.emit_initializer(mut e, f, initializer, greatest_end(greatest_end(greatest_end(greatest_end(e.at(f).pos(node), end_of(e.at(f), type_node)), end_of(e.at(f), question_token)), e.at(f).end(name)), list_end_of(e.at(f), modifiers)), node);
+    if initializer.is_some() { p.emit_initializer(mut e, f, initializer, greatest_end(greatest_end(greatest_end(greatest_end(e.at(f).pos(node), end_of(e.at(f), type_node)), end_of(e.at(f), question_token)), e.at(f).end(name)), list_end_of(e.at(f), modifiers)), node); }
     p.exit_node(e, f, node, state);
 }
 
@@ -220,7 +220,7 @@ fn Printer.emit_property_declaration(mut p: Printer, mut e: EmitContext, f: ast.
     p.emit_property_name(mut e, f, name);
     p.emit_token_node(e, f, postfix_token);
     p.emit_type_annotation(mut e, f, type_node);
-    p.emit_initializer(mut e, f, initializer, greatest_end(greatest_end(e.at(f).end(name), end_of(e.at(f), type_node)), end_of(e.at(f), postfix_token)), node);
+    if initializer.is_some() { p.emit_initializer(mut e, f, initializer, greatest_end(greatest_end(e.at(f).end(name), end_of(e.at(f), type_node)), end_of(e.at(f), postfix_token)), node); }
     p.write_trailing_semicolon();
     p.exit_node(e, f, node, state);
 }
@@ -898,13 +898,14 @@ fn Printer.emit_type_node(mut p: Printer, mut e: EmitContext, f: ast.ForestReade
     let precedence = if p.in_extends && wanted <= .Conditional { ast.TypePrecedence.Function } else { wanted };
 
     let saved_in_extends = p.in_extends;
-    let parens = e.at(f).get_type_node_precedence(node) < precedence;
+    let kind = e.at(f).kind(node);
+    let parens = e.at(f).get_type_node_precedence_of(node, kind) < precedence;
     if parens {
         p.in_extends = false;
         p.write_punctuation("(");
     }
 
-    match e.at(f).kind(node) {
+    match kind {
         // Keyword Types
         .AnyKeyword | .UnknownKeyword | .NumberKeyword | .BigIntKeyword | .ObjectKeyword | .BooleanKeyword | .StringKeyword | .SymbolKeyword | .VoidKeyword | .UndefinedKeyword | .NeverKeyword | .IntrinsicKeyword => p.emit_keyword_node(e, f, node)
 
@@ -1369,9 +1370,8 @@ fn get_literal_kind_of_binary_plus_operand(a: ast.Ast<ast.Both>, start: ast.Node
     .Unknown
 }
 
-fn get_binary_expression_precedence(a: ast.Ast<ast.Both>, node: ast.NodeId) -> (ast.OperatorPrecedence, ast.OperatorPrecedence) {
-    let precedence = a.get_expression_precedence(node);
-    let operator = a.kind(a.binary_expression_operator_token(node));
+fn get_binary_expression_precedence(a: ast.Ast<ast.Both>, node: ast.NodeId, operator: ast.Kind) -> (ast.OperatorPrecedence, ast.OperatorPrecedence) {
+    let precedence = ast.get_operator_precedence(.BinaryExpression, operator, 0);
     let right = a.binary_expression_right(node);
     match precedence {
         // No need to parenthesize the right operand when the binary operator and
@@ -1418,6 +1418,7 @@ fn get_binary_expression_precedence(a: ast.Ast<ast.Both>, node: ast.NodeId) -> (
 
 /// `??` can't be mixed with `||` and `&&` without parentheses. Only nodes made by code can have none.
 priv fn needs_parentheses_in_mix(a: ast.Ast<ast.Both>, operator: ast.Kind, operand: ast.NodeId) -> bool {
+    if !(operator is .QuestionQuestionToken | .BarBarToken | .AmpersandAmpersandToken) { return false; }
     let emitted = a.skip_partially_emitted_expressions(operand);
     a.kind(emitted) == .BinaryExpression && is_synthesized_for_emit(a, emitted) && mixing_binary_operators_requires_parentheses(operator, a.kind(a.binary_expression_operator_token(emitted)))
 }
@@ -1428,7 +1429,7 @@ fn Printer.emit_binary_expression(mut p: Printer, mut e: EmitContext, f: ast.For
     let operator_token = a.binary_expression_operator_token(node);
     let right = a.binary_expression_right(node);
     let operator = a.kind(operator_token);
-    let (left_prec, right_prec) = get_binary_expression_precedence(a, node);
+    let (left_prec, right_prec) = get_binary_expression_precedence(a, node, operator);
     if needs_parentheses_in_mix(a, operator, left) { left_prec = ast.OperatorPrecedence.HIGHEST; }
     if needs_parentheses_in_mix(a, operator, right) { right_prec = ast.OperatorPrecedence.HIGHEST; }
     let state = p.enter_node(e, f, node);
@@ -1742,10 +1743,13 @@ fn Printer.emit_expression_no_asi(mut p: Printer, mut e: EmitContext, f: ast.For
 }
 
 fn Printer.emit_expression(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, precedence: ast.OperatorPrecedence) {
-    let parens = e.at(f).get_expression_precedence(e.at(f).skip_partially_emitted_expressions(node)) < precedence;
+    let a = e.at(f);
+    let kind = a.kind(node);
+    let inner = if kind == .PartiallyEmittedExpression { a.get_expression_precedence(a.skip_partially_emitted_expressions(node)) } else { a.get_expression_precedence_of(node, kind) };
+    let parens = inner < precedence;
     if parens { p.write_punctuation("("); }
 
-    match e.at(f).kind(node) {
+    match kind {
         // Keywords
         .TrueKeyword | .FalseKeyword | .NullKeyword => p.emit_token_node(e, f, .Some(node))
         .ThisKeyword | .SuperKeyword | .ImportKeyword => p.emit_keyword_node(e, f, node)
@@ -2211,7 +2215,7 @@ fn Printer.emit_variable_declaration(mut p: Printer, mut e: EmitContext, f: ast.
     p.emit_binding_name(mut e, f, name);
     p.emit_token_node(e, f, exclamation_token);
     p.emit_type_annotation(mut e, f, type_node);
-    p.emit_initializer(mut e, f, initializer, greatest_end(greatest_end(e.at(f).end(name), end_of(e.at(f), type_node)), end_of(e.at(f), e.get_type_node(name))), node);
+    if initializer.is_some() { p.emit_initializer(mut e, f, initializer, greatest_end(greatest_end(e.at(f).end(name), end_of(e.at(f), type_node)), end_of(e.at(f), e.get_type_node(name))), node); }
     p.exit_node(e, f, node, state);
 }
 

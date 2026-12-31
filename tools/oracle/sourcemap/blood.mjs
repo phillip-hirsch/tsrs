@@ -217,10 +217,29 @@ function compareFlags() {
 const show = (hex) => JSON.stringify(Buffer.from(hex, "hex").toString()).slice(0, 1500);
 const decode = (word) => word.replace(/=(\S*)/, (_, list) => `=${list.split(",").map(show)}`);
 
+/// Go fuses `a * b + c` on arm64 and not on amd64, so `**` can end in other bits there. Blood gives the answer of arm64 on every processor. So on
+/// another one the last bits of `**` may differ (by 4 at most in 500,000 questions), and nothing else. For a base below 2^-1022, Go's logarithm for
+/// amd64 is wrong, so there the answer can be anything.
+function isSame(question, go, blood) {
+    const name = "exponentiate=";
+    const [a, b] = [go, blood ?? ""].map((line) => line.split(" "));
+    const bits = (hex) => BigInt(`0x${Buffer.from(hex, "hex")}`);
+    const isClose = (x, y) => {
+        if (!x.startsWith(name) || !y.startsWith(name)) return false;
+        const base = bits(question.split(" ")[1]) & 0x7fffffffffffffffn;
+        if (base > 0n && base < 1n << 52n) return true;
+        const [p, q] = [x, y].map((word) => word.slice(name.length)).map((hex) => (hex === NAN ? -100n : bits(hex)));
+        return p - q <= 8n && q - p <= 8n;
+    };
+    return a.length === b.length && a.every((word, i) => word === b[i] || isClose(word, b[i]));
+}
+const NAN = Buffer.from("NaN").toString("hex");
+
 main(() => {
     const { count, seed, only } = args("Compares source maps and constant expressions in the Blood version with Go.", { count: 20000, seed: 1, only: null });
     const go = buildGo("sourcemap", ["main.go"]);
     const blood = buildBlood("tsrs-blood-sourcemap", "sourcemap_oracle");
+    const isFused = run(["go", "env", "GOARCH"]).stdout.trim() === "arm64";
     let different = 0;
     compareFlags();
     for (const [name, make] of Object.entries(CHECKS)) {
@@ -238,7 +257,7 @@ main(() => {
         };
         const [expected, found] = [answers(go), answers(blood)];
         requireValue(lines.length > 0 && expected.length === lines.length + 1, `${name}: Go answered ${expected.length - 1} of ${lines.length} questions`);
-        const wrong = lines.map((_, i) => i).filter((i) => expected[i] !== found[i]);
+        const wrong = lines.map((_, i) => i).filter((i) => (isFused ? expected[i] !== found[i] : !isSame(lines[i], expected[i], found[i])));
         const values = expected.reduce((sum, line) => sum + line.split(" ").length - 1, 0);
         console.log(`${name}: ${lines.length - wrong.length}/${lines.length} identical, ${values} answers`);
         for (const i of wrong.slice(0, 5)) {

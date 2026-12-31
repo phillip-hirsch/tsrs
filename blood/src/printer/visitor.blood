@@ -12,6 +12,8 @@ pub trait NodeVisitor<T> {
     fn has_scopes(v: Self) -> bool { true }
 
     // Go's `NodeVisitorHooks`. Each one stands for what Go does without it, except that `has_scopes` puts in those of the emit context.
+    // `visit_each_child` calls the ones for a node, a token, a list and modifiers only if the child is there. In Go they get a nil, too, and
+    // all of Go's return it.
 
     fn hook_node(v: Self, mut s: T, mut e: EmitContext, f: ast.ForestReader, node: Option<ast.NodeId>) -> Option<ast.NodeId> { e.visit_node(v, mut s, f, node) }
 
@@ -57,10 +59,11 @@ pub trait NodeVisitor<T> {
 ///   - If the input node is nil, then the output is nil.
 ///   - If `visit` returns nil, then the output is nil.
 ///   - If `visit` returns a SyntaxList Node, then the output is the only child of the SyntaxList Node.
+@inline(always)
 pub fn EmitContext.visit_node<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, node: Option<ast.NodeId>) -> Option<ast.NodeId> {
     let .Some(n) = node else { return .None };
     let visited = v.visit(mut s, mut e, f, n);
-    if visited is .Some(list) && e.at(f).is_syntax_list(list) {
+    if visited is .Some(list) && e.is_syntax_list(f, list) {
         let a = e.at(f);
         let nodes = a.syntax_list_children(list);
         assert(nodes.count == 1); // Expected only a single node to be written to output
@@ -69,6 +72,10 @@ pub fn EmitContext.visit_node<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContex
     }
     visited
 }
+
+/// Whether `node`, which is more often of `own` than elsewhere, is a SyntaxList.
+@inline
+priv fn EmitContext.is_syntax_list(e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> bool { (if e.own.owns(node.ix) { e.own.kind(node) } else { e.at(f).kind(node) }) == .SyntaxList }
 
 /// Visits an embedded Statement (i.e., the single statement body of a loop, `if..else` branch, etc.), possibly returning a new Statement in its place.
 ///
@@ -101,8 +108,54 @@ fn EmitContext.lift_to_block(mut e: EmitContext, f: ast.ForestReader, node: Opti
 pub fn EmitContext.visit_nodes<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, nodes: Option<ast.ListId>) -> Option<ast.ListId> {
     let .Some(list) = nodes else { return .None };
     let run = e.at(f).nodes_of(list);
-    let .Some(result) = e.visit_slice(v, mut s, f, run) else { return nodes };
+    if e.at(f).is_modifier_list(list) {
+        let .Some(result) = e.visit_slice(v, mut s, f, run) else { return nodes };
+        return .Some(e.own.new_list_like(f, list, result));
+    }
+    let (start, first) = e.visit_until_changed(v, mut s, f, run, 0);
+    if start == run.count { return nodes; }
+    let (i, visited) = (start, first);
+    // Most visitors put one node in the place of another. Then a copy of the list with these nodes is the new one, without a `Vec`.
+    let copy = e.own.copy_list(f, list);
+    let copied = e.own.nodes_of(copy);
+    while visited is .Some(n) && !e.is_syntax_list(f, n) {
+        e.own.set_node_at(copied, i, n);
+        let (next, changed) = e.visit_until_changed(v, mut s, f, run, i + 1);
+        if next == run.count { return .Some(copy); }
+        i = next;
+        visited = changed;
+    }
+    let result = e.visit_rest(v, mut s, f, run, copied, i, visited);
     .Some(e.own.new_list_like(f, list, result))
+}
+
+/// Visits the nodes from `start` on, up to one whose result is another node or none. Returns where that is, and the result.
+@inline
+priv fn EmitContext.visit_until_changed<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, nodes: ast.Nodes, start: u32) -> (u32, Option<ast.NodeId>) {
+    let shared = f.words_after(nodes.start);
+    for i in start..nodes.count {
+        let node = ast.NodeId { ix: e.own.word_after(shared, nodes.start, i) };
+        let visited = v.visit(mut s, mut e, f, node);
+        if visited != .Some(node) { return (i, visited); }
+    }
+    (nodes.count, .None)
+}
+
+/// The result of `visit_slice` from the first `start` nodes of `before`, the result `first` for node `start` of `nodes`, and those for the nodes after it.
+priv fn EmitContext.visit_rest<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, nodes: ast.Nodes, before: ast.Nodes, start: u32, first: Option<ast.NodeId>) -> Vec<ast.NodeId> {
+    let (i, visited) = (start, first);
+    let updated: Vec<ast.NodeId> = Vec.with_capacity(nodes.count.to_u64());
+    for j in 0..i { updated.push(e.at(f).at(before, j)); }
+    loop {
+        if visited is .Some(n) {
+            let a = e.at(f);
+            if a.is_syntax_list(n) { for ix in a.view_nodes(a.syntax_list_children(n)) { updated.push(ast.NodeId { ix }); } } else { updated.push(n); }
+        }
+        i += 1;
+        if i == nodes.count { return updated; }
+        let node = e.at(f).at(nodes, i);
+        visited = v.visit(mut s, mut e, f, node);
+    }
 }
 
 /// Visits a slice of Nodes. Returns the resulting slice, or `.None` if nothing changed.
@@ -111,60 +164,37 @@ pub fn EmitContext.visit_nodes<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitConte
 ///   - If `visit` returns a different Node than the input, a new slice will be generated and returned.
 ///   - If `visit` returns a SyntaxList Node, then the children of that node will be merged into the output and a new slice will be returned.
 pub fn EmitContext.visit_slice<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, nodes: ast.Nodes) -> Option<Vec<ast.NodeId>> {
-    let i: u32 = 0;
-    let visited: Option<ast.NodeId> = .None;
-    while i < nodes.count {
-        let node = e.at(f).at(nodes, i);
-        visited = v.visit(mut s, mut e, f, node);
-        if visited != .Some(node) { break; }
-        i += 1;
-    }
+    let (i, visited) = e.visit_until_changed(v, mut s, f, nodes, 0);
     if i == nodes.count { return .None; }
-    let updated: Vec<ast.NodeId> = Vec.with_capacity(nodes.count.to_u64());
-    for j in 0..i { updated.push(e.at(f).at(nodes, j)); }
-    loop {
-        if visited is .Some(n) {
-            let a = e.at(f);
-            if a.is_syntax_list(n) { for ix in a.view_nodes(a.syntax_list_children(n)) { updated.push(ast.NodeId { ix }); } } else { updated.push(n); }
-        }
-        i += 1;
-        if i == nodes.count { return .Some(updated); }
-        let node = e.at(f).at(nodes, i);
-        visited = v.visit(mut s, mut e, f, node);
-    }
+    .Some(e.visit_rest(v, mut s, f, nodes, nodes, i, visited))
 }
 
 /// Visits each child of a Node, possibly returning a new Node of the same kind in its place.
 /// Panics if visiting a non-nil required child returns nil.
 pub fn EmitContext.visit_each_child<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
-    // Go has a function for each kind. All that differs is in the tables. No kind has more than nine children.
+    // Go has a function for each kind. All that differs is in the tables.
     let (start, end) = e.at(f).child_slots(node);
-    let children: [u32; 9] = [0; 9];
+    if start == end { return node; }
+    let children: [u32; 9] = [0; 9]; // no kind has more
+    let shared = f.words_after(node.ix);
     let changed = false;
     for i in start..end {
-        let c = ast.CHILD_SLOTS[i].to_u32();
-        let old = e.at(f).any_slot(node, c / 4);
-        let new: u32 = if c % 4 == 0 {
-            let child = ast.NodeId.from_slot(old);
-            ast.NodeId.to_slot(match ast.CHILD_HOOKS[i] {
-                .EmbeddedStatement => v.hook_embedded_statement(mut s, mut e, f, child)
-                .IterationBody => v.hook_iteration_body(mut s, mut e, f, child)
-                .FunctionBody => v.hook_function_body(mut s, mut e, f, child)
-                .Token => v.hook_token(mut s, mut e, f, child)
-                _ => v.hook_node(mut s, mut e, f, child)
-            })
-        } else if c % 4 == 1 {
-            let list = ast.ListId.from_slot(old);
-            ast.ListId.to_slot(match ast.CHILD_HOOKS[i] {
-                .Modifiers => v.hook_modifiers(mut s, mut e, f, list)
-                .Parameters => v.hook_parameters(mut s, mut e, f, list)
-                .TopLevelStatements => v.hook_top_level_statements(mut s, mut e, f, list)
-                _ => v.hook_nodes(mut s, mut e, f, list)
-            })
-        } else {
-            e.visit_run(v, mut s, f, e.at(f).child_run(node, c))
+        let visit = ast.CHILD_VISITS[i];
+        let old = e.own.word_after(shared, node.ix, visit.slot.to_u32());
+        if old == 0 && visit.hook is .Node | .Nodes | .Modifiers | .Token | .Run { continue; }
+        let new: u32 = match visit.hook {
+            .Node => ast.NodeId.to_slot(v.hook_node(mut s, mut e, f, ast.NodeId.from_slot(old)))
+            .Nodes => ast.ListId.to_slot(v.hook_nodes(mut s, mut e, f, ast.ListId.from_slot(old)))
+            .Modifiers => ast.ListId.to_slot(v.hook_modifiers(mut s, mut e, f, ast.ListId.from_slot(old)))
+            .Parameters => ast.ListId.to_slot(v.hook_parameters(mut s, mut e, f, ast.ListId.from_slot(old)))
+            .TopLevelStatements => ast.ListId.to_slot(v.hook_top_level_statements(mut s, mut e, f, ast.ListId.from_slot(old)))
+            .Token => ast.NodeId.to_slot(v.hook_token(mut s, mut e, f, ast.NodeId.from_slot(old)))
+            .EmbeddedStatement => ast.NodeId.to_slot(v.hook_embedded_statement(mut s, mut e, f, ast.NodeId.from_slot(old)))
+            .IterationBody => ast.NodeId.to_slot(v.hook_iteration_body(mut s, mut e, f, ast.NodeId.from_slot(old)))
+            .FunctionBody => ast.NodeId.to_slot(v.hook_function_body(mut s, mut e, f, ast.NodeId.from_slot(old)))
+            .Run => e.visit_run(v, mut s, f, ast.Nodes { start: old, count: e.own.word_after(shared, node.ix, visit.slot.to_u32() + 1) })
         };
-        assert(new != 0 || old == 0 || !ast.REQUIRED_CHILDREN[i]); // Visitor returned nil for a required child
+        assert(new != 0 || old == 0 || !visit.is_required); // Visitor returned nil for a required child
         children[i - start] = new;
         changed = changed || new != old;
     }
