@@ -316,6 +316,13 @@ the memory of the last one. A whole process with one round takes 0.92 times as m
 - `get_entrypoints_from_package_json_info` lists directories one after another. Go reads them ahead on several threads, also some that it then skips because a link led
   there before. The answer is the same, but Go's cache then knows directories that this one asks for later.
 - `FS.from_map` stops if a file is below a link. Go takes it, finds it and can't open it.
+- If a file grows while it is read, the text may end where the file ended before. A file of the size that `fstat` gave needs one `read` here, and Go makes a second one to see the end.
+  If files are added to a folder with more than 1,024 names while it is removed, `remove` can fail where Go lists the folder again.
+- `FS.os` looks at the case of the disk at each call, since a program has no global state. Call it once in `main` and pass the result on.
+- There is no limit on how many files are open at once. Go needs one because thousands of goroutines can read. Here each thread has a file or a few directories open, so
+  use the threads of the pool and not one for each file.
+- `change_times` fails for a name that isn't UTF-8, and so does the real path of a link with such a name on a Linux without `/proc`: `std` takes only text for these two calls.
+- A file in memory gets a count of the changes as its time, so that two runs are the same. Go takes the clock.
 - Not compared: the Windows paths on a disk, and network paths.
 
 ### Numbers for module resolution
