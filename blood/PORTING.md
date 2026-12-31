@@ -10,7 +10,7 @@ diagnostics. This file covers what is different in Blood.
 [`PLAN.md`](PLAN.md) splits the stages into parts, one pull request each, and has the state of each part.
 
 1. Scanner and parser, with the core and AST code they need. **Done.**
-2. Binder (**done**), module resolution, checker.
+2. Binder and module resolution (**done**), loading a program, checker.
 3. JavaScript and declaration output, command line, incremental builds.
 4. Language server, API, lint.
 5. Remove the Rust code, once the Blood version passes the same tests.
@@ -36,6 +36,13 @@ repository root:
   another file under `isolatedModules` (TS1281), the export of a UMD module of another file, and the hooks that only a checker fills in, such as
   `get_element_access_expression_name`, the one for merged symbols and the cache for scope changes. Compare those with the checker.
 
+- `node tools/oracle/module/blood.mjs` compares module resolution, with its traces: the imports of every test of the test suite (2,319 scenarios), 3,000 random package trees in memory, 1,000 more
+  whose files change in between, and 150 of each kind on the disk with links, odd names and files that can't be read. Each set runs without caches and then with one set of caches on one
+  and on four threads. `--seed N` gives other random trees. `--project DIR` compares the names that the files in an installed `node_modules` import.
+  The Go program stops itself above 2 GB: a package whose `imports` lead back to themselves with a longer name made it take 136 GB once.
+- `node tools/oracle/leaf/blood.mjs` compares the functions below it on random input: paths, versions and ranges, globs, `package.json`, dynamic file names and
+  content mapper filters.
+
 To fuzz, point `ORACLE_GO` and `ORACLE_RS` at the two binaries that a script builds in `target/blood-oracle/bin` and run
 `node tools/fuzz/parser.mjs`. Rerun a finding a few times: Go picks spelling suggestions in random order, so it
 can differ from itself.
@@ -46,8 +53,9 @@ can differ from itself.
 ## Layout
 
 One namespace per Go package, one file per Go file where the size allows it: `core`, `stringutil`, `jsnum`,
-`tspath`, `diagnostics`, `ast`, `scanner`, `parser`, `binder`. The programs `oracle` and `binder_oracle` print what the
-comparisons need. `binder_oracle` also measures: it takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit`, `climb` or `containers`),
+`tspath`, `diagnostics`, `json`, `glob`, `semver`, `nativepath`, `vfs`, `vfsmatch`, `packagejson`, `contentmapper`, `module`, `ast`, `scanner`, `parser`, `binder`.
+`vfs` has `osvfs`, `cachedvfs`, `iovfs`, `vfstest`, `internal` and `walkdir` of Go in one namespace, because they are the variants of one enum. The programs `oracle`,
+`binder_oracle` and `module_oracle` print what the comparisons need. `module_oracle` also measures: `bench` and `list` (see its `main.blood`). So does `binder_oracle`: it takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit`, `climb` or `containers`),
 rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the same work in Rust.
 
 ## Tree
@@ -265,6 +273,92 @@ the memory of the last one. A whole process with one round takes 0.92 times as m
 - Call `Ast.reserve` once per thread before the first file, for more source than you expect (`UNKNOWN_SOURCE` is 16 MB, which reserves 512 MB of addresses).
   Memory that is never touched costs neither time nor memory. An `Ast` that has to grow copies its words and has both copies in memory for a moment.
 
+## Files and module resolution
+
+- `vfs.FS` is an enum: the disk, a file system in memory, or a cache around one of them. Everything that may ask the system says `needs { std.os.Libc }`. An overlay for
+  the language server is one more variant.
+- `FS.cached(fs)` is Go's `cachedvfs`. Threads share it. A real path is that of the directory, which is
+  in the cache most of the time, and one `lstat`. `clear_cache` frees everything, and threads may go on while it does.
+- `core.SyncMap` is the map behind the shared caches: 256 tables with a lock each, from bytes to a number. Never call the system inside a lock.
+- `packagejson.InfoCache` keeps each `package.json` once for all resolvers. `get` returns an `Info` that you release. `list_entries`
+  is Go's `Range` and `PackageJsonCacheEntries`, with each directory as the first caller wrote it.
+- A `module.Resolver` has no file system. Each call gets a `ResolutionHost` with the file system and the `InfoCache`, so several projects can share both.
+- Make one `module.Importer` for each file and ask for all of its names with it: it has the hash of the directory.
+- The answer is a number. The same number means the same result, for modules and for type reference directives, so a program can keep an array from this number to its file
+  and look at each result once. A result with diagnostics always has a number of its own. Read results with a `ResultReader`, one for each thread. `with_result` is for a single one: it takes
+  a lock and counts, and threads that read the same results with it wait for each other.
+- `Resolution` keeps its texts and flags in one run of bytes and has a function for each field.
+
+### For part 2b2
+
+- The bundled library files are not here, because Blood 0.0.28 can't embed files. Go's build with `noembed` reads them from the folder `libs` beside the program. Add a variant to
+  `vfs.FS` for `bundled:///libs/`. If the program must be one file, generate a `.blood` file with their texts.
+- `Resolution` has no `ResolvedPath`: ask `CaseSensitivity.path_key` once for each number. It has no `IsCustomResolution`: only `StaticResolutions` gives such results, so the caller of
+  `lookup` knows.
+- A project reference is its index in `ResolverOptions.project_references`, where Go passes the parsed config. Only the config name, the options and the content mappers are read from it.
+- `contentmapper` has what the resolver asks: `Mapper`, `FileMatcher` and the specs of extensions. The external process is missing.
+- `vfsmatch.read_directory` lists directories on several threads and needs `std.tasks.Tasks`: `provide { std.tasks.PoolTasks }` in `main`. `read_directory_single_threaded`
+  doesn't. Both give the same list.
+- `symlinks` (only module specifiers ask it) and `outputpaths` (only config parsing and emit) are not ported, because the resolver calls neither.
+- A path with a drive letter or a network name is understood as in Go, but no system call for Windows exists.
+
+### Not the same as Go
+
+- Three inputs crash Go. (1) A key such as `./a*a` in `exports` with the name `./a`: the slice is out of range. Here the key doesn't match. (2) `"imports": { "#a": "#a" }`: endless
+  recursion, here too. If the name grows at each step (`"#*": "#x*"`), Go also takes all memory of the computer. (3) A type reference directive for which `typesVersions` names a JavaScript file: "expected a TypeScript file extension", and an `assert` here.
+- With the cache on, a real path starts from that of its directory in the cache. So if a link to a directory is removed or changed while the cache is on, a path through it
+  that nobody asked for before still gets the old real path. Go asks the system for each path. The Rust version does what is done here, and it saves most `lstat` calls.
+  Clear the cache after such a change. A directory that led nowhere is asked for again, as in Go. Links that are followed through the cache don't count toward the
+  limit of the system (40 on Linux). A file behind more of them isn't found here either, but its real path has an answer.
+- What a thread worked out before `clear_cache` is never stored after it. Go stores it, so a file that was removed before the clear can be there again in the cache.
+- If a `package.json` is created while two threads look for it, the one that read it uses it here. In Go it can get the "missing" of the other one and then stops at that
+  directory, once.
+- `get_entrypoints_from_package_json_info` lists directories one after another. Go reads them ahead on several threads, also some that it then skips because a link led
+  there before. The answer is the same, but Go's cache then knows directories that this one asks for later.
+- `FS.from_map` stops if a file is below a link. Go takes it, finds it and can't open it.
+- If a file grows while it is read, the text may end where the file ended before. A file of the size that `fstat` gave needs one `read` here, and Go makes a second one to see the end.
+  If files are added to a folder with more than 1,024 names while it is removed, `remove` can fail where Go lists the folder again.
+- `FS.os` looks at the case of the disk at each call, since a program has no global state. Call it once in `main` and pass the result on.
+- There is no limit on how many files are open at once. Go needs one because thousands of goroutines can read. Here each thread has a file or a few directories open, so
+  use the threads of the pool and not one for each file.
+- `change_times` fails for a name that isn't UTF-8, and so does the real path of a link with such a name on a Linux without `/proc`: `std` takes only text for these two calls.
+- A file in memory gets a count of the changes as its time, so that two runs are the same. Go takes the clock.
+- Not compared: the Windows paths on a disk, and network paths.
+
+### Numbers for module resolution
+
+Medians of 5 interleaved runs on an M-series Mac, on the names that the sources of nuxt import (18,431, of these 4,222 of packages and 108 type references), from the
+real disk. "Files cached" keeps the file system's cache between rounds, "packages" also the `package.json` files. Instructions and memory are for the whole
+run, which repeats the filled states 3 to 100 times (type references 20 times as often).
+
+| nuxt, without PGO, Rust / Blood | ns per name, 1 thread | ns, 4 threads | M instructions, 1 thread | MB, 1 thread | MB, 4 threads |
+| --- | --- | --- | --- | --- | --- |
+| all names, nothing cached | 18,372 / 14,088 | 5,435 / 4,167 | 3,341 / 2,500 | 62.7 / 56.5 | 64.4 / 57.5 |
+| all names, files cached | 7,641 / 5,923 | 2,357 / 1,785 | 7,821 / 5,988 | 126.5 / 57.8 | 129.2 / 59.8 |
+| all names, files and packages cached | 3,250 / 2,170 | 957 / 685 | 6,778 / 5,002 | 91.2 / 57.9 | 95.4 / 59.1 |
+| all names, results cached | 71 / 52 | 22 / 17 | 4,735 / 3,712 | 62.6 / 56.5 | 64.4 / 57.9 |
+| relative names, nothing cached | 7,229 / 5,752 | 2,134 / 1,717 | 946 / 772 | 29.7 / 27.6 | 32.4 / 28.7 |
+| relative names, files cached | 3,380 / 2,472 | 1,033 / 792 | 2,429 / 1,873 | 52.6 / 28 | 58.8 / 29.4 |
+| relative names, files and packages cached | 1,780 / 1,158 | 600 / 416 | 2,394 / 1,791 | 48.2 / 28.2 | 54.3 / 29.7 |
+| relative names, results cached | 69 / 52 | 20 / 16 | 1,960 / 1,708 | 29.8 / 27.7 | 32.5 / 28.8 |
+| package names, nothing cached | 47,353 / 34,502 | 14,675 / 10,240 | 2,211 / 1,538 | 36.3 / 32.6 | 39.4 / 33.3 |
+| package names, files cached | 23,646 / 18,850 | 7,406 / 5,771 | 5,493 / 4,157 | 86.1 / 33.4 | 87.7 / 34.4 |
+| package names, files and packages cached | 6,436 / 4,358 | 1,820 / 1,351 | 3,931 / 2,835 | 45.1 / 33.5 | 48.5 / 34.4 |
+| package names, results cached | 55 / 47 | 20 / 16 | 2,529 / 1,842 | 36.3 / 32.7 | 38.8 / 33.4 |
+| type references, nothing cached | 6,763 / 5,439 | 4,654 / 3,845 | 225 / 184 | 7.6 / 3.9 | 9.1 / 4.2 |
+| type references, files cached | 4,724 / 3,782 | 3,094 / 2,736 | 488 / 399 | 16.4 / 4 | 18.9 / 4.4 |
+| type references, files and packages cached | 2,323 / 2,080 | 1,284 / 1,478 | 441 / 402 | 9.6 / 3.8 | 10.5 / 4.5 |
+| type references, results cached | 74 / 41 | 27 / 15 | 307 / 230 | 3.7 / 3.7 | 4.6 / 4 |
+
+- With PGO, trained on half of nuxt's names and measured on the other half, and on mikro-orm (13,423 names) with and without PGO, Blood takes 0.59 to 0.97 of the time,
+  0.70 to 1.00 of the instructions and 0.28 to 0.98 of the memory in all other rows.
+- Slower: type references on 4 threads with files and packages cached, 1.08 to 1.17 of the time. These are 76 to 107 names in runs of 0.1 to 0.2 ms, and most of that is
+  the start of the threads. A program that keeps its threads doesn't pay it.
+- System calls for all names with nothing cached, on 1 thread, Rust / Blood: nuxt 100,174 / 69,316 (packages 78,847 / 48,537, relative 24,267 / 22,954, type references 229 / 180),
+  mikro-orm 30,230 / 28,732. Only the 76 type references of mikro-orm need more, 99 / 105: `std.sys.Process.self_path` calls `readlink` 10 times when a program
+  starts. Blood opens a `package.json` at once, where Go and Rust ask first if it is there. So it has more `open` calls that fail, and fewer calls in total.
+- Listing all files of mikro-orm with `vfsmatch` takes 6.4 ms instead of 6.6 on one thread and 4.4 instead of 5.1 on several, and nuxt's 14,314 files 361 instead of 370 to 433 ms.
+
 ## Speed
 
 - Compare with `blood build binder_oracle.main --release --lto full` and `cargo build --release --example binder_oracle -p tsrs_binder`.
@@ -286,4 +380,8 @@ the memory of the last one. A whole process with one round takes 0.92 times as m
 - A function with `@inline` can call its callback in one place only, and `@overflow(wrap)` on it must match the caller. `for_each_child` is
   therefore no `@inline` function.
 - The length of an array must be written as a number.
+- A type that goes into `std.sync.Shared` must not say `linear struct`, even if it is linear by its fields.
+- `std.sync.Mutex.with` can't lend what is inside to the closure of a caller. Take a `Shared` out and lend that.
+- There is no lock for many readers and no cell that is written once. A thread that reads shared things often keeps its own handles, as `ResultReader` does.
+- `std.hash.wyhash` reads 8 bytes in each step. `core.hash_bytes` reads 48 in three lanes and takes less than half the time on a path.
 - A struct with a `[u8]` or `view [u8]` field can't be passed on as `mut` ("Where the shape differs from Go").

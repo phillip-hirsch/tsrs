@@ -2,22 +2,38 @@
 //
 // Reads JSON-lines scenarios on stdin (files, a fixed subset of compiler options, resolution
 // requests) and writes one JSON line per scenario with each request's result and traces.
+//
+// A request may also ask what is under resolution (`list` in its result has the answers), and
+// "disk" in a scenario takes the real file system instead of its files. "cached" puts cachedvfs in
+// front of either.
 package main
 
 import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
+	"io/fs"
+	"maps"
 	"os"
+	"runtime/metrics"
+	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing/fstest"
+	"time"
 
 	"github.com/microsoft/TypeScript/tsc/internal/collections"
+	"github.com/microsoft/TypeScript/tsc/internal/contentmapper"
 	"github.com/microsoft/TypeScript/tsc/internal/core"
 	"github.com/microsoft/TypeScript/tsc/internal/module"
+	"github.com/microsoft/TypeScript/tsc/internal/packagejson"
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
 	"github.com/microsoft/TypeScript/tsc/internal/vfs"
+	"github.com/microsoft/TypeScript/tsc/internal/vfs/cachedvfs"
+	"github.com/microsoft/TypeScript/tsc/internal/vfs/osvfs"
+	"github.com/microsoft/TypeScript/tsc/internal/vfs/vfsmatch"
 	"github.com/microsoft/TypeScript/tsc/internal/vfs/vfstest"
 )
 
@@ -28,6 +44,37 @@ type scenario struct {
 	Files         map[string]json.RawMessage `json:"files"`
 	Options       options                    `json:"options"`
 	Requests      []request                  `json:"requests"`
+	Disk          bool                       `json:"disk"`
+	Cached        bool                       `json:"cached"`
+	Mappers       *mappers                   `json:"mappers"`
+	References    []reference                `json:"references"`
+	Typings       string                     `json:"typings"`
+	Static        []static                   `json:"static"`
+}
+
+// The content mappers of a project, and the mapped files of the projects that it references.
+type mappers struct {
+	List       []mapper `json:"list"`
+	Sources    []string `json:"sources"`
+	SourceExts []string `json:"sourceExtensions"`
+}
+
+type mapper struct {
+	Extensions []string `json:"extensions"`
+	Include    []string `json:"include"`
+}
+
+type reference struct {
+	Config  string   `json:"config"`
+	Options options  `json:"options"`
+	Mappers *mappers `json:"mappers"`
+}
+
+type static struct {
+	Name      string `json:"name"`
+	Directory string `json:"directory"`
+	Mode      *int   `json:"mode"`
+	File      string `json:"file"`
 }
 
 type options struct {
@@ -59,6 +106,14 @@ type request struct {
 	Name string `json:"name"`
 	File string `json:"file"`
 	Mode int    `json:"mode"`
+	// The referenced project that the file belongs to, counted from 1.
+	Redirect   int      `json:"redirect"`
+	Extensions []string `json:"extensions"`
+	Includes   []string `json:"includes"`
+	Excludes   []string `json:"excludes"`
+	Depth      int      `json:"depth"`
+	Search     bool     `json:"search"`
+	Text       string   `json:"text"`
 }
 
 type result struct {
@@ -77,13 +132,17 @@ type result struct {
 	Primary                      bool     `json:"primary"`
 	Diagnostics                  []string `json:"diagnostics"`
 	Traces                       []string `json:"traces"`
+	List                         []string `json:"list,omitempty"`
 }
 
 type output struct {
-	Name           string   `json:"name"`
-	Results        []result `json:"results"`
-	AutomaticTypes []string `json:"automaticTypes"`
-	Error          string   `json:"error,omitempty"`
+	Name                  string   `json:"name"`
+	Results               []result `json:"results"`
+	AutomaticTypes        []string `json:"automaticTypes"`
+	AutomaticTypesInOrder []string `json:"automaticTypesInOrder"`
+	// What the resolver remembers of package.json files, sorted.
+	PackageJsons []string `json:"packageJsons"`
+	Error        string   `json:"error,omitempty"`
 }
 
 type host struct {
@@ -119,6 +178,8 @@ func rootedFile(path string, base tspath.RootedDirectoryPath) tspath.RootedFileP
 	return tspath.ToRootedFilePath(path, base)
 }
 
+func ptr[T any](value T) *T { return &value }
+
 func tristate(b *bool) core.Tristate {
 	if b == nil {
 		return core.TSUnknown
@@ -135,6 +196,181 @@ func formatTrace(d module.DiagAndArgs) string {
 		parts = append(parts, fmt.Sprint(a))
 	}
 	return strings.Join(parts, "|")
+}
+
+func compilerOptions(o options, cwd tspath.RootedDirectoryPath) *core.CompilerOptions {
+	opts := &core.CompilerOptions{
+		Module:                    core.ModuleKind(o.Module),
+		ModuleResolution:          core.ModuleResolutionKind(o.ModuleResolution),
+		Jsx:                       core.JsxEmit(o.Jsx),
+		ResolveJsonModule:         tristate(o.ResolveJsonModule),
+		AllowJs:                   tristate(o.AllowJs),
+		NoDtsResolution:           tristate(o.NoDtsResolution),
+		PreserveSymlinks:          tristate(o.PreserveSymlinks),
+		ResolvePackageJsonExports: tristate(o.ResolvePackageJsonExports),
+		ResolvePackageJsonImports: tristate(o.ResolvePackageJsonImports),
+		AllowArbitraryExtensions:  tristate(o.AllowArbitraryExtensions),
+		CustomConditions:          o.CustomConditions,
+		ModuleSuffixes:            o.ModuleSuffixes,
+		RootDirs:                  rootedDirectories(o.RootDirs, cwd),
+		TypeRoots:                 rootedDirectories(o.TypeRoots, cwd),
+		Types:                     o.Types,
+		PathsBasePath:             rootedDirectory(o.PathsBasePath, cwd),
+		OutDir:                    rootedDirectory(o.OutDir, cwd),
+		DeclarationDir:            rootedDirectory(o.DeclarationDir, cwd),
+		RootDir:                   rootedDirectory(o.RootDir, cwd),
+		ConfigFilePath:            rootedFile(o.ConfigFilePath, cwd),
+		TraceResolution:           core.TSTrue,
+	}
+	if o.Paths != nil {
+		paths := collections.NewOrderedMapWithSizeHint[string, []string](len(o.Paths))
+		for _, entry := range o.Paths {
+			var key string
+			var values []string
+			if err := json.Unmarshal(entry[0], &key); err != nil {
+				panic(err)
+			}
+			if err := json.Unmarshal(entry[1], &values); err != nil {
+				panic(err)
+			}
+			paths.Set(key, values)
+		}
+		opts.Paths = paths
+	}
+	return opts
+}
+
+type project struct {
+	config     tspath.RootedFilePath
+	options    *core.CompilerOptions
+	extensions []string
+	matcher    *contentmapper.FileMatcher
+}
+
+func (p *project) ConfigName() tspath.RootedFilePath                    { return p.config }
+func (p *project) CompilerOptions() *core.CompilerOptions               { return p.options }
+func (p *project) ContentMapperExtensions() []string                    { return p.extensions }
+func (p *project) ContentMapperFileMatcher() *contentmapper.FileMatcher { return p.matcher }
+
+func fileMatcher(m *mappers, cwd tspath.RootedDirectoryPath, caseSensitivity tspath.CaseSensitivity) ([]string, *contentmapper.FileMatcher) {
+	if m == nil {
+		return nil, nil
+	}
+	var extensions []string
+	var list []*contentmapper.Mapper
+	for _, one := range m.List {
+		extensions = append(extensions, one.Extensions...)
+		list = append(list, &contentmapper.Mapper{Definition: contentmapper.Definition{Extensions: one.Extensions, Include: one.Include}})
+	}
+	return extensions, contentmapper.NewFileMatcher(list, cwd, caseSensitivity)
+}
+
+func sorted(set *collections.Set[string]) string {
+	keys := slices.Collect(maps.Keys(set.Keys()))
+	slices.Sort(keys)
+	return strings.Join(keys, ",")
+}
+
+// answer handles the requests that do not resolve a name.
+func answer(req request, h *host, resolver *module.DefaultResolver) (list []string) {
+	path := tspath.ToRootedFilePath(req.File, h.cwd)
+	directory := tspath.ToRootedDirectoryPath(req.File, h.cwd)
+	say := func(format string, args ...any) { list = append(list, fmt.Sprintf(format, args...)) }
+	switch req.Kind {
+	case "entrypoints":
+		packageDirectory := directory.ResolveDirectory("node_modules/" + req.Name)
+		info := resolver.GetPackageScopeForPath(packageDirectory)
+		if info == nil || !info.Exists() {
+			say("no package.json")
+			return
+		}
+		say("scope %s", info.PackageDirectory)
+		if info.PackageDirectory.AsDirectoryPath() != packageDirectory {
+			return
+		}
+		for _, e := range resolver.GetEntrypointsFromPackageJsonInfo(info, req.Name, req.Search) {
+			say("%s|%s|%s|%d|%s|%s", e.OriginalFileName, e.ResolvedFileName, e.ModuleSpecifier, e.Ending, sorted(e.IncludeConditions), sorted(e.ExcludeConditions))
+		}
+	case "glob":
+		depth := req.Depth
+		if depth == 0 {
+			depth = vfsmatch.UnlimitedDepth
+		}
+		for _, f := range vfsmatch.ReadDirectory(h.fs, directory, req.Extensions, req.Excludes, req.Includes, depth) {
+			say("%s", f)
+		}
+	case "walk":
+		_ = vfs.WalkDir(h.fs, directory.AsPath(), func(path tspath.RootedPath, entry vfs.DirEntry, err error) error {
+			if err != nil {
+				say("missing %s", path)
+				return err
+			}
+			kind := "file"
+			if entry.IsDir() {
+				kind = "directory"
+			} else if entry.Type()&fs.ModeSymlink != 0 {
+				kind = "link"
+			}
+			say("%s %s %s", kind, entry.Name(), path)
+			if strings.HasPrefix(entry.Name(), "skip") {
+				return vfs.SkipDir
+			}
+			if strings.HasPrefix(entry.Name(), "stop") {
+				return vfs.SkipAll
+			}
+			return nil
+		})
+	case "list":
+		entries := h.fs.GetAccessibleEntries(directory)
+		for _, name := range entries.Files {
+			_, link := entries.Symlinks[name]
+			say("file %v %s", link, name)
+		}
+		for _, name := range entries.Directories {
+			_, link := entries.Symlinks[name]
+			say("directory %v %s", link, name)
+		}
+	case "stat":
+		say("file %v, directory %v", h.fs.FileExists(path), h.fs.DirectoryExists(directory))
+		if info := h.fs.Stat(path.AsPath()); info != nil {
+			size := info.Size()
+			if info.IsDir() {
+				size = 0
+			}
+			say("directory %v, size %d", info.IsDir(), size)
+		}
+		say("real %s", h.fs.Realpath(path.AsPath()))
+	case "read":
+		text, ok := h.fs.ReadFile(path)
+		hash := fnv.New64a()
+		hash.Write([]byte(text))
+		say("%v %d %016x", ok, len(text), hash.Sum64())
+	case "write":
+		say("%v", h.fs.WriteFile(path, req.Text) == nil)
+	case "append":
+		say("%v", h.fs.AppendFile(path, req.Text) == nil)
+	case "times":
+		modified := time.Unix(0, int64(req.Mode)*500_000_000)
+		say("%v", h.fs.Chtimes(path.AsPath(), time.Unix(1, 0), modified) == nil)
+		if info := h.fs.Stat(path.AsPath()); info != nil {
+			say("%v", info.ModTime().Equal(modified))
+		}
+	case "remove":
+		say("%v", h.fs.Remove(path.AsPath()) == nil)
+	case "cache":
+		cached := h.fs.(*cachedvfs.FS)
+		switch req.Name {
+		case "clear":
+			cached.ClearCache()
+		case "disable":
+			cached.DisableAndClearCache()
+		case "enable":
+			cached.Enable()
+		}
+	default:
+		panic("unknown request " + req.Kind)
+	}
+	return
 }
 
 func run(s scenario) (out output) {
@@ -167,52 +403,74 @@ func run(s scenario) (out output) {
 	if s.CaseSensitive {
 		caseSensitivity = tspath.CaseSensitive
 	}
-	h := &host{fs: vfstest.FromMap(files, caseSensitivity), cwd: tspath.RootedDirectoryPathFromAbsolute(cwd)}
+	var fileSystem vfs.FS
+	if s.Disk {
+		fileSystem = osvfs.FS()
+		caseSensitivity = fileSystem.CaseSensitivity()
+	} else {
+		fileSystem = vfstest.FromMap(files, caseSensitivity)
+	}
+	if s.Cached {
+		fileSystem = cachedvfs.From(fileSystem)
+	}
+	h := &host{fs: fileSystem, cwd: tspath.RootedDirectoryPathFromAbsolute(cwd)}
 	o := s.Options
-	opts := &core.CompilerOptions{
-		Module:                    core.ModuleKind(o.Module),
-		ModuleResolution:          core.ModuleResolutionKind(o.ModuleResolution),
-		Jsx:                       core.JsxEmit(o.Jsx),
-		ResolveJsonModule:         tristate(o.ResolveJsonModule),
-		AllowJs:                   tristate(o.AllowJs),
-		NoDtsResolution:           tristate(o.NoDtsResolution),
-		PreserveSymlinks:          tristate(o.PreserveSymlinks),
-		ResolvePackageJsonExports: tristate(o.ResolvePackageJsonExports),
-		ResolvePackageJsonImports: tristate(o.ResolvePackageJsonImports),
-		AllowArbitraryExtensions:  tristate(o.AllowArbitraryExtensions),
-		CustomConditions:          o.CustomConditions,
-		ModuleSuffixes:            o.ModuleSuffixes,
-		RootDirs:                  rootedDirectories(o.RootDirs, h.cwd),
-		TypeRoots:                 rootedDirectories(o.TypeRoots, h.cwd),
-		Types:                     o.Types,
-		PathsBasePath:             rootedDirectory(o.PathsBasePath, h.cwd),
-		OutDir:                    rootedDirectory(o.OutDir, h.cwd),
-		DeclarationDir:            rootedDirectory(o.DeclarationDir, h.cwd),
-		RootDir:                   rootedDirectory(o.RootDir, h.cwd),
-		ConfigFilePath:            rootedFile(o.ConfigFilePath, h.cwd),
-		TraceResolution:           core.TSTrue,
+	opts := compilerOptions(o, h.cwd)
+	var references []module.ResolvedProjectReference
+	for _, r := range s.References {
+		p := &project{config: rootedFile(r.Config, h.cwd), options: compilerOptions(r.Options, h.cwd)}
+		p.extensions, p.matcher = fileMatcher(r.Mappers, h.cwd, caseSensitivity)
+		references = append(references, p)
 	}
-	if o.Paths != nil {
-		paths := collections.NewOrderedMapWithSizeHint[string, []string](len(o.Paths))
-		for _, entry := range o.Paths {
-			var key string
-			var values []string
-			if err := json.Unmarshal(entry[0], &key); err != nil {
-				panic(err)
-			}
-			if err := json.Unmarshal(entry[1], &values); err != nil {
-				panic(err)
-			}
-			paths.Set(key, values)
+	resolverOptions := module.ResolverOptions{Host: h, CompilerOptions: opts, TypingsLocation: rootedDirectory(s.Typings, h.cwd), ProjectName: "project"}
+	if s.Mappers != nil {
+		mapping := &module.ContentMapperResolution{}
+		resolverOptions.ContentMappers = mapping
+		mapping.Extensions, mapping.FileMatcher = fileMatcher(s.Mappers, h.cwd, caseSensitivity)
+		mapping.ProjectReferenceExtensions = s.Mappers.SourceExts
+		mapping.ProjectReferenceSources = &collections.Set[tspath.PathKey]{}
+		for _, source := range s.Mappers.Sources {
+			mapping.ProjectReferenceSources.Add(caseSensitivity.PathKey(rootedFile(source, h.cwd).AsPath()))
 		}
-		opts.Paths = paths
 	}
-	resolver := module.NewResolver(module.ResolverOptions{Host: h, CompilerOptions: opts})
+	resolver := module.NewResolver(resolverOptions)
+	var modules module.Resolver = resolver
+	if s.Static != nil {
+		var entries []module.StaticResolutionEntry
+		for _, e := range s.Static {
+			entry := module.StaticResolutionEntry{ModuleName: e.Name, ContainingDirectory: rootedDirectory(e.Directory, h.cwd), Result: &module.ResolvedModule{ResolvedFileName: rootedFile(e.File, h.cwd)}}
+			if e.Mode != nil {
+				entry.ResolutionMode = (*core.ResolutionMode)(ptr(int32(*e.Mode)))
+			}
+			entries = append(entries, entry)
+		}
+		static, err := module.NewStaticResolutions(entries, true, h.cwd, caseSensitivity)
+		if err != nil {
+			panic(err)
+		}
+		modules = module.NewStaticResolver(resolver, static)
+	}
 	for _, req := range s.Requests {
 		r := result{Kind: req.Kind, Name: req.Name, File: req.File, Mode: req.Mode, Diagnostics: []string{}, Traces: []string{}}
 		var traces []module.DiagAndArgs
-		if req.Kind == "module" {
-			m, t, _ := resolver.ResolveModuleName(req.Name, tspath.ToRootedFilePath(req.File, h.cwd), core.ResolutionMode(req.Mode), nil)
+		var redirect module.ResolvedProjectReference
+		if req.Redirect > 0 {
+			redirect = references[req.Redirect-1]
+		}
+		if req.Kind == "module" || req.Kind == "package" || req.Kind == "config" {
+			var m *module.ResolvedModule
+			var t []module.DiagAndArgs
+			switch file := tspath.ToRootedFilePath(req.File, h.cwd); req.Kind {
+			case "module":
+				m, t, _ = modules.ResolveModuleName(req.Name, file, core.ResolutionMode(req.Mode), redirect)
+			case "package":
+				m = resolver.ResolvePackageDirectory(req.Name, file, core.ResolutionMode(req.Mode), redirect)
+			case "config":
+				m = module.ResolveConfig(req.Name, file, h.fs)
+			}
+			if m == nil {
+				m = &module.ResolvedModule{}
+			}
 			traces = t
 			r.ResolvedFileName = m.ResolvedFileName.AsString()
 			r.OriginalPath = m.OriginalPath.AsString()
@@ -227,8 +485,13 @@ func run(s scenario) (out output) {
 			for _, d := range m.ResolutionDiagnostics {
 				r.Diagnostics = append(r.Diagnostics, fmt.Sprintf("%d:%s", d.Code(), d.String()))
 			}
+			if m.UnclaimedContentMapperFile != "" {
+				r.List = append(r.List, "unclaimed "+m.UnclaimedContentMapperFile.AsString())
+			}
+		} else if req.Kind != "type" {
+			r.List = answer(req, h, resolver)
 		} else {
-			m, t := resolver.ResolveTypeReferenceDirective(req.Name, tspath.ToRootedFilePath(req.File, h.cwd), core.ResolutionMode(req.Mode), nil)
+			m, t := resolver.ResolveTypeReferenceDirective(req.Name, tspath.ToRootedFilePath(req.File, h.cwd), core.ResolutionMode(req.Mode), redirect)
 			traces = t
 			r.ResolvedFileName = m.ResolvedFileName.AsString()
 			r.OriginalPath = m.OriginalPath.AsString()
@@ -247,11 +510,37 @@ func run(s scenario) (out output) {
 		out.Results = append(out.Results, r)
 	}
 	out.AutomaticTypes = module.GetAutomaticTypeDirectiveNames(opts, resolver.BaseDirectory(), h.fs)
+	out.AutomaticTypesInOrder = slices.Clone(out.AutomaticTypes)
 	sort.Strings(out.AutomaticTypes)
+	resolver.PackageJsonCacheEntries(func(key tspath.PathKey, value *packagejson.InfoCacheEntry) bool {
+		out.PackageJsons = append(out.PackageJsons, fmt.Sprintf("%s|%v|%v|%s", key, value.DirectoryExists, value.Exists(), value.PackageDirectory))
+		return true
+	})
+	sort.Strings(out.PackageJsons)
 	return out
 }
 
+// memoryLimit is several times what the largest scenario needs.
+const memoryLimit = 2 << 30
+
+var current atomic.Pointer[string]
+
+// limitMemory stops the program before it can take all memory of the computer. `"imports": {"#*": "#x*"}` in a package.json makes the resolver
+// recurse without end with longer and longer names, which reached 136 GB once.
+func limitMemory() {
+	total := []metrics.Sample{{Name: "/memory/classes/total:bytes"}}
+	for {
+		if metrics.Read(total); total[0].Value.Uint64() > memoryLimit {
+			fmt.Fprintf(os.Stderr, "more than %d MB of memory for the scenario %q\n", memoryLimit>>20, *current.Load())
+			os.Exit(3)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func main() {
+	current.Store(new(string))
+	go limitMemory()
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64<<20), 64<<20)
 	w := bufio.NewWriter(os.Stdout)
@@ -261,6 +550,7 @@ func main() {
 		if err := json.Unmarshal(scanner.Bytes(), &s); err != nil {
 			panic(err)
 		}
+		current.Store(&s.Name)
 		b, err := json.Marshal(run(s))
 		if err != nil {
 			panic(err)

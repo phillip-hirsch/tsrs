@@ -1,0 +1,303 @@
+/// Go `internal/vfs/vfstest`, with what `iovfs` puts around it: a file system in memory. Paths in it have no `/` at the start, and the
+/// root is the empty path.
+namespace vfs;
+
+pub struct MapFS {
+    case_sensitivity: tspath.CaseSensitivity
+    priv state: std.sync.Mutex<MapState>
+}
+
+priv struct MapState {
+    case_sensitivity: tspath.CaseSensitivity
+    files: core.ByteMap<u32> // canonical path to the number of a node; `REMOVED` for one that is gone
+    nodes: Vec<Node>
+    free: Vec<u32> // nodes of removed files
+    clock: i64 // counts the changes, so that later ones have later times
+}
+
+/// Go `fstest.MapFile`.
+priv struct Node {
+    kind: std.sys.FileKind
+    data: Vec<u8> // of a link: its target
+    realpath: Vec<u8> // the path in the case it was made with
+    modified: i64
+}
+
+const REMOVED: u32 = 0xffff_ffff;
+
+/// A file for a new `MapFS`. Its text is the target when it is a link.
+pub struct MapFile {
+    path: Vec<u8>
+    text: Vec<u8>
+    is_link: bool = false
+}
+
+/// Go `FromMap`. The paths are absolute, normalized and all different, also in their canonical form. None is below a link: a disk can't have that,
+/// and Go finds such a file but then can't open it.
+pub fn FS.from_map(move files: Vec<MapFile>, case_sensitivity: tspath.CaseSensitivity) -> FS {
+    let state = MapState { case_sensitivity, files: core.ByteMap.new<u32>(), nodes: [], free: [], clock: 0 };
+    // Parents before their children, when the caller gives both.
+    let order: Vec<u64> = [i for i in 0..files.len()];
+    core.sort_func(mut order, { a, b => compare_paths_by_parts(without_root(files[a].path), without_root(files[b].path)) });
+    for i in order {
+        let file = files[i];
+        let path = without_root(file.path);
+        let parent = parent_of(path);
+        if !parent.is_empty() {
+            assert(state.make_directories(parent));
+            let canonical = state.case_sensitivity.canonicalize(parent);
+            assert(state.get_following_symlinks(canonical).1 == canonical);
+        }
+        assert(state.lookup(state.case_sensitivity.canonicalize(path)).is_none()); // Go: "duplicate path"
+        let kind: std.sys.FileKind = if file.is_link { .Symlink } else { .File };
+        state.set_entry(path, state.case_sensitivity.canonicalize(path), kind, if file.is_link { without_root(file.text).to_vec() } else { file.text.clone() });
+    }
+    .Map(Box.new(MapFS { case_sensitivity, state: std.sync.Mutex.new(move state) }))
+}
+
+fn MapFS.release(move f: MapFS) {
+    let MapFS { case_sensitivity: _, state } = move f;
+    let _ = std.sync.Mutex.into_inner(move state);
+}
+
+/// Go's `iovfs` cuts the slash; `c:/a` stays as it is.
+priv fn without_root(path: [u8]) -> [u8] {
+    let path = if path.starts_with("/") { path[1..] } else { path };
+    if path.ends_with("/") { path[..path.len() - 1] } else { path }
+}
+
+priv fn parent_of(path: [u8]) -> [u8] { path[..path.rfind_byte('/') ?? 0] }
+
+priv fn compare_paths_by_parts(a: [u8], b: [u8]) -> std.Ordering {
+    let i: u64 = 0;
+    let j: u64 = 0;
+    loop {
+        let i_end = a.find_byte(i, a.len(), '/');
+        let j_end = b.find_byte(j, b.len(), '/');
+        if i_end == a.len() || j_end == b.len() { return std.bytes.cmp(a[i..], b[j..]); }
+        let order = std.bytes.cmp(a[i..i_end], b[j..j_end]);
+        if order != .Equal { return order; }
+        i = i_end + 1;
+        j = j_end + 1;
+    }
+}
+
+priv fn MapState.lookup(s: MapState, canonical: [u8]) -> Option<u64> {
+    let .Some(entry) = s.files.find(canonical) else { return .None };
+    let node: u32 = s.files.value_at(entry);
+    if node == REMOVED { .None } else { .Some(node.to_u64()) }
+}
+
+/// The file that a canonical path leads to, and its own canonical path. Go looks for a link above the path in the random order of a map;
+/// this takes the first one from the root, as a system does. Links in a circle lead nowhere here, and overflow the stack in Go.
+priv fn MapState.get_following_symlinks(s: MapState, path: [u8]) -> (Option<u64>, Vec<u8>) {
+    let links = Links { open: [], done: [], is_circle: false };
+    s.follow(mut links, path)
+}
+
+/// Each link is followed once: a few that go through each other twice would take thousands of steps.
+priv struct Links {
+    open: Vec<u64> // on the way to the target of these
+    done: Vec<(u64, Vec<u8>)> // and where they lead to
+    is_circle: bool
+}
+
+priv fn MapState.follow(s: MapState, mut links: Links, path: [u8]) -> (Option<u64>, Vec<u8>) {
+    let path = path.to_vec();
+    loop {
+        let link = s.lookup(path);
+        if link is .Some(node) && s.nodes[node].kind != .Symlink { return (link, path); }
+        let end = if link.is_some() { path.len() } else { 0u64 };
+        while end < path.len() {
+            end = path.view_of().find_byte(end + 1, path.len(), '/');
+            if s.lookup(path[..end]) is .Some(node) && s.nodes[node].kind == .Symlink {
+                link = .Some(node);
+                break;
+            }
+        }
+        let .Some(node) = link else { return (.None, path) };
+        if links.open.contains(node) {
+            links.is_circle = true;
+            return (.None, path);
+        }
+        let next: Vec<u8> = [];
+        let is_done = false;
+        for i in 0..links.done.len() {
+            if links.done[i].0 == node {
+                next = links.done[i].1.clone();
+                is_done = true;
+            }
+        }
+        if !is_done {
+            links.open.push(node);
+            next = s.follow(mut links, s.case_sensitivity.canonicalize(s.nodes[node].data)).1;
+            if links.is_circle { return (.None, path); }
+            links.open.truncate(links.open.len() - 1);
+            links.done.push((node, next.clone()));
+        }
+        next.push_bytes(path[end..]);
+        path = next;
+    }
+}
+
+priv fn MapState.set_entry(mut s: MapState, realpath: [u8], canonical: [u8], kind: std.sys.FileKind, move data: Vec<u8>) {
+    s.clock += 1;
+    let node = Node { kind, data: move data, realpath: realpath.to_vec(), modified: s.clock };
+    if s.lookup(canonical) is .Some(old) {
+        s.nodes[old] = node;
+        return;
+    }
+    let number = s.free.pop() ?? s.nodes.len().to_u32();
+    if number.to_u64() == s.nodes.len() { s.nodes.push(node); } else { s.nodes[number.to_u64()] = node; }
+    s.files.set(canonical, number);
+}
+
+/// Go `mkdirAll`. Says whether it could.
+priv fn MapState.make_directories(mut s: MapState, path: [u8]) -> bool {
+    let path = path.to_vec();
+    let to_create: Vec<Vec<u8>> = [];
+    let offset: u64 = 0;
+    loop {
+        let end = path.view_of().find_byte(offset, path.len(), '/');
+        let canonical = s.case_sensitivity.canonicalize(path[..end]);
+        let (node, real) = s.get_following_symlinks(canonical);
+        if node is .Some(node) {
+            if s.nodes[node].kind != .Dir { return false; }
+            if !real.view_of().eq(canonical) {
+                // The parent is a link. Start again from where it leads to.
+                let next = s.nodes[node].realpath.clone();
+                next.push_bytes(path[end..]);
+                path = next;
+                to_create.clear();
+                offset = 0;
+                continue;
+            }
+        } else {
+            if !real.view_of().eq(canonical) { return false; } // a broken link
+            to_create.push(path[..end].to_vec());
+        }
+        if end == path.len() { break; }
+        offset = end + 1;
+    }
+    for directory in to_create { s.set_entry(directory, s.case_sensitivity.canonicalize(directory), .Dir, []); }
+    true
+}
+
+/// The node of `path`. The root is a directory without a node.
+priv fn MapState.open(s: MapState, path: [u8]) -> Option<u64> {
+    if !is_valid_path(path) || tspath.is_url(path) { return .None; }
+    let (node, real) = s.get_following_symlinks(s.case_sensitivity.canonicalize(without_root(path)));
+    if is_valid_path(real) { node } else { .None } // a link can lead to such a name
+}
+
+fn MapFS.stat(f: MapFS, path: [u8]) -> Option<FileInfo> {
+    if without_root(path).is_empty() { return .Some(FileInfo { kind: .Dir, size: 0, modified: 0, name: b".".to_vec() }); }
+    std.sync.Mutex.with(f.state, { mut s =>
+        let .Some(node) = s.open(path) else { return Option<FileInfo>.None };
+        .Some(FileInfo { kind: s.nodes[node].kind, size: s.nodes[node].data.len(), modified: s.nodes[node].modified, name: name_of(s.nodes[node].realpath).to_vec() })
+    })
+}
+
+priv fn name_of(path: [u8]) -> [u8] { path[if path.rfind_byte('/') is .Some(slash) { slash + 1 } else { 0 }..] }
+
+
+fn MapFS.read_file(f: MapFS, path: [u8]) -> Option<Vec<u8>> {
+    let bytes = std.sync.Mutex.with(f.state, { mut s =>
+        let .Some(node) = s.open(path) else { return Option<Vec<u8>>.None };
+        if s.nodes[node].kind == .File { .Some(s.nodes[node].data.clone()) } else { .None }
+    });
+    if bytes is .Some(b) { .Some(decode_bytes(move b)) } else { .None }
+}
+
+fn MapFS.realpath(f: MapFS, path: [u8]) -> Vec<u8> {
+    let real = std.sync.Mutex.with(f.state, { mut s =>
+        // Go doesn't open the file for this, so the name may be one that can't be opened.
+        let .Some(node) = s.get_following_symlinks(s.case_sensitivity.canonicalize(without_root(path))).0 else { return Option<Vec<u8>>.None };
+        .Some(s.nodes[node].realpath.clone())
+    });
+    let .Some(real) = real else { return path.to_vec() };
+    if !path.starts_with("/") { return real; }
+    let result = b"/".to_vec();
+    result.push_bytes(real);
+    result
+}
+
+fn MapFS.get_accessible_entries(f: MapFS, path: [u8]) -> Entries { std.sync.Mutex.with(f.state, { mut s => s.get_accessible_entries(path) }) }
+
+priv fn MapState.get_accessible_entries(s: MapState, path: [u8]) -> Entries {
+    let result = Entries.new();
+    let prefix: Vec<u8> = [];
+    if !without_root(path).is_empty() {
+        let .Some(_) = s.open(path) else { return result };
+        let (_, real) = s.get_following_symlinks(s.case_sensitivity.canonicalize(without_root(path)));
+        prefix = real;
+        prefix.push('/');
+    }
+    for entry in 0..s.files.len() {
+        let key = s.files.key_at(entry);
+        if key.len() <= prefix.len() || !key.starts_with(prefix) || key[prefix.len()..].count_byte('/') > 0 { continue; }
+        let .Some(node) = s.lookup(key) else { continue };
+        let name = name_of(s.nodes[node].realpath);
+        let kind = s.nodes[node].kind;
+        let is_link = kind == .Symlink;
+        if is_link {
+            kind = if s.open(tspath.resolve(path, name)) is .Some(target) { s.nodes[target].kind } else { .Other };
+        }
+        if kind == .Dir { result.directories.push(name, is_link); } else if kind == .File { result.files.push(name, is_link); }
+    }
+    Entries { files: result.files.sorted(), directories: result.directories.sorted() }
+}
+
+fn MapFS.write_file(f: MapFS, path: [u8], text: [u8]) fails { Error } {
+    if !std.sync.Mutex.with(f.state, { mut s => s.write(without_root(path), text, false) }) { fail Error { operation: "write", path: path.to_vec(), code: std.os.ENOENT }; }
+}
+
+fn MapFS.append_file(f: MapFS, path: [u8], text: [u8]) fails { Error } {
+    if !std.sync.Mutex.with(f.state, { mut s => s.write(without_root(path), text, true) }) { fail Error { operation: "append", path: path.to_vec(), code: std.os.ENOENT }; }
+}
+
+/// With what `iovfs` does first: makes the directories.
+priv fn MapState.write(mut s: MapState, path: [u8], text: [u8], append: bool) -> bool {
+    let parent = parent_of(path);
+    if !parent.is_empty() && !s.make_directories(parent) { return false; }
+    let (node, canonical) = s.get_following_symlinks(s.case_sensitivity.canonicalize(path));
+    let data: Vec<u8> = [];
+    if node is .Some(node) {
+        if s.nodes[node].kind != .File { return false; }
+        if append { data = s.nodes[node].data.clone(); }
+    }
+    data.push_bytes(text);
+    s.set_entry(path, canonical, .File, move data);
+    true
+}
+
+fn MapFS.remove(f: MapFS, path: [u8]) { std.sync.Mutex.with(f.state, { mut s => s.remove(without_root(path)) }); }
+
+/// Removes a link and not what it leads to.
+priv fn MapState.remove(mut s: MapState, path: [u8]) {
+    let canonical = s.case_sensitivity.canonicalize(path);
+    let .Some(node) = s.lookup(canonical) else { return };
+    let is_directory = s.nodes[node].kind == .Dir;
+    s.remove_entry(core.unwrap(s.files.find(canonical)));
+    if !is_directory { return; }
+    canonical.push('/');
+    for entry in 0..s.files.len() { if s.files.key_at(entry).starts_with(canonical) { s.remove_entry(entry); } }
+}
+
+/// Frees the text, too.
+priv fn MapState.remove_entry(mut s: MapState, entry: u64) {
+    let node: u32 = s.files.value_at(entry);
+    if node == REMOVED { return; }
+    s.files.set_value_at(entry, REMOVED);
+    s.nodes[node.to_u64()] = Node { kind: .Other, data: [], realpath: [], modified: 0 };
+    s.free.push(node);
+}
+
+fn MapFS.change_times(f: MapFS, path: [u8], modified: i64) fails { Error } {
+    let found = std.sync.Mutex.with(f.state, { mut s =>
+        let .Some(node) = s.lookup(s.case_sensitivity.canonicalize(without_root(path))) else { return false };
+        s.nodes[node].modified = modified;
+        true
+    });
+    if !found { fail Error { operation: "chtimes", path: path.to_vec(), code: std.os.ENOENT }; }
+}
