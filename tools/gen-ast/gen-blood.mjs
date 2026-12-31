@@ -313,13 +313,17 @@ const FINISHED = new Set(["TypeReferenceNode", "BinaryExpression", "VariableDecl
     "ExpressionStatement", "ParameterDeclaration", "Block", "PropertyAccessExpression", "CallExpression", "LiteralTypeNode",
     "TypeParameterDeclaration", "FunctionDeclaration", "ElementAccessExpression", "ReturnStatement"]);
 
+// A factory function takes the booleans of a node with several of them as one struct with names.
+const flagsOf = (n) => { const f = n.members.filter((m) => !m.noFactory && isStored(m) && storageOf(m) === "bool").map((m) => ident(m.goParamName())); return f.length > 1 ? f : []; };
+
 const textKinds = []; // kinds whose factory counts a text (Go `NodeFactory.textCount`)
 
 function genFactory(out, n) {
     if (n.name === "Token" || n.name === "SourceFile") return;
     const l = layouts.get(n.name);
     const members = n.members.filter((m) => !m.noFactory && !isAny(m));
-    const params = [], values = new Map(), before = [], after = [];
+    const params = [], values = new Map(), before = [], after = [], flags = flagsOf(n);
+    if (flags.length) out.push("@derive(Copy)", `pub struct ${n.name}Flags {`, ...flags.map((p) => `    pub ${p}: bool`), "}", "");
     let kind;
     for (const m of members) {
         const p = ident(m.goParamName());
@@ -332,6 +336,11 @@ function genFactory(out, n) {
             after.push(m.bitmask ? `    a.add_flags(n, ${p} & ${m.bitmask.replace("NodeFlags", "NodeFlags.")})` : `    a.set_flags(n, ${p})`);
         } else {
             const f = l.byName.get(m.name);
+            if (flags.includes(p)) {
+                if (p === flags[0]) params.push(`flags: ${n.name}Flags`);
+                values.set(f, `flags.${p}`);
+                continue;
+            }
             params.push(`${p}: ${fieldType(f)}`);
             values.set(f, m.bitmask ? `(${p} & ${m.bitmask.replace("TokenFlags", "TokenFlags.")})` : p);
         }
@@ -376,11 +385,12 @@ const goUpdates = new Set([...(read("ast/ast_generated.go")).matchAll(/^func \(f
 function genUpdate(out, n) {
     if (!goUpdates.has(n.name)) return;
     const l = layouts.get(n.name), prefix = snake(n.name);
-    const params = [], args = [], same = [];
+    const params = [], args = [], same = [], flags = flagsOf(n);
     for (const m of n.members.filter((m) => !m.noFactory && !isAny(m))) {
         if (m.isKindParam()) { args.push("a.kind(n)"); continue; }
         const p = ident(m.goParamName());
-        args.push(p);
+        if (!flags.includes(p)) args.push(p);
+        else if (p === flags[0]) args.push("flags");
         if (isNodeFlags(m)) {
             params.push(`${p}: u32`);
             same.push(`${p} == a.flags(n)`);
@@ -388,9 +398,10 @@ function genUpdate(out, n) {
         }
         const f = l.byName.get(m.name);
         if (f.storage === "string") throw new Error(`Update${n.name} has a text`);
-        params.push(`${p}: ${fieldType(f)}`);
+        if (!flags.includes(p)) params.push(`${p}: ${fieldType(f)}`);
+        else if (p === flags[0]) params.push(`flags: ast.${n.name}Flags`);
         const old = `a.${prefix}_${f.blood}(n)`;
-        same.push(["nodes", "strings"].includes(f.storage) ? `${p}.is_same(${old})` : `${p} == ${old}`);
+        same.push(["nodes", "strings"].includes(f.storage) ? `${p}.is_same(${old})` : `${flags.includes(p) ? "flags." : ""}${p} == ${old}`);
     }
     const kind = args.includes("a.kind(n)");
     const create = (name) => `e.own.new_${name}(${args.join(", ").replace("a.kind(n)", "kind")})`;
