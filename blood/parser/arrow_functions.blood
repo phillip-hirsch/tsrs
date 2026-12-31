@@ -2,7 +2,7 @@ namespace parser
 
 @inline(never)
 pub fn Parser.is_parenthesized_arrow_function_expression(mut p: Parser) -> core.Tristate {
-    if p.token == .OpenParenToken || p.token == .LessThanToken || p.token == .AsyncKeyword {
+    if p.token is .OpenParenToken | .LessThanToken | .AsyncKeyword {
         if p.glance_parenthesized_arrow_function() is .Some(answer) {
             p.take_over_token()
             return answer
@@ -34,7 +34,7 @@ priv fn Parser.glance_parenthesized_arrow_function(p: Parser) -> Option<core.Tri
     if first.kind is .OpenBracketToken | .OpenBraceToken { return .Some(.Unknown) }
     if first.kind == .Unknown {
         let byte = p.scanner.next_byte(p.ast.padded_source(p.file_text))
-        return if byte is '"' | '\'' | '`' || byte >= '0' && byte <= '9' { .Some(.False) } else { .None }
+        return if byte is '"' | '\'' | '`' || std.text.is_ascii_digit(byte) { .Some(.False) } else { .None }
     }
     let second = p.glance_at(first.end).kind
     if first.kind == .CloseParenToken {
@@ -68,12 +68,11 @@ pub fn Parser.next_is_parenthesized_arrow_function_expression(mut p: Parser) -> 
             // This is an arrow function with no parameters.
             // The last one is not actually an arrow function,
             // but this is probably what the user intended.
-            let third = p.next_token()
-            match third {
-                .EqualsGreaterThanToken | .ColonToken | .OpenBraceToken => { return .True }
-                _ => ()
+            return if p.next_token() is .EqualsGreaterThanToken | .ColonToken | .OpenBraceToken {
+                .True
+            } else {
+                .False
             }
-            return .False
         }
         // If encounter "([" or "({", this could be the start of a binding pattern.
         // Examples:
@@ -89,43 +88,31 @@ pub fn Parser.next_is_parenthesized_arrow_function_expression(mut p: Parser) -> 
         // isn't actually allowed, but we want to treat it as a lambda so we can provide
         // a good error message.
         if ast.is_modifier_kind(second) && second != .AsyncKeyword && p.look_ahead(Parser.next_token_is_identifier) {
-            if p.next_token() == .AsKeyword {
-                // https://github.com/microsoft/TypeScript/issues/44466
-                return .False
-            }
-            return .True
+            // https://github.com/microsoft/TypeScript/issues/44466
+            return if p.next_token() == .AsKeyword { .False } else { .True }
         }
         // If we had "(" followed by something that's not an identifier,
         // then this definitely doesn't look like a lambda.  "this" is not
         // valid, but we want to parse it and then give a semantic error.
         if !p.is_identifier() && second != .ThisKeyword { return .False }
         match p.next_token() {
-            .ColonToken => {
-                // If we have something like "(a:", then we must have a
-                // type-annotated parameter in an arrow function expression.
-                return .True
-            }
+            // If we have something like "(a:", then we must have a
+            // type-annotated parameter in an arrow function expression.
+            .ColonToken => .True
+            // If we have "(a?:" or "(a?," or "(a?=" or "(a?)" then it is definitely a lambda.
+            // Otherwise it is definitely not a lambda.
             .QuestionToken => {
-                p.next_token()
-                // If we have "(a?:" or "(a?," or "(a?=" or "(a?)" then it is definitely a lambda.
-                if p.token == .ColonToken
-                    || p.token == .CommaToken
-                    || p.token == .EqualsToken
-                    || p.token == .CloseParenToken
-                {
-                    return .True
+                if p.next_token() is .ColonToken | .CommaToken | .EqualsToken | .CloseParenToken {
+                    .True
+                } else {
+                    .False
                 }
-                // Otherwise it is definitely not a lambda.
-                return .False
             }
-            .CommaToken | .EqualsToken | .CloseParenToken => {
-                // If we have "(a," or "(a=" or "(a)" this *could* be an arrow function
-                return .Unknown
-            }
-            _ => ()
+            // If we have "(a," or "(a=" or "(a)" this *could* be an arrow function
+            .CommaToken | .EqualsToken | .CloseParenToken => .Unknown
+            // It is definitely not an arrow function
+            _ => .False
         }
-        // It is definitely not an arrow function
-        .False
     } else {
         assert(first == .LessThanToken)
         // If we have "<" not followed by an identifier,
@@ -137,19 +124,11 @@ pub fn Parser.next_is_parenthesized_arrow_function_expression(mut p: Parser) -> 
                 p.parse_optional(.ConstKeyword)
                 let third = p.next_token()
                 if third == .ExtendsKeyword {
-                    let fourth = p.next_token()
-                    match fourth {
-                        .EqualsToken | .GreaterThanToken | .SlashToken => { return false }
-                        _ => ()
-                    }
-                    return true
-                } else if third == .CommaToken || third == .EqualsToken {
-                    return true
+                    return !(p.next_token() is .EqualsToken | .GreaterThanToken | .SlashToken)
                 }
-                false
+                third is .CommaToken | .EqualsToken
             })
-            if is_arrow_function_in_jsx { return .True }
-            return .False
+            return if is_arrow_function_in_jsx { .True } else { .False }
         }
         // This *could* be a parenthesized arrow function.
         .Unknown
@@ -169,17 +148,16 @@ priv fn Parser.try_parse_parenthesized_arrow_function_expression_worker(
     mut p: Parser,
     allow_return_type_in_arrow_function: bool
 ) -> Option<ast.NodeId> {
-    let tristate = p.is_parenthesized_arrow_function_expression()
-    if tristate == .False {
+    match p.is_parenthesized_arrow_function_expression() {
         // It's definitely not a parenthesized arrow function expression.
-        return .None
+        .False => .None
+        // If we definitely have an arrow function, then we can just parse one, not requiring a
+        // following => or { token.
+        .True => p.parse_parenthesized_arrow_function_expression(true, true),
+        // Otherwise, we *might* have an arrow function.  Try to parse it out, but don't allow
+        // any ambiguity, and return .None if this could be an expression instead.
+        .Unknown => p.parse_possible_parenthesized_arrow_function_expression(allow_return_type_in_arrow_function),
     }
-    // If we definitely have an arrow function, then we can just parse one, not requiring a
-    // following => or { token. Otherwise, we *might* have an arrow function.  Try to parse
-    // it out, but don't allow any ambiguity, and return 'undefined' if this could be an
-    // expression instead.
-    if tristate == .True { return p.parse_parenthesized_arrow_function_expression(true, true) }
-    p.parse_possible_parenthesized_arrow_function_expression(allow_return_type_in_arrow_function)
 }
 
 @inline(never)
@@ -231,13 +209,8 @@ priv fn Parser.parse_parenthesized_arrow_function_expression(
     //  - "a ? (b): (function() {})" as well, but inside of a parenthesized type with an arbitrary amount of nesting.
     //
     // So we need just a bit of lookahead to ensure that it can only be a signature.
-    let unwrapped_type = return_type
-    while unwrapped_type is .Some(t) {
-        if p.ast.kind(t) != .ParenthesizedType { break }
-        unwrapped_type = p.ast.type_node(t) // Skip parens if need be
-    }
     if !allow_ambiguity && p.token != .EqualsGreaterThanToken && p.token != .OpenBraceToken {
-        // Returning undefined here will cause our caller to rewind to where we started from.
+        // Returning .None here will cause our caller to rewind to where we started from.
         return .None
     }
     // If we have an arrow, then try to parse the body. Even if not, try to parse if we
@@ -320,9 +293,8 @@ priv fn Parser.parse_arrow_function_expression_body(
     is_async: bool,
     allow_return_type_in_arrow_function: bool
 ) -> ast.NodeId {
-    if p.token == .OpenBraceToken {
-        return p.parse_function_block(if is_async { ParseFlags.Await } else { ParseFlags.None }, .None)
-    }
+    let signature_flags = if is_async { ParseFlags.Await } else { ParseFlags.None }
+    if p.token == .OpenBraceToken { return p.parse_function_block(signature_flags, .None) }
     if p.token != .SemicolonToken
         && p.token != .FunctionKeyword
         && p.token != .ClassKeyword
@@ -343,11 +315,7 @@ priv fn Parser.parse_arrow_function_expression_body(
         // up preemptively closing the containing construct.
         //
         // Note: even when 'IgnoreMissingOpenBrace' is passed, parseBody will still error.
-        return p.parse_function_block(
-            ParseFlags.IgnoreMissingOpenBrace
-                | if is_async { ParseFlags.Await } else { ParseFlags.None },
-            .None,
-        )
+        return p.parse_function_block(ParseFlags.IgnoreMissingOpenBrace | signature_flags, .None)
     }
     let save_context_flags = p.context_flags
     p.set_context_flags(ast.NodeFlags.AwaitContext, is_async)
@@ -431,7 +399,7 @@ pub fn Parser.parse_simple_arrow_function_expression(
     async_modifier: Option<ast.ListId>
 ) -> ast.NodeId {
     assert(p.token == .EqualsGreaterThanToken)
-    let parameters = p.make_simple_arrow_function_parameters(identifier)
+    let parameters = p.new_simple_arrow_function_parameters(identifier)
     let equals_greater_than_token = p.parse_expected_token(.EqualsGreaterThanToken)
     let body = p.parse_arrow_function_expression_body(async_modifier.is_some(), allow_return_type_in_arrow_function)
     let result = p.finish_arrow_function(pos, async_modifier, .None, parameters, .None, equals_greater_than_token, body)
@@ -440,13 +408,13 @@ pub fn Parser.parse_simple_arrow_function_expression(
 }
 
 @inline(never)
-priv fn Parser.make_simple_arrow_function_parameters(mut p: Parser, identifier: ast.NodeId) -> ast.ListId {
+priv fn Parser.new_simple_arrow_function_parameters(mut p: Parser, identifier: ast.NodeId) -> ast.ListId {
     let node = p.ast.new_parameter_declaration(.None, .None, identifier, .None, .None, .None)
     let parameter = p.finish_node(node, p.ast.pos(identifier))
     p.new_node_list(p.ast.loc(parameter), [parameter])
 }
 
-// If true, we should abort parsing an error function.
+/// If true, we should abort parsing an arrow function.
 priv fn type_has_arrow_function_blocking_parse_error<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> bool {
     match a.kind(node) {
         .TypeReference => a.node_is_missing(a.type_reference_node_type_name(node)),

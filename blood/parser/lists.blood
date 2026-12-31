@@ -1,6 +1,6 @@
 namespace parser
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.EnumTag, std.Variants)
 @repr(u8)
 pub enum ParsingContext {
     SourceElements // Elements in source file
@@ -31,45 +31,8 @@ pub enum ParsingContext {
     JSDocComment // Parsing via JSDocParser
 }
 
-priv const CONTEXTS: [ParsingContext; 26] = [
-    .SourceElements, .BlockStatements, .SwitchClauses, .SwitchClauseStatements, .TypeMembers, .ClassMembers, .EnumMembers,
-    .HeritageClauseElement, .VariableDeclarations, .ObjectBindingElements, .ArrayBindingElements, .ArgumentExpressions,
-    .ObjectLiteralMembers, .JsxAttributes, .JsxChildren, .ArrayLiteralMembers, .Parameters, .JSDocParameters,
-    .RestProperties, .TypeParameters, .TypeArguments, .TupleElementTypes, .HeritageClauses, .ImportOrExportSpecifiers,
-    .ImportAttributes, .JSDocComment,
-]
-
 /// The bit of `c` in `Parser.parsing_contexts`.
-pub fn ParsingContext.bit(c: ParsingContext) -> u32 {
-    match c {
-        .SourceElements => 1 << 0
-        .BlockStatements => 1 << 1
-        .SwitchClauses => 1 << 2
-        .SwitchClauseStatements => 1 << 3
-        .TypeMembers => 1 << 4
-        .ClassMembers => 1 << 5
-        .EnumMembers => 1 << 6
-        .HeritageClauseElement => 1 << 7
-        .VariableDeclarations => 1 << 8
-        .ObjectBindingElements => 1 << 9
-        .ArrayBindingElements => 1 << 10
-        .ArgumentExpressions => 1 << 11
-        .ObjectLiteralMembers => 1 << 12
-        .JsxAttributes => 1 << 13
-        .JsxChildren => 1 << 14
-        .ArrayLiteralMembers => 1 << 15
-        .Parameters => 1 << 16
-        .JSDocParameters => 1 << 17
-        .RestProperties => 1 << 18
-        .TypeParameters => 1 << 19
-        .TypeArguments => 1 << 20
-        .TupleElementTypes => 1 << 21
-        .HeritageClauses => 1 << 22
-        .ImportOrExportSpecifiers => 1 << 23
-        .ImportAttributes => 1 << 24
-        .JSDocComment => 1 << 25
-    }
-}
+pub fn ParsingContext.bit(c: ParsingContext) -> u32 { 1 << c.tag().to_u32() }
 
 // This and the functions it is made of are inlined, so that each kind of list gets a loop that tests only its own tokens and calls
 // `parse_element` directly. `parse_delimited_list` is the same.
@@ -77,11 +40,10 @@ pub fn ParsingContext.bit(c: ParsingContext) -> u32 {
 pub fn Parser.parse_list(mut p: Parser, kind: ParsingContext, parse_element: (mut Parser) -> ast.NodeId) -> ast.ListId {
     let pos = p.node_pos()
     let start = p.parse_list_index(kind, { mut p, _ => parse_element(mut p) })
-    let end = p.node_pos()
-    p.finish_node_list(start, core.new_text_range(pos, end))
+    p.finish_node_list(start, p.range_from(pos))
 }
 
-/// Moves the elements above `start` off `node_stack` into a new arena node list.
+/// Moves the elements above `start` off `node_stack` into a new list of the tree.
 pub fn Parser.finish_node_list(mut p: Parser, start: u64, loc: core.TextRange) -> ast.ListId {
     let list = p.ast.new_list(loc, p.node_stack[start..])
     p.node_stack.truncate(start)
@@ -95,7 +57,7 @@ pub fn Parser.take_nodes(mut p: Parser, start: u64) -> ast.Nodes {
     nodes
 }
 
-// Return a non-nil (but possibly empty) slice if parsing was successful, or nil if parseElement returned nil
+/// The list, which may be empty, or `.None` if `parse_element` returned `.None`.
 @inline(always)
 pub fn Parser.parse_delimited_list(
     mut p: Parser,
@@ -112,7 +74,7 @@ pub fn Parser.parse_delimited_list(
             let .Some(node) = parse_element(mut p) else {
                 p.parsing_contexts = save_parsing_contexts
                 p.node_stack.truncate(start)
-                // Return nil to indicate parseElement failed
+                // Return .None to say that parse_element failed.
                 return .None
             }
             p.node_stack.push(node)
@@ -153,12 +115,10 @@ pub fn Parser.parse_delimited_list(
         if p.abort_parsing_list_or_move_to_next_token(kind) { break }
     }
     p.parsing_contexts = save_parsing_contexts
-    let end = p.node_pos()
-    .Some(p.finish_node_list(start, core.new_text_range(pos, end)))
+    .Some(p.finish_node_list(start, p.range_from(pos)))
 }
 
-// Return a non-nil (but possibly empty) NodeList if parsing was successful, a missing NodeList if the opening
-// token wasn't found, or nil if parseElement returned nil.
+/// The list, a missing list if the opening token was not there, or `.None` if `parse_element` returned `.None`.
 @inline(always)
 pub fn Parser.parse_bracketed_list(
     mut p: Parser,
@@ -180,7 +140,7 @@ pub fn Parser.parse_empty_node_list(mut p: Parser) -> ast.ListId {
     p.new_node_list(core.new_text_range(pos, pos), [])
 }
 
-// Returns true if we should abort parsing.
+/// Returns true if we should abort parsing. If not, a token has been skipped.
 @cold
 pub fn Parser.abort_parsing_list_or_move_to_next_token(mut p: Parser, kind: ParsingContext) -> bool {
     p.parsing_context_errors(kind)
@@ -338,13 +298,12 @@ pub fn Parser.is_list_element(mut p: Parser, parsing_context: ParsingContext, in
                 || p.token == .ConstKeyword
                 || p.is_identifier()
         }
-        .ArrayLiteralMembers | .ArgumentExpressions => {
-            if parsing_context == .ArrayLiteralMembers {
-                // Not an array literal member, but don't want to close the array (see `tests/cases/fourslash/completionsDotInArrayLiteralInObjectLiteral.ts`)
-                if p.token == .CommaToken || p.token == .DotToken { return true }
-            }
-            p.token == .DotDotDotToken || p.is_start_of_expression()
+        .ArrayLiteralMembers => {
+            // A comma or a dot is not an array literal member, but we don't want to close the array
+            // (see `tests/cases/fourslash/completionsDotInArrayLiteralInObjectLiteral.ts`)
+            p.token is .CommaToken | .DotToken | .DotDotDotToken || p.is_start_of_expression()
         }
+        .ArgumentExpressions => p.token == .DotDotDotToken || p.is_start_of_expression(),
         .Parameters => {
             p.token is .Identifier | .OpenBraceToken | .OpenBracketToken | .DotDotDotToken || p.is_start_of_parameter(false)
         }

@@ -12,13 +12,11 @@ pub fn Parser.parse_jsx_element_or_self_closing_element_or_fragment(mut p: Parse
     let in_expression_context = options.in_expression_context
     let pos = p.node_pos()
     let opening = p.parse_jsx_opening_or_self_closing_element_or_opening_fragment(in_expression_context)
-    let result = opening
-    match p.ast.kind(opening) {
+    let result = match p.ast.kind(opening) {
         .JsxOpeningElement => {
             let children = p.parse_jsx_children(opening)
-            let closing_element = opening
             let last_child = p.ast.last(p.ast.nodes_of(children))
-            if p.jsx_names_differ
+            let closing_element = if p.jsx_names_differ
                 && last_child is .Some(last_child)
                 && p.ast.kind(last_child) == .JsxElement
                 && !p.ast.tag_names_are_equivalent(
@@ -31,17 +29,17 @@ pub fn Parser.parse_jsx_element_or_self_closing_element_or_fragment(mut p: Parse
                 )
             {
                 children = p.close_jsx_child(children, last_child)
-                closing_element = p.ast.jsx_element_closing_element(last_child)
+                p.ast.jsx_element_closing_element(last_child)
             } else {
-                closing_element = p.parse_jsx_closing_element(opening, in_expression_context)
-                if !p.ast.tag_names_are_equivalent(p.ast.tag_name(opening), p.ast.tag_name(closing_element)) {
+                let closing = p.parse_jsx_closing_element(opening, in_expression_context)
+                if !p.ast.tag_names_are_equivalent(p.ast.tag_name(opening), p.ast.tag_name(closing)) {
                     p.jsx_names_differ = true
+                    let text = p.text_of_node(p.ast.tag_name(opening))
                     if options.opening_tag is .Some(given)
                         && p.ast.is_jsx_opening_element(given)
-                            && p.ast.tag_names_are_equivalent(p.ast.tag_name(closing_element), p.ast.tag_name(given))
+                        && p.ast.tag_names_are_equivalent(p.ast.tag_name(closing), p.ast.tag_name(given))
                     {
                         // opening incorrectly matched with its parent's closing -- put error on opening
-                        let text = p.text_of_node(p.ast.tag_name(opening))
                         p.parse_error_at_range(
                             p.ast.loc(p.ast.tag_name(opening)),
                             diagnostics.JSX_ELEMENT_0_HAS_NO_CORRESPONDING_CLOSING_TAG,
@@ -49,30 +47,29 @@ pub fn Parser.parse_jsx_element_or_self_closing_element_or_fragment(mut p: Parse
                         )
                     } else {
                         // other opening/closing mismatches -- put error on closing
-                        let text = p.text_of_node(p.ast.tag_name(opening))
                         p.parse_error_at_range(
-                            p.ast.loc(p.ast.tag_name(closing_element)),
+                            p.ast.loc(p.ast.tag_name(closing)),
                             diagnostics.EXPECTED_CORRESPONDING_JSX_CLOSING_TAG_FOR_0,
                             [text],
                         )
                     }
                 }
+                closing
             }
             let element = p.ast.new_jsx_element(opening, children, closing_element)
-            result = p.finish_node(element, pos)
-            p.ast.set_parent(closing_element, .Some(result)) // force reset parent pointers from possibly discarded parse result
+            let element = p.finish_node(element, pos)
+            // force reset parent pointers from possibly discarded parse result
+            p.ast.set_parent(closing_element, .Some(element))
+            element
         }
         .JsxOpeningFragment => {
             let children = p.parse_jsx_children(opening)
             let closing_fragment = p.parse_jsx_closing_fragment(in_expression_context)
             let fragment = p.ast.new_jsx_fragment(opening, children, closing_fragment)
-            result = p.finish_node(fragment, pos)
+            p.finish_node(fragment, pos)
         }
-        .JsxSelfClosingElement => {
-            // Nothing else to do for self-closing elements
-            result = opening
-        }
-        _ => { let _: bool = core.unreachable() }
+        .JsxSelfClosingElement => opening // Nothing else to do for self-closing elements
+        _ => core.unreachable()
     }
     // If the user writes the invalid code '<div></div><div></div>' in an expression context (i.e. not wrapped in
     // an enclosing tag), we'll naively try to parse   ^ this as a 'less than' operator and the remainder of the tag
@@ -93,7 +90,7 @@ pub fn Parser.parse_jsx_element_or_self_closing_element_or_fragment(mut p: Parse
         let invalid_pos = p.ast.pos(invalid_element)
         p.ast.set_loc(operator_token, core.new_text_range(invalid_pos, invalid_pos))
         p.parse_error_at(
-            scanner.skip_trivia(p.scanner.text(p.ast.padded_source(p.file_text)), top_bad_pos),
+            scanner.skip_trivia(p.source_text(), top_bad_pos),
             p.ast.end(invalid_element),
             diagnostics.JSX_EXPRESSIONS_MUST_HAVE_ONE_PARENT_ELEMENT,
             [],
@@ -158,8 +155,7 @@ priv fn Parser.parse_jsx_children(mut p: Parser, opening_tag: ast.NodeId) -> ast
         }
     }
     p.parsing_contexts = save_parsing_contexts
-    let end = p.node_pos()
-    p.finish_node_list(start, core.new_text_range(pos, end))
+    p.finish_node_list(start, p.range_from(pos))
 }
 
 priv fn Parser.parse_jsx_child(mut p: Parser, opening_tag: ast.NodeId, token: ast.Kind) -> Option<ast.NodeId> {
@@ -178,11 +174,8 @@ priv fn Parser.parse_jsx_child(mut p: Parser, opening_tag: ast.NodeId, token: as
                 // or to cover only 'Foo' in < Foo >
                 let tag = p.ast.tag_name(opening_tag)
                 let tag_end = p.ast.end(tag)
-                let start = std.num.min(
-                    scanner.skip_trivia(p.scanner.text(p.ast.padded_source(p.file_text)), p.ast.pos(tag)),
-                    tag_end,
-                )
-                let text = p.text_of_node(p.ast.tag_name(opening_tag))
+                let start = std.num.min(scanner.skip_trivia(p.source_text(), p.ast.pos(tag)), tag_end)
+                let text = p.text_of_node(tag)
                 p.parse_error_at(start, tag_end, diagnostics.JSX_ELEMENT_0_HAS_NO_CORRESPONDING_CLOSING_TAG, [text])
             }
             .None
@@ -274,8 +267,11 @@ priv fn Parser.parse_jsx_opening_or_self_closing_element_or_opening_fragment(
         return p.finish_node(node, pos)
     }
     let tag_name = p.parse_jsx_element_name()
-    let type_arguments: Option<ast.ListId> = .None
-    if p.context_flags & ast.NodeFlags.JavaScriptFile == 0 { type_arguments = p.parse_type_arguments() }
+    let type_arguments: Option<ast.ListId> = if p.context_flags & ast.NodeFlags.JavaScriptFile == 0 {
+        p.parse_type_arguments()
+    } else {
+        .None
+    }
     let attributes = p.parse_jsx_attributes()
 
     let result = if p.token == .GreaterThanToken {

@@ -2,7 +2,7 @@ namespace parser
 
 /// Whether glances alone show that the name here starts a member: a keyword or modifier with a token after it that ends a
 /// name, or a modifier and such a name.
-priv fn Parser.glance_member_name(p: Parser, in_class: bool) -> bool {
+priv fn Parser.glance_is_member_name(p: Parser, in_class: bool) -> bool {
     let next = p.glance()
     if ast.is_modifier_kind(p.token) {
         if next.kind == .OpenBracketToken || in_class && next.kind is .AsteriskToken | .Identifier { return true }
@@ -16,25 +16,24 @@ priv fn Parser.glance_member_name(p: Parser, in_class: bool) -> bool {
     }
 }
 
-/// Out of line, so that the list loop stays small.
+/// Whether a type member starts at a name, as `scan_type_member_start` tells.
+// Out of line, so that the list loop stays small.
 @inline(never)
 pub fn Parser.is_named_type_member(mut p: Parser) -> bool {
     if !p.is_literal_property_name() { return false }
     let after = p.ast.padded_source(p.file_text)[p.scanner.token_end().to_u64()..]
-    after[0] == '?' && after[1] == ':' || p.glance_member_name(false) || p.look_ahead(Parser.scan_type_member_start)
+    after[0] == '?' && after[1] == ':' || p.glance_is_member_name(false) || p.look_ahead(Parser.scan_type_member_start)
 }
 
-/// The same for a class.
+/// Whether a class member starts at a name, as `scan_class_member_start` tells.
 @inline(never)
 pub fn Parser.is_named_class_member(mut p: Parser) -> bool {
-    p.is_literal_property_name() && (p.glance_member_name(true) || p.look_ahead(Parser.scan_class_member_start))
+    p.is_literal_property_name() && (p.glance_is_member_name(true) || p.look_ahead(Parser.scan_class_member_start))
 }
 
 pub fn Parser.scan_type_member_start(mut p: Parser) -> bool {
     // Return true if we have the start of a signature member
-    if p.token == .OpenParenToken || p.token == .LessThanToken || p.token == .GetKeyword || p.token == .SetKeyword {
-        return true
-    }
+    if p.token is .OpenParenToken | .LessThanToken | .GetKeyword | .SetKeyword { return true }
     let id_token = false
     // Eat up all modifiers, but hold on to the last one in case it is actually an identifier
     while ast.is_modifier_kind(p.token) {
@@ -50,15 +49,9 @@ pub fn Parser.scan_type_member_start(mut p: Parser) -> bool {
     }
     // If we were able to get any potential identifier, check that it is
     // the start of a member declaration
-    if id_token {
-        return p.token == .OpenParenToken
-            || p.token == .LessThanToken
-            || p.token == .QuestionToken
-            || p.token == .ColonToken
-            || p.token == .CommaToken
-            || p.can_parse_semicolon()
-    }
-    false
+    id_token
+        && (p.token is .OpenParenToken | .LessThanToken | .QuestionToken | .ColonToken | .CommaToken
+            || p.can_parse_semicolon())
 }
 
 pub fn Parser.scan_class_member_start(mut p: Parser) -> bool {
@@ -86,40 +79,31 @@ pub fn Parser.scan_class_member_start(mut p: Parser) -> bool {
     // Index signatures and computed properties are class members; we can parse.
     if p.token == .OpenBracketToken { return true }
     // If we were able to get any potential identifier...
-    if id_token != .Unknown {
-        // If we have a non-keyword identifier, or if we have an accessor, then it's safe to parse.
-        if !ast.is_keyword(id_token) || id_token == .SetKeyword || id_token == .GetKeyword { return true }
-        // If it *is* a keyword, but not an accessor, check a little farther along
-        // to see if it should actually be parsed as a class member.
-        match p.token {
-            .OpenParenToken // Method declaration
-            | .LessThanToken // Generic Method declaration
-            | .ExclamationToken // Non-null assertion on property name
-            | .ColonToken // Type Annotation for declaration
-            | .EqualsToken // Initializer for declaration
-            | .QuestionToken => {
-                // Not valid, but permitted so that it gets caught later on.
-                return true
-            }
-            _ => ()
-        }
+    if id_token == .Unknown { return false }
+    // If we have a non-keyword identifier, or if we have an accessor, then it's safe to parse.
+    if !ast.is_keyword(id_token) || id_token == .SetKeyword || id_token == .GetKeyword { return true }
+    // If it *is* a keyword, but not an accessor, check a little farther along
+    // to see if it should actually be parsed as a class member.
+    match p.token {
+        .OpenParenToken // Method declaration
+        | .LessThanToken // Generic Method declaration
+        | .ExclamationToken // Non-null assertion on property name
+        | .ColonToken // Type Annotation for declaration
+        | .EqualsToken // Initializer for declaration
+        | .QuestionToken => true // Not valid, but permitted so that it gets caught later on.
         // Covers
         //  - Semicolons     (declaration termination)
         //  - Closing braces (end-of-class, must be declaration)
         //  - End-of-files   (not valid, but permitted so that it gets caught later on)
         //  - Line-breaks    (enabling *automatic semicolon insertion*)
-        return p.can_parse_semicolon()
+        _ => p.can_parse_semicolon()
     }
-    false
 }
 
 pub fn Parser.can_parse_semicolon(p: Parser) -> bool {
     // If there's a real semicolon, then we can always parse it out.
     // We can parse out an optional semicolon in ASI cases in the following cases.
-    p.token == .SemicolonToken
-        || p.token == .CloseBraceToken
-        || p.token == .EndOfFile
-        || p.has_preceding_line_break()
+    p.token is .SemicolonToken | .CloseBraceToken | .EndOfFile || p.has_preceding_line_break()
 }
 
 @inline
@@ -230,14 +214,15 @@ pub fn Parser.is_start_of_declaration(mut p: Parser) -> bool {
     }
     // A capital letter after a space starts an identifier on the same line.
     let next = p.scanner.next_byte(p.ast.padded_source(p.file_text))
-    let found = token is .InterfaceKeyword | .TypeKeyword | .ModuleKeyword | .NamespaceKeyword && next >= 'A' && next <= 'Z'
+    let found = token is .InterfaceKeyword | .TypeKeyword | .ModuleKeyword | .NamespaceKeyword
+            && std.text.is_ascii_upper(next)
         || p.look_ahead_start_of_declaration()
     p.take_over_token()
     found
 }
 
 /// Whether glances alone show that a declaration starts here, as nearly all of them do.
-priv fn Parser.glance_start_of_declaration(p: Parser) -> bool {
+priv fn Parser.glance_is_start_of_declaration(p: Parser) -> bool {
     let (token, end) = (p.token, p.scanner.token_end())
     if token == .ImportKeyword {
         let next = p.glance().kind
@@ -256,13 +241,13 @@ priv fn Parser.glance_start_of_declaration(p: Parser) -> bool {
     }
 }
 
-/// The list loop asks this and `parse_statement` asks again, so the last place where a declaration starts is kept. The
-/// answer depends only on the text from the token on, the token (JSX text can start at the same place) and the context.
+// The list loop asks this and `parse_statement` asks again, so the last place where a declaration starts is kept. The
+// answer depends only on the text from the token on, the token (JSX text can start at the same place) and the context.
 @inline(never)
 priv fn Parser.look_ahead_start_of_declaration(mut p: Parser) -> bool {
     let start = p.scanner.token_start()
     if p.declaration_start == start && p.declaration_token == p.token && p.declaration_context == p.context_flags { return true }
-    if !p.glance_start_of_declaration() && !p.look_ahead(Parser.scan_start_of_declaration) { return false }
+    if !p.glance_is_start_of_declaration() && !p.look_ahead(Parser.scan_start_of_declaration) { return false }
     p.declaration_start = start
     p.declaration_token = p.token
     p.declaration_context = p.context_flags
@@ -277,7 +262,7 @@ pub fn Parser.scan_start_of_declaration(mut p: Parser) -> bool {
             | .ConstKeyword
             | .FunctionKeyword
             | .ClassKeyword
-            | .EnumKeyword => { return true }
+            | .EnumKeyword => return true,
             .UsingKeyword => return p.is_using_declaration(),
             .AwaitKeyword => return p.is_await_using_declaration(),
             // 'declare', 'module', 'namespace', 'interface'* and 'type' are all legal JavaScript identifiers;
@@ -304,8 +289,8 @@ pub fn Parser.scan_start_of_declaration(mut p: Parser) -> bool {
             .InterfaceKeyword
             | .TypeKeyword
             | .DeferKeyword
-            | .SourceKeyword => { return p.next_token_is_identifier_on_same_line() }
-            .ModuleKeyword | .NamespaceKeyword => { return p.next_token_is_identifier_or_string_literal_on_same_line() }
+            | .SourceKeyword => return p.next_token_is_identifier_on_same_line(),
+            .ModuleKeyword | .NamespaceKeyword => return p.next_token_is_identifier_or_string_literal_on_same_line(),
             .AbstractKeyword
             | .AccessorKeyword
             | .AsyncKeyword
@@ -325,36 +310,22 @@ pub fn Parser.scan_start_of_declaration(mut p: Parser) -> bool {
                 }
                 continue
             }
-            .GlobalKeyword => {
-                p.next_token()
-                return p.token == .OpenBraceToken
-                    || p.token == .Identifier
-                    || p.token == .ExportKeyword
-            }
+            .GlobalKeyword => return p.next_token() is .OpenBraceToken | .Identifier | .ExportKeyword,
             .ImportKeyword => {
                 p.next_token()
-                return p.token == .DeferKeyword
-                    || p.token == .SourceKeyword
-                    || p.token == .StringLiteral
-                    || p.token == .AsteriskToken
-                    || p.token == .OpenBraceToken
+                return p.token is .DeferKeyword | .SourceKeyword | .StringLiteral | .AsteriskToken | .OpenBraceToken
                     || token_is_identifier_or_keyword(p.token)
             }
             .ExportKeyword => {
                 p.next_token()
-                if p.token == .EqualsToken
-                    || p.token == .AsteriskToken
-                    || p.token == .OpenBraceToken
-                    || p.token == .DefaultKeyword
-                    || p.token == .AsKeyword
-                    || p.token == .AtToken
+                if p.token is .EqualsToken | .AsteriskToken | .OpenBraceToken | .DefaultKeyword | .AsKeyword
+                    | .AtToken
                 {
                     return true
                 }
                 if p.token == .TypeKeyword {
                     p.next_token()
-                    return p.token == .AsteriskToken
-                        || p.token == .OpenBraceToken
+                    return p.token is .AsteriskToken | .OpenBraceToken
                         || p.is_identifier() && !p.has_preceding_line_break()
                 }
                 continue
@@ -405,16 +376,14 @@ pub fn Parser.is_start_of_expression_worker(mut p: Parser) -> bool {
             // Yield/await always starts an expression.  Either it is an identifier (in which case
             // it is definitely an expression).  Or it's a keyword (either because we're in
             // a generator or async function, or in strict mode (or both)) and it started a yield or await expression.
-            return true
+            true
         }
-        _ => ()
+        // Error tolerance.  If we see the start of some binary operator, we consider
+        // that the start of an expression.  That way we'll parse out a missing identifier,
+        // give a good message about an identifier being missing, and then consume the
+        // rest of the binary expression.
+        _ => p.is_binary_operator() || p.is_identifier()
     }
-    // Error tolerance.  If we see the start of some binary operator, we consider
-    // that the start of an expression.  That way we'll parse out a missing identifier,
-    // give a good message about an identifier being missing, and then consume the
-    // rest of the binary expression.
-    if p.is_binary_operator() { return true }
-    p.is_identifier()
 }
 
 pub fn Parser.is_start_of_left_hand_side_expression(mut p: Parser) -> bool {
@@ -437,11 +406,10 @@ pub fn Parser.is_start_of_left_hand_side_expression(mut p: Parser) -> bool {
         | .NewKeyword
         | .SlashToken
         | .SlashEqualsToken
-        | .Identifier => return true,
-        .ImportKeyword => return p.is_next_token_open_paren_or_less_than_or_dot(),
-        _ => ()
+        | .Identifier => true,
+        .ImportKeyword => p.is_next_token_open_paren_or_less_than_or_dot(),
+        _ => p.is_identifier(),
     }
-    p.is_identifier()
 }
 
 pub fn Parser.is_start_of_type(mut p: Parser, in_start_of_parameter: bool) -> bool {
@@ -481,21 +449,16 @@ pub fn Parser.is_start_of_type(mut p: Parser, in_start_of_parameter: bool) -> bo
         | .ImportKeyword
         | .AssertsKeyword
         | .NoSubstitutionTemplateLiteral
-        | .TemplateHead => return true,
-        .FunctionKeyword => return !in_start_of_parameter,
-        .MinusToken => {
-            return !in_start_of_parameter
-                && p.next_is({ t => t is .NumericLiteral | .BigIntLiteral })
-        }
+        | .TemplateHead => true,
+        .FunctionKeyword => !in_start_of_parameter,
+        .MinusToken => !in_start_of_parameter && p.next_is({ t => t is .NumericLiteral | .BigIntLiteral }),
         .OpenParenToken => {
             // Only consider '(' the start of a type if followed by ')', '...', an identifier, a modifier,
             // or something that starts a type. We don't want to consider things like '(1)' a type.
-            return !in_start_of_parameter
-                && p.look_ahead(Parser.next_is_parenthesized_or_function_type)
+            !in_start_of_parameter && p.look_ahead(Parser.next_is_parenthesized_or_function_type)
         }
-        _ => ()
+        _ => p.is_identifier(),
     }
-    p.is_identifier()
 }
 
 priv fn Parser.next_is_parenthesized_or_function_type(mut p: Parser) -> bool {
@@ -514,10 +477,7 @@ pub fn Parser.is_start_of_parameter(mut p: Parser, is_jsdoc_parameter: bool) -> 
 }
 
 pub fn Parser.is_binding_identifier_or_private_identifier_or_pattern(p: Parser) -> bool {
-    p.token == .OpenBraceToken
-        || p.token == .OpenBracketToken
-        || p.token == .PrivateIdentifier
-        || p.is_binding_identifier()
+    p.token is .OpenBraceToken | .OpenBracketToken | .PrivateIdentifier || p.is_binding_identifier()
 }
 
 priv fn Parser.is_next_token_open_paren_or_less_than_or_dot(mut p: Parser) -> bool {
@@ -548,11 +508,7 @@ priv fn Parser.next_is_valid_heritage_clause_object_literal(mut p: Parser) -> bo
         //      extends {},
         //      extends {} extends
         //      extends {} implements
-        let next = p.next_token()
-        return next == .CommaToken
-            || next == .OpenBraceToken
-            || next == .ExtendsKeyword
-            || next == .ImplementsKeyword
+        return p.next_token() is .CommaToken | .OpenBraceToken | .ExtendsKeyword | .ImplementsKeyword
     }
     true
 }

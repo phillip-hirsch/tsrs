@@ -104,13 +104,12 @@ priv fn Parser.parse_super_expression(mut p: Parser) -> ast.NodeId {
                 let access = p.finish_node_with_end(node, pos, start_pos)
                 return p.parse_tagged_template_rest(pos, access, .None, type_arguments)
             }
-            let end = p.node_pos()
-            p.parse_error_at(start_pos, end, diagnostics.X_SUPER_MAY_NOT_USE_TYPE_ARGUMENTS, [])
+            p.parse_error_at(start_pos, p.node_pos(), diagnostics.X_SUPER_MAY_NOT_USE_TYPE_ARGUMENTS, [])
             let node = p.ast.new_expression_with_type_arguments(expression, type_arguments)
             expression = p.finish_node(node, pos)
         }
     }
-    if p.token == .OpenParenToken || p.token == .DotToken || p.token == .OpenBracketToken { return expression }
+    if p.token is .OpenParenToken | .DotToken | .OpenBracketToken { return expression }
     // If we have seen "super" it must be followed by '(' or '.'.
     // If it wasn't then just try to parse out a '.' and report an error.
     p.parse_error_at_current_token(diagnostics.X_SUPER_MUST_BE_FOLLOWED_BY_AN_ARGUMENT_LIST_OR_MEMBER_ACCESS, [])
@@ -130,8 +129,8 @@ priv fn Parser.try_parse_type_arguments_in_expression(mut p: Parser) -> Option<a
     // Check the cheap preconditions before saving the parser state: unless the current token is `<`
     // (or `<<`, which reScanLessThanToken would split), there is nothing to speculatively parse and
     // the mark/rewind would be a no-op.
-    if (p.context_flags & ast.NodeFlags.JavaScriptFile != 0)
-        || (p.token != .LessThanToken && p.token != .LessThanLessThanToken)
+    if p.context_flags & ast.NodeFlags.JavaScriptFile != 0
+        || p.token != .LessThanToken && p.token != .LessThanLessThanToken
     {
         return .None
     }
@@ -169,18 +168,15 @@ priv fn Parser.can_follow_type_arguments_in_expression(mut p: Parser) -> bool {
         // foo<x>(
         // foo<T> `...`
         // foo<T> `...${100}...`
-        .OpenParenToken | .NoSubstitutionTemplateLiteral | .TemplateHead => { return true }
+        .OpenParenToken | .NoSubstitutionTemplateLiteral | .TemplateHead => true
         // A type argument list followed by `<` never makes sense, and a type argument list followed
         // by `>` is ambiguous with a (re-scanned) `>>` operator, so we disqualify both. Also, in
         // this context, `+` and `-` are unary operators, not binary operators.
-        .LessThanToken | .GreaterThanToken | .PlusToken | .MinusToken => { return false }
-        _ => ()
+        .LessThanToken | .GreaterThanToken | .PlusToken | .MinusToken => false
+        // We favor the type argument list interpretation when it is immediately followed by
+        // a line break, a binary operator, or something that can't start an expression.
+        _ => p.has_preceding_line_break() || p.is_binary_operator() || !p.is_start_of_expression()
     }
-    // We favor the type argument list interpretation when it is immediately followed by
-    // a line break, a binary operator, or something that can't start an expression.
-    p.has_preceding_line_break()
-        || p.is_binary_operator()
-        || !p.is_start_of_expression()
 }
 
 priv fn Parser.parse_member_expression_or_higher(mut p: Parser) -> ast.NodeId {
@@ -253,14 +249,8 @@ pub fn Parser.parse_member_expression_rest(
 priv fn Parser.is_start_of_member_expression_rest(p: Parser) -> bool { starts_member_expression_rest(p.token) }
 
 priv fn starts_member_expression_rest(token: ast.Kind) -> bool {
-    (token is .DotToken
-            | .QuestionDotToken
-            | .OpenBracketToken
-            | .NoSubstitutionTemplateLiteral
-            | .TemplateHead
-            | .ExclamationToken
-            | .LessThanToken
-            | .LessThanLessThanToken)
+    token is .DotToken | .QuestionDotToken | .OpenBracketToken | .NoSubstitutionTemplateLiteral | .TemplateHead
+        | .ExclamationToken | .LessThanToken | .LessThanLessThanToken
 }
 
 @inline(never)
@@ -299,7 +289,8 @@ priv fn Parser.parse_member_expression_rest_worker(
                     question_dot_token,
                     p.ast.expression_with_type_arguments_type_arguments(original),
                 )
-                p.ast.unparse_expression_with_type_arguments(p.ast.expression_with_type_arguments_expression(original),
+                p.ast.unparse_expression_with_type_arguments(
+                    p.ast.expression_with_type_arguments_expression(original),
                     p.ast.expression_with_type_arguments_type_arguments(original),
                     expression,
                 )
@@ -354,7 +345,7 @@ priv fn Parser.parse_property_access_expression_rest(
     {
         let loc = core.new_text_range(
             p.ast.list_pos(type_arguments) - 1,
-            scanner.skip_trivia(p.scanner.text(p.ast.padded_source(p.file_text)), p.ast.list_end(type_arguments)) + 1,
+            scanner.skip_trivia(p.source_text(), p.ast.list_end(type_arguments)) + 1,
         )
         p.parse_error_at_range(loc, diagnostics.AN_INSTANTIATION_EXPRESSION_CANNOT_BE_FOLLOWED_BY_A_PROPERTY_ACCESS, [])
     }
@@ -456,9 +447,9 @@ priv fn Parser.parse_call_expression_rest_worker(mut p: Parser, pos: u32, move e
 pub fn Parser.parse_argument_list(mut p: Parser) -> ast.ListId {
     p.parse_expected(.OpenParenToken)
     let result = core.unwrap(p.parse_delimited_list(
-            .ArgumentExpressions,
-            { mut p => .Some(p.parse_argument_expression()) },
-        ))
+        .ArgumentExpressions,
+        { mut p => .Some(p.parse_argument_expression()) },
+    ))
     p.parse_expected(.CloseParenToken)
     result
 }
@@ -473,15 +464,13 @@ priv fn Parser.parse_argument_expression(mut p: Parser) -> ast.NodeId {
 
 pub fn Parser.parse_argument_or_array_literal_element(mut p: Parser) -> ast.NodeId {
     match p.token {
-        .DotDotDotToken => return p.parse_spread_element(),
+        .DotDotDotToken => p.parse_spread_element(),
         .CommaToken => {
             let node = p.ast.new_omitted_expression()
-            let pos = p.node_pos()
-            return p.finish_node(node, pos)
+            p.finish_node(node, p.node_pos())
         }
-        _ => ()
+        _ => p.parse_assignment_expression_or_higher(),
     }
-    p.parse_assignment_expression_or_higher()
 }
 
 priv fn Parser.parse_spread_element(mut p: Parser) -> ast.NodeId {
@@ -499,13 +488,13 @@ priv fn Parser.parse_tagged_template_rest(
     question_dot_token: Option<ast.NodeId>,
     type_arguments: Option<ast.ListId>
 ) -> ast.NodeId {
-    let template: ast.NodeId = if p.token == .NoSubstitutionTemplateLiteral {
+    let template = if p.token == .NoSubstitutionTemplateLiteral {
         p.re_scan_template_token(true)
         p.parse_literal_expression()
     } else {
         p.parse_template_expression(true)
     }
-    let is_optional_chain = question_dot_token.is_some() || (p.ast.flags(tag) & ast.NodeFlags.OptionalChain != 0)
+    let is_optional_chain = question_dot_token.is_some() || p.ast.flags(tag) & ast.NodeFlags.OptionalChain != 0
     let node = p.ast.new_tagged_template_expression(
         tag,
         question_dot_token,
@@ -533,8 +522,7 @@ priv fn Parser.parse_template_spans(mut p: Parser, is_tagged_template: bool) -> 
         p.node_stack.push(span)
         if p.ast.kind(p.ast.template_span_literal(span)) != .TemplateMiddle { break }
     }
-    let end = p.node_pos()
-    p.finish_node_list(start, core.new_text_range(pos, end))
+    p.finish_node_list(start, p.range_from(pos))
 }
 
 priv fn Parser.parse_template_span(mut p: Parser, is_tagged_template: bool) -> ast.NodeId {

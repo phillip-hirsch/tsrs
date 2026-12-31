@@ -2,24 +2,13 @@ namespace parser
 
 @inline(never)
 pub fn Parser.parse_declaration(mut p: Parser) -> ast.NodeId {
-    // `parseListElement` attempted to get the reused node at this position,
-    // but the ambient context flag was not yet set, so the node appeared
-    // not reusable in that context.
     let pos = p.node_pos()
     let jsdoc = p.jsdoc_scanner_info()
     let modifiers = p.parse_modifiers_ex(.{ allow_decorators: true })
-    let is_ambient = modifiers is .Some(modifiers) && p.ast.list_modifier_flags(modifiers) & ast.ModifierFlags.Ambient != 0
-    if is_ambient {
-        // !!! incremental parsing
-        // node := p.tryReuseAmbientDeclaration(pos)
-        // if node {
-        // 	return node
-        // }
-        let m_nodes = p.ast.nodes_of(core.unwrap(modifiers))
-        for m_ix in 0..m_nodes.count {
-            let m = p.ast.at(m_nodes, m_ix)
-            p.ast.add_flags(m, ast.NodeFlags.Ambient)
-        }
+    if modifiers is .Some(given) && p.ast.list_modifier_flags(given) & ast.ModifierFlags.Ambient != 0 {
+        // Go plans to reuse the node of an earlier parse here.
+        let modifier_nodes = p.ast.nodes_of(given)
+        for i in 0..modifier_nodes.count { p.ast.add_flags(p.ast.at(modifier_nodes, i), ast.NodeFlags.Ambient) }
         let save_context_flags = p.context_flags
         p.set_context_flags(ast.NodeFlags.Ambient, true)
         let result = p.parse_declaration_worker(pos, jsdoc, modifiers)
@@ -43,13 +32,11 @@ priv fn Parser.parse_declaration_worker(
         .AwaitKeyword => if p.is_await_using_declaration() { return p.parse_variable_statement(pos, jsdoc, modifiers) },
         .FunctionKeyword => return p.parse_function_declaration(pos, jsdoc, modifiers),
         .ClassKeyword => return p.parse_class_declaration(pos, jsdoc, modifiers),
-        .InterfaceKeyword => { return p.parse_interface_declaration(pos, jsdoc, modifiers) }
+        .InterfaceKeyword => return p.parse_interface_declaration(pos, jsdoc, modifiers),
         .TypeKeyword => return p.parse_type_alias_declaration(pos, jsdoc, modifiers),
         .EnumKeyword => return p.parse_enum_declaration(pos, jsdoc, modifiers),
-        .GlobalKeyword | .ModuleKeyword | .NamespaceKeyword => {
-            return p.parse_module_declaration(pos, jsdoc, modifiers)
-        }
-        .ImportKeyword => { return p.parse_import_declaration_or_import_equals_declaration(pos, jsdoc, modifiers) }
+        .GlobalKeyword | .ModuleKeyword | .NamespaceKeyword => return p.parse_module_declaration(pos, jsdoc, modifiers),
+        .ImportKeyword => return p.parse_import_declaration_or_import_equals_declaration(pos, jsdoc, modifiers),
         .ExportKeyword => {
             p.next_token()
             return match p.token {
@@ -83,27 +70,25 @@ pub fn Parser.parse_function_declaration(
     jsdoc: u32,
     modifiers: Option<ast.ListId>
 ) -> ast.NodeId {
+    let modifier_flags = if modifiers is .Some(given) {
+        p.ast.list_modifier_flags(given)
+    } else {
+        ast.ModifierFlags.None
+    }
     p.parse_expected(.FunctionKeyword)
     let asterisk_token = p.parse_optional_token(.AsteriskToken)
     // We don't parse the name here in await context, instead we will report a grammar error in the checker.
-    let name: Option<ast.NodeId> = .None
-    if !(modifiers is .Some(given) && !((p.ast.list_modifier_flags(given) & ast.ModifierFlags.Default == 0)))
-        || p.is_binding_identifier()
-    {
-        name = .Some(p.parse_binding_identifier())
+    let name: Option<ast.NodeId> = if modifier_flags & ast.ModifierFlags.Default == 0 || p.is_binding_identifier() {
+        .Some(p.parse_binding_identifier())
+    } else {
+        .None
     }
     let signature_flags =
         (if asterisk_token.is_some() { ParseFlags.Yield } else { ParseFlags.None })
-            | (if modifiers is .Some(given) && p.ast.list_modifier_flags(given) & ast.ModifierFlags.Async != 0 {
-                ParseFlags.Await
-            } else {
-                ParseFlags.None
-            })
+            | (if modifier_flags & ast.ModifierFlags.Async != 0 { ParseFlags.Await } else { ParseFlags.None })
     let type_parameters = p.parse_type_parameters()
     let save_context_flags = p.context_flags
-    if modifiers is .Some(given) && (p.ast.list_modifier_flags(given) & ast.ModifierFlags.Export != 0) {
-        p.set_context_flags(ast.NodeFlags.AwaitContext, true)
-    }
+    if modifier_flags & ast.ModifierFlags.Export != 0 { p.set_context_flags(ast.NodeFlags.AwaitContext, true) }
     let parameters = p.parse_parameters(signature_flags)
     let return_type = p.parse_return_type(.ColonToken, false)
     let body = p.parse_function_block_or_semicolon(signature_flags, .Some(diagnostics.X_OR_EXPECTED))
@@ -122,7 +107,6 @@ pub fn Parser.parse_function_declaration(
     )
     p.with_jsdoc(result, jsdoc)
     p.check_js_syntax(result)
-    result
 }
 
 priv fn Parser.parse_interface_declaration(
@@ -140,7 +124,6 @@ priv fn Parser.parse_interface_declaration(
     let result = p.finish_node(result, pos)
     p.with_jsdoc(result, jsdoc)
     p.check_js_syntax(result)
-    result
 }
 
 priv fn Parser.parse_type_alias_declaration(
@@ -154,18 +137,16 @@ priv fn Parser.parse_type_alias_declaration(
     let name = p.parse_identifier()
     let type_parameters = p.parse_type_parameters()
     p.parse_expected(.EqualsToken)
-    let type_node =
-        if p.token == .IntrinsicKeyword && p.next_is({ t => t != .DotToken }) {
-            p.parse_keyword_type_node()
-        } else {
-            p.parse_type()
-        }
+    let type_node = if p.token == .IntrinsicKeyword && p.next_is({ t => t != .DotToken }) {
+        p.parse_keyword_type_node()
+    } else {
+        p.parse_type()
+    }
     p.parse_semicolon()
     let result = p.ast.new_type_alias_declaration(modifiers, name, type_parameters, .Some(type_node))
     let result = p.finish_node(result, pos)
     p.with_jsdoc(result, jsdoc)
     p.check_js_syntax(result)
-    result
 }
 
 // In an ambient declaration, the grammar only allows integer literals as initializers.
