@@ -99,7 +99,7 @@ export function randomScenario(seed, changes = false) {
         const directory = pick(DIRECTORIES);
         if (chance(0.3)) {
             // As pnpm does it.
-            const store = pick([`/store/${name}`, `${directory}/node_modules/.pnpm/${name.replace("/", "+")}@1/node_modules/${name}`, `/p/packages/${name}`]);
+            const store = pick([`/store/${name}`, `/??/${name}`, `${directory}/node_modules/.pnpm/${name.replace("/", "+")}@1/node_modules/${name}`, `/p/packages/${name}`]);
             addPackage(store, name, directory);
             add(`${directory}/node_modules/${name}`, { symlink: chance(0.95) ? store : "/nowhere" });
         } else addPackage(`${directory}/node_modules/${name}`, name, directory);
@@ -122,6 +122,8 @@ export function randomScenario(seed, changes = false) {
     for (let i = below(4); i > 0; i--) {
         const known = [...files.values()].map(([path]) => path).concat([...folders.values()].filter(Boolean));
         add(`${pick([...folders.values()])}/${pick(["link", "a", "lib", "index.ts", "index.d.ts", "a.ts", "b.js", "node_modules"])}`, { symlink: chance(0.9) ? pick(known) : "/nowhere" });
+        // Windows would ask the network for such a path, so the real disk refuses it. A file system in memory doesn't.
+        if (chance(0.1)) add(`/??/${pick(["link", "a.ts", "node_modules"])}`, { symlink: pick(known) });
     }
 
     const relative = () => pick(["./", "./", "../", "../../", "./lib/", "../src/", ".", "..", "./..", "./link/", "/p/", "/", "/p/node_modules/a/"]);
