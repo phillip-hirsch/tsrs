@@ -99,7 +99,9 @@ func path(a string, c string) {
 
 func sign(n int) int { return min(1, max(-1, n)) }
 
-func (r rooted) directory() tspath.RootedDirectoryPath { return tspath.RootedDirectoryPathFromPath(tspath.RootedPath(r)) }
+func (r rooted) directory() tspath.RootedDirectoryPath {
+	return tspath.RootedDirectoryPathFromPath(tspath.RootedPath(r))
+}
 
 type rooted tspath.RootedPath
 
@@ -140,6 +142,7 @@ func rootedPaths(a string, c string, d string) {
 	if !strings.HasSuffix(directory.AsString(), "/node_modules/") {
 		put("packageRoot", module.NodeModulePackageRootForDirectory(directory).AsString())
 	}
+	isRoot := func(path string) bool { return tspath.GetRootLength(path) == len(path) }
 	for _, s := range sensitivities {
 		put("key", s.PathKey(first).AsString(), b(s.PathKey(first).ContainsPath(s.PathKey(second))))
 		put("compare", strconv.Itoa(sign(s.ComparePaths(first, second))), b(s.ContainsPath(directory, second)), b(s.StartsWithDirectory(file, directory)))
@@ -147,7 +150,10 @@ func rootedPaths(a string, c string, d string) {
 		put("relativeFrom", opt(relative.AsString(), ok))
 		within, ok := s.RelativePathWithinDirectory(directory, second)
 		put("within", opt(within.AsString(), ok))
-		put("common", s.CommonDirectoryOfFiles([]tspath.RootedFilePath{tspath.RootedFilePathFromPath(first), file}).AsString())
+		// A root is no file: Go panics on some.
+		if !isRoot(first.AsString()) && !isRoot(second.AsString()) {
+			put("common", s.CommonDirectoryOfFiles([]tspath.RootedFilePath{tspath.RootedFilePathFromPath(first), file}).AsString())
+		}
 	}
 	for directory := directory; ; {
 		put("ancestor", directory.AsString())

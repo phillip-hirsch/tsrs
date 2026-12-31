@@ -40,7 +40,8 @@ function near(r, other) {
 }
 
 const relative = (r) => bytes(...many(r, 4, () => bytes(r.pick(NAMES.filter((n) => n !== "c:" && n !== "")), "/")), r.chance(0.8) ? r.pick(NAMES) : "");
-const rooted = (r) => bytes("/", relative(r));
+const ROOTED = ["/", "/", "/", "c:/", "//s/", "file:///", "file:///c:/", "http://h/", "^/", "^/~ts-uri~/s/a/", "^/~ts-uri~/node_modules/a/", "^/~ts-uri~/node_modules/@s/", "^/~ts-uri~/untitled/ts-nul-authority/"];
+const rooted = (r, root) => bytes(root, r.chance(0.2) ? "node_modules/" : "", relative(r));
 
 const NUMBERS = ["0", "1", "2", "3", "5", "7", "10", "01", "4294967295", "4294967296", "99999999999999999999"];
 const LABELS = ["alpha", "beta", "0", "1", "2", "10", "a1", "-", "A"];
@@ -141,9 +142,12 @@ const CHECKS = {
         const a = anyPath(r);
         return [a, near(r, a)];
     },
+    // Go panics for "#" in a URL.
     rooted: (r) => {
-        const a = rooted(r);
-        return [a, r.chance(0.5) ? rooted(r) : bytes(a, "/", relative(r)), r.chance(0.2) ? rooted(r) : relative(r)];
+        const root = r.pick(ROOTED);
+        const a = rooted(r, root);
+        const paths = [a, r.chance(0.5) ? rooted(r, root) : bytes(a, "/", relative(r)), r.chance(0.2) ? rooted(r, root) : relative(r)];
+        return /:\/|~ts-uri~/.test(root) ? paths.map((p) => Buffer.from(p.toString("latin1").replaceAll("#", "_"), "latin1")) : paths;
     },
     version: (r) => [version(r), version(r)],
     range: (r) => [range(r), ...many(r, 5, () => version(r)), "7.1.2"],

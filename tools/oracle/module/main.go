@@ -16,9 +16,11 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"runtime/metrics"
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing/fstest"
 	"time"
 
@@ -518,7 +520,27 @@ func run(s scenario) (out output) {
 	return out
 }
 
+// memoryLimit is several times what the largest scenario needs.
+const memoryLimit = 2 << 30
+
+var current atomic.Pointer[string]
+
+// limitMemory stops the program before it can take all memory of the computer. `"imports": {"#*": "#x*"}` in a package.json makes the resolver
+// recurse without end with longer and longer names, which reached 136 GB once.
+func limitMemory() {
+	total := []metrics.Sample{{Name: "/memory/classes/total:bytes"}}
+	for {
+		if metrics.Read(total); total[0].Value.Uint64() > memoryLimit {
+			fmt.Fprintf(os.Stderr, "more than %d MB of memory for the scenario %q\n", memoryLimit>>20, *current.Load())
+			os.Exit(3)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func main() {
+	current.Store(new(string))
+	go limitMemory()
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64<<20), 64<<20)
 	w := bufio.NewWriter(os.Stdout)
@@ -528,6 +550,7 @@ func main() {
 		if err := json.Unmarshal(scanner.Bytes(), &s); err != nil {
 			panic(err)
 		}
+		current.Store(&s.Name)
 		b, err := json.Marshal(run(s))
 		if err != nil {
 			panic(err)

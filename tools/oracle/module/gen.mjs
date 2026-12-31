@@ -86,19 +86,21 @@ export function parseTest(file) {
                 m[2].trim().replace(/;$/, ""),
             ]),
         ),
-        cwd = settings.currentdirectory ?? "/.src",
+        cwd = absolute(settings.currentdirectory ?? "", "/.src"),
         files = {},
         links = [];
     let current = path.basename(file),
         lines = [];
     for (const line of content.split("\n")) {
         const name = line.match(/^\/\/\s*@filename\s*:\s*([^\r\n]*)/i),
+            targets = line.match(/^\/\/\s*@symlink\s*:\s*(.+)/i),
             link = line.match(/^\/\/\s*@link\s*:\s*(.+?)\s*->\s*(.+?)\s*$/i);
         if (name) {
             if (lines.length || current !== path.basename(file)) files[absolute(current, cwd)] = lines.join("\n");
             current = name[1].trim();
             lines = [];
         } else if (link) links.push([link[1], link[2]]);
+        else if (targets) for (const target of targets[1].split(",")) links.push([current, target.trim()]);
         else if (!/^\/\/\s*@\w+\s*:/.test(line)) lines.push(line);
     }
     files[absolute(current, cwd)] = lines.join("\n");
@@ -125,7 +127,9 @@ export function parseTest(file) {
     const requests = [],
         seen = new Set(),
         request = (kind, name, file) => {
-            for (const mode of [1, 99]) {
+            // Go's file system in memory can't open a path on a server.
+            if (/^[\\/]{2}/.test(name)) return;
+            for (const mode of [0, 1, 99]) {
                 const id = JSON.stringify([kind, name, file, mode]);
                 if (!seen.has(id)) {
                     seen.add(id);
@@ -162,7 +166,7 @@ export function parseTest(file) {
                 ...(module === null ? {} : { module }),
                 ...(resolution === null ? {} : { moduleResolution: resolution }),
             },
-            requests: requests.slice(0, 80),
+            requests,
         })),
     );
 }
@@ -175,15 +179,10 @@ main(() => {
     if (!a["handcrafted-only"])
         for (const suite of ["compiler", "conformance"])
             for (const file of walk(path.join(a.corpus, suite), (f) => /\.(ts|tsx|js)$/.test(f)))
-                if (
-                    /node_modules|@moduleResolution|package\.json|@traceResolution|@paths|rootDirs|typeRoots|reference types|@types|customConditions|moduleSuffixes|@link/i.test(
-                        read(file),
-                    )
-                )
-                    for (const s of parseTest(file)) {
-                        console.log(JSON.stringify(s));
-                        count++;
-                    }
+                for (const s of parseTest(file)) {
+                    console.log(JSON.stringify(s));
+                    count++;
+                }
     const handcrafted = read(new URL("./handcrafted.jsonl", import.meta.url));
     process.stdout.write(handcrafted);
     count += handcrafted.trim().split("\n").length;
