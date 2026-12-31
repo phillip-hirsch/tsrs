@@ -1172,6 +1172,7 @@ fn create_program(
     options.use_source_of_project_reference = references;
     options.regions = loader_regions;
     options.borrow_import_names = !free_on_drop;
+    options.suggestions = false;
     options.leaf_files = leaf_files;
     // The checkers' memory goes back with the program (`free_unshared_program`), before the next program's is built.
     options.checker_regions = free_on_drop;
@@ -1217,8 +1218,7 @@ fn create_program(
 
 /// The threads a request may run at once: `RAYON_NUM_THREADS`, or the available cores.
 pub(crate) fn thread_budget() -> usize {
-    rayon_num_threads()
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
+    rayon_num_threads().unwrap_or_else(tsrs_core::cores::available)
 }
 
 /// `RAYON_NUM_THREADS` (oxlint's thread count), when set to a positive integer.
