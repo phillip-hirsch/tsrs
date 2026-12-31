@@ -171,7 +171,7 @@ function optionValue(t, option) {
         case "Boolean":
             return t.chance(0.5);
         case "Number":
-            return t.pick([0, 1, 2, 100, -1, 1.5, 1e10]);
+            return t.pick([0, 1, 2, 100, -1, 1.5, 1e10, 1e21]);
         case "Enum":
             return t.chance(0.1) ? t.pick(TEXTS) : t.pick(enumNames(option.name));
         case "List":

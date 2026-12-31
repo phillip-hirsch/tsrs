@@ -391,7 +391,8 @@ run, which repeats the filled states 3 to 100 times (type references 20 times as
   - An "include" names the root, such as `/` or `../../..` in `/w`. Here its wildcard directory is `/`.
   - A list of globs without a match has a number that JSON can't write, such as `1e999`. Here error 18003 names no globs.
 - Numbers without a name for an enum option of the API (`moduleDetection`, `moduleResolution`, `newLine`, `jsx`) become the default. Go keeps them.
-- A number outside the range of an `int64`, or of an `int32` for an enum option of the API, becomes the nearest one that fits. In Go the result depends on the processor.
+- A number outside the range of an `int64`, or of an `int32` for an enum option of the API, becomes the nearest one that fits, as in Rust. In Go the result depends on the processor: arm64 gives the nearest
+  one, too, but amd64 always the smallest one of the type. The comparison counts the two as the same.
 - A file whose name ends in an extension of a content mapper that isn't UTF-8 isn't found. Go finds it, where a file can have such a name.
 - Two content mappers are equal if one manifest has no `compilerOptions` and the other has an empty list.
 
