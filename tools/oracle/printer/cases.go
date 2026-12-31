@@ -349,7 +349,9 @@ func printContentMapped(file *ast.SourceFile, seed uint32) string {
 		pos = end
 	}
 	spanMap := spanmap.New(segments)
-	source := &originalSource{file.FileName(), original.String(), core.ComputeECMALineStarts(original.String())}
+	// Go adds no source for a JSON file.
+	name := string(file.FileName()) + map[uint32]string{0: ".json", 2: ".vue"}[seed%4]
+	source := &originalSource{tspath.RootedFilePath(name), original.String(), core.ComputeECMALineStarts(original.String())}
 	handlers := printer.PrintHandlers{MapSourcePosition: func(s sourcemap.Source, pos int) (sourcemap.Source, int, bool) {
 		if s.FileName() != file.FileName() {
 			return s, pos, true
@@ -875,7 +877,7 @@ func printFactory(file *ast.SourceFile, seed uint32) string {
 		}
 	}
 	for i := 0; i < 60; i++ {
-		switch c.below(64) {
+		switch c.below(74) {
 		case 0:
 			add(f.NewCommaExpression(x(), x()))
 		case 1:
@@ -1031,9 +1033,116 @@ func printFactory(file *ast.SourceFile, seed uint32) string {
 		case 63:
 			specifier := f.NewExportSpecifier(coin(), nil, maybeName())
 			add(f.NewExportDeclaration(nil, false, f.NewNamedExports(f.NewNodeList([]*ast.Node{specifier})), nil, nil))
+		// The children of a SyntaxList take its place.
+		case 64:
+			first := x()
+			list := f.NewNodeList([]*ast.Node{first, f.NewSyntaxList(some()), x()})
+			add(f.DeepCloneNode(f.NewArrayLiteralExpression(list, coin())))
+		case 65:
+			first := x()
+			list := f.NewNodeList([]*ast.Node{first, x(), f.NewSyntaxList(some()), x()})
+			visitor := ec.NewNodeVisitor(func(node *ast.Node) *ast.Node {
+				if node == first {
+					return name()
+				}
+				return node
+			})
+			add(visitor.VisitEachChild(f.NewArrayLiteralExpression(list, coin())))
+		case 66:
+			add(f.DeepCloneNode(f.NewParenthesizedExpression(f.NewSyntaxList([]*ast.Node{x()}))))
+		// An updated node keeps its kind. Go doesn't print the ones from JSDoc.
+		case 67:
+			create := f.NewImportDeclaration
+			if coin() {
+				create = f.NewJSImportDeclaration
+			}
+			node := create(nil, nil, f.NewStringLiteral("a", ast.TokenFlagsNone), nil)
+			updated := f.UpdateImportDeclaration(node.AsImportDeclaration(), nil, nil, f.NewStringLiteral("b", ast.TokenFlagsNone), nil)
+			if updated.Kind == ast.KindJSImportDeclaration {
+				updated = f.NewIdentifier("js")
+			}
+			add(updated)
+		case 68:
+			create := f.NewTypeAliasDeclaration
+			if coin() {
+				create = f.NewJSTypeAliasDeclaration
+			}
+			node := create(nil, name(), nil, f.NewKeywordTypeNode(ast.KindAnyKeyword))
+			updated := f.UpdateTypeAliasDeclaration(node.AsTypeAliasDeclaration(), nil, name(), nil, f.NewKeywordTypeNode(ast.KindStringKeyword))
+			if updated.Kind == ast.KindJSTypeAliasDeclaration {
+				updated = f.NewIdentifier("js")
+			}
+			add(updated)
+		case 69:
+			list := f.NewSyntaxList(some())
+			if f.UpdateSyntaxList(list.AsSyntaxList(), some()) == list {
+				add(f.NewIdentifier("same"))
+			}
+		case 70:
+			create := f.NewGetAccessorDeclaration
+			if coin() {
+				create = f.NewSetAccessorDeclaration
+			}
+			accessor := create(nil, maybeName(), nil, f.NewNodeList(nil), nil, nil, block())
+			add(f.NewObjectLiteralExpression(f.NewNodeList([]*ast.Node{accessor}), coin()))
+		// Names with the same prefix and suffix count together. A lone hash is dropped, but doesn't count as none.
+		case 71:
+			affixes := []string{"", "#", "a", "#a"}
+			var names []*ast.Node
+			for n := c.below(5); n > 0; n-- {
+				options := printer.AutoGenerateOptions{Prefix: affixes[c.below(4)], Suffix: affixes[c.below(4)]}
+				if coin() {
+					names = append(names, f.NewTempVariableEx(options))
+				} else {
+					private := f.NewGeneratedPrivateNameForNodeEx(f.NewVoidZeroExpression(), options)
+					names = append(names, f.NewPropertyAccessExpression(name(), nil, private, ast.NodeFlagsNone))
+				}
+			}
+			add(f.NewArrayLiteralExpression(f.NewNodeList(names), coin()))
+		// A SyntaxList becomes a block where a statement has one statement as its body.
+		case 72:
+			var body []*ast.Node
+			for n := c.below(4); n > 0; n-- {
+				body = append(body, f.NewExpressionStatement(x()))
+			}
+			statement := f.NewWhileStatement(x(), f.NewSyntaxList(body))
+			if coin() {
+				statement = f.NewIfStatement(x(), f.NewSyntaxList(body), nil)
+			}
+			add(f.DeepCloneNode(statement))
+		// A SyntaxList in a SyntaxList is its only child.
+		case 73:
+			inner := f.NewSyntaxList([]*ast.Node{x()})
+			add(f.DeepCloneNode(f.NewArrayLiteralExpression(f.NewNodeList([]*ast.Node{f.NewSyntaxList([]*ast.Node{x(), inner})}), coin())))
+			add(f.DeepCloneNode(nil))
 		}
 	}
 	changed := f.UpdateSourceFile(file, f.NewNodeList(statements), file.EndOfFileToken).AsSourceFile()
 	ec.AddEmitHelper(changed.AsNode(), ec.ReadEmitHelpers()...)
-	return printWithMap(file, changed, printer.PrinterOptions{SourceMap: true}, ec)
+	if coin() {
+		ec.MoveEmitHelpers(changed.AsNode(), changed.EndOfFileToken, func(helper *printer.EmitHelper) bool { return len(helper.ImportName)%2 == 0 })
+	}
+	return printWithMap(file, changed, printer.PrinterOptions{SourceMap: true}, ec) + "//list " + printPicked(&c) + "\n"
+}
+
+// Prints a list with any of three nodes, in any order and more than once, and keeps the lines of the source.
+func printPicked(c *choices) string {
+	ec := printer.NewEmitContext()
+	f := ec.Factory
+	file := printer.CreateSyntheticSourceFile(f.AsNodeFactory(), "a\nb\n\nc", ast.SourceFileParseOptions{FileName: "/input.ts"})
+	nodes := []*ast.Node{f.NewIdentifier("a"), f.NewIdentifier("b"), f.NewIdentifier("c")}
+	for i, at := range []int{0, 2, 5} {
+		nodes[i].Loc = core.NewTextRange(at, at+1)
+	}
+	var picked []*ast.Node
+	for n := c.below(6); n > 0; n-- {
+		picked = append(picked, nodes[c.below(3)])
+	}
+	list := f.NewNodeList(picked)
+	list.Loc = core.NewTextRange(0, 6)
+	array := f.NewArrayLiteralExpression(list, false)
+	array.Loc = list.Loc
+	ast.SetParentInChildren(array)
+	array.Parent = file.AsNode()
+	return printer.NewPrinter(printer.PrinterOptions{PreserveSourceNewlines: true}, printer.PrintHandlers{}, ec).Emit(array, file)
 }

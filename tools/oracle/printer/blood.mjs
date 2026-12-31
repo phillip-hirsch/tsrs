@@ -36,6 +36,9 @@ main(async () => {
     const a = args("Compare the Blood printer with Go.", { mode: "all", list: null, seed: 1, count: 6000, diffs: 3, build: "true" });
     const bin = (name) => path.join(OUT, "bin", name);
     const [go, blood] = a.build === "true" ? [buildGo("printer", ["main.go", "cases.go"]), buildBlood("tsrs-blood-printer", "printer_oracle")] : [bin("tsrs-oracle-printer"), bin("tsrs-blood-printer")];
+    // With a seed that only one of them can read, nothing would be compared.
+    const shape = (mode) => mode.replace(/^change:\d:/, "change:0:").replace(/:\d+$/, ":0");
+    requireValue(["all", ...run([go, "modes"]).stdout.trim().split("\n")].map(shape).includes(shape(a.mode)), `there is no mode ${a.mode}`);
     const lists = a.list ? { list: read(a.list) } : listFiles(a.build === "true" ? buildGoAst() : bin("tsrs-oracle-ast"));
     if (!a.list) lists.random = writeTexts(path.join(OUT, "printer-random"), lists.tests, +a.seed, +a.count);
     let count = 0;
@@ -46,7 +49,7 @@ main(async () => {
         const { different, panics } = await compare(go, blood, name, lines, a.mode, a.diffs);
         // Other changes and nodes for each seed.
         if (a.mode === "all" && name === "random")
-            for (const mode of [`change:7:${1000 + +a.seed}`, `factory:${1000 + +a.seed}`]) different.push(...(await compare(go, blood, name, lines, mode, a.diffs)).different);
+            for (const mode of [`change:7:${1000 + +a.seed}`, `factory:${1000 + +a.seed}`, `mapped:${4 * +a.seed}`, `mapped:${4 * +a.seed + 2}`]) different.push(...(await compare(go, blood, name, lines, mode, a.diffs)).different);
         // One panic hides the other modes of a file.
         if (a.mode === "all" && panics.length) {
             const modes = run([go, "modes"]).stdout.trim().split("\n");

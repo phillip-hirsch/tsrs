@@ -129,14 +129,15 @@ pub fn EmitContext.visit_nodes<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitConte
     .Some(e.own.new_list_like(f, list, result))
 }
 
-/// Visits the nodes from `start` on, up to one whose result is another node or none. Returns where that is, and the result.
+/// Visits the nodes from `start` on, up to one whose result is another node or none. Returns where that is, and the result. After the first change of a
+/// list, a SyntaxList counts as a change too, since then its children take its place even if it is the same.
 @inline
 priv fn EmitContext.visit_until_changed<T, V: NodeVisitor<T> + ?Discard>(mut e: EmitContext, v: V, mut s: T, f: ast.ForestReader, nodes: ast.Nodes, start: u32) -> (u32, Option<ast.NodeId>) {
     let shared = f.words_after(nodes.start);
     for i in start..nodes.count {
         let node = ast.NodeId { ix: e.own.word_after(shared, nodes.start, i) };
         let visited = v.visit(mut s, mut e, f, node);
-        if visited != .Some(node) { return (i, visited); }
+        if visited != .Some(node) || start > 0 && e.is_syntax_list(f, node) { return (i, visited); }
     }
     (nodes.count, .None)
 }
@@ -386,7 +387,24 @@ pub fn EmitContext.visit_scoped_embedded_statement<T, V: NodeVisitor<T> + ?Disca
 
 /// Go `NodeFactory.DeepCloneNode`: a copy of the whole tree without positions. Go goes through a visitor that copies every node and list, whether
 /// something below it changed or not. Here a node is copied before its children, so that only the copy, which belongs to `e`, is read.
+/// As in Go, no node stays no node.
 pub fn EmitContext.deep_clone_node(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
+    if node == ast.NodeId.NONE { return node; }
+    let clone = e.deep_clone(f, node);
+    if e.own.kind(clone) == .SyntaxList { e.only_child(clone) } else { clone }
+}
+
+/// The result of `visit_node` for a SyntaxList.
+@cold
+priv fn EmitContext.only_child(e: EmitContext, list: ast.NodeId) -> ast.NodeId {
+    let children = e.own.syntax_list_children(list);
+    assert(children.count == 1); // Expected only a single node to be written to output
+    let child = e.own.at(children, 0);
+    assert(e.own.kind(child) != .SyntaxList); // The result of visiting and lifting a Node may not be SyntaxList
+    child
+}
+
+priv fn EmitContext.deep_clone(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
     let clone = e.clone_node(f, node);
     e.own.set_loc(clone, core.TextRange.UNDEFINED);
     let (start, end) = e.own.child_slots(clone);
@@ -395,12 +413,17 @@ pub fn EmitContext.deep_clone_node(mut e: EmitContext, f: ast.ForestReader, node
         let old = e.own.any_slot(clone, c / 4);
         if old == 0 { continue; }
         let copy = if c % 4 == 0 {
-            e.deep_clone_node(f, ast.NodeId { ix: old }).ix
+            let child = e.deep_clone(f, ast.NodeId { ix: old });
+            if e.own.kind(child) == .SyntaxList { child = if ast.CHILD_VISITS[i].hook is .EmbeddedStatement | .IterationBody { e.lift_to_block(f, .Some(child)) } else { e.only_child(child) }; }
+            child.ix
         } else if c % 4 == 1 {
             e.deep_clone_list(f, ast.ListId { ix: old }).ix
         } else {
             let nodes = e.own.copy_run(f, e.own.child_run(clone, c));
-            e.deep_clone_nodes(f, nodes);
+            for j in 0..nodes.count {
+                let child = e.deep_clone_node(f, e.own.at(nodes, j));
+                e.own.set_node_at(nodes, j, child);
+            }
             nodes.start
         };
         e.own.set_any_slot(clone, c / 4, copy);
@@ -408,12 +431,25 @@ pub fn EmitContext.deep_clone_node(mut e: EmitContext, f: ast.ForestReader, node
     clone
 }
 
-/// Puts deep clones in the places of `nodes`, which belong to `e`.
-priv fn EmitContext.deep_clone_nodes(mut e: EmitContext, f: ast.ForestReader, nodes: ast.Nodes) {
+/// Puts deep clones in the places of `nodes`, which belong to `e`. Returns whether there is a SyntaxList among them, whose children have to take its place.
+priv fn EmitContext.deep_clone_nodes(mut e: EmitContext, f: ast.ForestReader, nodes: ast.Nodes) -> bool {
+    let has_syntax_list = false;
     for i in 0..nodes.count {
-        let clone = e.deep_clone_node(f, e.own.at(nodes, i));
+        let clone = e.deep_clone(f, e.own.at(nodes, i));
         e.own.set_node_at(nodes, i, clone);
+        has_syntax_list = has_syntax_list || e.own.kind(clone) == .SyntaxList;
     }
+    has_syntax_list
+}
+
+@cold
+priv fn EmitContext.merge_syntax_lists(e: EmitContext, nodes: ast.Nodes) -> Vec<ast.NodeId> {
+    let merged: Vec<ast.NodeId> = [];
+    for i in 0..nodes.count {
+        let node = e.own.at(nodes, i);
+        if e.own.kind(node) == .SyntaxList { for ix in e.own.view_nodes(e.own.syntax_list_children(node)) { merged.push(ast.NodeId { ix }); } } else { merged.push(node); }
+    }
+    merged
 }
 
 /// A position that says that the list which ends with this node had a comma after it.
@@ -424,7 +460,11 @@ priv fn EmitContext.deep_clone_list(mut e: EmitContext, f: ast.ForestReader, lis
     let copy = e.own.copy_list(f, list);
     e.own.set_list_loc(copy, core.TextRange.UNDEFINED);
     let nodes = e.own.nodes_of(copy);
-    e.deep_clone_nodes(f, nodes);
+    if e.deep_clone_nodes(f, nodes) {
+        let merged = e.merge_syntax_lists(nodes);
+        copy = e.own.new_list_like(f, copy, merged);
+        nodes = e.own.nodes_of(copy);
+    }
     if has_trailing_comma { e.own.set_loc(e.own.at(nodes, nodes.count - 1), TRAILING_COMMA); }
     copy
 }

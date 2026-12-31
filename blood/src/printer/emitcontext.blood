@@ -17,16 +17,22 @@ pub struct EmitContext {
     identifiers_of: ast.NodeId
     displayed: Vec<u64> // the places in `links` that have type arguments for display
     start: Mark
-    // Links and extras before these places are older than the last mark. They are written down in `changed`, or copied, before they change.
-    kept_links: u64
-    kept_extras: u64
-    changed: Vec<ChangedLinks>
+    // The last mark. Links and extras that are older are written down here before they change.
+    kept: Mark
+    marks: u32 // how many there were, so that no two have the same number
+    changed_links: Vec<ChangedLinks>
+    changed_extras: Vec<ChangedExtra>
 }
 
 @derive(Copy)
 priv struct ChangedLinks {
     place: u64
     before: NodeLinks
+}
+
+priv struct ChangedExtra {
+    place: u64
+    before: EmitExtra
 }
 
 /// How much there was at some time, for `reset_to`.
@@ -36,7 +42,7 @@ pub struct Mark {
     links: u64
     auto_generate: u64
     extras: u64
-    changed: u64
+    number: u32 // counts the marks
 }
 
 /// Go has a map from nodes for each of the fields. One look finds all of them here. 0 stands for none.
@@ -82,6 +88,7 @@ priv const HAS_DISPLAY: u32 = 1 << 3; // Go has an entry in `display`, even if i
 
 /// The fields of Go's `emitNode` that few nodes have.
 struct EmitExtra {
+    saved_for: u32 // the number of the mark for which it was written down
     token_source_map_ranges: Vec<TokenRange>
     helpers: Vec<EmitHelper>
     external_helpers_module_name: Option<ast.NodeId>
@@ -97,7 +104,7 @@ struct TokenRange {
 }
 
 priv fn EmitExtra.new() -> EmitExtra {
-    EmitExtra { token_source_map_ranges: [], helpers: [], external_helpers_module_name: .None, leading_comments: [], trailing_comments: [], snippet_element: .None }
+    EmitExtra { saved_for: 0, token_source_map_ranges: [], helpers: [], external_helpers_module_name: .None, leading_comments: [], trailing_comments: [], snippet_element: .None }
 }
 
 @derive(Copy, Eq)
@@ -154,7 +161,7 @@ pub fn EmitContext.new(range: ast.IdRange) -> EmitContext {
     let own = ast.Ast.new_in(range);
     own.set_adopts(false);
     let _ = own.set_new_flags(ast.NodeFlags.Synthesized); // Go's `onCreate`
-    let start = Mark { own: own.mark(), links: 1, auto_generate: 1, extras: 1, changed: 0 };
+    let start = Mark { own: own.mark(), links: 1, auto_generate: 1, extras: 1, number: 0 };
     EmitContext {
         own,
         originals: [],
@@ -169,9 +176,10 @@ pub fn EmitContext.new(range: ast.IdRange) -> EmitContext {
         identifiers_of: ast.NodeId.NONE,
         displayed: [],
         start,
-        kept_links: 1,
-        kept_extras: 1,
-        changed: [],
+        kept: start,
+        marks: 0,
+        changed_links: [],
+        changed_extras: [],
     }
 }
 
@@ -179,14 +187,22 @@ pub fn EmitContext.new(range: ast.IdRange) -> EmitContext {
 pub fn EmitContext.reset(mut e: EmitContext) { e.reset_to(e.start); }
 
 /// Drops the nodes since `kept`, and what became known about any node since then. The older nodes themselves and their originals must not have changed.
-/// So a cache can keep nodes, as the one of the checker for types.
+/// So a cache can keep nodes, as the one of the checker for types. `kept` must be the last mark.
 pub fn EmitContext.reset_to(mut e: EmitContext, kept: Mark) {
-    while e.changed.len() > kept.changed {
-        let ChangedLinks { place, before } = e.changed.pop() ?? core.unreachable();
-        e.links.values[place] = before;
+    assert(kept.number == e.kept.number || kept.number == 0);
+    if kept.number != 0 {
+        while !e.changed_links.is_empty() {
+            let ChangedLinks { place, before } = e.changed_links.pop() ?? core.unreachable();
+            if before.flags & HAS_DISPLAY != 0 { e.displayed.push(place); }
+            e.links.values[place] = before;
+        }
+        while !e.changed_extras.is_empty() {
+            let ChangedExtra { place, before } = e.changed_extras.pop() ?? core.unreachable();
+            e.extras[place] = before;
+        }
     }
-    e.kept_links = kept.links;
-    e.kept_extras = kept.extras;
+    e.forget_changes();
+    e.kept = kept;
     e.own.drop_to(kept.own);
     e.originals.truncate(core.min(e.originals.len(), kept.own.used.to_u64() / 4));
     if kept.links == 1 {
@@ -195,7 +211,7 @@ pub fn EmitContext.reset_to(mut e: EmitContext, kept: Mark) {
         for i in kept.links..e.links.values.len() { e.links.remove_place(e.links.values[i].node); }
         e.links.values.truncate(kept.links);
     }
-    e.displayed = [i for i in e.displayed if i < kept.links];
+    e.forget_displayed(kept.links);
     e.auto_generate.truncate(kept.auto_generate);
     e.extras.truncate(kept.extras);
     e.var_scopes.clear();
@@ -204,10 +220,31 @@ pub fn EmitContext.reset_to(mut e: EmitContext, kept: Mark) {
     e.identifiers_of = ast.NodeId.NONE;
 }
 
+/// All that there is now stays until `reset`. Marks before this one can't be used any more.
 pub fn EmitContext.mark(mut e: EmitContext) -> Mark {
-    e.kept_links = e.links.values.len();
-    e.kept_extras = e.extras.len();
-    Mark { own: e.own.mark(), links: e.kept_links, auto_generate: e.auto_generate.len(), extras: e.kept_extras, changed: e.changed.len() }
+    e.forget_changes();
+    e.marks += 1;
+    e.kept = Mark { own: e.own.mark(), links: e.links.values.len(), auto_generate: e.auto_generate.len(), extras: e.extras.len(), number: e.marks };
+    e.kept
+}
+
+/// Leaves in `displayed` each place below `end` that has type arguments, once.
+priv fn EmitContext.forget_displayed(mut e: EmitContext, end: u64) {
+    if e.displayed.is_empty() { return; }
+    let kept: Vec<u64> = [];
+    for i in e.displayed {
+        if i >= end || e.links.values[i].flags & HAS_DISPLAY == 0 { continue; }
+        // Without the flag, the same place doesn't count again.
+        e.links.values[i].flags &= ~HAS_DISPLAY;
+        kept.push(i);
+    }
+    for i in kept { e.links.values[i].flags |= HAS_DISPLAY; }
+    e.displayed = kept;
+}
+
+priv fn EmitContext.forget_changes(mut e: EmitContext) {
+    e.changed_links.clear();
+    e.changed_extras.clear();
 }
 
 /// The nodes of the files and the new ones.
@@ -218,10 +255,13 @@ pub fn EmitContext.at(e: EmitContext, f: ast.ForestReader) -> ast.Ast<ast.Both> 
 @inline
 priv fn EmitContext.link(mut e: EmitContext, n: ast.NodeId) -> u64 {
     let i = e.links.get(n.ix);
-    if i < e.kept_links { e.changed.push(ChangedLinks { place: i, before: e.links.values[i] }); }
+    e.keep_links(i);
     e.links.values[i].node = n.ix;
     i
 }
+
+@inline
+priv fn EmitContext.keep_links(mut e: EmitContext, place: u64) { if place < e.kept.links { e.changed_links.push(ChangedLinks { place, before: e.links.values[place] }); } }
 
 /// Go's `emitNodes.Get`.
 priv fn EmitContext.emit_node(mut e: EmitContext, n: ast.NodeId) -> u64 {
@@ -233,13 +273,18 @@ priv fn EmitContext.emit_node(mut e: EmitContext, n: ast.NodeId) -> u64 {
 /// The fields of the emit node that few nodes have.
 priv fn EmitContext.emit_extra(mut e: EmitContext, n: ast.NodeId) -> u64 {
     let i = e.emit_node(n);
-    let extra = e.links.values[i].extra.to_u64();
-    // The first one is empty, and stands for none.
-    if extra < e.kept_extras {
+    if e.links.values[i].extra == 0 {
         e.links.values[i].extra = e.extras.len().to_u32();
-        e.extras.push(e.extras[extra].clone());
+        e.extras.push(EmitExtra.new());
     }
+    e.keep_extra(e.links.values[i].extra.to_u64());
     e.links.values[i].extra.to_u64()
+}
+
+priv fn EmitContext.keep_extra(mut e: EmitContext, place: u64) {
+    if place >= e.kept.extras || e.extras[place].saved_for == e.kept.number { return; }
+    e.changed_extras.push(ChangedExtra { place, before: e.extras[place].clone() });
+    e.extras[place].saved_for = e.kept.number;
 }
 
 priv fn EmitContext.extra_of(e: EmitContext, n: ast.NodeId) -> view EmitExtra { e.extras[e.links_of(n).extra.to_u64()] }
@@ -681,11 +726,11 @@ priv fn EmitContext.set_display(mut e: EmitContext, i: u64, display: u32) {
 /// ClearDisplayTypeArguments removes all display type arguments, so they are
 /// not retained once their nodes have been printed.
 pub fn EmitContext.clear_display_type_arguments(mut e: EmitContext) {
-    for i in e.displayed {
+    for i in std.mem.take(mut e.displayed) {
+        e.keep_links(i);
         e.links.values[i].display = 0;
         e.links.values[i].flags &= ~HAS_DISPLAY;
     }
-    e.displayed.clear();
 }
 
 pub fn EmitContext.emit_flags(e: EmitContext, node: ast.NodeId) -> u32 { e.links_of(node).emit_flags }
@@ -803,6 +848,7 @@ pub fn EmitContext.add_emit_helper(mut e: EmitContext, node: ast.NodeId, helpers
 pub fn EmitContext.move_emit_helpers(mut e: EmitContext, source: ast.NodeId, target: ast.NodeId, predicate: EmitHelper -> bool) {
     let from = e.links_of(source).extra.to_u64();
     if e.extras[from].helpers.is_empty() { return; }
+    e.keep_extra(from);
     let to = e.emit_extra(target);
     let kept: Vec<EmitHelper> = [];
     for helper in e.extras[from].helpers.clone() {

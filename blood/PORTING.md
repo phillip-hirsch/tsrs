@@ -292,7 +292,8 @@ The checker, the transformers and the language service make nodes that don't com
 - `e.reset()` between files drops the nodes and the tables and keeps the memory. All ids of nodes of `own` mean something else afterwards. Do not keep one, neither as a key of a table nor as a value, and make a new
   writer for the change tracker, which knows nodes by their ids.
 - `let kept = e.mark()` and later `e.reset_to(kept)` drop only what came after `mark`: the new nodes, and what became known about any node, also about one of a file. The older new nodes themselves and their originals must not change in between, but they can be
-  printed and cloned. In Go, what is known about the node of a file stays for as long as the context.
+  printed and cloned. In Go, what is known about the node of a file stays for as long as the context. Only the last mark counts, so a cache can move its mark forward for ever.
+- A copy of a `SourceFile` starts without diagnostics. `e.at(f).found_lists_of(copy)` has the ones that it gets, and `lists_of(file)` what it shares with the original, such as its references.
 - `e.deep_clone_node(f, node)` is Go's `DeepCloneNode`, `e.clone_node(f, node)` its `node.Clone`. The second one costs little: it copies the words.
 
 What a checker (2d) must do:

@@ -388,7 +388,8 @@ function genUpdate(out, n) {
         const f = l.byName.get(m.name);
         if (f.storage === "string") throw new Error(`Update${n.name} has a text`);
         params.push(`${p}: ${fieldType(f)}`);
-        same.push(`${p} == a.${prefix}_${f.blood}(n)`);
+        const old = `a.${prefix}_${f.blood}(n)`;
+        same.push(["nodes", "strings"].includes(f.storage) ? `${p}.is_same(${old})` : `${p} == ${old}`);
     }
     const kind = args.includes("a.kind(n)");
     const create = (name) => `e.own.new_${name}(${args.join(", ").replace("a.kind(n)", "kind")})`;

@@ -165,7 +165,9 @@ const bigInt = (r) => `${r.chance(0.4) ? "-" : ""}${r.chance(0.7) ? r.pick(BIGIN
 
 const LITERALS = ["0", "1", "2", "3", "7", "10", "31", "32", "33", "0.5", ".1", "1.", "1e3", "1e21", "1e-7", "1e308", "1e309", "5e-324", "0x10", "0b101", "0o17", "1_000", "4294967295", "2147483648", "9007199254740993", "0xffffffffffffffffff", "123456789012345680000"];
 const PARTS = ["a", "b", " ", "", "é", "\u{1f600}", "\\n", "\\u0041", "\\u{1F600}", "\\ud83d", "\\ude00", "\\ud83d\\ude00", "\\x41", "\\\n", "\\0", "\\\\", "\\'", "\\`", "\\$", "1"];
-const OPERATORS = ["+", "+", "+", "-", "*", "/", "%", "**", "|", "&", "^", "<<", ">>", ">>>", "&&", "||", "??", ",", "==", "<", "="];
+const OPERATORS = ["+", "+", "+", "-", "*", "/", "%", "|", "&", "^", "<<", ">>", ">>>", "&&", "||", "??", ",", "==", "<", "="];
+// For another fraction, Go's answer is not the same on each processor. The check `number` has those.
+const POWERS = ["0", "1", "2", "3", "33", "1e3", "0.5", "-0.5", "-1", "-7", "Infinity", "NaN", "missing", "'2'"];
 const ENTITIES = ["A", "B", "C", "x", "y", "E.A", "E.B", 'E["C"]', "E['A']", "F.A", "E[A]", "E[`A`]", "Infinity", "NaN", "-Infinity", "yes", "no", "big", "zero", "missing", "a.b.c", "x.y", "f().a", "this.x", "E?.A"];
 const parts = (r) => many(r, 3, () => r.pick(PARTS)).join("");
 function expression(r, depth) {
@@ -174,6 +176,7 @@ function expression(r, depth) {
     return oneOf(r, [
         ...Array(5).fill(() => `${deeper()} ${r.pick(OPERATORS)} ${deeper()}`),
         ...Array(3).fill(() => `(${deeper()})`),
+        () => `((${deeper()}) ** (${r.pick(POWERS)}))`,
         ...Array(2).fill(() => `${r.pick(["-", "+", "~", "-", "~", "!", "++", "typeof "])}${r.chance(0.7) ? `(${deeper()})` : deeper()}`),
         ...Array(3).fill(() => `\`${parts(r)}${many(r, 3, () => `\${${deeper()}}${parts(r)}`).join("")}\``),
         () => r.pick([`(${deeper()} as any)`, `(<any>${deeper()})`, `(${deeper()})!`, `(${deeper()} satisfies number)`, `/** @type {number} */ (${deeper()})`, `(x = ${deeper()})`, `(1, ${deeper()})`, `f(${deeper()})`, `[${deeper()}]`, "null", "/x/", "10n", "true"]),
@@ -217,20 +220,24 @@ function compareFlags() {
 const show = (hex) => JSON.stringify(Buffer.from(hex, "hex").toString()).slice(0, 1500);
 const decode = (word) => word.replace(/=(\S*)/, (_, list) => `=${list.split(",").map(show)}`);
 
-/// Go fuses `a * b + c` on arm64 and not on amd64, so `**` can end in other bits there. Blood gives the answer of arm64 on every processor. So on
-/// another one the last bits of `**` may differ (by 4 at most in 500,000 questions), and nothing else. For a base below 2^-1022, Go's logarithm for
-/// amd64 is wrong, so there the answer can be another number. Go asks for it only if the exponent has a fraction and is not 0.5 or -0.5.
+/// Go fuses `a * b + c` on arm64 and not on amd64, so its logarithm can end in other bits there. Blood gives the answer of arm64 on every processor.
+/// Go's `**` asks for the logarithm only of a finite base above 0, and if the exponent has a fraction and is not 0.5 or -0.5. So only then the last bits may
+/// differ on another processor. An error in the last bit of the logarithm grows with the number that `Exp` gets, and so does the limit here. For a base
+/// below 2^-1022, Go's logarithm for amd64 is wrong, so there the answer can be any number.
 function isSame(question, go, blood) {
+    if (go === blood) return true;
     const name = "exponentiate=";
-    const [a, b] = [go, blood ?? ""].map((line) => line.split(" "));
     const bits = (hex) => BigInt(`0x${Buffer.from(hex, "hex")}`);
     const isClose = (x, y) => {
-        if (!x.startsWith(name) || !y.startsWith(name)) return false;
-        const [p, q] = [x, y].map((word) => word.slice(name.length)).map((hex) => (hex === NAN ? -100n : bits(hex)));
+        if (![x, y].every((word) => word.startsWith(name) && word !== name + NAN)) return false;
         const [base, exponent] = question.split(" ").slice(1, 3).map((hex) => toNumber(bits(hex)));
-        if (base > 0 && base < 2 ** -1022 && Number.isFinite(exponent) && !Number.isInteger(exponent) && Math.abs(exponent) !== 0.5) return p >= 0n && q >= 0n;
-        return p - q <= 8n && q - p <= 8n;
+        if (!(base > 0 && base < Infinity && Number.isFinite(exponent)) || Number.isInteger(exponent) || Math.abs(exponent) === 0.5) return false;
+        const [p, q] = [x, y].map((word) => bits(word.slice(name.length)));
+        const fraction = Math.abs(exponent) % 1;
+        const limit = BigInt(4 + Math.ceil(4 * Math.min(fraction, 1 - fraction) * Math.abs(Math.log(base))));
+        return base < 2 ** -1022 || (p - q <= limit && q - p <= limit);
     };
+    const [a, b] = [go, blood ?? ""].map((line) => line.split(" "));
     return a.length === b.length && a.every((word, i) => word === b[i] || isClose(word, b[i]));
 }
 const toNumber = (bits) => new Float64Array(BigUint64Array.of(bits).buffer)[0];

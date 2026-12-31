@@ -131,6 +131,7 @@ test "what became known about an old node since a mark is forgotten" {
     e.set_emit_flags(second, EmitFlags.SingleLine);
     e.add_synthetic_leading_comment(second, .MultiLineCommentTrivia, "old", false);
     let kept = e.mark();
+    let oldest = kept.number;
     for _ in 0..3 {
         for node in [first, second] {
             e.set_snippet_element(node, SnippetElement { kind: .TabStop, order: 1 });
@@ -146,6 +147,50 @@ test "what became known about an old node since a mark is forgotten" {
         assert print_statement(mut e, mut p, f, first) == "a;";
         assert print_statement(mut e, mut p, f, second) == "/*old*/ b;";
     }
+
+    // What moves from an old node to a new one, or is cleared, comes back too.
+    let types = e.new_node_list([]);
+    e.set_display_type_arguments(first, .Some(types));
+    e.add_emit_helper(first, [.Rest]);
+    kept = e.mark();
+    let target = e.new_identifier("target");
+    e.move_emit_helpers(first, target, { _ => true });
+    e.clear_display_type_arguments();
+    assert e.get_emit_helpers(first).is_empty();
+    assert e.display_type_arguments(first).is_none();
+    e.reset_to(kept);
+    assert e.get_emit_helpers(first).len() == 1;
+    assert e.display_type_arguments(first) == .Some(types);
+    e.clear_display_type_arguments();
+    assert e.display_type_arguments(first).is_none();
+
+    // The list of nodes with type arguments for display doesn't grow, and has none that lost them again.
+    e.reset_to(kept);
+    let third = e.new_identifier("third");
+    let mark = e.mark();
+    for _ in 0..100 {
+        e.clear_display_type_arguments();
+        for node in [first, second, third] { e.set_display_type_arguments(node, .Some(types)); }
+        e.reset_to(mark);
+        assert e.displayed.len() == 1;
+        assert e.display_type_arguments(first) == .Some(types);
+        assert e.display_type_arguments(second).is_none();
+    }
+
+    // A cache moves its mark again and again.
+    for i in 0..1000u32 {
+        e.set_emit_flags(first, i);
+        e.set_token_source_map_range(first, .SemicolonToken, core.new_text_range(i, i));
+        kept = e.mark();
+    }
+    assert e.changed_links.is_empty() && e.changed_extras.is_empty();
+    assert e.extras.len() < 5;
+    assert e.emit_flags(first) == 999;
+
+    // A mark of before `reset` is never the same as one after it.
+    e.reset();
+    let next = e.mark();
+    assert next.number > kept.number && next.number != oldest;
 }
 
 test "a copy of a file made by code has its own diagnostics" {
@@ -161,6 +206,20 @@ test "a copy of a file made by code has its own diagnostics" {
     e.own.add_js_diagnostics(again, [ast.new_diagnostic(core.TextRange.UNDEFINED, diagnostics.STATEMENT_EXPECTED, [])]);
     let a = e.at(f);
     assert [a.file(n).js_diagnostics.count for n in [file, copy, again]] == [1, 0, 1];
+}
+
+test "a copy of a file of the program has its own diagnostics" {
+    let ids = ast.IdSpace.new();
+    let (tree, root) = parse_and_bind("/a.js", "a;", core.unwrap(ids.take(1 << 16)));
+    tree.add_js_diagnostics(root, [ast.new_diagnostic(core.TextRange.UNDEFINED, diagnostics.EXPRESSION_EXPECTED, [])]);
+    let forest = ast.Forest.new([tree]);
+    let f = forest.open();
+    let e = EmitContext.new(core.unwrap(ids.take(1 << 16)));
+    let copy = e.clone_node(f, root);
+    e.own.add_js_diagnostics(copy, [ast.new_diagnostic(core.TextRange.UNDEFINED, diagnostics.STATEMENT_EXPECTED, [])]);
+    let a = e.at(f);
+    assert [d.text() for d in a.file(copy).js_diagnostics.of(a.found_lists_of(copy).js_diagnostics)] == ["Statement expected."];
+    assert [d.text() for d in a.file(root).js_diagnostics.of(a.found_lists_of(root).js_diagnostics)] == ["Expression expected."];
 }
 
 /// Go reads the text of a node with a position from the file, whatever the name was made from.
@@ -191,6 +250,11 @@ test "an updated declaration from JSDoc keeps its kind" {
     let (from, to) = (e.new_string_literal("a"), e.new_string_literal("b"));
     let imported = e.own.new_js_import_declaration(.None, .None, from, .None);
     assert e.own.kind(e.update_import_declaration(f, imported, .None, .None, to, .None)) == .JSImportDeclaration;
+    let empty = e.own.new_nodes([]);
+    let list = e.own.new_syntax_list(empty);
+    let other = e.own.new_nodes([]);
+    assert other.start != empty.start;
+    assert e.update_syntax_list(f, list, other) == list; // nothing changed
     let ordinary = e.own.new_import_declaration(.None, .None, from, .None);
     assert e.own.kind(e.update_import_declaration(f, ordinary, .None, .None, to, .None)) == .ImportDeclaration;
 }
