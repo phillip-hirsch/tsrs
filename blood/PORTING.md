@@ -307,7 +307,8 @@ What a checker (2d) must do:
 - The nodes and symbols that live as long as the checker belong in the `Ast` of the checker, and not in an `EmitContext`. A reader has room for two trees, a forest and one own `Ast`. If the node builder needs to read synthetic nodes of both at once, add a third view to `ast.Both`
   and measure it: its test for "not in the forest" is the slow way already.
 - If a table of the checker has a node of an `EmitContext` as a key or a value, clear it together with the context, or keep the nodes with a mark. `links` of Go's node builder has both: its keys are mostly nodes of files, and its values have the cached nodes.
-- Keep one `Printer` for each set of options and call `reset(options)`. Go makes a new one each time. `Printer.new` is cheap too, but starts without memory for texts.
+- Keep one `Printer` for each set of options and call `reset(options)` before each text. Go makes a new one each time. It must be done after a `reset` or `reset_to` of the context, since the printer remembers names by the ids of nodes. If it is missing, the
+  next `write` stops the program. `Printer.new` is cheap too, but starts without memory for texts.
 - `p.set_symbol(identifier, symbol)` is Go's `IdToSymbol`. With `w.record_parts()` the `TextWriter` writes down each piece with its kind and symbol. That stands for the writers that Go's language service and baselines implement themselves.
 - Go's interfaces `EmitResolver` and `EmitHost` have no counterpart: code that uses them can name the checker and the program. Their result types are in `emitresolver.blood`, and the `SymbolTracker` is a trait in `nodebuilder`.
 - A generated name differs from all names in the file (`e.is_file_level_unique_name`). They are collected once for each file. No one sets Go's `HasGlobalName`, so it is left out.

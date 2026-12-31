@@ -571,7 +571,7 @@ func (t *changer) move(node *ast.Node) *ast.Node {
 func printKept(file *ast.SourceFile, seed uint32) string {
 	var sb strings.Builder
 	ec := printer.NewEmitContext()
-	p := printer.NewPrinter(printer.PrinterOptions{}, printer.PrintHandlers{}, ec)
+	var p *printer.Printer
 	c := choicesOf(file, seed)
 	print := func(node *ast.Node) {
 		w := printer.NewTextWriter("\n", 0)
@@ -580,6 +580,7 @@ func printKept(file *ast.SourceFile, seed uint32) string {
 	}
 	var cache []*ast.Node
 	for i, statement := range file.Statements.Nodes[:min(len(file.Statements.Nodes), 60)] {
+		p = printer.NewPrinter(printer.PrinterOptions{}, printer.PrintHandlers{}, ec)
 		node := ec.Factory.DeepCloneNode(statement)
 		if c.below(2) == 0 {
 			ec.AddEmitFlags(node, printer.EFSingleLine)
@@ -588,6 +589,9 @@ func printKept(file *ast.SourceFile, seed uint32) string {
 		name := ec.Factory.NewUniqueName("name")
 		ec.SetDisplayTypeArguments(name, ec.Factory.NewNodeList([]*ast.Node{ec.Factory.NewKeywordTypeNode(ast.KindAnyKeyword)}))
 		named := ec.Factory.NewExpressionStatement(name)
+		// The printer remembers this one by the node, and the other one by a number.
+		of := ec.Factory.NewGeneratedNameForNode(ec.Factory.NewIdentifier(fmt.Sprintf("of%d", c.below(9))))
+		print(ec.Factory.NewExpressionStatement(of))
 		print(node)
 		print(named)
 		for _, cached := range cache {
@@ -1112,14 +1116,17 @@ func printFactory(file *ast.SourceFile, seed uint32) string {
 			add(f.NewObjectLiteralExpression(f.NewNodeList([]*ast.Node{accessor}), coin()))
 		// Names with the same prefix and suffix count together. A lone hash is dropped, but doesn't count as none.
 		case 71:
-			affixes := []string{"", "#", "a", "#a"}
+			affixes := []string{"", "#", "a", "#a", "##", "##a"}
 			var names []*ast.Node
 			for n := c.below(5); n > 0; n-- {
-				options := printer.AutoGenerateOptions{Prefix: affixes[c.below(4)], Suffix: affixes[c.below(4)]}
+				options := printer.AutoGenerateOptions{Prefix: affixes[c.below(6)], Suffix: affixes[c.below(6)]}
 				if coin() {
 					names = append(names, f.NewTempVariableEx(options))
 				} else {
-					private := f.NewGeneratedPrivateNameForNodeEx(f.NewVoidZeroExpression(), options)
+					private := f.NewUniquePrivateNameEx("###x", options)
+					if coin() {
+						private = f.NewGeneratedPrivateNameForNodeEx(f.NewVoidZeroExpression(), options)
+					}
 					names = append(names, f.NewPropertyAccessExpression(name(), nil, private, ast.NodeFlagsNone))
 				}
 			}
