@@ -249,12 +249,18 @@ pub fn Ast.file_count(a: Ast) -> u64 { a.store.files.len() }
 /// The words its ids can reach, at most 16 GB.
 fn Ast.max_words(a: Ast) -> u64 { a.store.mask.to_u64() }
 
-/// Makes `words` twice as long, or more if that has no room for `count` more.
+// The pages of so many new words take no memory until they are written.
+priv const LARGE_TREE: u64 = 1 << 16;
+priv const HUGE_TREE: u64 = 1 << 22;
+
+/// Makes `words` twice as long, or more if that has no room for `count` more. The old words stay in memory until they are copied, so a tree that is
+/// not small any more gets room for all that it will probably need.
 @cold
 priv fn Ast.grow(mut a: Ast, count: u64) {
     let used = a.store.used.to_u64();
     assert(used + count <= a.max_words());
-    let words = Vec.filled(core.min(used + core.max(used, count), a.max_words()), 0u32);
+    let more = if used >= LARGE_TREE && used < HUGE_TREE { 15 * used } else { used };
+    let words = Vec.filled(core.min(used + core.max(more, count), a.max_words()), 0u32);
     for i in 0..used { words[i] = a.store.words[i]; }
     a.store.words = words;
 }
@@ -491,10 +497,17 @@ priv const IDENTIFIER_FLOW: u64 = FLOW_NODE_SLOT[Kind.Identifier.to_u32()].to_u6
 /// For a node whose length does not fit in its first word, or that ends before it starts. It is called when the node is
 /// written, so that the common way keeps nothing alive across the call.
 @cold
-priv fn Ast.keep_long_end(mut a: Ast, n: NodeId, end: u32) {
+fn Ast.keep_long_end(mut a: Ast, n: NodeId, end: u32) {
     let h = a.header(n);
     h[KIND] = h[KIND] & KIND_MASK | LONG << LENGTH_SHIFT;
     a.store.lists.long_ends.insert(n.ix, end);
+}
+
+/// For a node whose first words are a copy of another's: it has no parent yet. Returns whether `keep_long_end` must follow.
+fn Ast.start_copy(mut a: Ast, n: NodeId) -> bool {
+    let h = a.header(n);
+    h[PARENT] = 0;
+    h[KIND] >> LENGTH_SHIFT == LONG
 }
 
 pub fn Ast.kind<S: TreeStore>(a: Ast<S>, n: NodeId) -> Kind { Kind.from_u32(a.word(n.ix, KIND) & KIND_MASK) }
@@ -506,8 +519,9 @@ pub fn Ast.pos<S: TreeStore>(a: Ast<S>, n: NodeId) -> u32 { a.word(n.ix, POS) }
 @inline
 @overflow(wrap)
 pub fn Ast.end<S: TreeStore>(a: Ast<S>, n: NodeId) -> u32 {
-    let length = a.word(n.ix, KIND) >> LENGTH_SHIFT;
-    if length == LONG { a.long_end(n) } else { a.pos(n) + length }
+    let w = a.view_words(n.ix, POS + 1);
+    let length = w[KIND] >> LENGTH_SHIFT;
+    if length == LONG { a.long_end(n) } else { w[POS] + length }
 }
 @cold
 priv fn Ast.long_end<S: TreeStore>(a: Ast<S>, n: NodeId) -> u32 { a.holder(n.ix).lists.long_ends.get(n.ix) ?? core.NO_POS }
@@ -574,8 +588,16 @@ pub fn Ast.climb<S: TreeStore>(a: Ast<S>, start: NodeId, stops: [u8; 512]) -> Cl
     }
 }
 
-pub fn Ast.loc<S: TreeStore>(a: Ast<S>, n: NodeId) -> core.TextRange {
-    core.TextRange { pos: a.pos(n), end: a.end(n) }
+@inline
+pub fn Ast.loc<S: TreeStore>(a: Ast<S>, n: NodeId) -> core.TextRange { { let (_, loc) = a.kind_and_loc(n); loc } }
+
+/// The kind and the range of a node, with one search for it.
+@inline
+@overflow(wrap)
+pub fn Ast.kind_and_loc<S: TreeStore>(a: Ast<S>, n: NodeId) -> (Kind, core.TextRange) {
+    let w = a.view_words(n.ix, POS + 1);
+    let length = w[KIND] >> LENGTH_SHIFT;
+    (Kind.from_u32(w[KIND] & KIND_MASK), core.TextRange { pos: w[POS], end: if length == LONG { a.long_end(n) } else { w[POS] + length } })
 }
 
 pub fn Ast.set_flags(mut a: Ast, n: NodeId, flags: u32) { a.store.words[a.word_at(n.ix) + FLAGS] = flags; }

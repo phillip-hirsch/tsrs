@@ -5,6 +5,7 @@ namespace printer;
 /// after the other. The files themselves are a parameter `f` of each function and not a field, as in a checker.
 pub struct EmitContext {
     pub own: ast.Ast
+    originals: Vec<u32> // of the nodes of `own`, by the place of the node in `own` / 4, 0 for none. May end earlier.
     links: core.LinkStore<NodeLinks>
     auto_generate: Vec<AutoGenerateInfo> // the first one stands for none
     extras: Vec<EmitExtra> // the first one stands for none
@@ -19,7 +20,7 @@ pub struct EmitContext {
 /// Go has a map from nodes for each of the fields. One look finds all of them here. 0 stands for none.
 @derive(Copy)
 struct NodeLinks {
-    original: u32
+    original: u32 // only of a node that is not of `own`
     text_source: u32
     display: u32
     assigned_name: u32
@@ -130,6 +131,7 @@ pub fn EmitContext.new(range: ast.IdRange) -> EmitContext {
     let _ = own.set_new_flags(ast.NodeFlags.Synthesized); // Go's `onCreate`
     EmitContext {
         own,
+        originals: [],
         links: core.LinkStore.new(NodeLinks.NONE),
         auto_generate: [AutoGenerateInfo { flags: 0, id: 0, prefix: core.Text.EMPTY, suffix: core.Text.EMPTY, node: .None }],
         extras: [EmitExtra.new()],
@@ -145,6 +147,7 @@ pub fn EmitContext.new(range: ast.IdRange) -> EmitContext {
 /// Drops all nodes and what is known about nodes, and keeps the memory for the next file.
 pub fn EmitContext.reset(mut e: EmitContext) {
     e.own.drop_all();
+    e.originals.clear();
     e.links.clear();
     e.auto_generate.truncate(1);
     e.extras.truncate(1);
@@ -474,22 +477,32 @@ fn EmitContext.get_node_for_generated_name_worker(e: EmitContext, f: ast.ForestR
 /// NOTE: This is the equivalent to `setOriginalNode` in Strada.
 pub fn EmitContext.set_original(mut e: EmitContext, node: ast.NodeId, original: ast.NodeId) { e.set_original_ex(node, original, false); }
 
-pub fn EmitContext.unset_original(mut e: EmitContext, node: ast.NodeId) {
-    let i = e.link(node);
-    e.links.values[i].original = 0;
+pub fn EmitContext.unset_original(mut e: EmitContext, node: ast.NodeId) { if e.original(node).is_some() { e.write_original(node, 0); } }
+
+/// Most nodes that code makes have an original and nothing else, so it has a small table of its own.
+priv fn EmitContext.write_original(mut e: EmitContext, node: ast.NodeId, original: u32) {
+    if !e.own.owns(node.ix) {
+        let i = e.link(node);
+        e.links.values[i].original = original;
+        return;
+    }
+    let i = place_of_original(e.own, node);
+    while i >= e.originals.len() { e.originals.push(0); }
+    e.originals[i] = original;
 }
+
+@inline(always)
+priv fn place_of_original(own: ast.Ast, node: ast.NodeId) -> u64 { own.word_at(node.ix) / 4 }
 
 pub fn EmitContext.set_original_ex(mut e: EmitContext, node: ast.NodeId, original: ast.NodeId, allow_overwrite: bool) {
     assert(original != ast.NodeId.NONE); // Original cannot be nil.
-    let i = e.link(node);
-    let existing = e.links.values[i].original;
-    if existing != 0 {
-        assert(allow_overwrite || existing == original.ix); // Original node already set.
-        e.links.values[i].original = original.ix;
-        return;
-    }
+    let existing = e.original(node);
+    assert(existing.is_none() || allow_overwrite || existing == .Some(original)); // Original node already set.
+    e.write_original(node, original.ix);
+    if existing.is_some() || e.has_no_links() { return; }
     let from = e.links_of(original);
-    e.links.values[i].original = original.ix;
+    if from.display == 0 && from.flags & HAS_EMIT_NODE == 0 { return; }
+    let i = e.link(node);
     if from.display != 0 { e.links.values[i].display = from.display; }
     if from.flags & HAS_EMIT_NODE == 0 { return; }
     // Go `emitNode.copyFrom`. It leaves out the comments and the type node.
@@ -509,7 +522,11 @@ pub fn EmitContext.set_original_ex(mut e: EmitContext, node: ast.NodeId, origina
 /// Gets the original node for a given node.
 ///
 /// NOTE: This is the equivalent to reading `node.original` in Strada.
-pub fn EmitContext.original(e: EmitContext, node: ast.NodeId) -> Option<ast.NodeId> { ast.NodeId.from_slot(e.links_of(node).original) }
+pub fn EmitContext.original(e: EmitContext, node: ast.NodeId) -> Option<ast.NodeId> {
+    if !e.own.owns(node.ix) { return ast.NodeId.from_slot(e.links_of(node).original); }
+    let i = place_of_original(e.own, node);
+    if i < e.originals.len() { ast.NodeId.from_slot(e.originals[i]) } else { .None }
+}
 
 /// Gets the most original node associated with this node by walking Original pointers.
 ///
@@ -530,7 +547,7 @@ pub fn EmitContext.parse_node(e: EmitContext, f: ast.ForestReader, node: ast.Nod
     .Some(original)
 }
 
-/// Whether nothing is known about any node.
+/// Whether nothing is known about any node, apart from its original.
 @inline(always)
 fn EmitContext.has_no_links(e: EmitContext) -> bool { e.links.values.len() == 1 }
 

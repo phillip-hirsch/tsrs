@@ -72,6 +72,43 @@ function literals(random) {
     return Array.from({ length: 1 + random.below(12) }, line).join(random.of(["\n", "\r\n", " ", "\n// x\n"]));
 }
 
+const OPERATORS = [
+    ",", "=", "+=", "**=", "&&=", "??=", "||", "??", "&&", "|", "^", "&", "==", "!==", "<", ">=", "instanceof", "in", "<<", ">>>", "+", "+", "-", "*", "*", "/", "%", "**", "as any as", "satisfies any as",
+];
+
+/// Expressions and types with parentheses around each part. The mode `change` removes most of them, and the printer has to put back those that are needed.
+function parenthesized(random) {
+    const type = (depth) => {
+        const inner = () => `(${type(depth - 1)})`;
+        if (depth === 0) return random.of(["A", "B.C", "string", "1", "-1", "'a'", "this", "typeof a", "void", "[a?: B, ...C[]]", "{ a: B }", "`a${B}`", "unique symbol"]);
+        return random.of([
+            () => `${inner()} | ${inner()}`, () => `${inner()} & ${inner()}`, () => `| ${inner()}`, () => `& ${inner()}`, () => `${inner()}[]`, () => `${inner()}["a"]`, () => `keyof ${inner()}`, () => `readonly ${inner()}[]`,
+            () => `(a: ${inner()}) => ${inner()}`, () => `new (a?: ${inner()}) => ${inner()}`, () => `abstract new () => ${inner()}`, () => `${inner()} extends ${inner()} ? ${inner()} : ${inner()}`,
+            () => `${inner()} extends (infer U extends ${inner()}) ? U : never`, () => `A extends (infer U) ? ${inner()} : B`, () => `[${inner()}?, ...${inner()}[]]`, () => `{ [K in ${inner()} as ${inner()}]?: ${inner()} }`, () => `A<${inner()}, ${inner()}>`,
+            () => `(a: any) => a is ${inner()}`, () => `(<T extends ${inner()}>(a: T) => T)`, () => `typeof a<${inner()}>`, () => `import("a").B<${inner()}>`,
+        ])();
+    };
+    const expression = (depth) => {
+        const inner = () => `(${expression(depth - 1)})`;
+        if (depth === 0) return random.of(["a", "1", "1.5", "0x10", "1e3", "10n", "'s'", "'t'", "`t`", "/r/", "null", "this", "{}", "{ a: 1 }", "[]", "function () {}", "class {}", "new.target", "import.meta", "a.b", "let", "async", "() => {}", "a?.b", "a?.()", "new A", "new A()", "<any>a", "import('a')", "(class { })"]);
+        return random.of([
+            () => `${inner()} ${random.of(OPERATORS)} ${inner()}`, () => `${inner()} ${random.of(OPERATORS)} ${inner()}`, () => `${inner()} ${random.of(OPERATORS)} ${inner()}`, () => `'s' + (${random.of(["'t' + 'u'", "1 + 2", "`t` + `u`", "a + 'b'"])})`,
+            () => `${random.of(["-", "+", "~", "!", "typeof ", "void ", "delete ", "await ", "++", "--", "<any>", "...[] = "])}${inner()}`, () => `- (${random.of(["-1", "--a", "+a", "1", "- -b"])})`, () => `+ (${random.of(["+1", "++a", "-a", "1"])})`, () => `${inner()}${random.of(["++", "--", "!", " as any", " satisfies any", " as const"])}`,
+            () => `${inner()} ? ${inner()} : ${inner()}`, () => `${inner()}.b`, () => `${inner()}?.b`, () => `${inner()}[${inner()}]`, () => `${inner()}?.[${inner()}]`, () => `${inner()}(${inner()}, ...${inner()})`, () => `${inner()}?.(${inner()})`, () => `${inner()}<A>(${inner()})`,
+            () => `new ${inner()}`, () => `new ${inner()}(${inner()})`, () => `new ${inner()}<A>()`, () => `new (${inner()}.b.c())`, () => `new (a().b[${inner()}])()`, () => `${inner()}\`t${"${"}${inner()}}\``, () => `(a, b = ${inner()}) => ${inner()}`, () => `async a => ${inner()}`,
+            () => `[${inner()}, ...${inner()}]`, () => `{ a: ${inner()}, [${inner()}]: ${inner()}, ...${inner()} }`, () => `function* () { yield ${inner()}; yield* ${inner()}; return ${inner()}; }`, () => `class extends ${inner()} { static a = ${inner()}; }`, () => `${inner()}<A>`,
+            () => `async function* () { for await (const x of ${inner()}) await ${inner()}; }`, () => `import(${inner()}, ${inner()})`,
+        ])();
+    };
+    const e = () => `(${expression(random.below(4))})`;
+    const line = () => random.of([
+        () => `${e()};`, () => `${e()};`, () => `${e()};`, () => `x = ${e()};`, () => `type T${random.below(99)} = (${type(random.below(4))});`, () => `let x: (${type(random.below(4))}) = ${e()};`, () => `export default ${e()};`, () => `throw ${e()};`,
+        () => `for (${e()}; ${e()}; ${e()});`, () => `for (x in ${e()});`, () => `for (x of ${e()});`, () => `for (var i = ${e()} in b);`, () => `if (${e()}) ${e()}; else ${e()};`, () => `switch (${e()}) { case ${e()}: }`, () => `@${e()} class C extends ${e()} { @${e()} a = ${e()}; [${e()}]() {} }`,
+        () => `interface I extends A<(${type(2)})> { a: (${type(2)}); }`, () => `<a b={${e()}} {...${e()}}>{${e()}}</a>;`, () => `enum E { a = ${e()} }`, () => `label: ${e()};`, () => `export = ${e()};`,
+    ])();
+    return Array.from({ length: 1 + random.below(10) }, line).join("\n");
+}
+
 const DEEP = 1000;
 const LONG = 4000;
 /// Trees that are very long or very deep. Go takes time with the square of the depth in some modes, so no more than this.
@@ -134,7 +171,8 @@ export function writeTexts(folder, tests, seed, count) {
     for (const [input, isJsx] of unitInputs()) write(`${list.length}.${isJsx ? "tsx" : "ts"}`, input, "-");
     requireValue(list.length > 500, "found no inputs in printer_test.go");
     while (list.length < count) {
-        const kind = random.below(5);
+        const kind = random.below(6);
+        if (kind === 5) { write(`${list.length}.${random.of(["ts", "tsx"])}`, parenthesized(random), "-"); continue; }
         if (kind === 0) { write(`${list.length}.tsx`, literals(random), "-"); continue; }
         const [file, flags = "-"] = random.of(lines).split("\t");
         // Large files take long and hold little that is new.

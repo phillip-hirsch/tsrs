@@ -95,6 +95,7 @@ struct DetachedCommentsInfo {
 /// Go's `commentState` and `sourceMapState`, which are nil if the flag is not set.
 @derive(Copy)
 struct PrinterState {
+    kind: ast.Kind // of the current node
     has_comments: bool
     has_source_maps: bool
     has_token_source_map_range: bool // captures whether the source map range was set for the current node
@@ -109,6 +110,7 @@ struct PrinterState {
 }
 
 const PrinterState.EMPTY: PrinterState = PrinterState {
+    kind: .Unknown,
     has_comments: false,
     has_source_maps: false,
     has_token_source_map_range: false,
@@ -672,16 +674,7 @@ priv fn write_multi_line_comment(mut w: TextWriter, text: [u8], line_map: [u32],
 
         // Write the comment line text
         let end = core.min(loc_end, next_line_start);
-        let scan = pos;
-        while scan < end {
-            let (ch, size) = stringutil.decode_rune(text[scan..end]);
-            if size == 0 { break; }
-            if stringutil.is_line_break(ch) {
-                end = scan;
-                break;
-            }
-            scan += size;
-        }
+        if pos < end { end = scanner.line_end_before(text, pos, end); }
         let current_line_text = stringutil.trim_space(text[pos..end]);
         if current_line_text.len() > 0 {
             w.write(current_line_text, .Comment);
@@ -1380,6 +1373,8 @@ priv fn Printer.write_worker(mut p: Printer, mut e: EmitContext, f: ast.ForestRe
 @inline
 priv fn Printer.emit_comments_before_node(mut p: Printer, e: EmitContext, f: ast.ForestReader, node: ast.NodeId, kind: ast.Kind, mut state: PrinterState) {
     if p.comments_disabled || kind == .SourceFile { return; }
+    // Nothing to write or to restore, as for most nodes that code makes.
+    if state.comment_range.pos == state.comment_range.end && state.emit_flags & EmitFlags.NoNestedComments == 0 && state.extra == 0 && state.type_node == 0 { return; }
     state.has_comments = true;
     state.container_pos = p.container_pos;
     state.container_end = p.container_end;
@@ -1833,15 +1828,14 @@ fn Printer.enter_node(mut p: Printer, e: EmitContext, f: ast.ForestReader, node:
 
 @inline
 fn Printer.exit_node(mut p: Printer, e: EmitContext, f: ast.ForestReader, node: ast.NodeId, previous_state: PrinterState) {
-    if previous_state.has_source_maps || previous_state.has_comments { p.exit_node_worker(e, f, node, previous_state); }
+    if previous_state.has_source_maps || previous_state.has_comments { p.exit_node_worker(e, f, previous_state); }
     if p.writer.mode == .ChangeTracker { p.writer.set_end(node.ix); }
 }
 
 @inline(never)
-priv fn Printer.exit_node_worker(mut p: Printer, e: EmitContext, f: ast.ForestReader, node: ast.NodeId, state: PrinterState) {
-    let kind = e.at(f).kind(node);
-    p.emit_source_maps_after_node(e, f, kind, state);
-    p.emit_comments_after_node(e, f, kind, state);
+priv fn Printer.exit_node_worker(mut p: Printer, e: EmitContext, f: ast.ForestReader, state: PrinterState) {
+    p.emit_source_maps_after_node(e, f, state.kind, state);
+    p.emit_comments_after_node(e, f, state.kind, state);
 }
 
 /// Go also has `exitTokenNode`, which is the same as `exit_node`.
@@ -1856,8 +1850,8 @@ fn Printer.enter_token_node(mut p: Printer, e: EmitContext, f: ast.ForestReader,
 @inline(never)
 priv fn Printer.enter_node_worker(mut p: Printer, e: EmitContext, f: ast.ForestReader, node: ast.NodeId, flags: u32, mut state: PrinterState) {
     let a = e.at(f);
-    let kind = a.kind(node);
-    let loc = a.loc(node);
+    let (kind, loc) = a.kind_and_loc(node);
+    state.kind = kind;
     state.comment_range = loc;
     state.source_map_range = loc;
     if !e.has_no_links() {

@@ -169,8 +169,7 @@ pub fn EmitContext.visit_each_child<T, V: NodeVisitor<T> + ?Discard>(mut e: Emit
         changed = changed || new != old;
     }
     if !changed { return node; }
-    let updated = e.own.copy_node(f, node);
-    for i in start..end { e.own.set_any_slot(updated, ast.CHILD_SLOTS[i].to_u32() / 4, children[i - start]); }
+    let updated = e.own.copy_with_children(f, node, start, end, children);
     e.set_original(updated, node);
     updated
 }
@@ -355,44 +354,47 @@ pub fn EmitContext.visit_scoped_embedded_statement<T, V: NodeVisitor<T> + ?Disca
 // Deep clones
 //
 
-/// Go `NodeFactory.DeepCloneNode`: a copy of the whole tree without positions. The copy of a node that comes from a transformed tree knows its
-/// original. Go goes through a visitor that copies every node and list, whether something below it changed or not.
+/// Go `NodeFactory.DeepCloneNode`: a copy of the whole tree without positions. Go goes through a visitor that copies every node and list, whether
+/// something below it changed or not. Here a node is copied before its children, so that only the copy, which belongs to `e`, is read.
 pub fn EmitContext.deep_clone_node(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
-    let (start, end) = e.at(f).child_slots(node);
-    let children: [u32; 9] = [0; 9];
+    let clone = e.clone_node(f, node);
+    e.own.set_loc(clone, core.TextRange.UNDEFINED);
+    let (start, end) = e.own.child_slots(clone);
     for i in start..end {
         let c = ast.CHILD_SLOTS[i].to_u32();
-        let old = e.at(f).any_slot(node, c / 4);
+        let old = e.own.any_slot(clone, c / 4);
         if old == 0 { continue; }
-        children[i - start] = if c % 4 == 0 {
+        let copy = if c % 4 == 0 {
             e.deep_clone_node(f, ast.NodeId { ix: old }).ix
         } else if c % 4 == 1 {
             e.deep_clone_list(f, ast.ListId { ix: old }).ix
         } else {
-            let nodes = e.deep_clone_nodes(f, e.at(f).child_run(node, c));
-            e.own.new_nodes(nodes).start
+            let nodes = e.own.copy_run(f, e.own.child_run(clone, c));
+            e.deep_clone_nodes(f, nodes);
+            nodes.start
         };
+        e.own.set_any_slot(clone, c / 4, copy);
     }
-    let clone = e.clone_node(f, node);
-    for i in start..end { e.own.set_any_slot(clone, ast.CHILD_SLOTS[i].to_u32() / 4, children[i - start]); }
-    e.own.set_loc(clone, core.TextRange.UNDEFINED);
     clone
 }
 
-priv fn EmitContext.deep_clone_nodes(mut e: EmitContext, f: ast.ForestReader, nodes: ast.Nodes) -> Vec<ast.NodeId> {
-    let clones: Vec<ast.NodeId> = Vec.with_capacity(nodes.count.to_u64());
-    for i in 0..nodes.count { clones.push(e.deep_clone_node(f, e.at(f).at(nodes, i))); }
-    clones
+/// Puts deep clones in the places of `nodes`, which belong to `e`.
+priv fn EmitContext.deep_clone_nodes(mut e: EmitContext, f: ast.ForestReader, nodes: ast.Nodes) {
+    for i in 0..nodes.count {
+        let clone = e.deep_clone_node(f, e.own.at(nodes, i));
+        e.own.set_node_at(nodes, i, clone);
+    }
 }
 
 /// A position that says that the list which ends with this node had a comma after it.
 priv const TRAILING_COMMA: core.TextRange = core.TextRange { pos: 0xFFFF_FFFE, end: 0xFFFF_FFFE };
 
 priv fn EmitContext.deep_clone_list(mut e: EmitContext, f: ast.ForestReader, list: ast.ListId) -> ast.ListId {
-    let clones = e.deep_clone_nodes(f, e.at(f).nodes_of(list));
-    let copy = e.own.new_list_like(f, list, clones);
-    if e.at(f).has_trailing_comma(list) { e.own.set_loc(clones[clones.len() - 1], TRAILING_COMMA); }
-    if e.at(f).is_missing_list(list) { e.own.mark_missing_list(copy); }
+    let has_trailing_comma = e.at(f).has_trailing_comma(list);
+    let copy = e.own.copy_list(f, list);
     e.own.set_list_loc(copy, core.TextRange.UNDEFINED);
+    let nodes = e.own.nodes_of(copy);
+    e.deep_clone_nodes(f, nodes);
+    if has_trailing_comma { e.own.set_loc(e.own.at(nodes, nodes.count - 1), TRAILING_COMMA); }
     copy
 }
