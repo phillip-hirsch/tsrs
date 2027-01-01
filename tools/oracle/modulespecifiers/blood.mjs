@@ -38,7 +38,9 @@ async function askGo(go, file, scenarios) {
 /// Go walks the resolutions in the order of a map, and the first link to a directory names it. So it doesn't always give the same answer. Returns the
 /// projects where Blood gives none of the answers that Go gives in 200 runs.
 async function withoutUnstable(go, file, pairs) {
-    if (!pairs.length || pairs.length > 100) return pairs;
+    // Patterns have the same answer each time, and their project is long.
+    const arePatterns = pairs.every(({ scenario }) => scenario.requests.every(({ op }) => op === "excluded"));
+    if (arePatterns || pairs.length > 100) return pairs;
     const { kept } = await askGo(go, file, pairs.flatMap(({ scenario }) => Array(200).fill(scenario)));
     return pairs.filter(({ found }, i) => !kept.slice(i * 200, (i + 1) * 200).some(({ expected }) => isDeepStrictEqual(expected, found)));
 }
@@ -105,8 +107,7 @@ if (isMain(import.meta.url))
             const kinds = {};
             for (const { expected } of kept) for (const { kind } of expected.results) kinds[kind] = (kinds[kind] ?? 0) + 1;
             const pairs = kept.map(({ scenario, expected }, i) => ({ scenario, expected, found: found[i] })).filter(({ expected, found }) => !isDeepStrictEqual(expected, found));
-            // Patterns always have the same answer.
-            const left = name === "patterns" ? pairs : await withoutUnstable(go, path.join(OUT, `${name}-again.jsonl`), pairs);
+            const left = await withoutUnstable(go, path.join(OUT, `${name}-again.jsonl`), pairs);
             const wrong = report(left, Number(options.shown));
             different += wrong;
             console.log(`${name}: ${kept.length} projects, ${requests} requests, ${wrong} different, ${pairs.length - left.length} projects with one of the answers that Go gives in turn (${Object.entries(kinds).map(([kind, n]) => `${kind} ${n}`).join(", ")})`);
