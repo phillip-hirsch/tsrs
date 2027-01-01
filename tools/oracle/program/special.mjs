@@ -36,6 +36,33 @@ const linked = (link, compilerOptions, rest = {}) => ({
 });
 const folderLink = { [`${cwd}/node_modules/p1`]: { symlink: "/w/p1" } };
 
+/// A package whose files are links into two folders. One file is found by an import and by a type reference.
+const scattered = (source, types) => ({
+    name: `links of one package into two folders, ${json([source, types])}`,
+    files: {
+        [`${cwd}/tsconfig.json`]: json({ compilerOptions: { module: "esnext", moduleResolution: "bundler", types }, files: ["a.ts"] }),
+        [`${cwd}/a.ts`]: source,
+        [`${cwd}/node_modules/p/index.d.ts`]: { symlink: "/defs/p/index.d.ts" },
+        [`${cwd}/node_modules/p/mod.d.ts`]: { symlink: "/impl/p/mod.d.ts" },
+        "/defs/p/index.d.ts": "export {};\n",
+        "/impl/p/mod.d.ts": "export {};\n",
+    },
+});
+
+/// Two such packages, imported by these names in each file. The last name decides where a package leads. Go goes through a small map in the order of
+/// its entries from a random start, so it never gives some of the pairs.
+const scatteredNames = (...files) => ({
+    name: `links of two packages into four folders, ${json(files)}`,
+    files: {
+        [`${cwd}/tsconfig.json`]: json({ compilerOptions: { module: "esnext", moduleResolution: "bundler", types: [] }, files: files.map((_, i) => `${i}.ts`) }),
+        ...Object.fromEntries(files.map((names, i) => [`${cwd}/${i}.ts`, names.map((name) => `import "${name}";\n`).join("")])),
+        ...Object.fromEntries(["x/a", "x/b", "y/c", "y/d"].flatMap((file) => {
+            const real = `/store${file.slice(1)}${file.slice(1)}.d.ts`;
+            return [[real, "export {};\n"], [`${cwd}/node_modules/${file}.d.ts`, { symlink: real }]];
+        })),
+    },
+});
+
 /// A library file that is a file of the project, too.
 const library = (name, files, config) => ({ name, files: { ...files, [`${cwd}/tsconfig.json`]: json(config) } });
 const replaced = { [`${cwd}/node_modules/@typescript/lib-es5/index.d.ts`]: "interface Replaced { a: string }\nexport {};\n", [`${cwd}/node_modules/@typescript/lib-es5/package.json`]: json({ name: "@typescript/lib-es5", version: "1.0.0", type: "module" }) };
@@ -83,6 +110,7 @@ export function specialScenarios() {
     const scenarios = [
         library("many library files that a file imports", { ...allReplaced, [`${cwd}/a.ts`]: importsOfLibraries }, { compilerOptions: { ...nodenext, lib: LIBRARIES.map((name) => name.replace("/", ".")) }, files: ["a.ts"] }),
         library("a library file that a file imports", { ...replaced, [`${cwd}/a.ts`]: 'import "@typescript/lib-es5";\n' }, { compilerOptions: nodenext, files: ["a.ts"] }),
+        library("a library file behind a link", { "/w/lib/index.d.ts": "interface Replaced { a: string }\n", "/w/lib/package.json": pkg("@typescript/lib-es5", "1.0.0", { types: "index.d.ts" }), [`${cwd}/node_modules/@typescript/lib-es5`]: { symlink: "/w/lib" }, [`${cwd}/a.ts`]: "export {};\n" }, { compilerOptions: nodenext, files: ["a.ts"] }),
         library("a library file that is a root file", { ...replaced, [`${cwd}/a.ts`]: "export {};\n" }, { compilerOptions: nodenext, files: ["a.ts", "node_modules/@typescript/lib-es5/index.d.ts"] }),
         library("a library file that a path names", { ...replaced, [`${cwd}/a.ts`]: '/// <reference path="./node_modules/@typescript/lib-es5/index.d.ts" />\n/// <reference lib="es5" />\nexport {};\n' }, { compilerOptions: { ...nodenext, lib: ["es2015"] }, files: ["a.ts"] }),
         edited("the way to import it", { ...dep, [`${cwd}/package.json`]: json({ type: "module" }) }, `${cwd}/a.ts`, ['import type { x } from "dep" with { "resolution-mode": "import" };\n', 'import type { x } from "dep" with { "resolution-mode": "require" };\n', 'import x = require("dep");\n', 'import x from "dep";\n', 'import x from "dep";\nx;\n'], { module: "nodenext" }),
@@ -93,6 +121,10 @@ export function specialScenarios() {
         "a folder": folderLink,
         "files": { [`${cwd}/node_modules/p1/package.json`]: pkg("p1", "1.0.0", { types: "dist/index.d.ts" }), [`${cwd}/node_modules/p1/dist/index.d.ts`]: { symlink: "/w/p1/dist/index.d.ts" }, [`${cwd}/node_modules/p1/dist/b.d.ts`]: { symlink: "/w/p1/dist/b.d.ts" } },
     })) for (const options of [{}, { preserveSymlinks: false }, { module: "nodenext", moduleResolution: "nodenext" }]) scenarios.push({ name: `links to outputs through ${kind}, ${useSource ? "in an editor, " : ""}${json(options)}`, ...linked(link, options, { useSource }) });
+    const imports = ['import "p";\nimport "p/mod";\n', 'import "p/mod";\nimport "p";\n'], references = ["p", "p/mod"];
+    for (const source of imports) for (const types of [[], ["p"], ["p/mod"]]) for (const name of ["", ...references]) scenarios.push(scattered(`${name && `/// <reference types="${name}" />\n`}${source}`, types));
+    const twoNames = ["x/a", "x/b", "x/a.js", "y/c", "y/d", "y/c.js"];
+    scenarios.push(scatteredNames(["x/a", "x/b", "y/c"], ["x/a", "y/d"]), scatteredNames(twoNames), scatteredNames(["x/b", "y/c"], twoNames), scatteredNames(["x/a", "x/b", "x/a", "y/c", "y/d", "y/c"]));
     for (const order of casings) for (const useSource of [false, true]) scenarios.push(casing(order, useSource));
     const commonjs = { module: "commonjs" };
     for (const compilerOptions of [commonjs, { ...commonjs, types: ["*"] }, { ...commonjs, types: ["node", "gone"] }]) for (const files of [[`${INFERRED}.ts`, "a.ts"], ["a.ts", `${INFERRED}.ts`], ["a.ts"], undefined]) scenarios.push(inferred({ compilerOptions, files }));

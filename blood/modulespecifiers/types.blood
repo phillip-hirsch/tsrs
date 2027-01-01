@@ -1,0 +1,120 @@
+/// Go `modulespecifiers`: how a file writes the name of another file when it imports from it. The declaration emitter
+/// and auto-imports ask for that.
+///
+/// Go asks a `ModuleSpecifierGenerationHost`, which is always the program. Here the program fills a `Host`, and for
+/// each file an `ImportingFile` or `ImportedFile`, so that nothing is asked twice.
+namespace modulespecifiers
+
+/// What the names depend on besides the two files. `OpenProgram.with_module_specifier_host` makes one.
+pub struct Host {
+    pub resolver: view module.Resolver // also has the options
+    pub resolution: module.ResolutionHost // for `package.json` files
+    pub fs: view vfs.FS
+    pub base_directory: [u8]
+    pub symlinks: view symlinks.KnownSymlinks
+    pub paths: view PathPatterns
+    pub output: outputpaths.Host
+    pub names: view std.sync.Mutex<NameCache>
+}
+
+pub fn Host.options(h: Host) -> view core.CompilerOptions { h.resolver.options_for(.None).compiler_options }
+pub fn Host.case_sensitivity(h: Host) -> tspath.CaseSensitivity { h.output.case_sensitivity }
+
+/// Go `SourceFileForSpecifierGeneration`, with what the steps here ask about the imports of the file.
+pub struct ImportingFile {
+    pub file_name: Vec<u8>
+    /// Go `GetSourceOfProjectReferenceIfOutputIncluded`: the source if the file is an output of a referenced project.
+    pub source_file_name: Vec<u8>
+    pub default_resolution_mode: core.ModuleKind
+    /// Whether the first relative import that could do without an extension has one. `.None` without such an import.
+    priv uses_extensions: Option<bool> = .None
+    priv inferred_ending: ModuleSpecifierEnding = .Minimal
+    /// Whether the `package.json` of a file in the directory of this one has `imports`.
+    pub package_imports: PackageImports = .Unknown
+    /// The first import that leads to a file, by the path key of the file.
+    priv imports: core.ByteMap<Import> = core.ByteMap.new<Import>()
+    priv import_texts: Vec<u8> = []
+}
+
+@derive(Copy, Eq)
+pub enum PackageImports { Unknown, Absent, Present }
+
+@derive(Copy)
+priv struct Import {
+    priv start: u32 // of its text in `import_texts`
+    priv end: u32
+    priv mode: core.ModuleKind
+}
+
+pub fn ImportingFile.new(file_name: [u8], source_file_name: [u8], default_resolution_mode: core.ModuleKind) -> ImportingFile {
+    ImportingFile { file_name: file_name.to_vec(), source_file_name: source_file_name.to_vec(), default_resolution_mode }
+}
+
+/// Adds the next import. `resolved_path` is the path key of the file that it leads to, or empty.
+pub fn ImportingFile.add_import(mut f: ImportingFile, text: [u8], mode: core.ModuleKind, resolved_path: [u8]) {
+    if tspath.path_is_relative(text) && !tspath.file_extension_is_one_of(text, tspath.EXTENSIONS_NOT_SUPPORTING_EXTENSIONLESS_RESOLUTION) {
+        let ending: ModuleSpecifierEnding = if tspath.has_ts_file_extension(text) { .TsExtension } else if tspath.has_js_file_extension(text) { .JsExtension } else { .Minimal }
+        if f.uses_extensions.is_none() { f.uses_extensions = .Some(ending != .Minimal) }
+        if f.inferred_ending != .TsExtension && ending != .Minimal { f.inferred_ending = ending }
+    }
+    if resolved_path.is_empty() || f.imports.contains(resolved_path) { return }
+    let start = f.import_texts.len().to_u32()
+    f.import_texts.push_bytes(text)
+    f.imports.insert(resolved_path, Import { start, end: f.import_texts.len().to_u32(), mode })
+}
+
+/// A file that needs a name.
+pub struct ImportedFile {
+    /// The source if the file is an output of a referenced project.
+    pub file_name: Vec<u8>
+    pub output_dts: Vec<u8> = [] // of a source of a referenced project: Go `GetProjectReferenceFromSource`
+    pub redirect_targets: Vec<Vec<u8>> = []
+}
+
+/// What the search for the name of an ambient module asks a checker. `P` is what the checker only reads, as in
+/// `binder.NameResolver`.
+pub trait CheckerShape<P> {
+    fn at(c: Self, p: P) -> ast.Ast<ast.Both> from { c, p }
+    fn get_symbol_at_location(mut c: Self, p: P, node: ast.NodeId) -> ast.SymbolId
+    fn get_aliased_symbol(mut c: Self, p: P, symbol: ast.SymbolId) -> ast.SymbolId
+}
+
+/// Where the specifiers come from. `.Unknown` is Go's `ResultKindNone`: an import that the file already has.
+@derive(Copy, Eq, Show)
+pub enum ResultKind { Unknown, NodeModules, Paths, Redirect, Relative, Ambient }
+
+pub struct ModuleSpecifiersResult {
+    pub specifiers: Vec<Vec<u8>> = []
+    pub kind: ResultKind = .Unknown
+    /// Used to construct an import attributes node, if one is needed
+    pub ambient_module_symbol: ast.SymbolId = ast.SymbolId.NONE
+}
+
+/// A name under which the file can be reached.
+pub struct ModulePath {
+    pub file_name: Vec<u8>
+    pub is_in_node_modules: bool
+    pub is_redirect: bool
+}
+
+/// `.Unspecified` is Go's empty text.
+@derive(Copy, Eq, Show)
+pub enum ImportModuleSpecifierPreference { Unspecified, Shortest, ProjectRelative, Relative, NonRelative }
+
+@derive(Copy, Eq, Show)
+pub enum ImportModuleSpecifierEndingPreference { Unspecified, Auto, Minimal, Index, Js }
+
+pub struct UserPreferences {
+    pub import_module_specifier_preference: ImportModuleSpecifierPreference = .Unspecified
+    pub import_module_specifier_ending: ImportModuleSpecifierEndingPreference = .Unspecified
+    pub auto_import_specifier_exclude_regexes: ExcludePatterns = ExcludePatterns {}
+}
+
+@derive(Copy, Eq)
+priv enum RelativePreference { Relative, NonRelative, Shortest, ExternalNonRelative }
+
+@derive(Copy, Eq, Show)
+pub enum ModuleSpecifierEnding { Minimal, Index, JsExtension, TsExtension }
+
+@derive(Copy, Eq)
+priv enum MatchingMode { Exact, Directory, Pattern }

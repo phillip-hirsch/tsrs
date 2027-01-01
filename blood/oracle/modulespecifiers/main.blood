@@ -1,0 +1,212 @@
+/// Compares module specifiers with Go:
+///
+///     tsrs-blood-modulespecifiers FILE     print the answers to the scenarios in FILE, in the format of
+///                                          tools/oracle/modulespecifiers/main.go
+///     tsrs-blood-modulespecifiers bench FILE THREADS ROUNDS    measure the time
+namespace oracle.modulespecifiers
+
+pub fn main() needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() != 1 && (args.len() != 4 || args[0] != "bench") {
+        std.sys.Stdio.eprintln("usage: tsrs-blood-modulespecifiers FILE | bench FILE THREADS ROUNDS")
+        return
+    }
+    match std.sys.Thread.spawn(args, .{ stack_bytes: .Some(program.STACK_BYTES) }, run) {
+        .Ok(t) => std.sys.Thread.join(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg: _, error: _ } = move e
+            assert(false) // cannot start a thread
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Answer {
+    priv specifiers: Vec<str> = []
+    priv kind: str = "Unknown"
+    priv error: str = ""
+}
+
+@derive(std.Json)
+priv struct Output {
+    priv name: str
+    priv symlinks: Vec<str>
+    priv results: Vec<Answer>
+}
+
+priv fn run(move args: Vec<str>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads } {
+    try { provide { std.tasks.PoolTasks } { if args.len() == 1 { run_file(args[0])? } else { bench(args[1], std.text.parse_u64(args[2])?, std.text.parse_u64(args[3])?)? } } } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("cannot read or write $path")
+            assert(false)
+        }
+        std.json.Bad { .. } => assert(false)
+        std.Malformed { .. } => assert(false)
+        std.Overflow { .. } => assert(false)
+    }
+}
+
+priv fn run_file(file: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let input = std.sys.Fs.read(file)?
+    let at: u64 = 0
+    while at < input.len() {
+        let end = input.view_of().find_byte(at, input.len(), '\n')
+        let doc = std.json.Doc.parse_bytes(input[at..end])?
+        at = end + 1
+        let line = std.json.encode(run_scenario(doc.root()))
+        line.push("\n")
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(line)?
+    }
+}
+
+priv const READER: oracle.tsoptions.Reader = oracle.tsoptions.Reader { latin1: false }
+
+priv fn text(n: std.json.DocNode, key: str) -> Vec<u8> { READER.text(n, key) }
+priv fn number(n: std.json.DocNode, key: str) -> i64 { if n.get(key) is .Some(v) { v.as_i64() ?? 0 } else { 0 } }
+/// As Go writes it into JSON: each byte that isn't UTF-8 is one U+FFFD.
+priv fn show(v: [u8]) -> str {
+    let result = ""
+    let at: u64 = 0
+    while at < v.len() {
+        let (_, size) = stringutil.decode_rune(v[at..])
+        result.push(core.display(v[at..at + size]))
+        at += size
+    }
+    result
+}
+
+/// The program that `tsc -p` makes of a scenario.
+priv fn load(n: std.json.DocNode) -> Option<program.Program> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads, std.tasks.Tasks } {
+    let files: Vec<vfs.MapFile> = []
+    READER.files(n, "files", mut files)
+    if n.get("symlinks") is .Some(links) {
+        let fields = links.fields()
+        while fields.next(links) is .Some(field) { files.push(vfs.MapFile { path: std.bytes.of_str(field.key_str()), text: std.bytes.of_str(field.value.as_str() ?? ""), is_link: true }) }
+    }
+    let fs = vfs.FS.with_bundled(vfs.FS.from_map(files, if oracle.tsoptions.flag(n, "caseSensitive") { .CaseSensitive } else { .CaseInsensitive }))
+    match tsoptions.get_parsed_command_line_of_config_file(text(n, "config"), core.CompilerOptions {}, .Null, tsoptions.ParseConfigHost { fs }, .None) {
+        .Ok(config) => {
+            .Some(program.Program.new(program.Options {
+                host: program.CompilerHost.new(move fs, vfs.BUNDLED_LIB_PATH, .None),
+                config: std.sync.Shared.new(config),
+                use_source_of_project_reference: oracle.tsoptions.flag(n, "useSource"),
+                typings_location: text(n, "typings"),
+                single_threaded: .True,
+                threads: 1,
+            }))
+        }
+        .Err(_) => {
+            fs.release()
+            .None
+        }
+    }
+}
+
+priv fn run_scenario(n: std.json.DocNode) -> Output needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads, std.tasks.Tasks } {
+    let name = show(text(n, "name"))
+    let .Some(p) = move load(n) else { return Output { name, symlinks: ["config error"], results: [] } }
+    let (data, symlinks) = p.open { o =>
+        let data = o.module_specifier_data()
+        let symlinks = std.sync.Shared.with(data, { d => links_of(d.symlinks) })
+        (move data, symlinks)
+    }
+    let requests = core.unwrap(n.get("requests"))
+    let checker = SmallChecker.new(core.unwrap(p.ids.take(1 << 16)))
+    let results: Vec<Answer> = []
+    for i in 0..requests.len() {
+        let r = core.unwrap(requests.at(i))
+        results.push(if text(r, "op").view_of().eq("ambient") { ask_for_modules(mut p, mut checker, data, r) } else { p.open { o => std.sync.Shared.with(data, { d => o.with_module_specifier_host(d, { host => answer(o, host, r) }) }) } })
+    }
+    program.release_module_specifier_data(move data)
+    p.release()
+    Output { name, symlinks, results }
+}
+
+priv fn links_of(k: symlinks.KnownSymlinks) -> Vec<str> {
+    let result: Vec<str> = []
+    for i in 0..k.directories_by_realpath.len() {
+        let real = k.directories_by_realpath.key_at(i).to_vec()
+        if !real.view_of().ends_with("/") { real.push('/') }
+        for link in k.directories_by_realpath.value_at(i) { result.push("${show(real)} <- ${show(link)}") }
+    }
+    result.sort()
+    result
+}
+
+priv fn preferences_of(r: std.json.DocNode) -> modulespecifiers.UserPreferences {
+    modulespecifiers.UserPreferences {
+        import_module_specifier_preference: match show(text(r, "pref")) {
+            "shortest" => .Shortest
+            "relative" => .Relative
+            "non-relative" => .NonRelative
+            "" | "project-relative" => .ProjectRelative
+            _ => .Unspecified
+        },
+        import_module_specifier_ending: match show(text(r, "ending")) {
+            "auto" => .Auto
+            "minimal" => .Minimal
+            "index" => .Index
+            "js" => .Js
+            _ => .Unspecified
+        },
+        auto_import_specifier_exclude_regexes: modulespecifiers.ExcludePatterns.new(READER.list(r, "exclude") ?? []),
+    }
+}
+
+/// The answer to one request. The functions behind each `op` are in `ask` of `main.go`.
+priv fn answer(o: program.OpenProgram, host: modulespecifiers.Host, r: std.json.DocNode) -> Answer needs { std.os.Libc } {
+    let .Some(file) = o.program.get_source_file_by_path(host.case_sensitivity().path_key(text(r, "from"))) else { return Answer { error: "no importing file" } }
+    let importing = o.importing_file(file)
+    let user = preferences_of(r)
+    let mode = core.ModuleKind { value: number(r, "mode").to_i32() }
+    let to = text(r, "to")
+    let old = text(r, "old")
+    let is_auto = oracle.tsoptions.flag(r, "auto")
+    let name = text(r, "as")
+    if name.is_empty() { name = importing.file_name.clone() }
+    match show(text(r, "op")) {
+        "update" => one(modulespecifiers.update_module_specifier(importing, name, old, o.imported_file_named(to), host, user, mode))
+        "get" => one(modulespecifiers.update_module_specifier(importing, name, old, o.imported_file_named(to), host, modulespecifiers.UserPreferences {}, mode))
+        "package" => one(modulespecifiers.get_node_modules_package_name(importing, o.imported_file_named(to), host, user, mode))
+        "each" => {
+            let paths = ["${show(p.file_name)}|${p.is_in_node_modules}|${p.is_redirect}" for p in modulespecifiers.get_each_file_name_of_module(name, o.imported_file_named(to), host, is_auto)]
+            paths.sort()
+            Answer { specifiers: paths }
+        }
+        "files" => {
+            let links: Vec<str> = []
+            let files = host.symlinks.files_by_realpath
+            for i in 0..files.len() { for link in files.value_at(i) { links.push("${show(files.key_at(i))} <- ${show(link)}") } }
+            links.sort()
+            Answer { specifiers: links }
+        }
+        "endings" => Answer { specifiers: [short("$e") for e in modulespecifiers.get_allowed_endings_in_preferred_order(user, host.options(), importing, old, mode)] }
+        "entrypoint" => {
+            let ending: module.Ending = match number(r, "entry") { 0 => .Fixed, 1 => .ExtensionChangeable, _ => .Changeable }
+            let entrypoint = module.ResolvedEntrypoint { original_file_name: [], resolved_file_name: [], module_specifier: to, ending, include_conditions: [], exclude_conditions: [] }
+            let allowed = modulespecifiers.get_allowed_endings_in_preferred_order(user, host.options(), importing, "", importing.default_resolution_mode)
+            one(modulespecifiers.process_entrypoint_ending(entrypoint, host.options(), allowed))
+        }
+        "parts" => parts_of(to, old)
+        "excluded" => Answer { specifiers: ["${modulespecifiers.is_excluded_by_regex(to, modulespecifiers.ExcludePatterns.new([pattern.clone()]))}" for pattern in READER.list(r, "exclude") ?? []] }
+        _ => answer_of(modulespecifiers.get_module_specifiers_for_file(importing, o.imported_file_named(to), host, user, mode, is_auto))
+    }
+}
+
+priv fn one(text: [u8]) -> Answer { Answer { specifiers: [show(text)] } }
+
+priv fn answer_of(r: modulespecifiers.ModuleSpecifiersResult) -> Answer { Answer { specifiers: [show(s) for s in r.specifiers], kind: short("${r.kind}") } }
+
+/// The name of a value without the name of its enum.
+pub fn short(name: str) -> str { name[(std.bytes.find_byte_opt(name, '.') ?? 0) + 1..].clone() }
+
+priv fn parts_of(path: [u8], specifier: [u8]) -> Answer {
+    let specifiers: Vec<str> = []
+    if modulespecifiers.get_node_module_path_parts(path) is .Some(p) {
+        specifiers.push("${show(p.top_level_node_modules_search_root)}|${show(p.top_level_node_modules_directory)}|${show(p.package_root_directory)}|${show(p.package_name)}|${show(p.package_relative_path)}|${p.has_nested_node_modules}|${p.is_direct_node_modules_file()}")
+    }
+    specifiers.push(show(modulespecifiers.get_package_name_from_directory(path)))
+    specifiers.push(if modulespecifiers.try_get_real_file_name_for_non_js_declaration_file_name(path) is .Some((stem, extension)) { "${show(stem)}${show(extension)}" } else { "" })
+    specifiers.push("${modulespecifiers.count_path_components(specifier)}")
+    Answer { specifiers }
+}

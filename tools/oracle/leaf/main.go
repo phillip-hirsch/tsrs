@@ -16,6 +16,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/internal/collections"
 	"github.com/microsoft/TypeScript/tsc/internal/contentmapper"
+	"github.com/microsoft/TypeScript/tsc/internal/core"
 	"github.com/microsoft/TypeScript/tsc/internal/diagnostics"
 	"github.com/microsoft/TypeScript/tsc/internal/glob"
 	"github.com/microsoft/TypeScript/tsc/internal/module"
@@ -438,6 +439,8 @@ func main() {
 			dynamic(args[0], args[1])
 		case "spec":
 			specs(args[0], args[1], args[2:])
+		case "spelling":
+			put("spelling", core.GetSpellingSuggestionForStrings(args[0], slices.Values(args[1:])))
 		case "mapper":
 			mapper(args[0], args[1], args[2], args[3:])
 		default:

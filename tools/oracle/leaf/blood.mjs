@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Checks that the small functions under module resolution in the Blood version (blood/) answer as those of the pinned Go compiler do: paths, case
-// folding, semver, globs, the patterns of `paths`, and package.json. It asks both about the same made-up inputs. Needs `blood`, `go` and `ts-ref`;
+// folding, spelling suggestions, semver, globs, the patterns of `paths`, and package.json. It asks both about the same made-up inputs. Needs `blood`, `go` and `ts-ref`;
 // writes only to target/blood-oracle.
 //
 //   node tools/oracle/leaf/blood.mjs [--count 40000] [--seed 1] [--outcomes]
@@ -122,6 +122,12 @@ const ESCAPES = ["~ts-uri-escape~", "~ts-uri-spec~", "~ts-uri-no-path~", "~ts-ur
 const DYNAMIC_ROOTS = ["", "", "", "/", "^/", "^/~ts-uri~/", "^/~ts-uri~/", "^/~ts-uri~", "^/~ts-uri~/untitled/", "./", "../", "c:/", "\\"];
 const dynamicPath = (r) => bytes(r.pick(DYNAMIC_ROOTS), ...many(r, 4, () => bytes(r.pick(r.chance(0.5) ? ESCAPES : NAMES), r.pick(["/", "/", "/", "", "\\", "//"]))), r.chance(0.5) ? r.pick(ESCAPES) : "");
 
+// Letters whose other case has another length or that fold to ASCII are among them.
+const LETTERS = [..."aAbBkKsSiI\u00e9\u00c9\u017f\u212a\u0130\u0131\u00df\u1e9e\u{10400}\u{10428}\u03c3\u03c2\u03a3_1"];
+const word = (r) => Array.from({ length: 1 + r.below(r.chance(0.6) ? 3 : 12) }, () => r.pick(LETTERS)).join("");
+const otherCase = (r, c) => r.pick([c.toLowerCase(), c.toUpperCase(), c]);
+const changed = (r, name) => [...name].map((c) => (r.chance(0.5) ? otherCase(r, c) : r.chance(0.1) ? r.pick(LETTERS) : c)).join("");
+
 const SPECS = ["**", "**/*", "*", "*.*", "a", "b", "a*", "?", "??.ts", "*.ts", "*.min.js", "*.js", "node_modules", ".", "..", "", ".hidden", ".*", "a.min.js", "é", "A", "**a", "a?b", "*a*b*"];
 const spec = (r) => `${r.chance(0.15) ? r.pick(["/", "/w/", "./", "../", "c:/"]) : ""}${[r.pick(SPECS), ...many(r, 3, () => r.pick(SPECS))].join("/")}${r.chance(0.1) ? "/" : ""}`;
 const PLACES = ["a", "b", "ab.ts", "a.ts", "a.min.js", "x.js", ".hidden", "node_modules", "bower_components", "é", "A", "B.TS", "axb", "abab", "\u{1F600}", "x.vue", "a.x.vue", "K.vue"];
@@ -148,6 +154,10 @@ const CHECKS = {
         const a = rooted(r, root);
         const paths = [a, r.chance(0.5) ? rooted(r, root) : bytes(a, "/", relative(r)), r.chance(0.2) ? rooted(r, root) : relative(r)];
         return /:\/|~ts-uri~/.test(root) ? paths.map((p) => Buffer.from(p.toString("latin1").replaceAll("#", "_"), "latin1")) : paths;
+    },
+    spelling: (r) => {
+        const name = word(r);
+        return [name, ...many(r, 5, () => (r.chance(0.7) ? changed(r, name) : word(r)))];
     },
     version: (r) => [version(r), version(r)],
     range: (r) => [range(r), ...many(r, 5, () => version(r)), "7.1.2"],

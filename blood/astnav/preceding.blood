@@ -1,0 +1,234 @@
+/// The searches of `astnav` that go back from a position.
+namespace astnav
+
+@derive(Copy)
+pub struct PrecedingTokenOptions { pub exclude_jsdoc: bool = false }
+
+/// What `find_preceding_token_ex` has found among the children of a node.
+@derive(Copy)
+priv struct Neighbors {
+    found: Option<ast.NodeId> = .None // the leftmost child that has the position
+    previous: Option<ast.NodeId> = .None // the last child before it
+}
+
+/// Finds the leftmost token satisfying `position < token.end`. If it is invalid, or if position is in the trivia of
+/// that leftmost token, we will find the rightmost valid token with `token.end <= position`.
+pub fn Navigator.find_preceding_token(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, position: u32) -> Option<ast.NodeId> {
+    let at = OpenFile.new(files, file)
+    n.preceding_token(mut own, at, position, file, .{})
+}
+
+/// `find_preceding_token` in `start_node`. Go's nil for it is `file`.
+pub fn Navigator.find_preceding_token_ex(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, position: u32, start_node: ast.NodeId, options: PrecedingTokenOptions) -> Option<ast.NodeId> {
+    n.preceding_token(mut own, OpenFile.new(files, file), position, start_node, options)
+}
+
+pub fn Navigator.preceding_token(mut n: Navigator, mut own: ast.Ast, at: OpenFile, position: u32, start_node: ast.NodeId, options: PrecedingTokenOptions) -> Option<ast.NodeId> {
+    let node = start_node
+    loop {
+        let a = own.with_forest(at.files)
+        if is_non_whitespace_token(a, node) && a.kind(node) != .EndOfFile { return .Some(node) }
+        let .Some(child) = n.find_child_at(mut own, at, node, position) else {
+            // Either the position is at the end of the file, or the desired token is in the unvisited trailing tokens
+            // of the current node.
+            let end = own.with_forest(at.files).end(node)
+            return n.find_rightmost_valid_token(mut own, at, node, .{ end, position: first_of(position, end), options })
+        }
+        // Note that the span of a node's tokens is [get_start_of_node(node, ...), node.end).
+        // Given that `position < child.end` and child has constituent tokens, we distinguish these cases:
+        // 1) `position` precedes `child`'s tokens or `child` has no tokens (ie: in a comment or whitespace preceding
+        //    `child`):
+        // we need to find the last token in a previous child node or child tokens.
+        // 2) `position` is within the same span: we go on in `child`.
+        let start = n.start_of(mut own, at, child, !options.exclude_jsdoc)
+        if core.is_position_before(start, position) && n.is_valid_preceding_node(mut own, at, child, start) {
+            node = child
+            continue
+        }
+        let child_pos = own.with_forest(at.files).pos(child)
+        // The answer is in tokens between two visited children.
+        if core.is_position_before(position, child_pos) { return n.find_rightmost_valid_token(mut own, at, node, .{ end: child_pos, position, options }) }
+        // Find jsdoc preceding the child.
+        let comments = n.comments_of(mut own, at, node)
+        let a = own.with_forest(at.files)
+        let .Some(comment) = last_from(a, comments, child_pos) else { return n.find_rightmost_valid_token(mut own, at, node, .{ end: child_pos, position: a.end(node), options }) }
+        let end = a.end(comment)
+        if options.exclude_jsdoc || !core.is_position_before(position, end) { return n.find_rightmost_valid_token(mut own, at, node, .{ end, position, options }) }
+        node = comment
+    }
+}
+
+/// The last of `comments` that doesn't start before `pos`.
+priv fn last_from<S: ast.TreeStore>(a: ast.Ast<S>, comments: ast.Nodes, pos: u32) -> Option<ast.NodeId> {
+    for i in 1..comments.count + 1 {
+        let comment = a.at(comments, comments.count - i)
+        if !core.is_position_before(a.pos(comment), pos) { return .Some(comment) }
+    }
+    .None
+}
+
+/// The leftmost child of `node` that has the position. Go's `prevChild` decides with it.
+priv fn Navigator.find_child_at(mut n: Navigator, mut own: ast.Ast, at: OpenFile, node: ast.NodeId, position: u32) -> Option<ast.NodeId> {
+    let children = n.children_of(mut own, at, node)
+    let a = own.with_forest(at.files)
+    let previous_end: Option<u32> = .None // of the last child before the position
+    while children.next(a) is .Some(child) {
+        match child {
+            .Node(c) => {
+                // skip synthesized nodes (that will exist now because of jsdoc handling)
+                if is_reparsed(a, c) { continue }
+                let end = a.end(c)
+                if core.is_position_before(position, end) && !(previous_end is .Some(previous) && core.is_position_before(position, previous)) { return .Some(c) }
+                previous_end = .Some(end)
+            }
+            .List(list) => {
+                let nodes = a.nodes_of(list)
+                if find_in_list(a, nodes, position) is .Some(found) { return .Some(found) }
+                if previous_end.is_none() && last_visible(a, nodes) is .Some(last) { previous_end = .Some(a.end(last)) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_in_list<S: ast.TreeStore>(a: ast.Ast<S>, nodes: ast.Nodes, position: u32) -> Option<ast.NodeId> {
+    let (low, high) = (0u32, nodes.count)
+    while low < high {
+        let middle = low + (high - low - 1) / 2
+        let node = a.at(nodes, middle)
+        // synthetic jsdoc nodes should have jsdocNode.End() <= n.Pos()
+        if is_reparsed(a, node) || !core.is_position_before(position, a.end(node)) {
+            low = middle + 1
+        } else if middle == 0 || !core.is_position_before(position, a.end(a.at(nodes, middle - 1))) {
+            return .Some(node)
+        } else {
+            high = middle
+        }
+    }
+    .None
+}
+
+/// `start` is where `node` or its JSDoc starts.
+priv fn Navigator.is_valid_preceding_node(mut n: Navigator, mut own: ast.Ast, at: OpenFile, node: ast.NodeId, move start: u32) -> bool {
+    let a = own.with_forest(at.files)
+    let has_jsdoc = a.flags(node) & ast.NodeFlags.HasJSDoc != 0
+    if a.kind(node) == .EndOfFile { return has_jsdoc && !n.comments_of(mut own, at, node).is_empty() }
+    if has_jsdoc { start = n.start_of(mut own, at, node, false) }
+    let a = own.with_forest(at.files)
+    !is_whitespace_only_jsx_text(a, node) && a.end(node) != start
+}
+
+priv fn first_of(a: u32, b: u32) -> u32 { if core.is_position_before(a, b) { a } else { b } }
+
+@derive(Copy)
+priv struct Limits {
+    end: u32
+    position: u32
+    options: PrecedingTokenOptions
+}
+
+/// Looks for the rightmost valid token before `end` that precedes or touches the position. Go's position -1 is the end
+/// of `containing_node`.
+priv fn Navigator.find_rightmost_valid_token(mut n: Navigator, mut own: ast.Ast, at: OpenFile, containing_node: ast.NodeId, move limits: Limits) -> Option<ast.NodeId> {
+    if limits.position == core.NO_POS { limits.position = own.with_forest(at.files).end(containing_node) }
+    let node = containing_node
+    loop {
+        if is_non_whitespace_token(own.with_forest(at.files), node) { return .Some(node) }
+        n.passed.clear()
+        let last_valid: Option<ast.NodeId> = .None
+        let has_children = false
+        let children = n.children_of(mut own, at, node)
+        while children.next(own.with_forest(at.files)) is .Some(child) {
+            match child {
+                .Node(c) => {
+                    if is_reparsed(own.with_forest(at.files), c) { continue }
+                    has_children = true
+                    let .Some(start) = n.start_before(mut own, at, c, limits) else { continue }
+                    if n.is_valid_preceding_node(mut own, at, c, start) {
+                        last_valid = .Some(c)
+                        n.passed.clear()
+                    } else {
+                        n.passed.push(c)
+                    }
+                }
+                .List(list) => {
+                    let nodes = own.with_forest(at.files).nodes_of(list)
+                    if nodes.is_empty() { continue }
+                    has_children = true
+                    if n.find_last_valid(mut own, at, nodes, limits) is .Some(found) { last_valid = .Some(found) }
+                }
+            }
+        }
+
+        // Three cases:
+        // 1. The answer is a token of `last_valid`.
+        // 2. The answer is one of the unvisited tokens that occur after the rightmost valid node.
+        // 3. The current node is a childless, token-less node. The answer is the current node.
+
+        // Case 2: Look at unvisited trailing tokens that occur in between the rightmost visited nodes.
+        let a = own.with_forest(at.files)
+        if !should_skip_child(a.kind(node)) { // JSDoc nodes don't include trivia tokens as children.
+            let from = if last_valid is .Some(valid) { a.end(valid) } else { a.pos(node) }
+            if n.last_token_from(own, at, node, from, limits) is .Some(token) { return .Some(n.get_or_create_token(mut own, at, node, token)) }
+        }
+        // Case 3: childless node.
+        if !has_children { return if node != containing_node { .Some(node) } else { .None } }
+        // Case 1: go on in `last_valid`.
+        let .Some(valid) = last_valid else { return .None }
+        limits.end = own.with_forest(at.files).end(valid)
+        node = valid
+    }
+}
+
+/// Where the node starts, unless it is synthetic or out of the desired range.
+priv fn Navigator.start_before(mut n: Navigator, mut own: ast.Ast, at: OpenFile, node: ast.NodeId, limits: Limits) -> Option<u32> {
+    let a = own.with_forest(at.files)
+    if is_reparsed(a, node) || core.is_position_before(limits.end, a.end(node)) || !core.is_position_before(a.pos(node), limits.position) { return .None }
+    let start = n.start_of(mut own, at, node, !limits.options.exclude_jsdoc)
+    if core.is_position_before(start, limits.position) { .Some(start) } else { .None }
+}
+
+/// The last valid node of a list. The nodes after it go into `passed`, behind those that are there already: unlike for
+/// a single node, Go keeps the older ones.
+priv fn Navigator.find_last_valid(mut n: Navigator, mut own: ast.Ast, at: OpenFile, nodes: ast.Nodes, limits: Limits) -> Option<ast.NodeId> {
+    let (low, high) = (0u32, nodes.count)
+    while low < high {
+        let middle = low + (high - low - 1) / 2
+        let a = own.with_forest(at.files)
+        if core.is_position_before(limits.end, a.end(a.at(nodes, middle))) { high = middle } else { low = middle + 1 }
+    }
+    let first_passed = low
+    let found: Option<ast.NodeId> = .None
+    while first_passed > 0 && found.is_none() {
+        let node = own.with_forest(at.files).at(nodes, first_passed - 1)
+        if n.start_before(mut own, at, node, limits) is .Some(start) && n.is_valid_preceding_node(mut own, at, node, start) { found = .Some(node) } else { first_passed -= 1 }
+    }
+    for i in first_passed..low {
+        let node = own.with_forest(at.files).at(nodes, i)
+        if n.start_before(mut own, at, node, limits).is_some() { n.passed.push(node) }
+    }
+    found
+}
+
+/// The last token from `from` on that is not in a node of `passed` and starts before both limits.
+priv fn Navigator.last_token_from(mut n: Navigator, own: ast.Ast, at: OpenFile, node: ast.NodeId, move from: u32, limits: Limits) -> Option<Token> {
+    let a = own.with_forest(at.files)
+    let in_jsx = a.is_jsx_child(node)
+    let last: Option<Token> = .None
+    for i in 0..n.passed.len() + 1 {
+        let passed: Option<ast.NodeId> = if i < n.passed.len() { .Some(n.passed[i]) } else { .None }
+        let end = first_of(if passed is .Some(p) { a.pos(p) } else { limits.end }, limits.position)
+        if core.is_position_before(from, end) {
+            n.scanner.scan_at(a, at.info(), from)
+            while from < end {
+                let token = navigation_token(mut n.scanner, at, in_jsx)
+                if n.scanner.scanner.token_start() >= end { break }
+                if token.kind != .JsxTextAllWhiteSpaces { last = .Some(token) }
+                from = token.end
+                n.scanner.scan(a, at.info())
+            }
+        }
+        if passed is .Some(p) { from = a.end(p) }
+    }
+    last
+}

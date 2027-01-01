@@ -1,0 +1,299 @@
+/// What module specifiers and auto-imports ask a program: its links, and the names of its packages. Most programs are
+/// never asked, so this is made at the first question.
+namespace program
+
+/// What `Program` keeps of it. A program after an update has the same, since the files then import the same. Both are
+/// made outside of the lock, since that may ask the file system. If two threads do it at once, one result is dropped.
+priv struct LateData {
+    priv module_specifiers: Option<std.sync.Shared<ModuleSpecifierData>> = .None
+    priv package_names: Option<std.sync.Shared<PackageNames>> = .None
+}
+
+pub fn LateData.new() -> std.sync.Mutex<LateData> { std.sync.Mutex.new(LateData {}) }
+
+pub fn LateData.release(move d: LateData) {
+    let LateData { module_specifiers, package_names } = move d
+    if move module_specifiers is .Some(data) { release_module_specifier_data(move data) }
+    if move package_names is .Some(names) { std.sync.Shared.release(move names) }
+}
+
+/// The part of a `modulespecifiers.Host` that is the same for all files.
+pub struct ModuleSpecifierData {
+    pub symlinks: symlinks.KnownSymlinks // Go `GetSymlinkCache`
+    priv common_source_directory: Vec<u8>
+    priv referenced_mappers: Option<outputpaths.ReferencedMappers>
+    priv paths: modulespecifiers.PathPatterns
+    priv names: std.sync.Mutex<modulespecifiers.NameCache>
+}
+
+/// Releases what `module_specifier_data` gave.
+pub fn release_module_specifier_data(move data: std.sync.Shared<ModuleSpecifierData>) {
+    std.sync.Shared.release_with(move data) { move d =>
+        let ModuleSpecifierData { names, .. } = move d
+        let _ = std.sync.Mutex.into_inner(move names)
+    }
+}
+
+/// Forgets the names after an update: another file on the disk can change them.
+pub fn Program.clear_module_specifiers(p: Program) {
+    std.sync.Mutex.with(p.late) { mut late =>
+        if late.module_specifiers is .Some(data) { std.sync.Shared.with(data) { d => std.sync.Mutex.with(d.names) { mut names => names.clear() } } }
+    }
+}
+
+/// A caller that asks often keeps the result. Give it to `release_module_specifier_data` after use.
+pub fn OpenProgram.module_specifier_data(o: OpenProgram) -> std.sync.Shared<ModuleSpecifierData> needs { std.os.Libc } {
+    if move std.sync.Mutex.with(o.program.late, { late => share_kept(late.module_specifiers) }) is .Some(found) { return move found }
+    let made: Option<std.sync.Shared<ModuleSpecifierData>> = .Some(std.sync.Shared.new(ModuleSpecifierData {
+        symlinks: o.find_symlinks(),
+        common_source_directory: o.common_source_directory(),
+        referenced_mappers: o.referenced_mappers(),
+        paths: modulespecifiers.PathPatterns.from_options(o.config.compiler_options, o.config.base_directory(), o.program.case_sensitivity),
+        names: std.sync.Mutex.new(modulespecifiers.NameCache.new()),
+    }))
+    let result = std.sync.Mutex.with(o.program.late, { mut late => keep_first(mut late.module_specifiers, mut made) })
+    if move made is .Some(extra) { release_module_specifier_data(move extra) }
+    result
+}
+
+/// Puts `made` into `kept` if nothing is there, and shares what is there then.
+priv fn keep_first<T: ?Discard>(mut kept: Option<std.sync.Shared<T>>, mut made: Option<std.sync.Shared<T>>) -> std.sync.Shared<T> {
+    if kept.is_none() { std.mem.swap(mut kept, mut made) }
+    if kept is .Some(first) { std.sync.Shared.share(first) } else { core.unreachable() }
+}
+
+priv fn share_kept<T: ?Discard>(kept: Option<std.sync.Shared<T>>) -> Option<std.sync.Shared<T>> {
+    if kept is .Some(first) { .Some(std.sync.Shared.share(first)) } else { .None }
+}
+
+/// Lends what `modulespecifiers` reads of the program.
+pub fn OpenProgram.with_module_specifier_host<R: std.Storable>(o: OpenProgram, data: ModuleSpecifierData, body: modulespecifiers.Host -> R from { body }) -> R {
+    let p = o.program
+    std.sync.Shared.with(p.host.fs, { fs => std.sync.Shared.with(p.resolution_fs, { resolution_fs => std.sync.Shared.with(p.host.package_json_info_cache, { packages =>
+        body(modulespecifiers.Host {
+            resolver: p.resolver,
+            resolution: module.ResolutionHost { fs: resolution_fs, package_json_info_cache: packages },
+            fs,
+            base_directory: o.config.base_directory(),
+            symlinks: data.symlinks,
+            paths: data.paths,
+            output: outputpaths.Host { referenced: data.referenced_mappers.view_of(), ..o.config.output_paths_host(data.common_source_directory) },
+            names: data.names,
+        })
+    }) }) })
+}
+
+/// The content mappers of referenced projects for their sources. `.None` if no project has one.
+priv fn OpenProgram.referenced_mappers(o: OpenProgram) -> Option<outputpaths.ReferencedMappers> {
+    let has_any = !o.config.content_mappers().is_empty()
+    let matchers: Vec<contentmapper.FileMatcher> = []
+    for number in 0..o.mapper.configs.len() {
+        let matcher = o.mapper.with_config(number.to_u32(), { config => config.content_mapper_file_matcher().to_owned() })
+            ?? contentmapper.FileMatcher.new([], "", o.program.case_sensitivity)
+        if !matcher.mappers.is_empty() { has_any = true }
+        matchers.push(matcher)
+    }
+    if !has_any || matchers.is_empty() { return .None }
+    let by_source: core.ByteMap<u32> = core.ByteMap.with_capacity(o.mapper.sources.len())
+    for source in o.mapper.sources { by_source.insert(source.output.source_path, source.config) }
+    .Some(outputpaths.ReferencedMappers { matchers, by_source })
+}
+
+/// The file as one that gets an import. Keep it for the other imports of the file.
+pub fn OpenProgram.importing_file(o: OpenProgram, file: File) -> modulespecifiers.ImportingFile needs { std.os.Libc } {
+    let p = o.program
+    let result = modulespecifiers.ImportingFile.new(p.name_of(file.file), p.source_file_name_of(file), o.get_default_resolution_mode_for_file(file))
+    if o.config.compiler_options.get_resolve_package_json_imports() {
+        let (info, _) = p.package_scope(tspath.directory(p.name_of(file.file)))
+        result.package_imports = modulespecifiers.PackageImports.from_info(info)
+        info.release()
+    }
+    let a = p.tree_of(file)
+    p.for_each_import(file, { import, entry =>
+        let resolved_path = if entry is .Some(e) && e.result is .Some(number) { p.resolver.with_result(number, { r => p.case_sensitivity.path_key(r.resolved_file_name()) }) } else { [] }
+        result.add_import(a.bytes(a.text(import)), if entry is .Some(e) { e.mode } else { core.ModuleKind.NONE }, resolved_path)
+    })
+    result
+}
+
+/// Calls `body` with each import of the file and what it resolves to. `.None` is an import that isn't resolved, as one
+/// without a name.
+priv fn Program.for_each_import(p: Program, file: File, body: (ast.NodeId, Option<ResolutionEntry>) -> ()) {
+    let a = p.tree_of(file)
+    let info: view ast.FileInfo = a.file(file.root)
+    let lists: view ast.FileLists = a.lists_of(info)
+    // In the order of `names_to_resolve`: the made-up imports are first.
+    let entries = p.resolutions_of(file)
+    let next: u64 = 0
+    while next < entries.len() && (entries[next].specifier == file.import_helpers || entries[next].specifier == file.jsx_runtime) { next += 1 }
+    for import in info.imports.of(lists.imports) {
+        if next < entries.len() && entries[next].specifier == import {
+            body(import, .Some(entries[next]))
+            next += 1
+        } else {
+            body(import, .None)
+        }
+    }
+}
+
+/// Go `GetSourceOfProjectReferenceIfOutputIncluded`: the name of the source that the program would have loaded, if this
+/// file is the output in its place.
+priv fn Program.source_file_name_of(p: Program, file: File) -> [u8] { p.name_of(p.paths[file.path.to_u64()].source_of_output ?? file.file) }
+
+/// The file as one that needs a name.
+pub fn OpenProgram.imported_file(o: OpenProgram, file: File) -> modulespecifiers.ImportedFile { o.imported_file_named(o.program.source_file_name_of(file)) }
+
+/// The same for a file that the program may not have.
+pub fn OpenProgram.imported_file_named(o: OpenProgram, file_name: [u8]) -> modulespecifiers.ImportedFile {
+    let p = o.program
+    let result = modulespecifiers.ImportedFile { file_name: file_name.to_vec() }
+    if o.mapper.sources.is_empty() && p.redirects.is_empty() { return result }
+    let path = p.case_sensitivity.path_key(file_name)
+    if o.mapper.get_project_reference_from_source(path) is .Some(source) { result.output_dts = o.mapper.sources[source.to_u64()].output.output_dts.clone() }
+    if p.path_number(path) is .Some(target) { result.redirect_targets = [name.to_vec() for name in p.names_of_redirects_to(target)] }
+    result
+}
+
+/// Go `GetSymlinkCache`.
+priv fn OpenProgram.find_symlinks(o: OpenProgram) -> symlinks.KnownSymlinks needs { std.os.Libc } {
+    let p = o.program
+    let known = symlinks.KnownSymlinks.new(p.case_sensitivity)
+    // Resolved modules store realpath information when they're resolved inside node_modules. All of them come before the
+    // type references, since the first and the last file that are found below a link decide where it leads.
+    let seen: core.ByteMap<()> = core.ByteMap.new()
+    for file in p.files {
+        let a = p.tree_of(file)
+        p.add_symlinks(mut known, p.resolutions_of(file)) { entry => a.bytes(a.text(entry.specifier)) }
+    }
+    for lib in p.libs {
+        if lib is .Some(l) && l.resolution is .Some(result) { p.resolver.with_result(result, { r => known.process_resolution(r.original_path(), r.resolved_file_name()) }) }
+    }
+    for file in p.files {
+        let entries = p.type_resolutions_of(file)
+        if entries.is_empty() { continue }
+        let a = p.tree_of(file)
+        let lists: view ast.FileLists = a.lists_of(a.file(file.root))
+        let references = a.file(file.root).type_reference_directives.of(lists.type_reference_directives)
+        p.add_symlinks(mut known, entries) { entry => references[entry.specifier.ix.to_u64()].file_name }
+    }
+    if p.has_automatic_type_directives() {
+        let names = p.automatic_type_directive_names()
+        p.add_symlinks(mut known, p.automatic_type_directive_resolutions()) { entry => names[entry.specifier.ix.to_u64()] }
+    }
+
+    // Check other dependencies for symlinks
+    let previous: [u8] = []
+    for file in p.files {
+        let directory = p.package_json_directory(file)
+        // Most files have the directory of the file before them.
+        if directory.is_empty() || directory.eq(previous) || !o.source_file_may_be_emitted(file, .{}) { continue }
+        previous = directory
+        let key = p.case_sensitivity.path_key(directory)
+        if seen.contains(key) { continue }
+        seen.insert(key, ())
+        p.add_symlinks_of_dependencies(mut known, directory)
+    }
+    known
+}
+
+/// The links that the resolutions of one file went through. As in the map of Go, a name with its mode counts once, at its
+/// first place. Two names of one file both count, since the last one decides where a link leads.
+priv fn Program.add_symlinks(p: Program, mut known: symlinks.KnownSymlinks, entries: [ResolutionEntry], name_of: ResolutionEntry -> [u8]) {
+    let seen: core.ByteMap<()> = core.ByteMap.new()
+    for entry in entries {
+        let .Some(result) = entry.result else { continue }
+        p.resolver.with_result(result, { r =>
+            if r.original_path().len() > 0 {
+                let key = name_of(entry).to_vec()
+                key.push((entry.mode.value & 0xff).to_u8())
+                if !seen.contains(key) {
+                    seen.insert(key, ())
+                    known.process_resolution(r.original_path(), r.resolved_file_name())
+                }
+            }
+        })
+    }
+}
+
+priv fn Program.add_symlinks_of_dependencies(p: Program, mut known: symlinks.KnownSymlinks, directory: [u8]) needs { std.os.Libc } {
+    let package_json = tspath.resolve(directory, "package.json")
+    let .Some(info) = p.get_package_json_info(package_json) else { return }
+    let dependencies = if info.contents is .Some(contents) { std.sync.Shared.with(contents, { json => json.fields.get_runtime_dependency_names() }) } else { core.ByteMap.new<()>() }
+    info.release()
+    for i in 0..dependencies.len() {
+        let name = dependencies.key_at(i)
+        // Skip work in common case: we already saved a symlink for this package directory
+        // in the node_modules adjacent to this package.json
+        if p.has_link(known, directory, name) || !name.starts_with("@types") && p.has_link(known, directory, module.get_types_package_name(name)) { continue }
+        let .Some(found) = p.resolve_package_directory(name, package_json) else { continue }
+        if found.original_path().len() > 0 { known.process_resolution(tspath.resolve(found.original_path(), "package.json"), tspath.resolve(found.resolved_file_name(), "package.json")) }
+    }
+}
+
+priv fn Program.has_link(p: Program, known: symlinks.KnownSymlinks, directory: [u8], name: [u8]) -> bool {
+    known.has_directory(p.case_sensitivity.path_key(tspath.resolve(directory, tspath.combine_paths("node_modules", name))))
+}
+
+priv fn Program.resolve_package_directory(p: Program, name: [u8], containing_file: [u8]) -> Option<module.Resolution> needs { std.os.Libc } {
+    std.sync.Shared.with(p.resolution_fs, { fs => std.sync.Shared.with(p.host.package_json_info_cache, { packages =>
+        p.resolver.resolve_package_directory(module.ResolutionHost { fs, package_json_info_cache: packages }, name, containing_file, core.ModuleKind.COMMON_JS, .None)
+    }) })
+}
+
+/// Go `packageNamesInfo`.
+pub struct PackageNames {
+    pub resolved: core.ByteMap<()> = core.ByteMap.new<()>()
+    pub unresolved: core.ByteMap<()> = core.ByteMap.new<()>()
+    pub deep_import_packages: core.ByteMap<()> = core.ByteMap.new<()>() // without `exports`, but imported by a path
+}
+
+/// Go `ResolvedPackageNames`, `UnresolvedPackageNames` and `DeepImportPackageNames`: the packages that the sources of
+/// the program import. Release it after use.
+pub fn OpenProgram.package_names(o: OpenProgram) -> std.sync.Shared<PackageNames> needs { std.os.Libc } {
+    if move std.sync.Mutex.with(o.program.late, { late => share_kept(late.package_names) }) is .Some(found) { return move found }
+    let made: Option<std.sync.Shared<PackageNames>> = .Some(std.sync.Shared.new(o.program.collect_package_names()))
+    let result = std.sync.Mutex.with(o.program.late, { mut late => keep_first(mut late.package_names, mut made) })
+    if move made is .Some(extra) { std.sync.Shared.release(move extra) }
+    result
+}
+
+priv fn Program.collect_package_names(p: Program) -> PackageNames needs { std.os.Libc } {
+    let names = PackageNames {}
+    for file in p.files {
+        // Checking for /node_modules/ is a little imprecise, but ATA treats locally installed typings
+        // as root files, which would not pass IsSourceFileFromExternalLibrary.
+        if file.is_default_library() || p.is_source_file_from_external_library(file) || tspath.is_in_node_modules(p.name_of(file.file)) { continue }
+        let a = p.tree_of(file)
+        p.for_each_import(file, { import, entry =>
+            let name = a.bytes(a.text(import))
+            if a.is_source_phase_import(a.up(import)) || tspath.is_external_module_name_relative(name) { return }
+            if !(entry is .Some(e) && e.result is .Some(number) && p.add_resolved_package(mut names, name, number)) { names.unresolved.insert(name, ()) }
+        })
+    }
+    names
+}
+
+/// Returns false if the import leads nowhere.
+priv fn Program.add_resolved_package(p: Program, mut names: PackageNames, import: [u8], result: u32) -> bool needs { std.os.Libc } {
+    p.resolver.with_result(result, { r =>
+        if !r.is_resolved() { return false }
+        if !r.is_external_library_import() { return true }
+        // Detect deep imports: subpath imports in packages without exports.
+        // These are imports like "lodash/fp" where the package has no exports
+        // map, so auto-import can only find them via recursive directory search.
+        let (_, rest) = module.parse_package_name(import)
+        let name = r.package_name().to_vec() // requires both name and version in package.json
+        let has_exports = false
+        if name.is_empty() || rest.len() > 0 {
+            let (scope, _) = p.package_scope(tspath.directory(r.resolved_file_name()))
+            if name.is_empty() && scope.contents is .Some(contents) { name = std.sync.Shared.with(contents, { json => if json.fields.name.valid { json.fields.text(json.fields.name.value).to_vec() } else { [] } }) }
+            has_exports = !scope.holds({ json => !json.fields.exports.is_present() })
+            scope.release()
+        }
+        if name.is_empty() { name = modulespecifiers.get_package_name_from_directory(r.resolved_file_name()).to_vec() }
+        if name.is_empty() { return true }
+        names.resolved.insert(name, ())
+        if rest.len() > 0 && !has_exports { names.deep_import_packages.insert(module.get_package_name_from_types_package_name(name), ()) }
+        true
+    })
+}

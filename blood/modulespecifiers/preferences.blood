@@ -1,0 +1,84 @@
+namespace modulespecifiers
+
+/// What Go asks each time it needs the endings or the kind of name that the user wants.
+@derive(Copy)
+priv struct Preferences {
+    pub user: view UserPreferences
+    pub old_import_specifier: [u8] // empty for a new import
+}
+
+// Program errors validate that `noEmit` or `emitDeclarationOnly` is also set,
+// so this function doesn't check them to avoid propagating errors.
+priv fn should_allow_importing_ts_extension(options: core.CompilerOptions, from_file_name: [u8]) -> bool { options.allow_importing_ts_extensions_from(from_file_name) }
+
+priv fn module_resolution_is_node_next(options: core.CompilerOptions) -> bool { options.get_module_resolution_kind() is .Node16 | .NodeNext }
+
+/// Go `inferPreference`: the ending that the imports of the file have.
+priv fn infer_preference(mode: core.ModuleKind, file: ImportingFile, options: core.CompilerOptions) -> ModuleSpecifierEnding {
+    // We're trying to decide a preference for a CommonJS module specifier, but looking at an ESM import.
+    if module_resolution_is_node_next(options) && mode == core.ModuleKind.COMMON_JS { .Minimal } else { file.inferred_ending }
+}
+
+priv fn get_module_specifier_ending_preference(
+    preference: ImportModuleSpecifierEndingPreference,
+    mode: core.ModuleKind,
+    options: core.CompilerOptions,
+    file: ImportingFile,
+) -> ModuleSpecifierEnding {
+    if preference == .Js || mode == core.ModuleKind.ES_NEXT && module_resolution_is_node_next(options) {
+        // Extensions are explicitly requested or required. Now choose between .js and .ts.
+        if !should_allow_importing_ts_extension(options, "") { return .JsExtension }
+        // `allowImportingTsExtensions` is a strong signal, so use .ts unless the file
+        // already uses .js extensions and no .ts extensions.
+        return if infer_preference(mode, file, options) != .JsExtension { .TsExtension } else { .JsExtension }
+    }
+    if preference == .Minimal { return .Minimal }
+    if preference == .Index { return .Index }
+
+    // No preference was specified.
+    // Look at imports and/or requires to guess whether .js, .ts, or extensionless imports are preferred.
+    // N.B. that `Index` detection is not supported since it would require file system probing to do
+    // accurately, and more importantly, literally nobody wants `Index` and its existence is a mystery.
+    if !should_allow_importing_ts_extension(options, "") {
+        // If .ts imports are not valid, we only need to see one .js import to go with that.
+        return if file.uses_extensions ?? false { .JsExtension } else { .Minimal }
+    }
+    infer_preference(mode, file, options)
+}
+
+priv fn get_preferred_ending(p: Preferences, options: core.CompilerOptions, file: ImportingFile, mode: core.ModuleKind) -> ModuleSpecifierEnding {
+    if tspath.has_js_file_extension(p.old_import_specifier) { return .JsExtension }
+    if p.old_import_specifier.ends_with("/index") { return .Index }
+    get_module_specifier_ending_preference(p.user.import_module_specifier_ending, mode, options, file)
+}
+
+/// Go `GetAllowedEndingsInPreferredOrder`. `syntax_implied_mode` is the mode of the import that gets the name, or
+/// `ModuleKind.NONE`.
+pub fn get_allowed_endings_in_preferred_order(
+    user: UserPreferences,
+    options: core.CompilerOptions,
+    file: ImportingFile,
+    old_import_specifier: [u8],
+    syntax_implied_mode: core.ModuleKind,
+) -> Vec<ModuleSpecifierEnding> {
+    let mode = if syntax_implied_mode == core.ModuleKind.NONE { file.default_resolution_mode } else { syntax_implied_mode }
+    let allow_ts = should_allow_importing_ts_extension(options, file.file_name)
+    if mode == core.ModuleKind.ES_NEXT && module_resolution_is_node_next(options) { return if allow_ts { [.TsExtension, .JsExtension] } else { [.JsExtension] } }
+    match get_preferred_ending(Preferences { user, old_import_specifier }, options, file, mode) {
+        .JsExtension => if allow_ts { [.JsExtension, .TsExtension, .Minimal, .Index] } else { [.JsExtension, .Minimal, .Index] }
+        .TsExtension => [.TsExtension, .Minimal, .JsExtension, .Index]
+        .Index => if allow_ts { [.Index, .Minimal, .TsExtension, .JsExtension] } else { [.Index, .Minimal, .JsExtension] }
+        .Minimal => if allow_ts { [.Minimal, .Index, .TsExtension, .JsExtension] } else { [.Minimal, .Index, .JsExtension] }
+    }
+}
+
+/// The rest of Go `getModuleSpecifierPreferences`.
+pub fn Preferences.relative_preference(p: Preferences) -> RelativePreference {
+    if p.old_import_specifier.len() > 0 { return if tspath.is_external_module_name_relative(p.old_import_specifier) { .Relative } else { .NonRelative } }
+    match p.user.import_module_specifier_preference {
+        .Relative => .Relative
+        .NonRelative => .NonRelative
+        .ProjectRelative => .ExternalNonRelative
+        .Unspecified | .Shortest => .Shortest
+    }
+}

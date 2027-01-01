@@ -1,0 +1,308 @@
+/// The `pseudochecker` oracle: prints the pseudo types of a file in the format of `tools/oracle/pseudochecker/main.go`,
+/// which describes it.
+///
+///     tsrs-blood-pseudochecker print FILE FLAGS PANICS  print all answers for FILE
+///     tsrs-blood-pseudochecker hash < list              print "hash path" for every "path\tFLAGS\tPANICS" line
+///     tsrs-blood-pseudochecker bench THREADS ROUNDS < list  measure the time
+///
+/// `PANICS` are the numbers of the questions at which Go stops, with commas between them.
+namespace oracle.pseudochecker
+
+priv struct Dumper {
+    pub n: astnav.Navigator
+    pub own: ast.Ast // the JSDoc
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv numbers: Map<u32, u32> = []
+    priv nodes: Vec<ast.NodeId> = []
+    priv question: u32 = 0
+    pub panics: Vec<u32> = []
+    priv next_panic: u64 = 0
+}
+
+priv fn Dumper.int(mut d: Dumper, n: u32) {
+    if n == core.NO_POS { return d.out.push_str(" -1") }
+    d.out.push_byte(' ')
+    d.out.push_u64(n.to_u64())
+}
+
+priv fn Dumper.bool(mut d: Dumper, b: bool) { d.out.push_byte(if b { '+' } else { '-' }) }
+
+priv fn Dumper.node(mut d: Dumper, f: ast.ForestReader, node: ast.NodeId) {
+    if d.numbers.lookup(node.ix) is .Some(number) { return d.int(number) }
+    let a = d.own.with_forest(f)
+    let (kind, loc, flags) = (a.kind(node), a.loc(node), a.flags(node))
+    d.out.push_str(" ?")
+    d.int(kind.to_u32())
+    d.int(loc.pos)
+    d.int(loc.end)
+    d.int(flags & (ast.NodeFlags.Reparsed | ast.NodeFlags.JSDoc))
+}
+
+priv fn Dumper.types(mut d: Dumper, f: ast.ForestReader, parts: pseudochecker.Parts, types: ast.Run) {
+    d.out.push_str("[")
+    for t in types.of(parts.types) { d.pseudo_type(f, parts, t) }
+    d.out.push_str("]")
+}
+
+priv fn Dumper.parameter(mut d: Dumper, f: ast.ForestReader, parts: pseudochecker.Parts, p: pseudochecker.Parameter) {
+    d.bool(p.is_rest)
+    d.bool(p.is_optional)
+    d.node(f, p.name)
+    d.pseudo_type(f, parts, p.type_)
+}
+
+priv fn Dumper.signature(mut d: Dumper, f: ast.ForestReader, parts: pseudochecker.Parts, signature: ast.NodeId, parameters: ast.Run, return_type: pseudochecker.Type) {
+    d.node(f, signature)
+    d.out.push_str("<")
+    let type_parameters: Vec<u32> = []
+    let a = d.own.with_forest(f)
+    if a.type_parameter_list(signature) is .Some(list) { type_parameters = a.view_list(list).to_vec() }
+    for ix in type_parameters { d.node(f, ast.NodeId { ix }) }
+    d.out.push_str("(")
+    for p in parameters.of(parts.parameters) { d.parameter(f, parts, p) }
+    d.out.push_str(")")
+    d.pseudo_type(f, parts, return_type)
+}
+
+priv fn Dumper.element(mut d: Dumper, f: ast.ForestReader, parts: pseudochecker.Parts, e: pseudochecker.ObjectElement) {
+    d.node(f, e.name)
+    d.bool(e.is_optional)
+    match e.value {
+        .Method(m) => {
+            d.out.push_str("m")
+            d.signature(f, parts, m.signature, m.parameters, m.return_type)
+        }
+        .PropertyAssignment(p) => {
+            d.out.push_str("p")
+            d.bool(p.is_readonly)
+            d.pseudo_type(f, parts, p.type_)
+        }
+        .SetAccessor(s) => {
+            d.out.push_str("s")
+            d.node(f, s.signature)
+            d.parameter(f, parts, parts.parameters[s.parameter.to_u64()])
+        }
+        .GetAccessor(g) => {
+            d.out.push_str("g")
+            d.node(f, g.signature)
+            d.pseudo_type(f, parts, g.type_)
+        }
+    }
+}
+
+/// Starts with the number of the kind in Go.
+priv fn Dumper.pseudo_type(mut d: Dumper, f: ast.ForestReader, parts: pseudochecker.Parts, t: pseudochecker.Type) {
+    match t {
+        .Direct(node) => d.leaf(f, 0, node)
+        .Inferred(inferred) => {
+            d.leaf(f, 1, inferred.expression)
+            d.bool(inferred.is_signature_return)
+            for n in inferred.error_nodes.of(parts.error_nodes) { d.node(f, n) }
+        }
+        .NoResult(node) => d.leaf(f, 2, node)
+        .MaybeConstLocation(m) => {
+            d.leaf(f, 3, m.node)
+            d.pseudo_type(f, parts, m.const_type())
+            d.pseudo_type(f, parts, m.regular_type())
+        }
+        .Union(types) => {
+            d.int(4)
+            d.types(f, parts, types)
+        }
+        .Undefined => d.int(5)
+        .Null => d.int(6)
+        .Any => d.int(7)
+        .String => d.int(8)
+        .Number => d.int(9)
+        .BigInt => d.int(10)
+        .Boolean => d.int(11)
+        .False => d.int(12)
+        .True => d.int(13)
+        .SingleCallSignature(s) => {
+            d.int(14)
+            d.signature(f, parts, s.signature, s.parameters, parts.types[s.return_type.to_u64()])
+        }
+        .Tuple(elements) => {
+            d.int(15)
+            d.types(f, parts, elements)
+        }
+        .ObjectLiteral(elements) => {
+            d.int(16)
+            d.out.push_str("{")
+            for e in elements.of(parts.elements) { d.element(f, parts, e) }
+            d.out.push_str("}")
+        }
+        .StringLiteral(node) => d.leaf(f, 17, node)
+        .NumericLiteral(node) => d.leaf(f, 18, node)
+        .BigIntLiteral(node) => d.leaf(f, 19, node)
+    }
+}
+
+priv fn Dumper.leaf(mut d: Dumper, f: ast.ForestReader, kind: u32, node: ast.NodeId) {
+    d.int(kind)
+    d.node(f, node)
+}
+
+@derive(Copy)
+priv enum Question { Expression, Accessor, ReturnType, Declaration }
+
+/// Asks for a type, unless Go stops at it.
+priv fn Dumper.ask(mut d: Dumper, f: ast.ForestReader, mut ch: pseudochecker.PseudoChecker, question: Question, node: ast.NodeId) {
+    d.question += 1
+    if d.next_panic < d.panics.len() && d.panics[d.next_panic] == d.question {
+        d.next_panic += 1
+        return d.out.push_str(" stops")
+    }
+    let a = d.own.with_forest(f)
+    let (name, t) = match question {
+        .Expression => (" e", ch.get_type_of_expression(a, node))
+        .Accessor => (" a", ch.get_type_of_accessor(a, node))
+        .ReturnType => (" r", ch.get_return_type_of_signature(a, node))
+        .Declaration => (" d", ch.get_type_of_declaration(a, node))
+    }
+    let could_be_undefined = ch.could_already_refer_to_undefined_type(a, t)
+    d.out.push_str(name)
+    d.bool(could_be_undefined)
+    d.pseudo_type(f, ch.parts, t)
+    ch.parts.reset_to(pseudochecker.Parts {}.mark())
+}
+
+priv fn Dumper.about_node(mut d: Dumper, f: ast.ForestReader, mut ch: pseudochecker.PseudoChecker, node: ast.NodeId) {
+    d.ask(f, mut ch, .Expression, node)
+    match d.own.with_forest(f).kind(node) {
+        .GetAccessor | .SetAccessor => {
+            d.ask(f, mut ch, .Accessor, node)
+            d.ask(f, mut ch, .ReturnType, node)
+        }
+        .MethodDeclaration
+        | .FunctionDeclaration
+        | .Constructor
+        | .MethodSignature
+        | .CallSignature
+        | .ConstructSignature
+        | .IndexSignature
+        | .FunctionType
+        | .ConstructorType
+        | .FunctionExpression
+        | .ArrowFunction
+        | .JSDocSignature => d.ask(f, mut ch, .ReturnType, node)
+        .Parameter
+        | .VariableDeclaration
+        | .PropertySignature
+        | .PropertyDeclaration
+        | .JSDocPropertyTag
+        | .BindingElement
+        | .ExportAssignment
+        | .PropertyAccessExpression
+        | .ElementAccessExpression
+        | .BinaryExpression
+        | .PropertyAssignment
+        | .ShorthandPropertyAssignment
+        | .CallExpression => d.ask(f, mut ch, .Declaration, node)
+        _ => {}
+    }
+}
+
+/// All nodes that are in the tree and its JSDoc, parents first.
+priv fn Dumper.all(mut d: Dumper, f: ast.ForestReader, file: ast.NodeId) {
+    d.nodes.push(file)
+    let i: u64 = 0
+    while i < d.nodes.len() {
+        let node = d.nodes[i]
+        d.numbers.insert(node.ix, i.to_u32())
+        let comments = d.n.jsdoc_of(mut d.own, f, file, node)
+        let a = d.own.with_forest(f)
+        for ix in a.view_nodes(comments) { d.nodes.push(ast.NodeId { ix }) }
+        for c in a.children_of(node) { d.nodes.push(c) }
+        i += 1
+    }
+}
+
+priv fn Dumper.dump(mut d: Dumper, f: ast.ForestReader, file: ast.NodeId, move panics: Vec<u32>) {
+    d.panics = panics
+    d.next_panic = 0
+    d.question = 0
+    d.nodes.clear()
+    d.numbers.clear()
+    d.out.clear()
+    d.all(f, file)
+    let strict = pseudochecker.PseudoChecker.new(true)
+    let loose = pseudochecker.PseudoChecker.new(false)
+    for i in 0..d.nodes.len() {
+        let node = d.nodes[i]
+        d.out.push_u64(i)
+        let a = d.own.with_forest(f)
+        let (kind, is_const) = (a.kind(node), pseudochecker.is_in_const_context(a, node))
+        d.int(kind.to_u32())
+        if i > 0 { d.bool(is_const) }
+        d.about_node(f, mut strict, node)
+        d.about_node(f, mut loose, node)
+        d.out.push_str("\n")
+    }
+}
+
+priv struct Job {
+    priv paths: Vec<str> = []
+    priv flags: Vec<str> = []
+    priv panics: Vec<Vec<u32>> = []
+    priv prints: bool = false
+}
+
+priv fn number_of(text: str) -> u32 fails { std.Malformed } { (std.text.parse_u64(text) ?? fail std.Malformed { at: 0 }).to_u32() }
+
+priv fn Job.push(mut job: Job, path: str, flags: str, panics: str) fails { std.Malformed } {
+    job.paths.push(path.clone())
+    job.flags.push(flags.clone())
+    let numbers: Vec<u32> = []
+    if !panics.is_empty() { for number in std.text.split(panics, ",") { numbers.push(number_of(number)?) } }
+    job.panics.push(numbers)
+}
+
+priv fn work(move job: Job) -> Vec<u8> needs { std.sys.Fs } {
+    let ids = ast.IdSpace.new()
+    let out = std.bytes.Bytes.new()
+    let p = parser.Parser.new_in(core.unwrap(ids.take(1 << 29)))
+    let roots = oracle.parser.parse_all(mut p, job.paths, job.flags)
+    let b = binder.Binder.new()
+    b.bind_source_files(mut p.ast, roots)
+    let forest = ast.Forest.new([std.mem.replace(mut p.ast, ast.Ast.new())])
+    let f = forest.open()
+    let d = Dumper { n: astnav.Navigator.new(), own: ast.Ast.new_in(core.unwrap(ids.take(1 << 29))) }
+    d.own.set_adopts(false)
+    for i in 0..roots.len() {
+        d.dump(f, roots[i], job.panics[i].clone())
+        if job.prints { return d.out.into_vec() }
+        out.push_hex(std.hash.fnv1a(d.out.view_of()), 16, .Lower)
+        out.push_str(" ")
+        out.push_str(job.paths[i])
+        out.push_str("\n")
+    }
+    out.into_vec()
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { std.sys.IoError, std.Malformed, std.io.TooLong, std.Overflow } {
+    let args = std.os.args()
+    let job = Job {}
+    if args.len() == 4 && args[0] == "print" {
+        job.prints = true
+        job.push(args[1].clone(), args[2].clone(), args[3])?
+    } else if args.len() == 1 && args[0] == "hash" || args.len() == 3 && args[0] == "bench" {
+        let lines = std.io.StdinLineReader.new(std.io.Options.default())
+        while lines.next_line()? is .Some(line) {
+            let (path, rest) = oracle.parser.split_line(line)
+            let (flags, panics) = oracle.parser.split_line(rest)
+            job.push(path, flags, panics)?
+        }
+    } else {
+        return std.sys.Stdio.eprintln("usage: tsrs-blood-pseudochecker print FILE FLAGS PANICS | hash | bench THREADS ROUNDS")
+    }
+    if args[0] == "bench" { return bench(job, std.text.parse_u64(args[1])?, std.text.parse_u64(args[2])?) }
+    // On a thread, because a tree may be deep.
+    let text = match std.sys.Thread.spawn(job, .{ stack_bytes: .Some(oracle.parser.STACK) }, work) {
+        .Ok(t) => std.sys.Thread.join(t)
+        .Err(_) => core.unreachable()
+    }
+    let w = std.io.StdoutWriter.new()
+    w.write_bytes(text)?
+    w.finish()?
+}

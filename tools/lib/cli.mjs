@@ -101,6 +101,9 @@ export async function runAsync(argv, options = {}) {
     onSpawn?.(child);
     let stdout = "",
         stderr = "";
+    // A character can be in two pieces of the output.
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
     child.stdout?.on("data", (data) => {
         stdout += data;
     });

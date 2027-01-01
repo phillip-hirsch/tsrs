@@ -183,13 +183,21 @@ pub fn CaseSensitivity.starts_with_directory(c: CaseSensitivity, file_name: [u8]
 /// `child`, if `child` is in it.
 pub fn CaseSensitivity.trim_contained_path(move c: CaseSensitivity, parent: [u8], child: [u8]) -> Option<[u8]> {
     if parent.len() == 0 || child.len() == 0 { return .None }
-    let (parent_root, parent_rest) = root_and_relative_path(parent)
-    let (child_root, child_rest) = root_and_relative_path(child)
-    if is_encoded_dynamic_file_name(parent) || is_encoded_dynamic_file_name(child) {
-        if !without_slash(parent_root).eq(without_slash(child_root)) { return .None }
-        c = .CaseSensitive
-    } else if !stringutil.equal_fold(parent_root, child_root) {
-        return .None
+    let (parent_rest, child_rest) = (parent[..0], child[..0])
+    if is_below_slash(parent) && is_below_slash(child) {
+        parent_rest = parent[1..]
+        child_rest = child[1..]
+    } else {
+        let (parent_root, parent_relative) = root_and_relative_path(parent)
+        let (child_root, child_relative) = root_and_relative_path(child)
+        if is_encoded_dynamic_file_name(parent) || is_encoded_dynamic_file_name(child) {
+            if !without_slash(parent_root).eq(without_slash(child_root)) { return .None }
+            c = .CaseSensitive
+        } else if !stringutil.equal_fold(parent_root, child_root) {
+            return .None
+        }
+        parent_rest = parent_relative
+        child_rest = child_relative
     }
     let .Some(relative) = c.trim_prefix(child_rest, parent_rest) else { return .None }
     if relative.len() == 0 { return .Some(relative) }
@@ -198,18 +206,58 @@ pub fn CaseSensitivity.trim_contained_path(move c: CaseSensitivity, parent: [u8]
     .Some(relative)
 }
 
+/// Whether the root is `/`, as in most paths, and there is more.
+priv fn is_below_slash(path: [u8]) -> bool { path.len() > 1 && path[0] == '/' && path[1] != '/' }
+
+/// Where `from` and `to` go on after the directories that they share, which is the end of a path that has no others.
+/// Both are normalized and below `/`, without a `/` at the end. Names are compared as Go's `EqualFold` does it.
+priv fn CaseSensitivity.after_common_directory(c: CaseSensitivity, from: [u8], to: [u8]) -> (u64, u64) {
+    let same = std.bytes.common_prefix_len(from, to)
+    if same == from.len() && (same == to.len() || to[same] == '/') { return (same, std.num.min(same + 1, to.len())) }
+    if same == to.len() && from[same] == '/' { return (same + 1, same) }
+    let i = core.unwrap(std.bytes.rfind_byte(from[..same], '/')) + 1
+    if c.is_case_sensitive() { return (i, i) }
+    let j = i
+    loop {
+        let (i_end, j_end) = (from.find_byte(i, from.len(), '/'), to.find_byte(j, to.len(), '/'))
+        if !stringutil.equal_fold(from[i..i_end], to[j..j_end]) { return (i, j) }
+        i = std.num.min(i_end + 1, from.len())
+        j = std.num.min(j_end + 1, to.len())
+        if i_end == from.len() || j_end == to.len() { return (i, j) }
+    }
+}
+
+/// How many directories to walk up from `directory` to come to one that has the file.
+pub fn CaseSensitivity.steps_up_to_directory_of(c: CaseSensitivity, directory: [u8], file_name: [u8]) -> u64 {
+    // Outside of ASCII, names that are equal for `EqualFold` may be different ones here, such as `σ` and `ς`.
+    let compares_same = c.is_case_sensitive() || std.bytes.is_ascii(directory) && std.bytes.is_ascii(file_name)
+    if compares_same && is_below_slash(directory) && is_below_slash(file_name) && !directory.ends_with("/") && !file_name.ends_with("/") {
+        let (i, j) = c.after_common_directory(directory, file_name)
+        return count_components(directory[i..]) + if j == file_name.len() { 1 } else { 0 }
+    }
+    let steps: u64 = 0
+    let at = directory
+    while !c.starts_with_directory(file_name, at) {
+        steps += 1
+        at = next_ancestor(at, "") ?? return steps
+    }
+    steps
+}
+
+priv fn count_components(path: [u8]) -> u64 { if path.len() == 0 { 0 } else { path.count_byte('/') + 1 } }
+
 priv fn without_slash(root: [u8]) -> [u8] { if root.ends_with("/") { root[..root.len() - 1] } else { root } }
 
 /// Go `RelativePathFromDirectory` and `RelativePathFromPath`: the path from `directory` to `path`, or `.None` if the
 /// roots differ.
 pub fn CaseSensitivity.relative_path_from_directory(c: CaseSensitivity, directory: [u8], path: [u8]) -> Option<Vec<u8>> {
     let result = relative_path_from_normalized_paths(directory, path, c)
-    if get_encoded_root_length(result) != 0 { return .None }
+    if !result.view_of().starts_with("../") && get_encoded_root_length(result) != 0 { return .None }
     .Some(result)
 }
 
 /// Go `RelativePathFromRelativeDirectory`.
-priv fn CaseSensitivity.relative_path_from_relative_directory(c: CaseSensitivity, directory: [u8], file_name: [u8]) -> Vec<u8> {
+pub fn CaseSensitivity.relative_path_from_relative_directory(c: CaseSensitivity, directory: [u8], file_name: [u8]) -> Vec<u8> {
     relative_path_from_normalized_paths(directory, file_name, c)
 }
 
@@ -217,6 +265,15 @@ priv fn relative_path_from_normalized_paths(from: [u8], to: [u8], case_sensitivi
     // Most paths are below the directory.
     if from.starts_with("/") && !to.starts_with("//") && to.len() > from.len() && to.starts_with(from) && (from.ends_with("/") || to[from.len()] == '/') {
         return without_slash(to[if from.ends_with("/") { from.len() } else { from.len() + 1 }..]).to_vec()
+    }
+    if is_below_slash(from) && is_below_slash(to) && !from.ends_with("/") && !to.ends_with("/") {
+        let (i, j) = case_sensitivity.after_common_directory(from, to)
+        let steps = count_components(from[i..])
+        let result: Vec<u8> = Vec.with_capacity(steps * 3 + to.len() - j)
+        for _ in 0..steps { result.push_bytes("../") }
+        result.push_bytes(to[j..])
+        if j == to.len() && steps > 0 { core.drop_last(mut result) } // no `/` at the end
+        return result
     }
     let from_components = path_components(from, get_root_length(from))
     let to_components = path_components(to, get_root_length(to))
@@ -307,7 +364,8 @@ pub fn try_resolve_directory(directory: [u8], path: [u8]) -> Option<Vec<u8>> {
     .Some(resolve(directory, path))
 }
 
-priv fn can_append_path_without_normalization(path: [u8]) -> bool {
+/// Whether the path below a directory is that of the directory, a `/` and this one.
+pub fn can_append_path_without_normalization(path: [u8]) -> bool {
     is_normalized_slashes_relative_path(path) && !has_relative_path_segment(path) && !has_trailing_directory_separator(path)
 }
 
@@ -335,7 +393,7 @@ pub fn to_relative_path(path: [u8]) -> Vec<u8> {
 }
 
 /// Go `RelativePath.IsParentRelative`.
-priv fn is_parent_relative(path: [u8]) -> bool { path.starts_with("..") && (path.len() == 2 || path[2] == '/') }
+pub fn is_parent_relative(path: [u8]) -> bool { path.starts_with("..") && (path.len() == 2 || path[2] == '/') }
 
 /// The next directory on the way to the root, as in Go `ForEachAncestorDirectory`: `.None` after the root, and after
 /// `global_cache` if that is not empty.

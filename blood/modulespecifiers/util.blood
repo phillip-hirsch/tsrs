@@ -1,0 +1,174 @@
+namespace modulespecifiers
+
+priv fn compare_paths_by_redirect(a: ModulePath, b: ModulePath, case_sensitivity: tspath.CaseSensitivity) -> std.Ordering {
+    // Redirects sort first
+    if a.is_redirect != b.is_redirect { return if a.is_redirect { .Less } else { .Greater } }
+    let by_depth = a.file_name.view_of().count_byte('/').cmp(b.file_name.view_of().count_byte('/'))
+    if by_depth != .Equal { return by_depth }
+    // Strada relies on Map insertion order to break remaining ties deterministically;
+    // Go maps are unordered, so compare paths to keep the ordering stable.
+    case_sensitivity.compare_paths(a.file_name, b.file_name)
+}
+
+pub fn path_is_bare_specifier(path: [u8]) -> bool { !tspath.path_is_absolute(path) && !tspath.path_is_relative(path) }
+
+pub fn get_js_extension_for_declaration_file_extension(ext: [u8]) -> [u8] {
+    if ext.eq(".d.ts") { return ".js" }
+    if ext.eq(".d.mts") { return ".mjs" }
+    if ext.eq(".d.cts") { return ".cjs" }
+    // .d.json.ts and the like
+    ext[2..ext.len() - 3]
+}
+
+/// Remaps files like `foo.d.json.ts` or `foo.module.d.css.ts` back to their real non-JS names, which are the two parts
+/// of the result together. `.None` for another file.
+pub fn try_get_real_file_name_for_non_js_declaration_file_name(file_name: [u8]) -> Option<([u8], [u8])> {
+    let base_name = tspath.base_name(file_name)
+    // Ends with .ts, contains ".d.", and is NOT a standard .d.ts file
+    if !file_name.ends_with(".ts") || base_name.find(0, base_name.len(), ".d.") == base_name.len() || base_name.ends_with(".d.ts") { return .None }
+    let no_extension = file_name[..file_name.len() - 3]
+    // As in Go, a directory with such a name counts too.
+    .Some((no_extension[..no_extension.find(0, no_extension.len(), ".d.")], no_extension[core.unwrap(no_extension.rfind_byte('.'))..]))
+}
+
+priv fn get_js_extension_for_file(file_name: [u8], options: core.CompilerOptions) -> [u8] {
+    let result = module.try_get_js_extension_for_file(file_name, options)
+    assert result.len() > 0 // the extension is supported
+    result
+}
+
+// JavaScript, `.node` and `.json` count too, since node module resolution would also choose those over the directory.
+priv const EXTENSIONS_OF_ANY_FILE: [str; 13] = [".ts", ".tsx", ".d.ts", ".js", ".jsx", ".cts", ".d.cts", ".cjs", ".mts", ".d.mts", ".mjs", ".node", ".json"]
+
+/// Whether there is a file with the name `path` and some extension.
+priv fn try_get_any_file_from_path(fs: vfs.FS, path: [u8]) -> bool needs { std.os.Libc } {
+    for extension in EXTENSIONS_OF_ANY_FILE { if fs.file_exists(tspath.append_suffix(path, extension)) { return true } }
+    false
+}
+
+priv fn get_paths_relative_to_root_dirs(path: [u8], root_dirs: [Vec<u8>], case_sensitivity: tspath.CaseSensitivity) -> Vec<Vec<u8>> {
+    let results: Vec<Vec<u8>> = []
+    for root_dir in root_dirs {
+        let relative_path = case_sensitivity.relative_path_from_directory(root_dir, path) ?? []
+        if !tspath.is_parent_relative(relative_path) { results.push(relative_path) }
+    }
+    results
+}
+
+/// The pattern relative to `directory`, or as it is on another volume.
+priv fn resolve_path_pattern_if_in_same_volume(pattern: [u8], directory: [u8], case_sensitivity: tspath.CaseSensitivity) -> Vec<u8> {
+    let normalized = tspath.normalize_path(pattern)
+    let relative_path = tspath.resolve_relative_path_to_directory_or_url(directory, normalized, false, directory, case_sensitivity)
+    if relative_path.is_empty() || tspath.is_rooted_disk_path(relative_path) { normalized } else { relative_path }
+}
+
+priv fn package_json_paths_are_equal(a: [u8], b: [u8], case_sensitivity: tspath.CaseSensitivity) -> bool {
+    a.eq(b) || a.len() > 0 && b.len() > 0 && case_sensitivity.compare_paths(a, b) == .Equal
+}
+
+priv fn priority_of(endings: [ModuleSpecifierEnding], ending: ModuleSpecifierEnding) -> Option<u64> { endings.find_index { e => e == ending } }
+
+/// Whether `.ts` comes before `.js` or is the only one of both.
+priv fn prefers_ts_extension(allowed_endings: [ModuleSpecifierEnding]) -> bool {
+    priority_of(allowed_endings, .TsExtension) is .Some(ts) && priority_of(allowed_endings, .JsExtension) is .Some(js) && ts < js
+}
+
+priv fn replace_first_star(text: [u8], replacement: [u8]) -> Vec<u8> {
+    let star = std.bytes.find_byte_opt(text, '*') ?? return text.to_vec()
+    let result: Vec<u8> = Vec.with_capacity(text.len() + replacement.len())
+    result.push_bytes(text[..star])
+    result.push_bytes(replacement)
+    result.push_bytes(text[star + 1..])
+    result
+}
+
+/// The parts of a path through `node_modules`. All are slices of it.
+pub struct NodeModulePathParts {
+    pub top_level_node_modules_search_root: [u8]
+    pub top_level_node_modules_directory: [u8]
+    pub package_root_directory: [u8] // empty for a file directly in `node_modules`, as the next but one
+    pub package_name: [u8]
+    pub package_relative_path: [u8]
+    pub has_nested_node_modules: bool
+}
+
+pub fn NodeModulePathParts.is_direct_node_modules_file(p: NodeModulePathParts) -> bool { p.package_root_directory.is_empty() }
+
+/// Go goes from slash to slash and has a state for where it is. This jumps to each `node_modules` instead.
+pub fn get_node_module_path_parts(full_path: [u8]) -> Option<NodeModulePathParts> {
+    let top = find_from(full_path, 0, "/node_modules/")?
+    let package_name_start = top
+    let package_root: Option<u64> = .None
+    let has_nested_node_modules = false
+    let next: Option<u64> = .Some(top)
+    while next is .Some(directory) {
+        has_nested_node_modules = directory != top
+        package_name_start = directory + "/node_modules/".len()
+        if package_name_start >= full_path.len() { return .None }
+        let name_end = find_from(full_path, package_name_start, "/")
+        if full_path[package_name_start] == '@' {
+            let .Some(scope_end) = name_end else { break } // as in Go, `package_root` stays that of the package around it
+            name_end = find_from(full_path, scope_end + 1, "/")
+        }
+        package_root = name_end
+        next = if name_end is .Some(end) { find_from(full_path, end, "/node_modules/") } else { .None }
+    }
+    let result = NodeModulePathParts {
+        top_level_node_modules_search_root: full_path[..std.num.max(top, tspath.get_root_length(full_path))],
+        top_level_node_modules_directory: full_path[..top + "/node_modules".len()],
+        package_root_directory: "",
+        package_name: full_path[package_name_start..],
+        package_relative_path: "",
+        has_nested_node_modules,
+    }
+    let .Some(root) = package_root else { return .Some(result) }
+    .Some(NodeModulePathParts {
+        package_root_directory: full_path[..root],
+        package_name: full_path[package_name_start..root],
+        package_relative_path: full_path[root + 1..],
+        ..result
+    })
+}
+
+/// The package that a path in `node_modules` belongs to, or nothing.
+pub fn get_package_name_from_directory(path: [u8]) -> [u8] {
+    let none = path[path.len()..]
+    let .Some(at) = path.rfind("/node_modules/") else { return none }
+    let base_name = path[at + "/node_modules/".len()..]
+    if base_name[0] == '.' { return none }
+    let .Some(slash) = std.bytes.find_byte_opt(base_name, '/') else { return base_name }
+    if base_name[0] != '@' || slash == base_name.len() - 1 { return base_name[..slash] }
+    let .Some(second) = std.bytes.find_byte_opt(base_name[slash + 1..], '/') else { return base_name }
+    base_name[..slash + 1 + second]
+}
+
+/// Go `ProcessEntrypointEnding`: gives the specifier of an entrypoint of a package the ending that the user prefers.
+/// `allowed_endings` are those of `get_allowed_endings_in_preferred_order` for the default mode of the importing file.
+pub fn process_entrypoint_ending(entrypoint: module.ResolvedEntrypoint, options: core.CompilerOptions, allowed_endings: [ModuleSpecifierEnding]) -> Vec<u8> {
+    let specifier = entrypoint.module_specifier.view_of()
+    if entrypoint.ending == .Fixed { return specifier.to_vec() }
+    let preferred_ending = allowed_endings[0]
+    let drops_extension = entrypoint.ending == .Changeable && (preferred_ending == .Minimal || preferred_ending == .Index)
+    let declaration_extension = tspath.get_declaration_file_extension(specifier)
+    let (stem, extension): ([u8], [u8]) = if declaration_extension.len() > 0 {
+        // .d.mts/.d.cts must keep an extension; rewrite to .mjs/.cjs instead of dropping
+        drops_extension = drops_extension && declaration_extension.eq(".d.ts")
+        (specifier[..specifier.len() - declaration_extension.len()], get_js_extension_for_declaration_file_extension(declaration_extension))
+    } else if tspath.file_extension_is_one_of(specifier, [".ts", ".tsx", ".mts", ".cts"]) {
+        if preferred_ending == .TsExtension { return specifier.to_vec() }
+        (tspath.remove_file_extension(specifier), module.try_get_js_extension_for_file(specifier, options))
+    } else if tspath.file_extension_is_one_of(specifier, [".js", ".jsx", ".mjs", ".cjs"]) && drops_extension {
+        (tspath.remove_file_extension(specifier), specifier[..0])
+    } else {
+        // For other extensions (like .json), return as-is
+        return specifier.to_vec()
+    }
+    if !drops_extension { return tspath.append_suffix(stem, extension) }
+    if preferred_ending == .Minimal && stem.ends_with("/index") { stem = stem[..stem.len() - "/index".len()] }
+    stem.to_vec()
+}
+
+priv fn find_from(text: [u8], from: u64, part: [u8]) -> Option<u64> {
+    let found = text.find(from, text.len(), part)
+    if found < text.len() { .Some(found) } else { .None }
+}
