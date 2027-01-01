@@ -1,0 +1,258 @@
+/// Finds the module that an import or export names (Go checker.go).
+namespace checker
+
+/// `location` is where the name is used. `import_attributes_type` is `.None` without attributes.
+pub fn Checker.resolve_external_module_name(
+    mut c: Checker,
+    p: Program,
+    location: ast.NodeId,
+    module_reference_expression: ast.NodeId,
+    ignore_errors: bool,
+    import_attributes_type: Option<TypeId>,
+) -> ast.SymbolId {
+    let ignores = ignore_errors || p.options().no_check == .True
+    let error_message: Option<diagnostics.Message> = .None
+    if !ignores {
+        error_message = .Some(c.get_cannot_resolve_module_name_error_for_specific_module(p, module_reference_expression) ?? diagnostics.CANNOT_FIND_MODULE_0_OR_ITS_CORRESPONDING_TYPE_DECLARATIONS)
+    }
+    c.resolve_external_module_name_worker(p, location, module_reference_expression, error_message, .{ ignore_errors: ignores, import_attributes_type })
+}
+
+/// What to say when a module of Node.js itself has no types.
+pub fn Checker.get_cannot_resolve_module_name_error_for_specific_module(c: Checker, p: Program, module_name: ast.NodeId) -> Option<diagnostics.Message> {
+    let a = c.at(p)
+    if !a.is_string_literal(module_name) || !is_node_core_module(a.bytes(a.text(module_name))) { return .None }
+    if p.options().uses_wildcard_types() {
+        .Some(diagnostics.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_NODE_TRY_NPM_I_SAVE_DEV_TYPES_SLASHNODE)
+    } else {
+        .Some(diagnostics.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_NODE_TRY_NPM_I_SAVE_DEV_TYPES_SLASHNODE_AND_THE_2591)
+    }
+}
+
+/// Go `core.NodeCoreModules`.
+priv fn is_node_core_module(name: [u8]) -> bool {
+    core.is_unprefixed_node_core_module(name)
+        || name.starts_with("node:") && (core.is_unprefixed_node_core_module(name["node:".len()..]) || core.is_exclusively_prefixed_node_core_module(name))
+}
+
+/// How `resolve_external_module_name_worker` looks for a module.
+@derive(Copy)
+pub struct ModuleNameOptions {
+    pub ignore_errors: bool = false
+    pub is_for_augmentation: bool = false
+    pub import_attributes_type: Option<TypeId> = .None
+}
+
+pub fn Checker.resolve_external_module_name_worker(
+    mut c: Checker,
+    p: Program,
+    location: ast.NodeId,
+    module_reference_expression: ast.NodeId,
+    module_not_found_error: Option<diagnostics.Message>,
+    options: ModuleNameOptions,
+) -> ast.SymbolId {
+    let a = c.at(p)
+    if !a.is_string_literal_like(module_reference_expression) || a.is_source_phase_import(a.up(module_reference_expression)) { return ast.SymbolId.NONE }
+    let error_node: Option<ast.NodeId> = .None
+    if !options.ignore_errors { error_node = .Some(module_reference_expression) }
+    let module_reference = a.name_at(a.text(module_reference_expression))
+    c.resolve_external_module(p, location, module_reference, module_not_found_error, error_node, options.is_for_augmentation, options.import_attributes_type)
+}
+
+/// One name of a module in one place of a file.
+pub struct ImportRequest {
+    pub location: ast.NodeId
+    pub module_reference: ast.Name
+    pub file: program.File // that has the import
+    pub mode: core.ModuleKind
+    pub resolved: ResolvedModule
+}
+
+/// What the checker reads of a Go `module.ResolvedModule`. Errors also need its texts, which stay in the resolver.
+@derive(Copy)
+pub struct ResolvedModule {
+    pub entry: Option<program.ResolutionEntry> = .None
+    pub is_resolved: bool = false
+    pub used_ts_extension: bool = false
+    pub used_extra_extensions: bool = false
+    pub is_external_library_import: bool = false
+    pub is_ts_or_json: bool = false
+    pub resolution_diagnostic: Option<diagnostics.Message> = .None // Go `module.GetResolutionDiagnostic`
+}
+
+/// Lends the whole Go `module.ResolvedModule`.
+pub fn ResolvedModule.with<R>(m: ResolvedModule, p: Program, body: module.Resolution -> R from { body }) -> Option<R> {
+    .Some(p.open.program.resolver.with_result(m.entry?.result?, body))
+}
+
+pub fn ResolvedModule.resolved_file_name(m: ResolvedModule, p: Program) -> str { m.with(p, { r => core.display(r.resolved_file_name()) }) ?? "" }
+
+/// Go `GetResolvedModule` of the program.
+pub fn Checker.get_resolved_module(c: Checker, p: Program, file: program.File, module_reference: ast.Name, mode: core.ModuleKind) -> ResolvedModule {
+    let a = c.at(p)
+    let entry = p.open.program.get_resolved_module(file, a.bytes(module_reference.id), mode)
+    let info: view ast.FileInfo = a.file(file.root)
+    let is_declaration_file = info.is_declaration_file
+    ResolvedModule { entry }.with(p, { r =>
+        let is_resolved = r.is_resolved()
+        let resolution_diagnostic: Option<diagnostics.Message> = .None
+        if is_resolved { resolution_diagnostic = module.get_resolution_diagnostic(p.options(), r, is_declaration_file) }
+        ResolvedModule {
+            entry,
+            is_resolved,
+            used_ts_extension: r.resolved_using_ts_extension(),
+            used_extra_extensions: r.resolved_using_extra_extensions(),
+            is_external_library_import: r.is_external_library_import(),
+            is_ts_or_json: resolution_extension_is_ts_or_json(r.extension()),
+            resolution_diagnostic,
+        }
+    }) ?? ResolvedModule {}
+}
+
+/// The file of the program with this root.
+pub fn Checker.program_file(c: Checker, p: Program, root: ast.NodeId) -> program.File { p.open.program.files[c.file_index_map.get(root.ix).to_u64() - 1] }
+
+pub fn Checker.resolve_external_module(
+    mut c: Checker,
+    p: Program,
+    location: ast.NodeId,
+    module_reference: ast.Name,
+    module_not_found_error: Option<diagnostics.Message>,
+    error_node: Option<ast.NodeId>,
+    is_for_augmentation: bool,
+    import_attributes_type: Option<TypeId>,
+) -> ast.SymbolId {
+    if error_node.is_some() && c.at(p).bytes(module_reference.id).starts_with("@types/") {
+        let without_at_type_prefix = core.display(c.at(p).bytes(module_reference.id)["@types/".len()..])
+        let args = [move without_at_type_prefix, c.display_name(p, module_reference.id)]
+        c.error(p, error_node, diagnostics.CANNOT_IMPORT_TYPE_DECLARATION_FILES_CONSIDER_IMPORTING_0_INSTEAD_OF_1, args)
+    }
+    let attributes_type = import_attributes_type ?? c.empty_object_type
+    let ambient_module = c.try_find_ambient_module(p, module_reference, true)
+    if ambient_module != ast.SymbolId.NONE { return c.try_resolve_pattern_ambient_module(p, ambient_module, module_reference, attributes_type) }
+
+    let request = c.new_import_request(p, location, module_reference)
+    let resolution_diagnostic: Option<diagnostics.Message> = .None
+    if error_node.is_some() { resolution_diagnostic = request.resolved.resolution_diagnostic }
+    let source_file: Option<program.File> = .None
+    if request.resolved.is_resolved && (resolution_diagnostic is .None || resolution_diagnostic == .Some(diagnostics.MODULE_0_WAS_RESOLVED_TO_1_BUT_JSX_IS_NOT_SET)) {
+        source_file = p.open.get_source_file_for_resolution(core.unwrap(request.resolved.entry))
+    }
+    let .Some(file) = source_file else {
+        let pattern_ambient_module = c.try_resolve_pattern_ambient_module(p, ast.SymbolId.NONE, module_reference, attributes_type)
+        if pattern_ambient_module == ast.SymbolId.NONE && error_node is .Some(node) { c.report_import_without_file(p, request, node, module_not_found_error, is_for_augmentation) }
+        return pattern_ambient_module
+    }
+    if error_node is .Some(node) {
+        // If there's a resolution diagnostic we need to report it even if a file is found.
+        if resolution_diagnostic is .Some(message) { c.error_with_resolved_file(p, request, node, message) }
+        c.check_extension_of_import(p, request, node, file)
+    }
+    let symbol = c.at(p).symbol(file.root)
+    if symbol != ast.SymbolId.NONE {
+        if error_node is .Some(node) { c.check_format_of_import(p, request, node, file) }
+        return c.try_resolve_pattern_ambient_module(p, c.get_merged_symbol(p, symbol), module_reference, attributes_type)
+    }
+    if !c.is_empty_object_type(p, attributes_type) {
+        let pattern_ambient_module = c.try_resolve_pattern_ambient_module(p, ast.SymbolId.NONE, module_reference, attributes_type)
+        if pattern_ambient_module != ast.SymbolId.NONE { return pattern_ambient_module }
+    }
+    if error_node is .Some(node) && module_not_found_error.is_some() && !c.is_side_effect_import(p, node) {
+        c.error(p, error_node, diagnostics.FILE_0_IS_NOT_A_MODULE, [request.resolved.resolved_file_name(p)])
+    }
+    ast.SymbolId.NONE
+}
+
+priv fn Checker.new_import_request(c: Checker, p: Program, location: ast.NodeId, module_reference: ast.Name) -> ImportRequest {
+    let a = c.at(p)
+    let file = c.program_file(p, core.unwrap(a.get_source_file_of_node(location)))
+    let mode = if c.context_specifier(p, location) is .Some(specifier) && a.is_string_literal_like(specifier) {
+        p.open.get_mode_for_usage_location(file, specifier)
+    } else {
+        p.open.get_default_resolution_mode_for_file(file)
+    }
+    let resolved = c.get_resolved_module(p, file, module_reference, mode)
+    ImportRequest { location, module_reference, file, mode, resolved }
+}
+
+/// The name of the module in the import or export around `location`. It says how the name is resolved.
+priv fn Checker.context_specifier(c: Checker, p: Program, location: ast.NodeId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    let parent = a.up(location)
+    if a.is_string_literal_like(location) || a.is_module_declaration(parent) && a.name(parent) == .Some(location) { return .Some(location) }
+    if a.is_module_declaration(location) { return a.name(location) }
+    if a.is_literal_import_type_node(location) { return .Some(a.literal_type_node_literal(a.import_type_node_argument(location))) }
+    if a.is_variable_declaration_initialized_to_bare_or_accessed_require(location) { return a.get_module_specifier_of_bare_or_accessed_require(location) }
+    if a.find_ancestor(location, { n, _ => a.is_import_call(n) }) is .Some(call) { return a.first(a.arguments(call)) }
+    if a.find_ancestor(location, { _, kind => kind is .ImportDeclaration | .JSImportDeclaration }) is .Some(declaration) { return a.module_specifier(declaration) }
+    if a.find_ancestor(location, { _, kind => kind == .ExportDeclaration }) is .Some(declaration) { return a.module_specifier(declaration) }
+    let declaration = a.find_ancestor(location, { _, kind => kind == .ImportEqualsDeclaration })?
+    let module_reference = a.import_equals_declaration_module_reference(declaration)
+    if a.is_external_module_reference(module_reference) { a.expression(module_reference) } else { .None }
+}
+
+/// Resolves the module reference to a pattern ambient module, if one exists. If a resolved symbol from regular module
+/// resolution exists and we have an empty import attributes type, we prefer the resolved symbol, which may be
+/// `SymbolId.NONE`.
+pub fn Checker.try_resolve_pattern_ambient_module(mut c: Checker, p: Program, resolved_symbol: ast.SymbolId, module_reference: ast.Name, import_attributes_type: TypeId) -> ast.SymbolId {
+    if c.is_empty_object_type(p, import_attributes_type) && resolved_symbol != ast.SymbolId.NONE { return resolved_symbol }
+    let candidates: Vec<ast.PatternAmbientModule> = []
+    for i in 0..c.pattern_ambient_modules.len() {
+        let candidate = c.pattern_ambient_modules[i]
+        let module_attributes_type = c.get_type_of_module_import_attributes(p, candidate.symbol)
+        let a = c.at(p)
+        if candidate.pattern.matches(a.bytes(candidate.text), a.bytes(module_reference.id)) && c.is_type_assignable_to(p, import_attributes_type, module_attributes_type) { candidates.push(candidate) }
+    }
+    if candidates.is_empty() { return resolved_symbol }
+    let best = candidates[0]
+    if candidates.len() > 1 {
+        let best_type_candidates: Vec<ast.PatternAmbientModule> = []
+        for i in 0..candidates.len() { if !c.has_better_attributes(p, candidates, i) { best_type_candidates.push(candidates[i]) } }
+        best = if best_type_candidates.len() == 1 { best_type_candidates[0] } else { c.find_best_pattern_match(p, best_type_candidates, module_reference) }
+    }
+    let merged_candidate = c.get_merged_symbol(p, best.symbol)
+    let a = c.at(p)
+    let augmentation = a.table_get(c.pattern_ambient_module_augmentations, module_reference)
+    if augmentation != ast.SymbolId.NONE && a.table_get(c.pattern_ambient_module_augmentation_targets, module_reference) == merged_candidate { return c.get_merged_symbol(p, augmentation) }
+    merged_candidate
+}
+
+/// Whether the attributes of another candidate are more specific than those of candidate `i`.
+priv fn Checker.has_better_attributes(mut c: Checker, p: Program, candidates: [ast.PatternAmbientModule], i: u64) -> bool {
+    let candidate_type = c.get_type_of_module_import_attributes(p, candidates[i].symbol)
+    for j in 0..candidates.len() {
+        let other_type = c.get_type_of_module_import_attributes(p, candidates[j].symbol)
+        if i != j && c.is_type_strict_subtype_of(p, other_type, candidate_type) && !c.is_type_identical_to(p, other_type, candidate_type) { return true }
+    }
+    false
+}
+
+/// Go `core.FindBestPatternMatch`: the module with the longest text before its `*`.
+priv fn Checker.find_best_pattern_match(c: Checker, p: Program, values: [ast.PatternAmbientModule], candidate: ast.Name) -> ast.PatternAmbientModule {
+    let a = c.at(p)
+    let best: Option<ast.PatternAmbientModule> = .None
+    let longest: Option<u32> = .None
+    for value in values {
+        let star = value.pattern.star_index
+        let is_longer = longest is .None || star is .None || core.unwrap(star) > core.unwrap(longest)
+        if !is_longer || !value.pattern.matches(a.bytes(value.text), a.bytes(candidate.id)) { continue }
+        best = .Some(value)
+        longest = star
+    }
+    core.unwrap(best)
+}
+
+/// The `declare module "..."` with this name. `SymbolId.NONE` if there is none.
+pub fn Checker.try_find_ambient_module(mut c: Checker, p: Program, module_name: ast.Name, with_augmentations: bool) -> ast.SymbolId {
+    let text = c.at(p).bytes(module_name.id)
+    if tspath.is_external_module_name_relative(text) { return ast.SymbolId.NONE }
+    let quoted: Vec<u8> = Vec.with_capacity(text.len() + 2)
+    quoted.push('"')
+    quoted.push_bytes(text)
+    quoted.push('"')
+    let name = c.intern(quoted)
+    let globals = c.globals
+    let symbol = c.get_symbol(p, globals, name, ast.SymbolFlags.ValueModule)
+    // The merged symbol is the symbol of the module declaration combined with all augmentations.
+    if with_augmentations { c.get_merged_symbol(p, symbol) } else { symbol }
+}

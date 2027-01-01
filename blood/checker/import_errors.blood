@@ -1,0 +1,420 @@
+/// Reports what is wrong with the name of a module in an import or export (Go checker.go and utilities.go).
+namespace checker
+
+/// Reports `message`, which shows the name of the module and the file that it leads to.
+pub fn Checker.error_with_resolved_file(mut c: Checker, p: Program, request: ImportRequest, error_node: ast.NodeId, message: diagnostics.Message) {
+    let args = [c.display_name(p, request.module_reference.id), request.resolved.resolved_file_name(p)]
+    c.error(p, .Some(error_node), message, args)
+    return
+}
+
+/// The part of Go `resolveExternalModule` about the extension in the name of a module, for a module that leads to
+/// `source_file`.
+pub fn Checker.check_extension_of_import(mut c: Checker, p: Program, request: ImportRequest, error_node: ast.NodeId, source_file: program.File) {
+    let a = c.at(p)
+    let text = a.bytes(request.module_reference.id)
+    let options = p.options()
+    if request.resolved.used_ts_extension {
+        let is_declaration_file_name = tspath.is_declaration_file_name(text)
+        if is_declaration_file_name || !options.allow_importing_ts_extensions_from(p.open.program.name_of(request.file.file)) {
+            if a.find_ancestor(request.location, { n, _ => a.is_emittable_import(n) }) is .None { return }
+            let ts_extension = tspath.try_extract_ts_extension(text)
+            if is_declaration_file_name {
+                let suggestion = c.get_suggested_import_source(p, request.module_reference, ts_extension, request.mode)
+                c.error(p, .Some(error_node), diagnostics.A_DECLARATION_FILE_CANNOT_BE_IMPORTED_WITHOUT_IMPORT_TYPE_DID_YOU_MEAN_TO_IMPORT_AN_IMPLEMENTATION_FILE_0_INSTEAD, [move suggestion])
+                return
+            }
+            // Fallback: do a best-effort extraction by searching the whole name. This handles cases where a wildcard
+            // pattern matches a TS extension that's not at the end of the module specifier, e.g., "#/foo.ts.omg"
+            // through "#/*.omg": "./src/*"
+            let shown = core.display(ts_extension)
+            if shown.is_empty() {
+                for extension in tspath.SUPPORTED_TS_EXTENSIONS_FLAT {
+                    if std.bytes.rfind(text, extension).is_some() {
+                        shown = core.display(extension)
+                        break
+                    }
+                }
+                assert(!shown.is_empty())
+            }
+            c.error(p, .Some(error_node), diagnostics.AN_IMPORT_PATH_CAN_ONLY_END_WITH_A_0_EXTENSION_WHEN_ALLOW_IMPORTING_TS_EXTENSIONS_IS_ENABLED, [move shown])
+            return
+        }
+    }
+    if options.rewrite_relative_import_extensions == .True { c.check_rewrite_of_import(p, request, error_node, source_file) }
+}
+
+/// Whether the emitted JavaScript will find the same module, when the emit changes the extensions of relative imports.
+priv fn Checker.check_rewrite_of_import(mut c: Checker, p: Program, request: ImportRequest, error_node: ast.NodeId, source_file: program.File) {
+    let (a, o, options, location, resolved) = (c.at(p), p.open, p.options(), request.location, request.resolved)
+    let case_sensitivity = o.program.case_sensitivity
+    let specifier = a.bytes(request.module_reference.id)
+    let (importing_name, source_name) = (o.program.name_of(request.file.file), o.program.name_of(source_file.file))
+    if tspath.is_declaration_file_name(specifier) { return }
+    let importing_info: view ast.FileInfo = a.file(request.file.root)
+    let source_info: view ast.FileInfo = a.file(source_file.root)
+    let (is_relative, is_mapped) = (tspath.path_is_relative(specifier), source_info.is_content_mapped())
+
+    let all_rewrites = o.config.content_mapper_extension_rewrites()
+    // Go `contentmapper.RewritesForImport`: goes by the file that the import names, and not by the one that it
+    // resolves to.
+    let rewrites = if is_relative && !all_rewrites.is_empty() {
+        let extension = content_mapper_extension_for_file_name(o, tspath.resolve(tspath.directory(importing_name), specifier))
+        contentmapper.filter_extension_rewrites(all_rewrites, extension, case_sensitivity)
+    } else {
+        all_rewrites
+    }
+    let predicted_specifier = tspath.rewrite_extension(specifier, rewrites, case_sensitivity)
+    let mapped_specifier = predicted_specifier.is_some()
+    let resolved_rewrites = if all_rewrites.is_empty() {
+        all_rewrites
+    } else {
+        contentmapper.filter_extension_rewrites(all_rewrites, content_mapper_extension_for_file_name(o, source_name), case_sensitivity)
+    }
+    let mapped_source = is_mapped && tspath.rewrite_extension(source_name, resolved_rewrites, case_sensitivity).is_some()
+
+    let check_declaration_rewrite = options.get_emit_declarations() && (mapped_specifier || mapped_source) && is_relative && !importing_info.is_declaration_file
+    let is_emitted = a.flags(location) & ast.NodeFlags.Ambient == 0 && !a.is_literal_import_type_node(location) && !a.is_part_of_type_only_import_or_export_declaration(location)
+    if !is_emitted && !check_declaration_rewrite { return }
+
+    let should_rewrite = tspath.should_rewrite_extension(specifier, rewrites, case_sensitivity)
+    let resolved_specifier = tspath.rewrite_extension(specifier, resolved_rewrites, case_sensitivity)
+    let resolved_using_rewritable_extension = resolved.used_ts_extension || resolved.used_extra_extensions && mapped_source
+    if is_relative && is_mapped {
+        let is_same = case_sensitivity.equal(changed_or(predicted_specifier, specifier), changed_or(resolved_specifier, specifier))
+        if !is_same || mapped_source && resolved_specifier is .None && resolved.used_extra_extensions {
+            let message = if mapped_specifier == mapped_source || !has_root_dirs(options) && !has_module_suffixes(options) { diagnostics.THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_THE_CONTENT_MAPPER_S_OUTPUT_EXTENSIONS_MAPPING_DEPENDS_18132 } else { unsafe_rewrite_message(mapped_specifier, options) }
+            c.error(p, .Some(error_node), message, [])
+            return
+        }
+    }
+    if !resolved_using_rewritable_extension && should_rewrite {
+        let shown = resolved.with(p, { r =>
+            let name = r.resolved_file_name()
+            match case_sensitivity.relative_path_from_directory(tspath.directory(importing_name), name) {
+                .Some(relative) => core.display(tspath.ensure_path_is_non_module_name(relative))
+                .None => core.display(name)
+            }
+        })
+        c.error(p, .Some(error_node), diagnostics.THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_LOOKS_LIKE_A_FILE_NAME_BUT_ACTUALLY_RESOLVES_TO_0, [core.unwrap(move shown)])
+        return
+    }
+    if !resolved_using_rewritable_extension { return }
+    if !should_rewrite {
+        if !mapped_source && !o.source_file_may_be_emitted(source_file, .{}) { return }
+        let extension = if mapped_source {
+            resolved_rewrites[core.unwrap(tspath.get_extension_rewrite(source_name, resolved_rewrites, case_sensitivity))].source.view_of()
+        } else {
+            tspath.get_any_extension_from_path(specifier, [], .CaseSensitive)
+        }
+        let shown = core.display(extension)
+        c.error(p, .Some(error_node), diagnostics.THIS_IMPORT_USES_A_0_EXTENSION_TO_RESOLVE_TO_AN_INPUT_TYPE_SCRIPT_FILE_BUT_WILL_NOT_BE_REWRITTEN_DURING_EMIT_B_2877, [move shown])
+        return
+    }
+    if !is_same_layout(o, source_file) {
+        c.error(
+            p,
+            .Some(error_node),
+            diagnostics.THIS_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_RESOLVES_TO_ANOTHER_PROJECT_AND_THE_RELATIVE_PATH_BETWEEN_THE_2878,
+            [],
+        )
+    }
+    return
+}
+
+priv fn has_root_dirs(options: core.CompilerOptions) -> bool { options.root_dirs is .Some(d) && !d.is_empty() }
+
+priv fn has_module_suffixes(options: core.CompilerOptions) -> bool { options.module_suffixes is .Some(s) && !s.is_empty() }
+
+priv fn changed_or(changed: Option<Vec<u8>>, text: [u8]) -> [u8] { if changed is .Some(t) { t.view_of() } else { text } }
+
+/// Says that a content mapper reads only one of the file that an import names and the file that it leads to.
+priv fn unsafe_rewrite_message(mapped_specifier: bool, options: core.CompilerOptions) -> diagnostics.Message {
+    let (has_root_dirs, has_module_suffixes) = (has_root_dirs(options), has_module_suffixes(options))
+    if has_root_dirs && has_module_suffixes {
+        if mapped_specifier { return diagnostics.THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BUT_DO_18138 }
+        return diagnostics.THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_NOT_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BU_18139
+    }
+    if has_root_dirs {
+        if mapped_specifier { return diagnostics.THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BUT_DO_18134 }
+        return diagnostics.THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_NOT_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BU_18135
+    }
+    if mapped_specifier { return diagnostics.THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BUT_DO_18136 }
+    diagnostics.THIS_RELATIVE_IMPORT_PATH_IS_UNSAFE_TO_REWRITE_BECAUSE_IT_APPEARS_NOT_TO_MATCH_THE_CONTENT_MAPPER_S_INCLUDE_BU_18137
+}
+
+/// Go `ContentMapperExtensionForFileName` of the program. Empty if no content mapper reads the file.
+priv fn content_mapper_extension_for_file_name(o: program.OpenProgram, file_name: [u8]) -> Vec<u8> {
+    if o.mapper.get_content_mapper_config_for_source(o.program.case_sensitivity.path_key(file_name)) is .Some(number) {
+        return o.mapper.with_config(number, { config => config.content_mapper_extension_for_file_name(file_name).to_vec() }) ?? []
+    }
+    o.config.content_mapper_extension_for_file_name(file_name).to_vec()
+}
+
+/// Whether the outputs of the project of `source_file` lie relative to ours as its sources do.
+priv fn is_same_layout(o: program.OpenProgram, source_file: program.File) -> bool {
+    let .Some(source) = o.mapper.get_redirect_for_resolution(o.program.owner_path_of(source_file)) else { return true }
+    let own_root_dir = o.common_source_directory()
+    let out_dir = o.config.compiler_options.out_dir
+    let case_sensitivity = o.program.case_sensitivity
+    o.mapper.with_config(o.mapper.sources[source.to_u64()].config, { config =>
+        let other_root_dir = config.common_source_directory()
+        let other_out_dir = config.compiler_options.out_dir
+        // The output directories are the root directories if not specified
+        let roots = case_sensitivity.relative_path_from_directory(own_root_dir, other_root_dir)
+        let outputs = case_sensitivity.relative_path_from_directory(
+            if out_dir.is_empty() { own_root_dir.view_of() } else { out_dir.view_of() },
+            if other_out_dir.is_empty() { other_root_dir.view_of() } else { other_out_dir.view_of() },
+        )
+        roots.is_some() && roots == outputs
+    }) ?? true
+}
+
+/// The part of Go `resolveExternalModule` that compares the formats of the importing file and of the module.
+pub fn Checker.check_format_of_import(mut c: Checker, p: Program, request: ImportRequest, error_node: ast.NodeId, source_file: program.File) {
+    let (o, location, resolved) = (p.open, request.location, request.resolved)
+    if resolved.is_external_library_import && !resolved.is_ts_or_json { c.error_on_implicit_any_module(p, false, error_node, request.mode, resolved, request.module_reference) }
+    if c.module_kind != core.ModuleKind.NODE16 && c.module_kind != core.ModuleKind.NODE18 { return }
+    let a = c.at(p)
+    let in_import_equals = a.find_ancestor(location, { _, kind => kind == .ImportEqualsDeclaration }).is_some()
+    let is_sync_import = in_import_equals
+        || o.get_default_resolution_mode_for_file(request.file) == core.ModuleKind.COMMON_JS && a.find_ancestor(location, { n, _ => a.is_import_call(n) }).is_none()
+    if !is_sync_import || o.get_default_resolution_mode_for_file(source_file) != core.ModuleKind.ES_NEXT { return }
+    let override_host = a.find_ancestor(location, { n, _ => a.is_resolution_mode_override_host(n) })
+    if override_host is .Some(host) && a.has_resolution_mode_override(host) { return }
+    let shown = c.display_name(p, request.module_reference.id)
+    if in_import_equals {
+        // ImportEquals in an ESM file resolving to another ESM file
+        c.error(
+            p,
+            .Some(error_node),
+            diagnostics.MODULE_0_CANNOT_BE_IMPORTED_USING_THIS_CONSTRUCT_THE_SPECIFIER_ONLY_RESOLVES_TO_AN_ES_MODULE_WHICH_CANNOT_BE_I_1471,
+            [move shown],
+        )
+        return
+    }
+    // CJS file resolving to an ESM file
+    let details: Option<ast.FileDiagnostic> = .None
+    if tspath.is_one_of(tspath.try_get_extension_from_path(o.program.name_of(request.file.file)), [".ts", ".js", ".tsx", ".jsx"]) {
+        details = .Some(c.create_mode_mismatch_details(p, request.file, error_node))
+    }
+    let message = diagnostics.THE_CURRENT_FILE_IS_A_COMMON_JS_MODULE_WHOSE_IMPORTS_WILL_PRODUCE_REQUIRE_CALLS_HOWEVER_THE_REFERENCED_FILE_IS_1479
+    if override_host is .Some(host) {
+        if a.is_import_declaration(host) && a.import_clause(host) is .Some(clause) && a.is_type_only(clause) {
+            message = diagnostics.TYPE_ONLY_IMPORT_OF_AN_ECMA_SCRIPT_MODULE_FROM_A_COMMON_JS_MODULE_MUST_HAVE_A_RESOLUTION_MODE_ATTRIBUTE
+        } else if a.kind(host) == .ImportType {
+            message = diagnostics.TYPE_IMPORT_OF_AN_ECMA_SCRIPT_MODULE_FROM_A_COMMON_JS_MODULE_MUST_HAVE_A_RESOLUTION_MODE_ATTRIBUTE
+        }
+    }
+    let diagnostic = c.new_diagnostic_chain_for_node(p, move details, .Some(error_node), message, [move shown])
+    c.add_diagnostic(move diagnostic)
+    return
+}
+
+/// The end of Go `resolveExternalModule`, for a module without a file in the program.
+pub fn Checker.report_import_without_file(
+    mut c: Checker,
+    p: Program,
+    request: ImportRequest,
+    error_node: ast.NodeId,
+    module_not_found_error: Option<diagnostics.Message>,
+    is_for_augmentation: bool,
+) {
+    let (resolved, mode, module_reference) = (request.resolved, request.mode, request.module_reference)
+    let resolution_diagnostic = resolved.resolution_diagnostic
+    // Content-mapped sources have non-TS extensions but are typed through their mapper, so an unbuilt project reference
+    // output takes precedence over the untyped-module error.
+    if module_not_found_error.is_some() && resolved.is_resolved && resolved.used_extra_extensions && c.report_unbuilt_project_reference_output(p, error_node, resolved) { return }
+
+    if resolved.is_resolved && !resolved.is_ts_or_json && resolution_diagnostic is .None
+        || resolution_diagnostic == .Some(diagnostics.COULD_NOT_FIND_A_DECLARATION_FILE_FOR_MODULE_0_1_IMPLICITLY_HAS_AN_ANY_TYPE)
+    {
+        if is_for_augmentation {
+            c.error_with_resolved_file(p, request, error_node, diagnostics.INVALID_MODULE_NAME_IN_AUGMENTATION_MODULE_0_RESOLVES_TO_AN_UNTYPED_MODULE_AT_1_WHICH_CANNOT_BE_AUGMENTED)
+        } else {
+            c.error_on_implicit_any_module(p, c.no_implicit_any && module_not_found_error.is_some(), error_node, mode, resolved, module_reference)
+        }
+        return
+    }
+    let .Some(not_found) = module_not_found_error else { return }
+
+    // See if this was possibly a projectReference redirect
+    if resolved.is_resolved && c.report_unbuilt_project_reference_output(p, error_node, resolved) { return }
+    if resolution_diagnostic is .Some(message) { return c.error_with_resolved_file(p, request, error_node, message) }
+    let unclaimed = resolved.with(p, { r => core.display(r.unclaimed_content_mapper_file()) }) ?? ""
+    if !unclaimed.is_empty() {
+        c.error(p, .Some(error_node), diagnostics.FILE_0_HAS_A_REGISTERED_CONTENT_MAPPER_EXTENSION_BUT_DOES_NOT_MATCH_ANY_CONTENT_MAPPER_S_INCLUDE, [move unclaimed])
+        return
+    }
+    let text = c.at(p).bytes(module_reference.id)
+    let shown = core.display(text)
+    let resolution_is_node16_or_next = c.module_resolution_kind == .Node16 || c.module_resolution_kind == .NodeNext
+    if !p.options().get_resolve_json_module() && tspath.file_extension_is(text, ".json") {
+        c.error(p, .Some(error_node), diagnostics.CANNOT_FIND_MODULE_0_CONSIDER_USING_RESOLVE_JSON_MODULE_TO_IMPORT_MODULE_WITH_JSON_EXTENSION, [move shown])
+    } else if mode == core.ModuleKind.ES_NEXT && resolution_is_node16_or_next && tspath.path_is_relative(text) && !tspath.has_extension(text) {
+        let absolute_reference: Vec<u8> = []
+        if !tspath.has_trailing_directory_separator(text) { absolute_reference = tspath.resolve(tspath.directory(p.open.program.name_of(request.file.file)), text) }
+        let diagnostic = c.error(p, .Some(error_node), diagnostics.RELATIVE_IMPORT_PATHS_NEED_EXPLICIT_FILE_EXTENSIONS_IN_ECMA_SCRIPT_IMPORTS_WHEN_MODULE_RESOLUTION_IS_NODE16_OR_2834, [])
+        if !absolute_reference.is_empty() { c.extensionless_imports.push(ExtensionlessImport { diagnostic, path: move absolute_reference, shown: move shown }) }
+    } else if resolved.with(p, { r => !r.alternate_result().is_empty() }) ?? false {
+        let info = c.create_module_not_found_chain(p, error_node, module_reference, mode, text)
+        let diagnostic = c.new_diagnostic_chain_for_node(p, .Some(move info), .Some(error_node), not_found, [move shown])
+        c.add_diagnostic(move diagnostic)
+    } else {
+        c.error(p, .Some(error_node), not_found, [move shown])
+    }
+    return
+}
+
+/// An error about a relative import that needs an extension. Which one depends on the files that exist.
+pub struct ExtensionlessImport {
+    priv diagnostic: DiagnosticId
+    priv path: Vec<u8>
+    priv shown: str // the name of the module
+}
+
+/// Adds the right extension to the errors about relative imports without one. Whoever takes the errors of a checker
+/// calls this first. Go asks the file system when it finds the error. Here that would need the effect `std.os.Libc`,
+/// and then so would every function that can ask for a type.
+pub fn Checker.suggest_import_extensions(mut c: Checker, p: Program) needs { std.os.Libc } {
+    let imports = std.mem.replace(mut c.extensionless_imports, [])
+    for import in imports {
+        let extension = std.sync.Shared.with(p.open.program.host.fs, { fs => get_suggested_import_extension(fs, p.options().jsx, import.path) })
+        if extension.is_empty() { continue }
+        c.diagnostics.set_message(import.diagnostic, diagnostics.RELATIVE_IMPORT_PATHS_NEED_EXPLICIT_FILE_EXTENSIONS_IN_ECMA_SCRIPT_IMPORTS_WHEN_MODULE_RESOLUTION_IS_NODE16_OR_2835, ["${import.shown}$extension"])
+    }
+}
+
+/// Empty if there is no file with this path and one of the extensions.
+pub fn get_suggested_import_extension(fs: vfs.FS, jsx: core.JsxEmit, extensionless_import_path: [u8]) -> str needs { std.os.Libc } {
+    for i in 0..IMPORT_EXTENSIONS.len() {
+        let (extension, suggestion) = IMPORT_EXTENSIONS[i]
+        if !fs.file_exists(tspath.append_suffix(extensionless_import_path, extension)) { continue }
+        return if extension == ".tsx" && jsx == .Preserve { ".jsx" } else { suggestion.clone() }
+    }
+    ""
+}
+
+/// The extension of a file, and the one that an import of it needs.
+priv const IMPORT_EXTENSIONS: [(str, str); 9] = [
+    (".mts", ".mjs"),
+    (".ts", ".js"),
+    (".cts", ".cjs"),
+    (".mjs", ".mjs"),
+    (".js", ".js"),
+    (".cjs", ".cjs"),
+    (".tsx", ".js"), // ".jsx" with the option `jsx: preserve`
+    (".jsx", ".jsx"),
+    (".json", ".json"),
+]
+
+pub fn Checker.report_unbuilt_project_reference_output(mut c: Checker, p: Program, error_node: ast.NodeId, resolved_module: ResolvedModule) -> bool {
+    let o = p.open
+    let source = resolved_module.with(p, { r => o.mapper.get_project_reference_from_source(o.program.case_sensitivity.path_key(r.resolved_file_name())) })
+    let .Some(.Some(number)) = source else { return false }
+    let output_dts = o.mapper.sources[number.to_u64()].output.output_dts
+    if output_dts.is_empty() { return false }
+    c.error(p, .Some(error_node), diagnostics.OUTPUT_FILE_0_HAS_NOT_BEEN_BUILT_FROM_SOURCE_FILE_1, [core.display(output_dts), resolved_module.resolved_file_name(p)])
+    true
+}
+
+pub fn resolution_extension_is_ts_or_json(ext: [u8]) -> bool { tspath.extension_is_ts(ext) || ext.eq(".json") }
+
+pub fn Checker.get_suggested_import_source(c: Checker, p: Program, module_reference: ast.Name, ts_extension: [u8], mode: core.ModuleKind) -> str {
+    let text = c.at(p).bytes(module_reference.id)
+    let import_source_without_extension = core.display(text[..text.len() - ts_extension.len()])
+    // Direct users to import source with .js extension if outputting an ES module.
+    // See https://github.com/microsoft/TypeScript/issues/42151
+    if !c.module_kind.is_non_node_esm() && mode != core.ModuleKind.ES_NEXT { return import_source_without_extension }
+    let prefer_ts = tspath.is_declaration_file_name(text) && p.options().get_allow_importing_ts_extensions()
+    let ext = if tspath.is_one_of(ts_extension, [".mts", ".d.mts"]) {
+        if prefer_ts { ".mts" } else { ".mjs" }
+    } else if tspath.is_one_of(ts_extension, [".cts", ".d.cts"]) {
+        if prefer_ts { ".cts" } else { ".cjs" }
+    } else {
+        if prefer_ts { ".ts" } else { ".js" }
+    }
+    "$import_source_without_extension$ext"
+}
+
+/// Reports a module that leads to JavaScript without types.
+pub fn Checker.error_on_implicit_any_module(
+    mut c: Checker,
+    p: Program,
+    is_error: bool,
+    error_node: ast.NodeId,
+    mode: core.ModuleKind,
+    resolved_module: ResolvedModule,
+    module_reference: ast.Name,
+) {
+    if c.is_side_effect_import(p, error_node) { return }
+    let text = c.at(p).bytes(module_reference.id)
+    let info: Option<ast.FileDiagnostic> = .None
+    let package_name = resolved_module.with(p, { r => r.package_name().to_vec() }) ?? []
+    if !tspath.is_external_module_name_relative(text) && !package_name.is_empty() { info = .Some(c.create_module_not_found_chain(p, error_node, module_reference, mode, package_name)) }
+    let args = [core.display(text), resolved_module.resolved_file_name(p)]
+    let diagnostic = c.new_diagnostic_chain_for_node(p, move info, .Some(error_node), diagnostics.COULD_NOT_FIND_A_DECLARATION_FILE_FOR_MODULE_0_1_IMPLICITLY_HAS_AN_ANY_TYPE, args)
+    c.add_error_or_suggestion(is_error, move diagnostic)
+}
+
+pub fn Checker.create_module_not_found_chain(c: Checker, p: Program, error_node: ast.NodeId, module_reference: ast.Name, mode: core.ModuleKind, package_name: [u8]) -> ast.FileDiagnostic {
+    let a = c.at(p)
+    let text = a.bytes(module_reference.id)
+    let file = c.program_file(p, core.unwrap(a.get_source_file_of_node(error_node)))
+    let details = create_module_not_found_chain(p.open, file, text, mode, package_name)
+    let result = c.new_diagnostic_for_node(p, .Some(error_node), details.message, details.args)
+    let stored_package_name = if package_name.eq(text) { [] } else { package_name.to_vec() }
+    result.repopulate_info = .Some(Box.new(ast.RepopulateDiagnosticInfo { kind: .ModuleNotFound, module_reference: text.to_vec(), mode, package_name: move stored_package_name }))
+    result
+}
+
+pub fn Checker.create_mode_mismatch_details(c: Checker, p: Program, source_file: program.File, error_node: ast.NodeId) -> ast.FileDiagnostic {
+    let details = create_mode_mismatch_details(p.open.program, source_file)
+    let result = c.new_diagnostic_for_node(p, .Some(error_node), details.message, details.args)
+    result.repopulate_info = .Some(Box.new(ast.RepopulateDiagnosticInfo { kind: .ModeMismatch }))
+    result
+}
+
+// Texts that an incremental build makes again, for an error that it kept
+
+/// Go `DiagnosticDetails`.
+pub struct DiagnosticDetails {
+    pub message: diagnostics.Message
+    pub args: Vec<str>
+}
+
+/// Go `CreateModuleNotFoundChain`: what to do about a module without types.
+pub fn create_module_not_found_chain(o: program.OpenProgram, file: program.File, module_reference: [u8], mode: core.ModuleKind, package_name: [u8]) -> DiagnosticDetails {
+    let mangled = module.mangle_scoped_package_name(package_name)
+    if o.program.get_resolved_module(file, module_reference, mode) is .Some(entry) && entry.result is .Some(number) {
+        let alternate_result = o.program.resolver.with_result(number, { r => r.alternate_result().to_vec() })
+        if !alternate_result.is_empty() {
+            let is_from_types = std.bytes.rfind(alternate_result, "/node_modules/@types/").is_some()
+            let library = if is_from_types { tspath.append_suffix("@types/", mangled) } else { package_name.to_vec() }
+            return DiagnosticDetails { message: diagnostics.THERE_ARE_TYPES_AT_0_BUT_THIS_RESULT_COULD_NOT_BE_RESOLVED_WHEN_RESPECTING_PACKAGE_JSON_EXPORTS_THE_1_LIBRARY_6278, args: [core.display(alternate_result), core.display(library)] }
+        }
+    }
+    let packages_map = o.program.get_packages_map()
+    if packages_map.contains(module.get_types_package_name(package_name)) {
+        return DiagnosticDetails { message: diagnostics.IF_THE_0_PACKAGE_ACTUALLY_EXPOSES_THIS_MODULE_CONSIDER_SENDING_A_PULL_REQUEST_TO_AMEND_HTTPS_COLON_SLASH_SLASH_7040, args: [core.display(package_name), core.display(mangled)] }
+    }
+    if packages_map.get_hashed(core.hash_bytes(package_name), package_name) ?? false {
+        return DiagnosticDetails { message: diagnostics.IF_THE_0_PACKAGE_ACTUALLY_EXPOSES_THIS_MODULE_TRY_ADDING_A_NEW_DECLARATION_D_TS_FILE_CONTAINING_DECLARE_MODULE_1, args: [core.display(package_name), core.display(module_reference)] }
+    }
+    DiagnosticDetails { message: diagnostics.TRY_NPM_I_SAVE_DEV_TYPES_SLASH_1_IF_IT_EXISTS_OR_ADD_A_NEW_DECLARATION_D_TS_FILE_CONTAINING_DECLARE_MODULE_0, args: [core.display(module_reference), core.display(mangled)] }
+}
+
+/// Go `CreateModeMismatchDetails`: how to make a CommonJS file an ECMAScript module. Mirrors `createModeMismatchDetails`
+/// in the TypeScript compiler's utilities.ts.
+pub fn create_mode_mismatch_details(p: program.Program, file: program.File) -> DiagnosticDetails {
+    let extension = tspath.try_get_extension_from_path(p.name_of(file.file))
+    let target = if extension.eq(".ts") { ".mts" } else if extension.eq(".js") { ".mjs" } else { "" }
+    let package_json_directory = p.package_json_directory(file)
+    if !package_json_directory.is_empty() && file.meta.package_json_type == .Absent {
+        let package_json = core.display(tspath.resolve(package_json_directory, "package.json"))
+        if target.is_empty() { return DiagnosticDetails { message: diagnostics.TO_CONVERT_THIS_FILE_TO_AN_ECMA_SCRIPT_MODULE_ADD_THE_FIELD_TYPE_COLON_MODULE_TO_0, args: [move package_json] } }
+        return DiagnosticDetails { message: diagnostics.TO_CONVERT_THIS_FILE_TO_AN_ECMA_SCRIPT_MODULE_CHANGE_ITS_FILE_EXTENSION_TO_0_OR_ADD_THE_FIELD_TYPE_COLON_MODULE_TO_1, args: [target.clone(), move package_json] }
+    }
+    if target.is_empty() { return DiagnosticDetails { message: diagnostics.TO_CONVERT_THIS_FILE_TO_AN_ECMA_SCRIPT_MODULE_CREATE_A_LOCAL_PACKAGE_JSON_FILE_WITH_TYPE_COLON_MODULE, args: [] } }
+    DiagnosticDetails { message: diagnostics.TO_CONVERT_THIS_FILE_TO_AN_ECMA_SCRIPT_MODULE_CHANGE_ITS_FILE_EXTENSION_TO_0_OR_CREATE_A_LOCAL_PACKAGE_JSON_FI_1480, args: [target.clone()] }
+}

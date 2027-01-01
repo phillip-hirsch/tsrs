@@ -1,0 +1,65 @@
+/// Whether an expression has functions whose parameters get their types from the context (Go checker.go, from
+/// `isContextSensitive` to `hasContextSensitiveYieldExpression`).
+namespace checker
+
+pub fn Checker.is_context_sensitive_function_or_object_literal_method(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    if !a.is_function_expression_or_arrow_function(node) && !a.is_object_literal_method(node) { return false }
+    c.is_context_sensitive_function_like_declaration(p, node)
+}
+
+/// Returns true if the given expression contains (at any level of nesting) a function or arrow expression
+/// that is subject to contextual typing.
+pub fn Checker.is_context_sensitive(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    match a.kind(node) {
+        .FunctionExpression | .ArrowFunction | .MethodDeclaration | .FunctionDeclaration => c.is_context_sensitive_function_like_declaration(p, node)
+        .ObjectLiteralExpression => c.is_any_context_sensitive(p, a.properties(node))
+        .ArrayLiteralExpression => c.is_any_context_sensitive(p, a.elements(node))
+        .ConditionalExpression => {
+            let when_false = a.conditional_expression_when_false(node)
+            c.is_context_sensitive(p, a.conditional_expression_when_true(node)) || c.is_context_sensitive(p, when_false)
+        }
+        .BinaryExpression => {
+            if !(a.kind(a.binary_expression_operator_token(node)) is .BarBarToken | .QuestionQuestionToken) { return false }
+            let right = a.binary_expression_right(node)
+            c.is_context_sensitive(p, a.binary_expression_left(node)) || c.is_context_sensitive(p, right)
+        }
+        .PropertyAssignment => c.is_some_context_sensitive(p, a.initializer(node))
+        .JsxAttributes => {
+            let parent = a.up(node)
+            c.is_any_context_sensitive(p, a.properties(node))
+                || c.at(p).kind(parent) == .JsxOpeningElement && c.has_context_sensitive_child(p, c.at(p).up(parent))
+        }
+        // If there is no initializer, JSX attribute has a boolean value of true which is not context sensitive.
+        .JsxAttribute => c.is_some_context_sensitive(p, a.jsx_attribute_initializer(node))
+        // `<div x={} />` has no expression.
+        .ParenthesizedExpression | .JsxExpression | .YieldExpression => c.is_some_context_sensitive(p, a.expression(node))
+        _ => false
+    }
+}
+
+priv fn Checker.is_some_context_sensitive(mut c: Checker, p: Program, node: Option<ast.NodeId>) -> bool {
+    if node is .Some(n) { c.is_context_sensitive(p, n) } else { false }
+}
+
+priv fn Checker.is_any_context_sensitive(mut c: Checker, p: Program, nodes: ast.Nodes) -> bool {
+    for i in 0..nodes.count { if c.is_context_sensitive(p, c.at(p).at(nodes, i)) { return true } }
+    false
+}
+
+priv fn Checker.has_context_sensitive_child(mut c: Checker, p: Program, element: ast.NodeId) -> bool {
+    c.is_any_context_sensitive(p, c.at(p).nodes_of(c.at(p).jsx_element_children(element)))
+}
+
+pub fn Checker.is_context_sensitive_function_like_declaration(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    c.at(p).has_context_sensitive_parameters(node)
+        || c.has_context_sensitive_return_expression(p, node)
+        || c.has_context_sensitive_yield_expression(p, node)
+}
+
+priv fn Checker.has_context_sensitive_yield_expression(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    if c.at(p).get_function_flags(node) & ast.FunctionFlags.Generator == 0 { return false }
+    let .Some(body) = c.at(p).body(node) else { return false }
+    c.for_each_yield_expression(p, body) { mut c, expression => c.is_context_sensitive(p, expression) }
+}

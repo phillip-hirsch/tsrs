@@ -1,0 +1,161 @@
+/// Finds the exports of a module, those of its `export *` too (Go checker.go).
+namespace checker
+
+/// Go `getExportsOfModule`. Nobody may change the table, because it can be the one of a file.
+@inline(always)
+pub fn Checker.get_exports_of_module(mut c: Checker, p: Program, module_symbol: ast.SymbolId) -> ast.TableId {
+    let known = c.module_symbol_links.values[c.module_symbol_links.find(module_symbol.ix)].resolved_exports
+    if known != ast.TableId.NONE { return known }
+    c.resolve_exports_of_module(p, module_symbol)
+}
+
+priv fn Checker.resolve_exports_of_module(mut c: Checker, p: Program, module_symbol: ast.SymbolId) -> ast.TableId {
+    let links = c.module_symbol_links.get(module_symbol.ix)
+    let (exports, type_only_export_star_map) = c.get_exports_of_module_worker(p, module_symbol)
+    c.module_symbol_links.values[links].resolved_exports = exports
+    c.module_symbol_links.values[links].type_only_export_star_map = .None
+    if type_only_export_star_map.len() > 0 {
+        c.module_symbol_links.values[links].type_only_export_star_map = .Some(c.type_only_export_star_maps.len().to_u32())
+        c.type_only_export_star_maps.push(move type_only_export_star_map)
+    }
+    exports
+}
+
+/// What a walk over modules and their `export *` found.
+priv struct ExportWalk {
+    priv visited: Vec<ast.SymbolId> = []
+    /// Exports that can be used as values if they are values. Go has a set of their names.
+    priv non_type_only: Vec<ast.TableId> = []
+    /// The exports that came through an `export type *`, with that declaration. Go has a map of their names.
+    priv type_only: Vec<(ast.TableId, ast.NodeId)> = []
+}
+
+/// The `export *` of one module that export the same name. Go has a map from the name.
+priv struct ExportCollisions {
+    priv first: Vec<ast.NodeId> = [] // for each entry of the table with the exports, the `export *` that it is from
+    priv duplicates: Vec<(u32, ast.NodeId)> = [] // the entry, and another `export *` with its name
+}
+
+/// The exports of a module, and for each name that is only for types the `export type *` that it came through.
+pub fn Checker.get_exports_of_module_worker(mut c: Checker, p: Program, original_module: ast.SymbolId) -> (ast.TableId, core.ByteMap<ast.NodeId>) {
+    let a = c.at(p)
+    let original_exports = a.symbol_exports(original_module)
+    let has_export_equals = c.resolve_symbol(p, a.table_get(original_exports, a.name_at(ast.NameId.EXPORT_EQUALS))) != ast.SymbolId.NONE
+    // A module defined by an 'export=' consists of one export that needs to be resolved
+    let module_symbol = c.resolve_external_module_symbol(p, original_module, false)
+    let walk = ExportWalk {}
+    let exports = walk.visit(mut c, p, module_symbol, .None, false)
+    if exports == ast.TableId.NONE { exports = c.own.new_symbol_table() }
+    // A CommonJS module defined by an 'export=' might also export typedefs, stored on the original module
+    if has_export_equals && c.at(p).table_len(original_exports) > 1 {
+        for i in 0..c.at(p).table_len(original_exports) {
+            let b = c.at(p)
+            let symbol = b.table_symbol(original_exports, i)
+            let name = b.name_at(b.symbol_name(symbol))
+            if b.same_text(name.id, ast.NameId.EXPORT_EQUALS) || b.same_text(name.id, ast.NameId.EXPORT_STAR) { continue }
+            let flags = c.get_symbol_flags(p, symbol)
+            if flags & (ast.SymbolFlags.Type | ast.SymbolFlags.Namespace) == 0 || flags & ast.SymbolFlags.Value != 0 { continue }
+            if c.at(p).table_get(exports, name) != ast.SymbolId.NONE { continue }
+            if !c.own.owns(exports.ix) { exports = c.own.clone_table_shared(p.files, exports) }
+            c.own.table_set_shared(p.files, exports, name, symbol)
+        }
+    }
+    (exports, walk.type_only_export_star_map(c.at(p)))
+}
+
+/// The exports of `symbol`, a module that `export_star` names. `TableId.NONE` if there are none or if the module was
+/// visited before.
+///
+/// The ES6 spec permits export * declarations in a module to circularly reference the module itself. For example, module
+/// 'a' can 'export * from "b"' and 'b' can 'export * from "a"' without error.
+priv fn ExportWalk.visit(mut w: ExportWalk, mut c: Checker, p: Program, symbol: ast.SymbolId, export_star: Option<ast.NodeId>, is_type_only: bool) -> ast.TableId {
+    let a = c.at(p)
+    let symbols = a.symbol_exports(symbol)
+    if symbols == ast.TableId.NONE { return symbols }
+    // Add non-type-only names before checking if we've visited this module, because we might have visited it via an
+    // 'export type *', and visiting again with 'export *' will override the type-onlyness of its exports.
+    if !is_type_only { w.non_type_only.push(symbols) }
+    if w.visited.contains(symbol) { return ast.TableId.NONE }
+    w.visited.push(symbol)
+    // All export * declarations are collected in an __export symbol by the binder
+    let export_stars = a.table_get(symbols, a.name_at(ast.NameId.EXPORT_STAR))
+    // Go always makes a copy. The table of a file never changes, so most modules can share theirs.
+    if export_stars != ast.SymbolId.NONE || c.own.owns(symbols.ix) { symbols = c.own.clone_table_shared(p.files, symbols) }
+    if export_stars != ast.SymbolId.NONE {
+        let nested_symbols = c.own.new_symbol_table()
+        let collisions = ExportCollisions {}
+        let declarations = c.at(p).declarations(export_stars)
+        for i in 0..declarations.count {
+            let b = c.at(p)
+            let node = b.at(declarations, i)
+            let (specifier, is_type_only_export) = (core.unwrap(b.module_specifier(node)), b.is_type_only(node))
+            let attributes_type = c.get_type_from_import_attributes(p, b.get_import_attributes(node))
+            let resolved_module = c.resolve_external_module_name(p, node, specifier, false, attributes_type)
+            let exported_symbols = w.visit(mut c, p, resolved_module, .Some(node), is_type_only || is_type_only_export)
+            c.extend_export_symbols(p, nested_symbols, exported_symbols, .Some(node), mut collisions)
+        }
+        c.report_export_collisions(p, symbols, nested_symbols, collisions)
+        c.extend_export_symbols(p, symbols, nested_symbols, .None, mut collisions)
+    }
+    if export_star is .Some(node) && c.at(p).is_type_only(node) { w.type_only.push((symbols, node)) }
+    symbols
+}
+
+/// The names that only came through an `export type *`.
+priv fn ExportWalk.type_only_export_star_map(w: ExportWalk, a: ast.Ast<ast.Both>) -> core.ByteMap<ast.NodeId> {
+    let map: core.ByteMap<ast.NodeId> = core.ByteMap.new()
+    if w.type_only.is_empty() { return map }
+    let non_type_only_names: core.ByteMap<()> = core.ByteMap.new()
+    for table in w.non_type_only { for i in 0..a.table_len(table) { non_type_only_names.insert(a.bytes(a.table_name(table, i)), ()) } }
+    for (table, export_star) in w.type_only {
+        for i in 0..a.table_len(table) {
+            let name = a.bytes(a.table_name(table, i))
+            if !non_type_only_names.contains(name) { map.insert(name, export_star) }
+        }
+    }
+    map
+}
+
+priv fn Checker.report_export_collisions(mut c: Checker, p: Program, symbols: ast.TableId, nested_symbols: ast.TableId, collisions: ExportCollisions) {
+    for (entry, node) in collisions.duplicates {
+        let a = c.at(p)
+        let name = a.table_entry_name(nested_symbols, entry)
+        // It's not an error if the file with multiple `export *`s with duplicate names exports a member with that name
+        // itself
+        if a.same_text(name.id, ast.NameId.EXPORT_EQUALS) || a.table_get(symbols, name) != ast.SymbolId.NONE { continue }
+        let specifier = core.unwrap(a.module_specifier(collisions.first[entry.to_u64()]))
+        let args = [core.display(scanner.get_text_of_node(a, specifier)), c.display_name(p, name.id)]
+        let diagnostic = c.create_diagnostic_for_node(
+            p,
+            .Some(node),
+            diagnostics.MODULE_0_HAS_ALREADY_EXPORTED_A_MEMBER_NAMED_1_CONSIDER_EXPLICITLY_RE_EXPORTING_TO_RESOLVE_THE_AMBIGUITY,
+            args,
+        )
+        c.add_diagnostic(move diagnostic)
+    }
+}
+
+/// Adds to `target` the symbols of `source` with names that it doesn't have. If they came through the `export *`
+/// `export_node`, it also collects the names that lead to two different symbols.
+priv fn Checker.extend_export_symbols(
+    mut c: Checker,
+    p: Program,
+    target: ast.TableId,
+    source: ast.TableId,
+    export_node: Option<ast.NodeId>,
+    mut collisions: ExportCollisions,
+) {
+    let default_name = c.at(p).name_at(ast.NameId.DEFAULT)
+    for i in 0..c.at(p).table_len(source) {
+        let a = c.at(p)
+        let (name, source_symbol) = (a.table_entry_name(source, i), a.table_symbol(source, i))
+        if name.hash == default_name.hash && a.same_text(name.id, default_name.id) { continue }
+        let place = a.table_place(target, name)
+        if place.symbol == ast.SymbolId.NONE {
+            c.own.set_place_shared(p.files, target, place, name, source_symbol)
+            if export_node is .Some(node) { collisions.first.push(node) }
+        } else if export_node is .Some(node) && c.resolve_symbol(p, place.symbol) != c.resolve_symbol(p, source_symbol) {
+            collisions.duplicates.push((core.unwrap(c.at(p).table_find(target, name)), node))
+        }
+    }
+}

@@ -1,0 +1,213 @@
+/// The types that bound a type parameter or another generic type (Go checker.go, from `getSubstitutionType` to
+/// `getNextBaseConstraint`).
+namespace checker
+
+/// Nested constraints are followed this deep in every case.
+priv const FREE_CONSTRAINT_DEPTH: u64 = 10
+
+/// A stop for a repeating pattern with a cycle so long that `repeats_in_base_constraint_walk` doesn't see it.
+priv const MOST_CONSTRAINT_DEPTH: u64 = 50
+
+pub fn Checker.get_substitution_type(mut c: Checker, base_type: TypeId, constraint: TypeId) -> TypeId {
+    if c.flags(constraint) & TypeFlags.AnyOrUnknown != 0 || constraint == base_type || c.flags(base_type) & TypeFlags.Any != 0 {
+        return base_type
+    }
+    c.get_or_create_substitution_type(base_type, constraint)
+}
+
+pub fn Checker.get_or_create_substitution_type(mut c: Checker, base_type: TypeId, constraint: TypeId) -> TypeId {
+    let key = CacheKey.of(.Substitution).with(base_type.ix, constraint.ix)
+    if c.cached_type(key) is .Some(known) { return known }
+    let t = c.new_substitution_type(base_type, constraint)
+    c.cache.set(key, t.ix)
+    t
+}
+
+pub fn Checker.get_base_constraint_or_type(mut c: Checker, p: Program, t: TypeId) -> TypeId { c.get_base_constraint_of_type(p, t) ?? t }
+
+pub fn Checker.get_base_constraint_of_type(mut c: Checker, p: Program, t: TypeId) -> Option<TypeId> {
+    let constrained = TypeFlags.InstantiableNonPrimitive
+        | TypeFlags.UnionOrIntersection
+        | TypeFlags.TemplateLiteral
+        | TypeFlags.StringMapping
+        | TypeFlags.Index
+    if c.flags(t) & constrained == 0 && !c.is_generic_tuple_type(t) { return .None }
+    let from = c.constraint_walk.len()
+    let constraint = c.get_resolved_base_constraint(p, t, from)
+    if constraint == c.no_constraint_type || constraint == c.circular_constraint_type { .None } else { .Some(constraint) }
+}
+
+/// Whether the walk from `from` has a type that `t` is a deeper instantiation of. `Foo<T> -> Foo<Foo<T>>` makes types
+/// with higher ids. A step into a part with the same identity, as from `T["a"]["a"]` to `T["a"]`, goes to lower ids and
+/// ends by itself.
+priv fn Checker.repeats_in_base_constraint_walk(c: Checker, identity: RecursionId, t: TypeId, from: u64) -> bool {
+    for i in from..c.constraint_walk.len() {
+        let frame = c.constraint_walk[i]
+        if frame.identity == identity && t.ix >= frame.type_id.ix { return true }
+    }
+    false
+}
+
+/// The walk that Go hands down as `stack` is the part of `c.constraint_walk` from `from`.
+pub fn Checker.get_resolved_base_constraint(mut c: Checker, p: Program, t: TypeId, from: u64) -> TypeId {
+    if !c.is_constrained(t) { return t }
+    if c.resolved_base_constraint(t) is .Some(known) { return known }
+    if !c.push_type_resolution(t.ix, .ResolvedBaseConstraint) { return c.circular_constraint_type }
+    let constraint: Option<TypeId> = .None
+    let depth = c.constraint_walk.len() - from
+    let identity = c.get_recursion_identity(p, t)
+    if depth < FREE_CONSTRAINT_DEPTH || depth < MOST_CONSTRAINT_DEPTH && !c.repeats_in_base_constraint_walk(identity, t, from) {
+        let simplified = c.get_simplified_type(p, t, false)
+        c.constraint_walk.push(BaseConstraintFrame { identity, type_id: t })
+        constraint = c.compute_base_constraint(p, simplified, from)
+        c.constraint_walk.truncate(from + depth)
+    }
+    if !c.pop_type_resolution() {
+        if c.flags(t) & TypeFlags.TypeParameter != 0 { c.report_circular_constraint(p, t) }
+        constraint = .Some(c.circular_constraint_type)
+    }
+    let result = constraint ?? c.no_constraint_type
+    if c.resolved_base_constraint(t).is_none() { c.set_resolved_base_constraint(t, result) }
+    result
+}
+
+/// Go `AsConstrainedType() != nil`.
+@inline
+priv fn Checker.is_constrained(c: Checker, t: TypeId) -> bool {
+    c.flags(t) & TypeFlags.StructuredOrInstantiable != 0
+}
+
+priv fn Checker.report_circular_constraint(mut c: Checker, p: Program, t: TypeId) {
+    let .Some(error_node) = c.get_constraint_declaration(p, t) else { return }
+    let args = [c.type_to_string(p, t)]
+    let diagnostic = c.error(p, .Some(error_node), diagnostics.TYPE_PARAMETER_0_HAS_A_CIRCULAR_CONSTRAINT, args)
+    let .Some(current) = c.current_node else { return }
+    if c.at(p).is_node_descendant_of(error_node, current) || c.at(p).is_node_descendant_of(current, error_node) { return }
+    let related = c.new_diagnostic_for_node(p, .Some(current), diagnostics.CIRCULARITY_ORIGINATES_IN_TYPE_AT_THIS_LOCATION, [])
+    c.diagnostics.add_related_info(diagnostic, move related)
+}
+
+pub fn Checker.get_constraint_declaration(c: Checker, p: Program, t: TypeId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    for ix in a.view_nodes(a.declarations(c.type_symbol(t))) {
+        let declaration = ast.NodeId { ix }
+        if a.kind(declaration) == .TypeParameter {
+            let constraint = a.type_parameter_declaration_constraint(declaration)
+            if constraint.is_some() { return constraint }
+        }
+    }
+    .None
+}
+
+priv fn Checker.compute_base_constraint(mut c: Checker, p: Program, t: TypeId, from: u64) -> Option<TypeId> {
+    let flags = c.flags(t)
+    if flags & TypeFlags.TypeParameter != 0 {
+        let constraint = c.get_constraint_from_type_parameter(p, t)
+        return if c.is_this_type(t) { constraint } else { c.get_next_base_constraint(p, constraint, from) }
+    }
+    if flags & TypeFlags.UnionOrIntersection != 0 { return c.compute_base_constraint_of_list(p, t, from) }
+    if flags & TypeFlags.Index != 0 {
+        let mapped_type = c.target(t)
+        if c.is_generic_mapped_type(p, mapped_type)
+            && c.get_name_type_from_mapped_type(p, mapped_type).is_some()
+            && !c.is_mapped_type_with_keyof_constraint_declaration(p, mapped_type) {
+            let index_type = c.get_index_type_for_mapped_type(p, mapped_type, IndexFlags.None)
+            return c.get_next_base_constraint(p, .Some(index_type), from)
+        }
+        return .Some(c.string_number_symbol_type)
+    }
+    if flags & TypeFlags.TemplateLiteral != 0 {
+        let types = c.types(t)
+        let start = c.scratch.len()
+        for i in 0..types.count { if c.get_next_base_constraint(p, .Some(types.at(c, i)), from) is .Some(s) { c.push_type(s) } }
+        let constraints = [TypeId { ix } for ix in c.scratch[start..]]
+        c.scratch.truncate(start)
+        if constraints.len() != types.count.to_u64() { return .Some(c.string_type) }
+        return .Some(c.get_template_literal_type(p, c.texts(t).to_vec(c), constraints))
+    }
+    if flags & TypeFlags.StringMapping != 0 {
+        let target = c.target(t)
+        if c.get_next_base_constraint(p, .Some(target), from) is .Some(constraint) && constraint != target {
+            return .Some(c.get_string_mapping_type(p, c.type_symbol(t), constraint))
+        }
+        return .Some(c.string_type)
+    }
+    if flags & TypeFlags.IndexedAccess != 0 { return c.compute_base_constraint_of_indexed_access(p, t, from) }
+    if flags & TypeFlags.Conditional != 0 {
+        if c.conditional_constraint_depth >= 100 { return .None }
+        c.conditional_constraint_depth += 1
+        let constraint = c.get_constraint_from_conditional_type(p, t)
+        c.conditional_constraint_depth -= 1
+        return c.get_next_base_constraint(p, .Some(constraint), from)
+    }
+    if flags & TypeFlags.Substitution != 0 {
+        let intersection = c.get_substitution_intersection(p, t)
+        return c.get_next_base_constraint(p, .Some(intersection), from)
+    }
+    .Some(if c.is_generic_tuple_type(t) { c.compute_base_constraint_of_tuple(p, t, from) } else { t })
+}
+
+priv fn Checker.compute_base_constraint_of_list(mut c: Checker, p: Program, t: TypeId, from: u64) -> Option<TypeId> {
+    let types = c.types(t)
+    let start = c.scratch.len()
+    let is_different = false
+    for i in 0..types.count {
+        let s = types.at(c, i)
+        if c.get_next_base_constraint(p, .Some(s), from) is .Some(constraint) {
+            if constraint != s { is_different = true }
+            c.push_type(constraint)
+        } else { is_different = true }
+    }
+    let count = c.scratch.len() - start
+    let is_union = c.flags(t) & TypeFlags.Union != 0
+    if !is_different || (if is_union { count != types.count.to_u64() } else { count == 0 }) {
+        c.scratch.truncate(start)
+        return if is_different { .None } else { .Some(t) }
+    }
+    if is_union { return .Some(c.union_of_stack(p, start, .Literal, AliasId.NONE, .None)) }
+    let constraints = [TypeId { ix } for ix in c.scratch[start..]]
+    c.scratch.truncate(start)
+    .Some(c.get_intersection_type(p, constraints))
+}
+
+priv fn Checker.compute_base_constraint_of_indexed_access(mut c: Checker, p: Program, t: TypeId, from: u64) -> Option<TypeId> {
+    if c.is_mapped_type_generic_indexed_access(p, t) {
+        // For indexed access types of the form { [P in K]: E }[X], where K is non-generic and X is generic,
+        // we substitute an instantiation of E where P is replaced with X.
+        let substituted = c.substitute_indexed_mapped_type(p, c.object_type(t), c.index_type(t))
+        return c.get_next_base_constraint(p, .Some(substituted), from)
+    }
+    let base_object_type = c.get_next_base_constraint(p, .Some(c.object_type(t)), from)
+    let base_index_type = c.get_next_base_constraint(p, .Some(c.index_type(t)), from)
+    let .Some(object_type) = base_object_type else { return .None }
+    let .Some(index_type) = base_index_type else { return .None }
+    let access = c.get_indexed_access_type_or_undefined(p, object_type, index_type, c.access_flags(t), .None, AliasId.NONE)
+    c.get_next_base_constraint(p, access, from)
+}
+
+/// Constraints replace variadic elements only if they are array types or tuple types without variadic elements, which
+/// avoids a further recursion that may have no bounds.
+priv fn Checker.compute_base_constraint_of_tuple(mut c: Checker, p: Program, t: TypeId, from: u64) -> TypeId {
+    let element_types = c.get_element_types(p, t)
+    let target = c.target(t)
+    let new_elements: Vec<TypeId> = Vec.with_capacity(element_types.count.to_u64())
+    for i in 0..element_types.count {
+        let element = element_types.at(c, i)
+        if c.flags(element) & TypeFlags.TypeParameter != 0 && c.element_flags(target, i) & ElementFlags.Variadic != 0 {
+            if c.get_next_base_constraint(p, .Some(element), from) is .Some(constraint) && constraint != element {
+                let fits = c.every_type(constraint) { mut c, n => c.is_array_or_tuple_type(n) && !c.is_generic_tuple_type(n) }
+                if fits { element = constraint }
+            }
+        }
+        new_elements.push(element)
+    }
+    let element_infos = c.element_infos(target)
+    let elements = c.new_types(new_elements)
+    c.create_tuple_type_ex(p, elements, element_infos, c.is_readonly(target))
+}
+
+priv fn Checker.get_next_base_constraint(mut c: Checker, p: Program, t: Option<TypeId>, from: u64) -> Option<TypeId> {
+    let .Some(next) = t else { return .None }
+    let constraint = c.get_resolved_base_constraint(p, next, from)
+    if constraint == c.no_constraint_type || constraint == c.circular_constraint_type { .None } else { .Some(constraint) }
+}

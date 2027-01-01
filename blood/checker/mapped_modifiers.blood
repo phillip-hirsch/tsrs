@@ -1,0 +1,109 @@
+/// The modifiers of mapped types, and what an indexed access finds in one (Go checker.go, `getModifiersTypeFromMappedType`
+/// and from `getMappedTypeModifiers` to `couldAccessOptionalProperty`).
+namespace checker
+
+pub fn Checker.get_modifiers_type_from_mapped_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if c.mapped_modifiers_type(t) is .Some(known) { return known }
+    let modifiers_type = c.compute_modifiers_type(p, t)
+    c.set_mapped_modifiers_type(t, modifiers_type)
+    modifiers_type
+}
+
+priv fn Checker.compute_modifiers_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if c.is_mapped_type_with_keyof_constraint_declaration(p, t) {
+        // If the constraint declaration is a 'keyof T' node, the modifiers type is T. We check
+        // AST nodes here because, when T is a non-generic type, the logic below eagerly resolves
+        // 'keyof T' to a literal union type and we can't recover T from that type.
+        let operator = core.unwrap(c.get_constraint_declaration_for_mapped_type(p, t))
+        let declared = c.get_type_from_type_node(p, c.at(p).type_operator_node_type(operator))
+        return c.instantiate_type(p, declared, c.mapper(t))
+    }
+    // Otherwise, get the declared constraint type, and if the constraint type is a type parameter,
+    // get the constraint of that type parameter. If the resulting type is an indexed type 'keyof T',
+    // the modifiers type is T. Otherwise, the modifiers type is unknown.
+    let declared_type = c.get_type_from_mapped_type_node(p, c.mapped_declaration(t))
+    let constraint = c.get_constraint_type_from_mapped_type(p, declared_type)
+    let extended_constraint: Option<TypeId> = .Some(constraint)
+    if c.flags(constraint) & TypeFlags.TypeParameter != 0 {
+        extended_constraint = c.get_constraint_of_type_parameter(p, c.get_non_distributed_type_parameter(constraint))
+    }
+    if extended_constraint is .Some(keyof) && c.flags(keyof) & TypeFlags.Index != 0 { return c.instantiate_type(p, c.target(keyof), c.mapper(t)) }
+    c.unknown_type
+}
+
+pub fn Checker.get_mapped_type_modifiers(c: Checker, p: Program, t: TypeId) -> u32 {
+    let a = c.at(p)
+    let declaration = c.mapped_declaration(t)
+    let modifiers = 0u32
+    if a.mapped_type_node_readonly_token(declaration) is .Some(token) {
+        modifiers |= if a.kind(token) == .MinusToken { MappedTypeModifiers.ExcludeReadonly } else { MappedTypeModifiers.IncludeReadonly }
+    }
+    if a.mapped_type_node_question_token(declaration) is .Some(token) {
+        modifiers |= if a.kind(token) == .MinusToken { MappedTypeModifiers.ExcludeOptional } else { MappedTypeModifiers.IncludeOptional }
+    }
+    modifiers
+}
+
+/// What a mapped type does with the optionality of a property. Go has -1, 0 and 1.
+@derive(Copy, Eq)
+priv enum Optionality { Stripped, Unchanged, Added }
+
+priv fn Checker.get_mapped_type_optionality(c: Checker, p: Program, t: TypeId) -> Optionality {
+    let modifiers = c.get_mapped_type_modifiers(p, t)
+    if modifiers & MappedTypeModifiers.ExcludeOptional != 0 { return .Stripped }
+    if modifiers & MappedTypeModifiers.IncludeOptional != 0 { .Added } else { .Unchanged }
+}
+
+/// When a homomorphic mapped type doesn't modify optionality, recursively consult the optionality of the type being
+/// mapped over to see if it strips or adds optionality. For intersections, all constituents must do the same.
+priv fn Checker.get_combined_mapped_type_optionality(mut c: Checker, p: Program, t: TypeId) -> Optionality {
+    if c.object_flags(t) & ObjectFlags.Mapped != 0 {
+        let optionality = c.get_mapped_type_optionality(p, t)
+        if optionality != .Unchanged { return optionality }
+        let modifiers_type = c.get_modifiers_type_from_mapped_type(p, t)
+        return c.get_combined_mapped_type_optionality(p, modifiers_type)
+    }
+    if c.flags(t) & TypeFlags.Intersection == 0 { return .Unchanged }
+    let types = c.types(t)
+    let optionality = c.get_combined_mapped_type_optionality(p, types.at(c, 0))
+    for i in 1..types.count { if c.get_combined_mapped_type_optionality(p, types.at(c, i)) != optionality { return .Unchanged } }
+    optionality
+}
+
+pub fn Checker.is_partial_mapped_type(c: Checker, p: Program, t: TypeId) -> bool {
+    c.object_flags(t) & ObjectFlags.Mapped != 0 && c.get_mapped_type_modifiers(p, t) & MappedTypeModifiers.IncludeOptional != 0
+}
+
+/// Given an indexed access on a mapped type of the form { [P in K]: E }[X], return an instantiation of E where P is
+/// replaced with X. Since this simplification doesn't account for mapped type modifiers, add 'undefined' to the
+/// resulting type if the mapped type includes a '?' modifier or if the modifiers type indicates that some properties
+/// are optional. If the modifiers type is generic, conservatively estimate optionality by recursively looking for
+/// mapped types that include '?' modifiers.
+pub fn Checker.substitute_indexed_mapped_type(mut c: Checker, p: Program, object_type: TypeId, index: TypeId) -> TypeId {
+    let parameter = c.get_type_parameter_from_mapped_type(p, object_type)
+    let mapper = c.new_simple_type_mapper(parameter, index)
+    let template_mapper = c.combine_type_mappers(c.mapper(object_type), mapper)
+    let template = c.get_template_type_from_mapped_type(p, c.instantiation_target(object_type) ?? object_type)
+    let instantiated = c.instantiate_type(p, template, template_mapper)
+    let is_optional = c.get_mapped_type_optionality(p, object_type) == .Added
+    if !is_optional {
+        if c.is_generic_type(p, object_type) {
+            let modifiers_type = c.get_modifiers_type_from_mapped_type(p, object_type)
+            is_optional = c.get_combined_mapped_type_optionality(p, modifiers_type) == .Added
+        } else { is_optional = c.could_access_optional_property(p, object_type, index) }
+    }
+    c.add_optionality_ex(p, instantiated, .{ is_property: true, is_optional })
+}
+
+/// Return true if an indexed access with the given object and index types could access an optional property.
+pub fn Checker.could_access_optional_property(mut c: Checker, p: Program, object_type: TypeId, index_type: TypeId) -> bool {
+    let .Some(index_constraint) = c.get_base_constraint_of_type(p, index_type) else { return false }
+    let properties = c.get_properties_of_type(p, object_type)
+    for i in 0..properties.count {
+        let prop = properties.at(c, i)
+        if c.at(p).symbol_flags(prop) & ast.SymbolFlags.Optional == 0 { continue }
+        let name = c.get_literal_type_from_property(p, prop, TypeFlags.StringOrNumberLiteralOrUnique, false)
+        if c.is_type_assignable_to(p, name, index_constraint) { return true }
+    }
+    false
+}

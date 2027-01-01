@@ -1,0 +1,168 @@
+/// Simpler forms of indexed access, conditional and index types (Go checker.go, from `getSimplifiedType` to
+/// `getSimplifiedTypeOrConstraint`, and `getActualTypeVariable`).
+///
+/// With `writing`, the type is the target of an assignment.
+namespace checker
+
+pub fn Checker.get_simplified_type(mut c: Checker, p: Program, t: TypeId, writing: bool) -> TypeId {
+    let flags = c.flags(t)
+    if flags & TypeFlags.Simplifiable == 0 { return t }
+    if flags & TypeFlags.IndexedAccess != 0 { return c.get_simplified_indexed_access_type(p, t, writing) }
+    if flags & TypeFlags.Conditional != 0 { return c.get_simplified_conditional_type(p, t, writing) }
+    c.get_simplified_index_type(p, t)
+}
+
+priv fn Checker.get_simplified_index_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let target = c.target(t)
+    if c.is_generic_mapped_type(p, target)
+        && c.get_name_type_from_mapped_type(p, target).is_some()
+        && !c.is_mapped_type_with_keyof_constraint_declaration(p, target) {
+        return c.get_index_type_for_mapped_type(p, target, IndexFlags.None)
+    }
+    t
+}
+
+/// Transform an indexed access to a simpler form, if possible. Return the simpler form, or return
+/// the type itself if no transformation is possible.
+priv fn Checker.get_simplified_indexed_access_type(mut c: Checker, p: Program, t: TypeId, writing: bool) -> TypeId {
+    let key = CacheKey.cached(if writing { .IndexedAccessForWriting } else { .IndexedAccessForReading }, t)
+    if c.cached_type(key) is .Some(known) { return if known == c.circular_constraint_type { t } else { known } }
+    c.cache.set(key, t.ix)
+    let result = c.get_simplified_indexed_access_type_worker(p, t, writing)
+    if result == t { return t }
+    // If the simplification is a union type that includes t, remove t from the type.
+    let simplified = c.remove_type(p, result, t)
+    c.cache.set(key, simplified.ix)
+    simplified
+}
+
+priv fn Checker.get_simplified_indexed_access_type_worker(mut c: Checker, p: Program, t: TypeId, writing: bool) -> TypeId {
+    // We recursively simplify the object type as it may in turn be an indexed access type. For example, with
+    // '{ [P in T]: { [Q in U]: number } }[T][U]' we want to first simplify the inner indexed access type.
+    let object_type = c.get_simplified_type(p, c.object_type(t), writing)
+    let index_type = c.get_simplified_type(p, c.index_type(t), writing)
+    // T[A | B] -> T[A] | T[B] (reading)
+    // T[A | B] -> T[A] & T[B] (writing)
+    if c.distribute_object_over_index_type(p, object_type, index_type, writing) is .Some(distributed) { return distributed }
+    // Only do the inner distributions if the index can no longer be instantiated to cause index distribution again
+    if c.flags(index_type) & TypeFlags.Instantiable == 0 {
+        // (T | U)[K] -> T[K] | U[K] (reading)
+        // (T | U)[K] -> T[K] & U[K] (writing)
+        // (T & U)[K] -> T[K] & U[K]
+        if c.distribute_index_over_object_type(p, object_type, index_type, writing) is .Some(distributed) { return distributed }
+    }
+    // So ultimately (reading):
+    // ((A & B) | C)[K1 | K2] -> ((A & B) | C)[K1] | ((A & B) | C)[K2] -> (A & B)[K1] | C[K1] | (A & B)[K2] | C[K2]
+    //     -> (A[K1] & B[K1]) | C[K1] | (A[K2] & B[K2]) | C[K2]
+    // A generic tuple type indexed by a number exists only when the index type doesn't select a
+    // fixed element. We simplify to either the combined type of all elements (when the index type
+    // the actual number type) or to the combined type of all non-fixed elements.
+    if c.is_generic_tuple_type(object_type) && c.flags(index_type) & TypeFlags.NumberLike != 0 {
+        let index = if c.flags(index_type) & TypeFlags.Number != 0 { 0 } else { c.fixed_length(c.target(object_type)) }
+        if c.get_element_type_of_slice_of_tuple_type(p, object_type, index, .{ writing }) is .Some(element_type) { return element_type }
+    }
+    // If the object type is a mapped type { [P in K]: E }, where K is generic, or { [P in K as N]: E }, where
+    // K is generic and N is assignable to P, instantiate E using a mapper that substitutes the index type for P.
+    // For example, for an index access { [P in K]: Box<T[P]> }[X], we construct the type Box<T[X]>.
+    if c.is_generic_mapped_type(p, object_type) && c.get_mapped_type_name_type_kind(p, object_type) != .Remapping {
+        let substituted = c.substitute_indexed_mapped_type(p, object_type, c.index_type(t))
+        return c.map_type(p, substituted) { mut c, s => c.get_simplified_type(p, s, writing) }
+    }
+    t
+}
+
+priv fn Checker.distribute_object_over_index_type(mut c: Checker, p: Program, object_type: TypeId, index_type: TypeId, writing: bool) -> Option<TypeId> {
+    // T[A | B] -> T[A] | T[B] (reading)
+    // T[A | B] -> T[A] & T[B] (writing)
+    if c.flags(index_type) & TypeFlags.Union == 0 { return .None }
+    let types = c.types(index_type)
+    let start = c.scratch.len()
+    for i in 0..types.count {
+        let access = c.get_indexed_access_type(p, object_type, types.at(c, i))
+        c.push_type(c.get_simplified_type(p, access, writing))
+    }
+    .Some(c.join_stacked_types(p, start, writing))
+}
+
+priv fn Checker.distribute_index_over_object_type(mut c: Checker, p: Program, object_type: TypeId, index_type: TypeId, writing: bool) -> Option<TypeId> {
+    // (T | U)[K] -> T[K] | U[K] (reading)
+    // (T | U)[K] -> T[K] & U[K] (writing)
+    // (T & U)[K] -> T[K] & U[K]
+    let flags = c.flags(object_type)
+    if flags & TypeFlags.UnionOrIntersection == 0 { return .None }
+    if flags & TypeFlags.Intersection != 0 && c.should_defer_index_type(p, object_type, IndexFlags.None) { return .None }
+    let types = c.types(object_type)
+    let start = c.scratch.len()
+    for i in 0..types.count {
+        let access = c.get_indexed_access_type(p, types.at(c, i), index_type)
+        c.push_type(c.get_simplified_type(p, access, writing))
+    }
+    .Some(c.join_stacked_types(p, start, flags & TypeFlags.Intersection != 0 || writing))
+}
+
+/// The intersection or the union of the types from `start` on, which leave the stack.
+priv fn Checker.join_stacked_types(mut c: Checker, p: Program, start: u64, is_intersection: bool) -> TypeId {
+    if !is_intersection { return c.union_of_stack(p, start, .Literal, AliasId.NONE, .None) }
+    let types = [TypeId { ix } for ix in c.scratch[start..]]
+    c.scratch.truncate(start)
+    c.get_intersection_type(p, types)
+}
+
+priv fn Checker.get_simplified_conditional_type(mut c: Checker, p: Program, t: TypeId, writing: bool) -> TypeId {
+    let key = CacheKey.cached(if writing { .SimplifiedConditionalTypeForWriting } else { .SimplifiedConditionalTypeForReading }, t)
+    if c.cached_type(key) is .Some(known) { return known }
+    let result = c.get_simplified_conditional_type_worker(p, t, writing)
+    c.cache.set(key, result.ix)
+    result
+}
+
+priv fn Checker.get_simplified_conditional_type_worker(mut c: Checker, p: Program, t: TypeId, writing: bool) -> TypeId {
+    let check_type = c.check_type(t)
+    let extends_type = c.extends_type(t)
+    let true_type = c.get_true_type_from_conditional_type(p, t)
+    let false_type = c.get_false_type_from_conditional_type(p, t)
+    let is_any = c.flags(check_type) & TypeFlags.Any != 0
+    // Simplifications for types of the form `T extends U ? T : never` and `T extends U ? never : T`.
+    if c.flags(false_type) & TypeFlags.Never != 0 && c.is_same_type_variable(p, true_type, check_type) {
+        if is_any || c.is_restrictive_assignable_to(p, check_type, extends_type) { return c.get_simplified_type(p, true_type, writing) }
+        if c.is_intersection_empty(p, check_type, extends_type) { return c.never_type }
+    } else if c.flags(true_type) & TypeFlags.Never != 0 && c.is_same_type_variable(p, false_type, check_type) {
+        if !is_any && c.is_restrictive_assignable_to(p, check_type, extends_type) { return c.never_type }
+        if is_any || c.is_intersection_empty(p, check_type, extends_type) { return c.get_simplified_type(p, false_type, writing) }
+    }
+    t
+}
+
+priv fn Checker.is_same_type_variable(mut c: Checker, p: Program, t1: TypeId, t2: TypeId) -> bool {
+    let variable1 = c.get_actual_type_variable(p, t1)
+    variable1 == c.get_actual_type_variable(p, t2)
+}
+
+priv fn Checker.is_restrictive_assignable_to(mut c: Checker, p: Program, source: TypeId, target: TypeId) -> bool {
+    let restrictive_source = c.get_restrictive_instantiation(p, source)
+    let restrictive_target = c.get_restrictive_instantiation(p, target)
+    c.is_type_assignable_to(p, restrictive_source, restrictive_target)
+}
+
+/// Invokes union simplification logic to determine if an intersection is considered empty as a union constituent
+pub fn Checker.is_intersection_empty(mut c: Checker, p: Program, type1: TypeId, type2: TypeId) -> bool {
+    let both = c.get_intersection_type(p, [type1, type2])
+    let t = c.get_union_type(p, [both, c.never_type])
+    c.flags(t) & TypeFlags.Never != 0
+}
+
+pub fn Checker.get_simplified_type_or_constraint(mut c: Checker, p: Program, t: TypeId) -> Option<TypeId> {
+    let simplified = c.get_simplified_type(p, t, false)
+    if simplified != t { .Some(simplified) } else { c.get_constraint_of_type(p, t) }
+}
+
+pub fn Checker.get_actual_type_variable(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let flags = c.flags(t)
+    if flags & TypeFlags.Substitution != 0 { return c.get_actual_type_variable(p, c.base_type(t)) }
+    if flags & TypeFlags.IndexedAccess != 0 {
+        let object_type = c.get_actual_type_variable(p, c.object_type(t))
+        let index_type = c.get_actual_type_variable(p, c.index_type(t))
+        if object_type != c.object_type(t) || index_type != c.index_type(t) { return c.get_indexed_access_type(p, object_type, index_type) }
+    }
+    c.get_non_distributed_type_parameter(t)
+}

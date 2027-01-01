@@ -1,0 +1,105 @@
+/// Tests whether a type is or may be of some kind, and the identity of properties (Go checker.go, from
+/// `maybeTypeOfKind` to `compareTypesEqual`).
+namespace checker
+
+/// Whether a type might be of the given kind. A union or intersection might be if one of its types might be.
+pub fn Checker.maybe_type_of_kind(c: Checker, t: TypeId, kind: u32) -> bool {
+    let flags = c.flags(t)
+    if flags & kind != 0 { return true }
+    if flags & TypeFlags.UnionOrIntersection == 0 { return false }
+    let types = c.types(t)
+    for ix in c.run(types.start, types.count) { if c.maybe_type_of_kind(TypeId { ix }, kind) { return true } }
+    false
+}
+
+pub fn Checker.maybe_type_of_kind_considering_base_constraint(mut c: Checker, p: Program, t: TypeId, kind: u32) -> bool {
+    c.maybe_type_of_kind(t, kind) || c.maybe_type_of_kind(c.get_base_constraint_or_type(p, t), kind)
+}
+
+pub fn Checker.all_types_assignable_to_kind_ex(mut c: Checker, p: Program, source: TypeId, kind: u32, strict: bool) -> bool {
+    if c.flags(source) & TypeFlags.Union != 0 {
+        return c.every_of(c.types(source)) { mut c, t => c.all_types_assignable_to_kind_ex(p, t, kind, strict) }
+    }
+    c.is_type_assignable_to_kind_ex(p, source, kind, strict)
+}
+
+pub fn Checker.is_type_assignable_to_kind(mut c: Checker, p: Program, source: TypeId, kind: u32) -> bool {
+    c.is_type_assignable_to_kind_ex(p, source, kind, false)
+}
+
+pub fn Checker.is_type_assignable_to_kind_ex(mut c: Checker, p: Program, source: TypeId, kind: u32, strict: bool) -> bool {
+    let flags = c.flags(source)
+    if flags & kind != 0 { return true }
+    if strict && flags & (TypeFlags.AnyOrUnknown | TypeFlags.Void | TypeFlags.Undefined | TypeFlags.Null) != 0 { return false }
+    let targets = [
+        (TypeFlags.NumberLike, c.number_type),
+        (TypeFlags.BigIntLike, c.bigint_type),
+        (TypeFlags.StringLike, c.string_type),
+        (TypeFlags.BooleanLike, c.boolean_type),
+        (TypeFlags.Void, c.void_type),
+        (TypeFlags.Never, c.never_type),
+        (TypeFlags.Null, c.null_type),
+        (TypeFlags.Undefined, c.undefined_type),
+        (TypeFlags.ESSymbol, c.es_symbol_type),
+        (TypeFlags.NonPrimitive, c.non_primitive_type),
+    ]
+    for (like, target) in targets { if kind & like != 0 && c.is_type_assignable_to(p, source, target) { return true } }
+    false
+}
+
+pub fn Checker.is_const_enum_object_type(c: Checker, p: Program, t: TypeId) -> bool {
+    c.object_flags(t) & ObjectFlags.Anonymous != 0 && c.is_const_enum_symbol(p, c.type_symbol(t))
+}
+
+pub fn Checker.is_const_enum_symbol(c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    c.at(p).symbol_flags(symbol) & ast.SymbolFlags.ConstEnum != 0
+}
+
+/// Two members are considered identical when
+/// - they are public properties with identical names, optionality, and types,
+/// - they are private or protected properties originating in the same declaration and having identical types
+pub fn Checker.compare_properties(
+    mut c: Checker,
+    p: Program,
+    source_prop: ast.SymbolId,
+    target_prop: ast.SymbolId,
+    compare_types: (mut Checker, TypeId, TypeId) -> Ternary,
+) -> Ternary {
+    if source_prop == target_prop { return .True }
+    let source_modifiers = c.get_declaration_modifier_flags_from_symbol(p, source_prop)
+    let target_modifiers = c.get_declaration_modifier_flags_from_symbol(p, target_prop)
+    let accessibility = source_modifiers & ast.ModifierFlags.NonPublicAccessibilityModifier
+    if accessibility != target_modifiers & ast.ModifierFlags.NonPublicAccessibilityModifier { return .False }
+    if accessibility != ast.ModifierFlags.None {
+        if c.get_target_symbol(p, source_prop) != c.get_target_symbol(p, target_prop) { return .False }
+    } else {
+        let differences = c.at(p).symbol_flags(source_prop) ^ c.at(p).symbol_flags(target_prop)
+        if differences & ast.SymbolFlags.Optional != 0 { return .False }
+    }
+    if c.is_readonly_symbol(p, source_prop) != c.is_readonly_symbol(p, target_prop) { return .False }
+    let source_type = c.get_non_missing_type_of_symbol(p, source_prop)
+    let target_type = c.get_non_missing_type_of_symbol(p, target_prop)
+    compare_types(mut c, source_type, target_type)
+}
+
+pub fn Checker.compare_types_equal(_: Checker, s: TypeId, t: TypeId) -> Ternary { Ternary.of(s == t) }
+
+pub fn Checker.is_unknown_like_union_type(mut c: Checker, p: Program, t: TypeId) -> bool {
+    if !c.strict_null_checks || c.flags(t) & TypeFlags.Union == 0 { return false }
+    if c.object_flags(t) & ObjectFlags.IsUnknownLikeUnionComputed == 0 {
+        c.add_object_flags(t, ObjectFlags.IsUnknownLikeUnionComputed)
+        let types = c.types(t)
+        if types.count >= 3
+            && c.flags(types.at(c, 0)) & TypeFlags.Undefined != 0
+            && c.flags(types.at(c, 1)) & TypeFlags.Null != 0
+            && c.some_of(types, { mut c, s => c.is_empty_anonymous_object_type(p, s) }) {
+            c.add_object_flags(t, ObjectFlags.IsUnknownLikeUnion)
+        }
+    }
+    c.object_flags(t) & ObjectFlags.IsUnknownLikeUnion != 0
+}
+
+pub fn Checker.contains_undefined_type(c: Checker, t: TypeId) -> bool {
+    let first = if c.flags(t) & TypeFlags.Union != 0 { c.types(t).at(c, 0) } else { t }
+    c.flags(first) & TypeFlags.Undefined != 0
+}

@@ -1,0 +1,269 @@
+/// Merges the declarations of one name, and finds the symbol that stands for another one (Go checker.go).
+namespace checker
+
+/// Go `combineSymbolTables`.
+pub fn Checker.combine_symbol_tables(mut c: Checker, p: Program, first: ast.TableId, second: ast.TableId) -> ast.TableId {
+    let (first_count, second_count) = (c.at(p).table_len(first), c.at(p).table_len(second))
+    if first_count == 0 { return second }
+    if second_count == 0 { return first }
+    let combined = c.own.new_symbol_table_with_capacity((first_count + second_count).to_u64())
+    c.merge_symbol_table(p, combined, first, false, ast.SymbolId.NONE)
+    c.merge_symbol_table(p, combined, second, false, ast.SymbolId.NONE)
+    combined
+}
+
+/// Go `mergeSymbolTable`. `merged_parent` may be `SymbolId.NONE`.
+pub fn Checker.merge_symbol_table(mut c: Checker, p: Program, target: ast.TableId, source: ast.TableId, unidirectional: bool, merged_parent: ast.SymbolId) {
+    for i in 0..c.at(p).table_len(source) {
+        let a = c.at(p)
+        let id = a.table_entry_name(source, i)
+        let source_symbol = a.table_symbol(source, i)
+        let place = a.table_place(target, id)
+        let merged = if place.symbol != ast.SymbolId.NONE {
+            c.merge_symbol(p, place.symbol, source_symbol, unidirectional)
+        } else {
+            c.get_merged_symbol(p, source_symbol)
+        }
+        // If a merge was performed on the target symbol, set its parent to the merged parent that initiated the merge
+        // of its exports. Otherwise, `merged` came only from `source_symbol` and can keep its parent:
+        //
+        // // a.ts
+        // export interface A { x: number; }
+        //
+        // // b.ts
+        // declare module "./a" {
+        //   interface A { y: number; }
+        //   interface B {}
+        // }
+        //
+        // When merging the module augmentation into a.ts, the symbol for `A` will itself be merged, so its parent
+        // should be the merged module symbol. But the symbol for `B` has only one declaration, so its parent should
+        // be the module augmentation symbol, which contains its only declaration.
+        if merged_parent != ast.SymbolId.NONE && place.symbol != ast.SymbolId.NONE && c.at(p).symbol_flags(merged) & ast.SymbolFlags.Transient != 0 {
+            c.own.set_symbol_parent(merged, merged_parent)
+        }
+        c.own.set_place_shared(p.files, target, place, id, merged)
+    }
+}
+
+/// Go `mergeSymbol`. If `target` is transient, this checker made it, and it is changed and returned. If not, a clone is.
+pub fn Checker.merge_symbol(mut c: Checker, p: Program, target: ast.SymbolId, source: ast.SymbolId, unidirectional: bool) -> ast.SymbolId {
+    let (target_flags, source_flags) = (c.at(p).symbol_flags(target), c.at(p).symbol_flags(source))
+    if can_merge(target_flags, source_flags) {
+        // This can happen when an export assigned namespace exports something also erroneously exported at the top level.
+        // See `declarationFileNoCrashOnExtraExportModifier` for an example
+        if source == target { return target }
+        if target_flags & ast.SymbolFlags.Transient != 0 {
+            c.add_to_symbol(p, target, source, unidirectional)
+            return target
+        }
+        let resolved_target = c.resolve_symbol(p, target)
+        if resolved_target == c.unknown_symbol { return source }
+        if !can_merge(c.at(p).symbol_flags(resolved_target), c.at(p).symbol_flags(source)) {
+            c.report_merge_symbol_error(p, target, source)
+            return source
+        }
+        let clone = c.clone_symbol(p, resolved_target)
+        c.add_to_symbol(p, clone, source, unidirectional)
+        return clone
+    }
+    if target_flags & ast.SymbolFlags.NamespaceModule == 0 {
+        c.report_merge_symbol_error(p, target, source)
+        return target
+    }
+    // Do not report an error when merging `var globalThis` with the built-in `globalThis`, as we will already report a
+    // "Declaration name conflicts..." error, and this error won't make much sense.
+    if target != c.global_this_symbol {
+        let location: Option<ast.NodeId> = .None
+        if c.get_first_declaration(p, source) is .Some(declaration) { location = c.at(p).get_name_of_declaration(declaration) }
+        let name = c.symbol_to_string(p, target)
+        c.error(p, location, diagnostics.CANNOT_AUGMENT_MODULE_0_WITH_VALUE_EXPORTS_BECAUSE_IT_RESOLVES_TO_A_NON_MODULE_ENTITY, [move name])
+    }
+    target
+}
+
+@inline(always)
+priv fn can_merge(target_flags: u32, source_flags: u32) -> bool {
+    target_flags & get_excluded_symbol_flags(source_flags) == 0 || (source_flags | target_flags) & ast.SymbolFlags.Assignment != 0
+}
+
+/// The part of Go `mergeSymbol` that writes to `target`, a symbol of this checker.
+priv fn Checker.add_to_symbol(mut c: Checker, p: Program, target: ast.SymbolId, source: ast.SymbolId, unidirectional: bool) {
+    let a = c.at(p)
+    let (flags, source_flags) = (a.symbol_flags(target), a.symbol_flags(source))
+    // Reset the flag when merging an instantiated module into a value module that has only const enums
+    if source_flags & ast.SymbolFlags.ValueModule != 0
+        && flags & ast.SymbolFlags.ValueModule != 0
+        && flags & ast.SymbolFlags.ConstEnumOnlyModule != 0
+        && source_flags & ast.SymbolFlags.ConstEnumOnlyModule == 0
+    {
+        flags &= ~ast.SymbolFlags.ConstEnumOnlyModule
+    }
+    if flags & ast.SymbolFlags.ConstEnumOnlyModule == 0 { source_flags &= ~ast.SymbolFlags.ConstEnumOnlyModule }
+    let source_value_declaration = a.value_declaration(source)
+    let replaces = source_value_declaration is .Some(declaration) && binder.replaces_value_declaration(a, a.value_declaration(target), declaration)
+    let (declarations, members, exports) = (a.declarations(source), a.symbol_members(source), a.symbol_exports(source))
+    c.own.set_symbol_flags(target, flags | source_flags)
+    if replaces { c.own.set_value_declaration(target, core.unwrap(source_value_declaration)) }
+    c.own.add_declarations_shared(p.files, target, declarations)
+    if members != ast.TableId.NONE { c.merge_symbol_table(p, c.own.get_members(target), members, unidirectional, ast.SymbolId.NONE) }
+    if exports != ast.TableId.NONE { c.merge_symbol_table(p, c.own.get_exports(target), exports, unidirectional, target) }
+    if !unidirectional { c.record_merged_symbol(target, source) }
+}
+
+pub fn Checker.get_first_declaration(c: Checker, p: Program, symbol: ast.SymbolId) -> Option<ast.NodeId> { c.at(p).first(c.at(p).declarations(symbol)) }
+
+/// What can't have the same name as a symbol with `flags`.
+priv fn get_excluded_symbol_flags(flags: u32) -> u32 {
+    let result: u32 = 0
+    let rest = flags & HAS_EXCLUDES
+    while rest != 0 {
+        let bit = rest.trailing_zeros()
+        result |= EXCLUDED_BY_BIT[bit.to_u64()]
+        rest &= rest - 1
+    }
+    if flags & ast.SymbolFlags.ReplaceableByMethod != 0 { result &= ~ast.SymbolFlags.Method }
+    result
+}
+
+priv const EXCLUDES: [(u32, u32); 16] = [
+    (ast.SymbolFlags.BlockScopedVariable, ast.SymbolFlags.BlockScopedVariableExcludes),
+    (ast.SymbolFlags.FunctionScopedVariable, ast.SymbolFlags.FunctionScopedVariableExcludes),
+    (ast.SymbolFlags.Property, ast.SymbolFlags.PropertyExcludes),
+    (ast.SymbolFlags.EnumMember, ast.SymbolFlags.EnumMemberExcludes),
+    (ast.SymbolFlags.Function, ast.SymbolFlags.FunctionExcludes),
+    (ast.SymbolFlags.Class, ast.SymbolFlags.ClassExcludes),
+    (ast.SymbolFlags.Interface, ast.SymbolFlags.InterfaceExcludes),
+    (ast.SymbolFlags.RegularEnum, ast.SymbolFlags.RegularEnumExcludes),
+    (ast.SymbolFlags.ConstEnum, ast.SymbolFlags.ConstEnumExcludes),
+    (ast.SymbolFlags.ValueModule, ast.SymbolFlags.ValueModuleExcludes),
+    (ast.SymbolFlags.Method, ast.SymbolFlags.MethodExcludes),
+    (ast.SymbolFlags.GetAccessor, ast.SymbolFlags.GetAccessorExcludes),
+    (ast.SymbolFlags.SetAccessor, ast.SymbolFlags.SetAccessorExcludes),
+    (ast.SymbolFlags.TypeParameter, ast.SymbolFlags.TypeParameterExcludes),
+    (ast.SymbolFlags.TypeAlias, ast.SymbolFlags.TypeAliasExcludes),
+    (ast.SymbolFlags.Alias, ast.SymbolFlags.AliasExcludes),
+]
+
+priv const HAS_EXCLUDES: u32 = flags_with_excludes()
+
+priv fn flags_with_excludes() -> u32 {
+    let result: u32 = 0
+    for i in 0..EXCLUDES.len() {
+        let (flag, _) = EXCLUDES[i]
+        result |= flag
+    }
+    result
+}
+
+priv const EXCLUDED_BY_BIT: [u32; 32] = excluded_by_bit()
+
+priv fn excluded_by_bit() -> [u32; 32] {
+    let result: [u32; 32] = [0; 32]
+    for i in 0..EXCLUDES.len() {
+        let (flag, excluded) = EXCLUDES[i]
+        result[flag.trailing_zeros().to_u64()] = excluded
+    }
+    result
+}
+
+/// Go `cloneSymbol`.
+pub fn Checker.clone_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> ast.SymbolId {
+    let result = c.copy_symbol(p, symbol)
+    c.record_merged_symbol(result, symbol)
+    result
+}
+
+/// A new symbol with everything that `symbol` has. It can be changed.
+pub fn Checker.copy_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> ast.SymbolId {
+    let (flags, name) = (c.at(p).symbol_flags(symbol), c.at(p).symbol_name(symbol))
+    let result = c.new_symbol(flags, name)
+    let a = c.at(p)
+    let (declarations, parent, value_declaration) = (a.declarations(symbol), a.symbol_parent(symbol), a.value_declaration(symbol))
+    let (members, exports) = (a.symbol_members(symbol), a.symbol_exports(symbol))
+    c.own.add_declarations_shared(p.files, result, declarations)
+    c.own.set_symbol_parent(result, parent)
+    if value_declaration is .Some(declaration) { c.own.set_value_declaration(result, declaration) }
+    if members != ast.TableId.NONE { c.own.set_symbol_members(result, c.own.clone_table_shared(p.files, members)) }
+    if exports != ast.TableId.NONE { c.own.set_symbol_exports(result, c.own.clone_table_shared(p.files, exports)) }
+    result
+}
+
+/// Go `getMergedSymbol`. `symbol` may be `SymbolId.NONE`.
+@inline(always)
+pub fn Checker.get_merged_symbol(c: Checker, p: Program, symbol: ast.SymbolId) -> ast.SymbolId {
+    let merged = c.merged_symbols.get(symbol.ix)
+    if merged != 0 { ast.SymbolId { ix: merged } } else { symbol }
+}
+
+priv fn Checker.record_merged_symbol(mut c: Checker, target: ast.SymbolId, source: ast.SymbolId) { c.merged_symbols.set(source.ix, target.ix) }
+
+pub fn Checker.get_parent_of_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> ast.SymbolId {
+    let parent = c.at(p).symbol_parent(symbol)
+    if parent == ast.SymbolId.NONE { return parent }
+    c.get_merged_symbol(p, c.get_late_bound_symbol(p, parent))
+}
+
+pub fn Checker.get_resolved_target(mut c: Checker, p: Program, symbol: ast.SymbolId) -> ast.SymbolId {
+    c.get_merged_symbol(p, c.resolve_symbol(p, c.get_merged_symbol(p, symbol)))
+}
+
+/// Returns `s1` if both lead to the same symbol.
+pub fn Checker.get_symbol_if_same_reference(mut c: Checker, p: Program, s1: ast.SymbolId, s2: ast.SymbolId) -> ast.SymbolId {
+    if c.get_resolved_target(p, s1) == c.get_resolved_target(p, s2) { s1 } else { ast.SymbolId.NONE }
+}
+
+pub fn Checker.get_export_symbol_of_value_symbol_if_exported(c: Checker, p: Program, symbol: ast.SymbolId) -> ast.SymbolId {
+    let a = c.at(p)
+    if a.symbol_flags(symbol) & ast.SymbolFlags.ExportValue != 0 {
+        let exported = a.export_symbol(symbol)
+        if exported != ast.SymbolId.NONE { return c.get_merged_symbol(p, exported) }
+    }
+    c.get_merged_symbol(p, symbol)
+}
+
+/// Go `getSymbolOfDeclaration`.
+@inline(always)
+pub fn Checker.get_symbol_of_declaration(mut c: Checker, p: Program, node: ast.NodeId) -> ast.SymbolId {
+    let symbol = c.at(p).symbol(node)
+    if symbol == ast.SymbolId.NONE { return symbol }
+    c.get_merged_symbol(p, c.get_late_bound_symbol(p, symbol))
+}
+
+/// Go `getSymbolOfNode`: as `get_symbol_of_declaration`, for a node that may be no declaration.
+pub fn Checker.get_symbol_of_node(mut c: Checker, p: Program, node: ast.NodeId) -> ast.SymbolId { c.get_symbol_of_declaration(p, node) }
+
+@inline(always)
+pub fn Checker.get_late_bound_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> ast.SymbolId {
+    let a = c.at(p)
+    if a.symbol_flags(symbol) & ast.SymbolFlags.ClassMember == 0 || a.symbol_name(symbol) != ast.NameId.COMPUTED { return symbol }
+    c.get_late_bound_symbol_of_member(p, symbol)
+}
+
+/// The rest of Go `getLateBoundSymbol`, for a member with a computed name.
+priv fn Checker.get_late_bound_symbol_of_member(mut c: Checker, p: Program, symbol: ast.SymbolId) -> ast.SymbolId {
+    let declarations = c.at(p).declarations(symbol)
+    if c.late_symbol(symbol) == ast.SymbolId.NONE && c.any_has_late_bindable_name(p, declarations) {
+        // Force late binding of members/exports. This will set the late-bound symbol
+        let a = c.at(p)
+        let parent = c.get_merged_symbol(p, a.symbol_parent(symbol))
+        if a.view_nodes(declarations).any({ ix => a.has_static_modifier(ast.NodeId { ix }) }) { c.get_exports_of_symbol(p, parent) } else { c.get_members_of_symbol(p, parent) }
+    }
+    if c.late_symbol(symbol) == ast.SymbolId.NONE { c.set_late_symbol(symbol, symbol) }
+    c.late_symbol(symbol)
+}
+
+priv fn Checker.any_has_late_bindable_name(mut c: Checker, p: Program, declarations: ast.Nodes) -> bool {
+    for i in 0..declarations.count { if c.has_late_bindable_name(p, c.at(p).at(declarations, i)) { return true } }
+    false
+}
+
+@inline(always)
+pub fn Checker.resolve_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> ast.SymbolId { c.resolve_symbol_ex(p, symbol, false) }
+
+/// Go `resolveSymbolEx`: what an alias stands for, or the symbol itself.
+@inline(always)
+pub fn Checker.resolve_symbol_ex(mut c: Checker, p: Program, symbol: ast.SymbolId, dont_resolve_alias: bool) -> ast.SymbolId {
+    if !dont_resolve_alias && c.at(p).is_non_local_alias(symbol, ast.SymbolFlags.Value | ast.SymbolFlags.Type | ast.SymbolFlags.Namespace) { return c.resolve_alias(p, symbol) }
+    symbol
+}

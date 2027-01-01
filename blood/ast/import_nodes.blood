@@ -1,0 +1,141 @@
+namespace ast
+
+/// Go `HasImportAttributes`: whether a node of this kind can have them.
+pub fn Ast.has_import_attributes<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) is .ImportDeclaration | .JSImportDeclaration | .ExportDeclaration | .ImportType
+}
+
+pub fn Ast.get_import_attributes<S: TreeStore>(a: Ast<S>, node: NodeId) -> Option<NodeId> {
+    match a.kind(node) {
+        .ImportDeclaration | .JSImportDeclaration => a.import_declaration_attributes(node)
+        .ExportDeclaration => a.export_declaration_attributes(node)
+        .ImportType => a.import_type_node_attributes(node)
+        _ => core.unreachable()
+    }
+}
+
+/// Go `IsResolutionModeOverrideHost`.
+pub fn Ast.is_resolution_mode_override_host<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) is .ImportType | .ExportDeclaration | .ImportDeclaration | .JSImportDeclaration
+}
+
+/// Go `HasResolutionModeOverride`.
+pub fn Ast.has_resolution_mode_override<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.has_import_attributes(node) && a.get_resolution_mode_override(a.get_import_attributes(node)).is_some()
+}
+
+pub fn Ast.is_import_declaration_or_js_import_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) is .ImportDeclaration | .JSImportDeclaration
+}
+
+pub fn Ast.is_import_or_export_specifier<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.kind(node) is .ImportSpecifier | .ExportSpecifier }
+
+pub fn Ast.is_type_only_import_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    match a.kind(node) {
+        .ImportSpecifier => a.is_type_only(node) || a.is_type_only(a.up(a.up(node)))
+        .NamespaceImport => a.is_type_only(a.up(node))
+        .ImportClause | .ImportEqualsDeclaration => a.is_type_only(node)
+        _ => false
+    }
+}
+
+priv fn Ast.is_type_only_export_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    match a.kind(node) {
+        .ExportSpecifier => a.is_type_only(node) || a.is_type_only(a.up(a.up(node)))
+        .ExportDeclaration => {
+            a.export_declaration_is_type_only(node) && a.export_declaration_module_specifier(node).is_some()
+                && a.export_declaration_export_clause(node).is_none()
+        }
+        .NamespaceExport => a.is_type_only(a.up(node))
+        _ => false
+    }
+}
+
+pub fn Ast.is_type_only_import_or_export_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_type_only_import_declaration(node) || a.is_type_only_export_declaration(node)
+}
+
+pub fn Ast.is_part_of_type_only_import_or_export_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.find_ancestor(node, { n, _ => a.is_type_only_import_or_export_declaration(n) }).is_some()
+}
+
+/// Go `IsEmittableImport`: whether the JavaScript has this import too.
+pub fn Ast.is_emittable_import<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    match a.kind(node) {
+        .ImportDeclaration => a.import_clause(node) is .Some(clause) && !a.is_type_only(clause)
+        .ExportDeclaration | .ImportEqualsDeclaration => !a.is_type_only(node)
+        .CallExpression => a.is_import_call(node)
+        _ => false
+    }
+}
+
+/// Go `IsExternalModuleImportEqualsDeclaration`: whether the node is `import x = require("...")`.
+pub fn Ast.is_external_module_import_equals_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_import_equals_declaration(node) && a.is_external_module_reference(a.import_equals_declaration_module_reference(node))
+}
+
+/// The string in `import x = require("...")`.
+pub fn Ast.get_external_module_import_equals_declaration_expression<S: TreeStore>(a: Ast<S>, node: NodeId) -> NodeId {
+    assert(a.is_external_module_import_equals_declaration(node))
+    a.external_module_reference_expression(a.import_equals_declaration_module_reference(node))
+}
+
+/// The `* as x` of an import or export, or the whole `import x = ...`.
+pub fn Ast.get_namespace_declaration_node<S: TreeStore>(a: Ast<S>, node: NodeId) -> Option<NodeId> {
+    match a.kind(node) {
+        .ImportDeclaration | .JSImportDeclaration => {
+            let bindings = a.import_clause_named_bindings(a.import_clause(node)?)?
+            if a.is_namespace_import(bindings) { .Some(bindings) } else { .None }
+        }
+        .ImportEqualsDeclaration => .Some(node)
+        .ExportDeclaration => {
+            let clause = a.export_declaration_export_clause(node)?
+            if a.is_namespace_export(clause) { .Some(clause) } else { .None }
+        }
+        _ => core.unreachable()
+    }
+}
+
+/// Go `IsVariableDeclarationInitializedToBareOrAccessedRequire`: `const x = require("...")` or `const x =
+/// require("...").y`.
+pub fn Ast.is_variable_declaration_initialized_to_bare_or_accessed_require<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_variable_declaration_initialized_with_require_helper(node, true)
+}
+
+pub fn Ast.get_module_specifier_of_bare_or_accessed_require<S: TreeStore>(a: Ast<S>, node: NodeId) -> Option<NodeId> {
+    if a.is_variable_declaration_initialized_with_require_helper(node, false) { return .Some(a.at(a.arguments(core.unwrap(a.initializer(node))), 0)) }
+    if a.is_variable_declaration_initialized_with_require_helper(node, true) {
+        let leftmost = a.get_leftmost_access_expression(core.unwrap(a.initializer(node)))
+        if a.is_require_call(leftmost, true) { return .Some(a.at(a.arguments(leftmost), 0)) }
+    }
+    .None
+}
+
+/// Go `IsValidTypeOnlyAliasUseSite`: whether a name that was imported or exported with `type` may stand here.
+pub fn Ast.is_valid_type_only_alias_use_site<S: TreeStore>(a: Ast<S>, use_site: NodeId) -> bool {
+    a.flags(use_site) & (NodeFlags.Ambient | NodeFlags.JSDoc) != 0
+        || a.is_part_of_type_query(use_site)
+        || a.is_identifier_in_non_emitting_heritage_clause(use_site)
+        || a.is_part_of_possibly_valid_type_or_abstract_computed_property_name(use_site)
+        || !(a.is_expression_node(use_site) || a.is_shorthand_property_name_use_site(use_site))
+}
+
+priv fn Ast.is_identifier_in_non_emitting_heritage_clause<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    if !a.is_identifier(node) { return false }
+    let parent = a.up(node)
+    while a.kind(parent) is .PropertyAccessExpression | .ExpressionWithTypeArguments { parent = a.up(parent) }
+    a.is_heritage_clause(parent) && (a.heritage_clause_token(parent) == .ImplementsKeyword || a.is_interface_declaration(a.up(parent)))
+}
+
+priv fn Ast.is_part_of_possibly_valid_type_or_abstract_computed_property_name<S: TreeStore>(a: Ast<S>, start: NodeId) -> bool {
+    let node = start
+    while a.kind(node) is .Identifier | .PropertyAccessExpression { node = a.up(node) }
+    if a.kind(node) != .ComputedPropertyName { return false }
+    let parent = a.up(node)
+    a.has_syntactic_modifier(parent, ModifierFlags.Abstract) || a.kind(a.up(parent)) is .InterfaceDeclaration | .TypeLiteral
+}
+
+priv fn Ast.is_shorthand_property_name_use_site<S: TreeStore>(a: Ast<S>, use_site: NodeId) -> bool {
+    let parent = a.up(use_site)
+    a.is_identifier(use_site) && a.is_shorthand_property_assignment(parent) && a.shorthand_property_assignment_name(parent) == use_site
+}

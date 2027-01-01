@@ -1,0 +1,191 @@
+/// Finds what names with dots mean (Go checker.go).
+namespace checker
+
+/// What the declaration of an alias stands for.
+pub fn Checker.get_target_of_alias_declaration(mut c: Checker, p: Program, declaration: Option<ast.NodeId>, dont_recursively_resolve: bool) -> ast.SymbolId {
+    let .Some(node) = declaration else { return ast.SymbolId.NONE }
+    match c.at(p).kind(node) {
+        .ImportEqualsDeclaration | .VariableDeclaration => c.get_target_of_import_equals_declaration(p, node)
+        .ImportClause => c.get_target_of_import_clause(p, node)
+        .NamespaceImport => c.get_target_of_namespace_import(p, node, dont_recursively_resolve)
+        .NamespaceExport => c.get_target_of_namespace_export(p, node, dont_recursively_resolve)
+        .ImportSpecifier | .BindingElement => c.get_target_of_import_specifier(p, node)
+        .ExportSpecifier => c.get_target_of_export_specifier(p, node, ANY_MEANING, true)
+        .ExportAssignment => c.get_target_of_export_assignment(p, node)
+        .BinaryExpression => c.get_target_of_binary_expression(p, node)
+        .NamespaceExportDeclaration => c.get_target_of_namespace_export_declaration(p, node)
+        .ShorthandPropertyAssignment => c.resolve_entity_name(p, core.unwrap(c.at(p).name(node)), ANY_MEANING, .{ ignore_errors: true, dont_resolve_alias: true })
+        .PropertyAssignment => c.get_target_of_alias_like_expression(p, core.unwrap(c.at(p).initializer(node)))
+        .ElementAccessExpression | .PropertyAccessExpression => c.get_target_of_access_expression(p, node)
+        _ => core.unreachable()
+    }
+}
+
+/// How `resolve_entity_name` looks for a name.
+@derive(Copy)
+pub struct EntityNameOptions {
+    pub ignore_errors: bool = false
+    pub dont_resolve_alias: bool = false
+    pub location: Option<ast.NodeId> = .None // where the search starts, if not at the name
+}
+
+/// Resolves a qualified name and any involved aliases.
+pub fn Checker.resolve_entity_name(mut c: Checker, p: Program, name: ast.NodeId, meaning: u32, options: EntityNameOptions) -> ast.SymbolId {
+    let (ignore_errors, location) = (options.ignore_errors, options.location)
+    let a = c.at(p)
+    if a.node_is_missing(name) { return ast.SymbolId.NONE }
+    let symbol = match a.kind(name) {
+        .Identifier => c.resolve_identifier(p, name, meaning, ignore_errors, location ?? name)
+        .QualifiedName => c.resolve_qualified_name(p, name, a.qualified_name_left(name), a.qualified_name_right(name), meaning, ignore_errors, location)
+        .PropertyAccessExpression => c.resolve_qualified_name(p, name, core.unwrap(a.expression(name)), core.unwrap(a.name(name)), meaning, ignore_errors, location)
+        _ => core.unreachable()
+    }
+    if symbol == ast.SymbolId.NONE || symbol == c.unknown_symbol { return symbol }
+    let b = c.at(p)
+    if !b.node_is_synthesized(name) && b.is_entity_name(name) && (b.symbol_flags(symbol) & ast.SymbolFlags.Alias != 0 || b.kind(b.up(name)) == .ExportAssignment) {
+        c.mark_symbol_of_alias_declaration_if_type_only(p, c.get_alias_declaration_from_name(p, name), .None)
+    }
+    if options.dont_resolve_alias { return symbol }
+    // We know a symbol with the given meaning exists along the alias chain, so resolve until we find it.
+    loop {
+        let flags = c.at(p).symbol_flags(symbol)
+        if flags & meaning != 0 || flags & ast.SymbolFlags.Alias == 0 { return symbol }
+        symbol = c.resolve_alias(p, symbol)
+    }
+}
+
+/// The part of Go `resolveEntityName` for a name without dots.
+priv fn Checker.resolve_identifier(mut c: Checker, p: Program, identifier: ast.NodeId, meaning: u32, ignore_errors: bool, location: ast.NodeId) -> ast.SymbolId {
+    let a = c.at(p)
+    let name = a.identifier_name(identifier)
+    let message: Option<diagnostics.Message> = .None
+    if !ignore_errors {
+        message = if meaning == ast.SymbolFlags.Namespace || a.node_is_synthesized(identifier) {
+            .Some(diagnostics.CANNOT_FIND_NAMESPACE_0)
+        } else {
+            c.get_cannot_find_name_diagnostic_for_name(p, identifier)
+        }
+    }
+    if meaning != ast.SymbolFlags.Namespace { return c.get_merged_symbol(p, c.resolve_name(p, location, name, meaning, message, .{ is_use: true })) }
+    let symbol = c.get_merged_symbol(p, c.resolve_name(p, location, name, meaning, .None, .{ is_use: true }))
+    if symbol != ast.SymbolId.NONE { return symbol }
+    let alias = c.get_merged_symbol(p, c.resolve_name(p, location, name, ast.SymbolFlags.Alias, .None, .{ is_use: true }))
+    let b = c.at(p)
+    if alias != ast.SymbolId.NONE && b.same_text(b.symbol_name(alias), ast.NameId.EXPORT_EQUALS) {
+        // resolve typedefs exported from commonjs, stored on the module symbol
+        symbol = b.symbol_parent(alias)
+    }
+    if symbol == ast.SymbolId.NONE && message.is_some() { c.resolve_name(p, location, name, meaning, message, .{ is_use: true }) }
+    symbol
+}
+
+/// `name` is the whole name `left.right`, a qualified name or a property access.
+pub fn Checker.resolve_qualified_name(
+    mut c: Checker,
+    p: Program,
+    name: ast.NodeId,
+    left: ast.NodeId,
+    right: ast.NodeId,
+    meaning: u32,
+    ignore_errors: bool,
+    location: Option<ast.NodeId>,
+) -> ast.SymbolId {
+    let container = c.resolve_entity_name(p, left, ast.SymbolFlags.Namespace, .{ ignore_errors, location })
+    if container == ast.SymbolId.NONE || c.at(p).node_is_missing(right) { return ast.SymbolId.NONE }
+    if container == c.unknown_symbol { return container }
+    container = c.required_module(p, container)
+    let text = c.at(p).name_at(c.at(p).text(right))
+    let symbol = c.get_exported_symbol(p, container, text, meaning)
+    if symbol == ast.SymbolId.NONE && c.at(p).symbol_flags(container) & ast.SymbolFlags.Alias != 0 {
+        // The container can be resolved further if there was a symbol merge with a re-export
+        symbol = c.get_exported_symbol(p, c.resolve_alias(p, container), text, meaning)
+    }
+    if symbol == ast.SymbolId.NONE && !ignore_errors { c.report_missing_member_of_namespace(p, name, right, container, meaning) }
+    symbol
+}
+
+priv fn Checker.get_exported_symbol(mut c: Checker, p: Program, container: ast.SymbolId, name: ast.Name, meaning: u32) -> ast.SymbolId {
+    let exports = c.get_exports_of_symbol(p, container)
+    c.get_merged_symbol(p, c.get_symbol(p, exports, name, meaning))
+}
+
+/// The module that `symbol` is a name for if it is a variable of a JavaScript file with the value `require("...")`, or
+/// `symbol` itself.
+priv fn Checker.required_module(mut c: Checker, p: Program, symbol: ast.SymbolId) -> ast.SymbolId {
+    let a = c.at(p)
+    let .Some(declaration) = a.value_declaration(symbol) else { return symbol }
+    if !a.is_in_js_file(declaration) || c.module_resolution_kind == .Bundler || !a.is_variable_declaration(declaration) { return symbol }
+    let .Some(initializer) = a.initializer(declaration) else { return symbol }
+    if !c.is_common_js_require(p, initializer) { return symbol }
+    let module_name = c.at(p).at(c.at(p).arguments(initializer), 0)
+    let module_symbol = c.resolve_external_module_name(p, module_name, module_name, false, .None)
+    if module_symbol == ast.SymbolId.NONE { return symbol }
+    let resolved = c.resolve_external_module_symbol(p, module_symbol, false)
+    if resolved == ast.SymbolId.NONE { symbol } else { resolved }
+}
+
+/// The errors of Go `resolveQualifiedName`.
+priv fn Checker.report_missing_member_of_namespace(mut c: Checker, p: Program, name: ast.NodeId, right: ast.NodeId, container: ast.SymbolId, meaning: u32) {
+    let namespace_name = c.get_fully_qualified_name(p, container, .None)
+    let declaration_name = c.declaration_name(p, .Some(right))
+    let suggestion = c.get_suggested_symbol_for_nonexistent_module(p, right, container)
+    if suggestion != ast.SymbolId.NONE {
+        let suggested_name = c.symbol_to_string(p, suggestion)
+        c.error(p, .Some(right), diagnostics.X_0_HAS_NO_EXPORTED_MEMBER_NAMED_1_DID_YOU_MEAN_2, [move namespace_name, move declaration_name, move suggested_name])
+        return
+    }
+    let containing: Option<ast.NodeId> = .None
+    if c.at(p).is_qualified_name(name) { containing = c.get_containing_qualified_name_node(p, name) }
+    if c.global_object_type != NO_TYPE
+        && meaning & ast.SymbolFlags.Type != 0
+        && containing is .Some(qualified)
+        && !c.at(p).is_type_of_expression(c.at(p).up(qualified))
+        && c.try_get_qualified_name_as_value(p, qualified) != ast.SymbolId.NONE
+    {
+        c.error(p, containing, diagnostics.X_0_REFERS_TO_A_VALUE_BUT_IS_BEING_USED_AS_A_TYPE_HERE_DID_YOU_MEAN_TYPEOF_0, [c.entity_name_to_string(p, qualified)])
+        return
+    }
+    let parent = c.at(p).up(name)
+    if meaning & ast.SymbolFlags.Namespace != 0 && c.at(p).is_qualified_name(parent) {
+        let exported_type_symbol = c.get_exported_symbol(p, container, c.at(p).name_at(c.at(p).text(right)), ast.SymbolFlags.Type)
+        if exported_type_symbol != ast.SymbolId.NONE {
+            let member = c.at(p).qualified_name_right(parent)
+            let args = [c.symbol_to_string(p, exported_type_symbol), c.display_name(p, c.at(p).text(member))]
+            c.error(p, .Some(member), diagnostics.CANNOT_ACCESS_0_1_BECAUSE_0_IS_A_TYPE_BUT_NOT_A_NAMESPACE_DID_YOU_MEAN_TO_RETRIEVE_THE_TYPE_OF_THE_PROPERTY_1_IN_0_WITH_0_1, args)
+            return
+        }
+    }
+    c.error(p, .Some(right), diagnostics.NAMESPACE_0_HAS_NO_EXPORTED_MEMBER_1, [move namespace_name, move declaration_name])
+    return
+}
+
+pub fn Checker.try_get_qualified_name_as_value(mut c: Checker, p: Program, node: ast.NodeId) -> ast.SymbolId {
+    let a = c.at(p)
+    let n = a.get_first_identifier(node)
+    let symbol = c.resolve_name(p, n, a.identifier_name(n), ast.SymbolFlags.Value, .None, .{ is_use: true })
+    loop {
+        if symbol == ast.SymbolId.NONE { return symbol }
+        n = c.at(p).up(n)
+        if !c.at(p).is_qualified_name(n) { return symbol }
+        let t = c.get_type_of_symbol(p, symbol)
+        symbol = c.get_property_of_type(p, t, c.at(p).identifier_name(c.at(p).qualified_name_right(n)))
+    }
+}
+
+/// An export of the module with a name close to `name`.
+pub fn Checker.get_suggested_symbol_for_nonexistent_module(mut c: Checker, p: Program, name: ast.NodeId, target_module: ast.SymbolId) -> ast.SymbolId {
+    let exports = c.get_exports_of_module(p, target_module)
+    let a = c.at(p)
+    let symbols = [a.table_symbol(exports, i) for i in 0..a.table_len(exports)]
+    c.get_spelling_suggestion_for_name(p, a.name_at(a.text(name)), symbols, ast.SymbolFlags.ModuleMember)
+}
+
+/// The name of a symbol with the names of the symbols around it.
+pub fn Checker.get_fully_qualified_name(mut c: Checker, p: Program, symbol: ast.SymbolId, containing_location: Option<ast.NodeId>) -> str {
+    let parent = c.at(p).symbol_parent(symbol)
+    if parent != ast.SymbolId.NONE {
+        let container = c.get_fully_qualified_name(p, parent, containing_location)
+        return "$container.${c.symbol_to_string(p, symbol)}"
+    }
+    c.symbol_to_string_ex(p, symbol, containing_location, ast.SymbolFlags.All, SymbolFormatFlags.DoNotIncludeSymbolChain | SymbolFormatFlags.AllowAnyNodeKind)
+}

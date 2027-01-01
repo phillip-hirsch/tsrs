@@ -1,0 +1,124 @@
+/// Types of optional chains and properties, and the constraints that narrowing starts from (Go checker.go, from
+/// `getOptionalExpressionType` to `removeMissingOrUndefinedType` and from `getNarrowableTypeForReference` to
+/// `isGenericTypeWithUndefinedConstraint`).
+namespace checker
+
+pub fn Checker.get_type_of_first_parameter_of_signature(mut c: Checker, p: Program, signature: SignatureId) -> TypeId {
+    let never_type = c.never_type
+    c.get_type_of_first_parameter_of_signature_with_fallback(p, signature, never_type)
+}
+
+pub fn Checker.get_type_of_first_parameter_of_signature_with_fallback(
+    mut c: Checker,
+    p: Program,
+    signature: SignatureId,
+    fallback_type: TypeId,
+) -> TypeId {
+    if c.parameters(signature).count > 0 { c.get_type_at_position(p, signature, 0) } else { fallback_type }
+}
+
+pub fn Checker.get_optional_expression_type(mut c: Checker, p: Program, expr_type: TypeId, expression: ast.NodeId) -> TypeId {
+    if c.at(p).is_expression_of_optional_chain_root(expression) { return c.get_non_nullable_type(p, expr_type) }
+    if c.at(p).is_optional_chain(expression) { c.remove_optional_type_marker(p, expr_type) } else { expr_type }
+}
+
+pub fn Checker.remove_optional_type_marker(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let optional_type = c.optional_type
+    if c.strict_null_checks { c.remove_type(p, t, optional_type) } else { t }
+}
+
+pub fn Checker.propagate_optional_type_marker(mut c: Checker, p: Program, t: TypeId, node: ast.NodeId, was_optional: bool) -> TypeId {
+    if !was_optional { return t }
+    if c.at(p).is_outermost_optional_chain(node) { c.get_optional_type(p, t, false) } else { c.add_optional_type_marker(p, t) }
+}
+
+pub fn Checker.remove_missing_type(mut c: Checker, p: Program, t: TypeId, is_optional: bool) -> TypeId {
+    let missing_type = c.missing_type
+    if c.exact_optional_property_types && is_optional { c.remove_type(p, t, missing_type) } else { t }
+}
+
+pub fn Checker.remove_missing_or_undefined_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let missing_type = c.missing_type
+    if c.exact_optional_property_types { c.remove_type(p, t, missing_type) } else { c.get_type_with_facts(p, t, TypeFacts.NEUndefined) }
+}
+
+pub fn Checker.get_narrowable_type_for_reference(mut c: Checker, p: Program, t: TypeId, reference: ast.NodeId, check_mode: u32) -> TypeId {
+    let declared = if c.is_no_infer_type(t) { c.base_type(t) } else { t }
+    // When the type of a reference is or contains an instantiable type with a union type constraint, and
+    // when the reference is in a constraint position (where it is known we'll obtain the apparent type) or
+    // has a contextual type containing no top-level instantiables (meaning constraints will determine
+    // assignability), we substitute constraints for all instantiables in the type of the reference to give
+    // control flow analysis an opportunity to narrow it further. For example, for a reference of a type
+    // parameter type 'T extends string | undefined' with a contextual type 'string', we substitute
+    // 'string | undefined' to give control flow analysis the opportunity to narrow to type 'string'.
+    if check_mode & CheckMode.Inferential != 0 { return declared }
+    if !(c.some_type(declared) { mut c, s => c.is_generic_type_with_union_constraint(p, s) }) { return declared }
+    if !c.is_constraint_position(p, declared, reference) && !c.has_contextual_type_with_no_generic_types(p, reference, check_mode) {
+        return declared
+    }
+    c.map_type(p, declared) { mut c, s => c.get_base_constraint_or_type(p, s) }
+}
+
+priv fn Checker.is_constraint_position(mut c: Checker, p: Program, t: TypeId, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let parent = a.up(node)
+    match a.kind(parent) {
+        .PropertyAccessExpression | .QualifiedName => true
+        .CallExpression => a.call_expression_expression(parent) == node
+        .NewExpression => a.new_expression_expression(parent) == node
+        // In an element access obj[x], we consider obj to be in a constraint position, except when obj is of
+        // a generic type without a nullable constraint and x is a generic type. This is because when both obj
+        // and x are of generic types T and K, we want the resulting type to be T[K].
+        .ElementAccessExpression => {
+            if a.element_access_expression_expression(parent) != node { return false }
+            let argument = a.element_access_expression_argument_expression(parent)
+            if !(c.some_type(t) { mut c, s => c.is_generic_type_without_nullable_constraint(p, s) }) { return true }
+            let index_type = c.get_type_of_expression(p, argument)
+            !c.is_generic_index_type(p, index_type)
+        }
+        _ => false
+    }
+}
+
+priv fn Checker.is_generic_type_with_union_constraint(mut c: Checker, p: Program, t: TypeId) -> bool {
+    let flags = c.flags(t)
+    if flags & TypeFlags.Intersection != 0 { return c.some_of(c.types(t)) { mut c, s => c.is_generic_type_with_union_constraint(p, s) } }
+    flags & TypeFlags.Instantiable != 0 && c.flags(c.get_base_constraint_or_type(p, t)) & (TypeFlags.Nullable | TypeFlags.Union) != 0
+}
+
+priv fn Checker.is_generic_type_without_nullable_constraint(mut c: Checker, p: Program, t: TypeId) -> bool {
+    let flags = c.flags(t)
+    if flags & TypeFlags.Intersection != 0 {
+        return c.some_of(c.types(t)) { mut c, s => c.is_generic_type_without_nullable_constraint(p, s) }
+    }
+    flags & TypeFlags.Instantiable != 0 && !c.maybe_type_of_kind(c.get_base_constraint_or_type(p, t), TypeFlags.Nullable)
+}
+
+priv fn Checker.has_contextual_type_with_no_generic_types(mut c: Checker, p: Program, node: ast.NodeId, check_mode: u32) -> bool {
+    // Computing the contextual type for a child of a JSX element involves resolving the type of the
+    // element's tag name, so we exclude that here to avoid circularities.
+    // If check mode has `CheckMode.RestBindingElement`, we skip binding pattern contextual types,
+    // as we want the type of a rest element to be generic when possible.
+    let a = c.at(p)
+    if !(a.kind(node) is .Identifier | .PropertyAccessExpression | .ElementAccessExpression) { return false }
+    let parent = a.up(node)
+    if a.kind(parent) is .JsxOpeningElement | .JsxSelfClosingElement && a.tag_name(parent) == node { return false }
+    let context_flags = if check_mode & CheckMode.RestBindingElement != 0 { ContextFlags.SkipBindingPatterns } else { ContextFlags.None }
+    let .Some(contextual_type) = c.get_contextual_type(p, node, context_flags) else { return false }
+    !c.is_generic_type(p, contextual_type)
+}
+
+pub fn Checker.get_non_undefined_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let type_or_constraint = t
+    if c.some_type(t, { mut c, s => c.is_generic_type_with_undefined_constraint(p, s) }) {
+        type_or_constraint = c.map_type(p, t) { mut c, s =>
+            if c.flags(s) & TypeFlags.Instantiable != 0 { c.get_base_constraint_or_type(p, s) } else { s }
+        }
+    }
+    c.get_type_with_facts(p, type_or_constraint, TypeFacts.NEUndefined)
+}
+
+priv fn Checker.is_generic_type_with_undefined_constraint(mut c: Checker, p: Program, t: TypeId) -> bool {
+    if c.flags(t) & TypeFlags.Instantiable == 0 { return false }
+    c.get_base_constraint_of_type(p, t) is .Some(constraint) && c.maybe_type_of_kind(constraint, TypeFlags.Undefined)
+}

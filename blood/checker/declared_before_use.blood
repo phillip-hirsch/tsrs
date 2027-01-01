@@ -1,0 +1,232 @@
+/// Checks that a variable, a class or an enum is not used before its declaration (Go checker.go).
+namespace checker
+
+pub fn Checker.check_resolved_block_scoped_variable(mut c: Checker, p: Program, result: ast.SymbolId, error_location: ast.NodeId) {
+    let a = c.at(p)
+    let flags = a.symbol_flags(result)
+    assert(flags & (ast.SymbolFlags.BlockScopedVariable | ast.SymbolFlags.Class | ast.SymbolFlags.Enum) != 0)
+    // constructor functions aren't block scoped
+    if flags & (ast.SymbolFlags.Function | ast.SymbolFlags.FunctionScopedVariable | ast.SymbolFlags.Assignment) != 0 && flags & ast.SymbolFlags.Class != 0 { return }
+    // Block-scoped variables cannot be used before their definition
+    let found: Option<ast.NodeId> = .None
+    for ix in a.view_nodes(a.declarations(result)) {
+        let d = ast.NodeId { ix }
+        if a.is_block_or_catch_scoped(d) || a.kind(d) is .ClassDeclaration | .ClassExpression | .EnumDeclaration {
+            found = .Some(d)
+            break
+        }
+    }
+    let declaration = core.unwrap(found)
+    if a.flags(declaration) & ast.NodeFlags.Ambient != 0 || c.is_block_scoped_name_declared_before_use(p, declaration, error_location) { return }
+    let message = if flags & ast.SymbolFlags.BlockScopedVariable != 0 {
+        diagnostics.BLOCK_SCOPED_VARIABLE_0_USED_BEFORE_ITS_DECLARATION
+    } else if flags & ast.SymbolFlags.Class != 0 {
+        diagnostics.CLASS_0_USED_BEFORE_ITS_DECLARATION
+    } else {
+        // A const enum has no value of its own unless each file is compiled alone.
+        if flags & ast.SymbolFlags.RegularEnum == 0 && !p.options().get_isolated_modules() { return }
+        diagnostics.ENUM_0_USED_BEFORE_ITS_DECLARATION
+    }
+    let declaration_name = c.declaration_name(p, c.at(p).get_name_of_declaration(declaration))
+    let diagnostic = c.error(p, .Some(error_location), message, [declaration_name.clone()])
+    let related = c.create_diagnostic_for_node(p, .Some(declaration), diagnostics.X_0_IS_DECLARED_HERE, [move declaration_name])
+    c.diagnostics.add_related_info(diagnostic, move related)
+}
+
+pub fn Checker.is_block_scoped_name_declared_before_use(mut c: Checker, p: Program, declaration: ast.NodeId, usage: ast.NodeId) -> bool {
+    let a = c.at(p)
+    // nodes are in different files and order cannot be determined
+    if a.get_source_file_of_node(declaration) != a.get_source_file_of_node(usage) { return true }
+    let decl_container = a.get_enclosing_block_scope_container(declaration) ?? ast.NodeId.NONE
+    // deferred usage in a type context is always OK regardless of the usage position:
+    if a.flags(usage) & ast.NodeFlags.JSDoc != 0 || c.is_in_type_query(p, usage) || c.is_in_ambient_or_type_node(p, usage) { return true }
+    if a.pos(declaration) <= a.pos(usage)
+        && !(a.is_property_declaration(declaration)
+            && c.is_this_property(p, a.up(usage))
+            && a.initializer(declaration).is_none()
+            && !c.is_exclamation_token(p, a.postfix_token(declaration)))
+    {
+        // declaration is before usage
+        return match a.kind(declaration) {
+            .BindingElement => {
+                // still might be illegal if declaration and usage are both binding elements (eg var [a = b, b = b] = [1, 2])
+                if a.find_ancestor(usage, { _, kind => kind == .BindingElement }) is .Some(error_binding_element) { return error_binding_element != declaration }
+                // or it might be illegal if usage happens before parent variable is declared (eg var [a] = a)
+                let variable = core.unwrap(a.find_ancestor(declaration, { _, kind => kind == .VariableDeclaration }))
+                c.is_block_scoped_name_declared_before_use(p, variable, usage)
+            }
+            // still might be illegal if usage is in the initializer of the variable declaration (eg var a = a)
+            .VariableDeclaration => !c.is_immediately_used_in_initializer_of_block_scoped_variable(p, declaration, usage, decl_container),
+            .ClassDeclaration | .ClassExpression => c.is_class_declared_before_use(p, declaration, usage),
+            // still might be illegal if a self-referencing property initializer (eg private x = this.x)
+            .PropertyDeclaration => !c.is_property_immediately_referenced_within_declaration(p, declaration, usage, false),
+            _ => {
+                // foo = this.bar is illegal in emitStandardClassFields when bar is a parameter property
+                !(a.is_parameter_property_declaration(declaration, a.up(declaration))
+                    && c.emit_standard_class_fields
+                    && a.get_containing_class(declaration) == a.get_containing_class(usage)
+                    && c.is_used_in_function_or_instance_property(p, usage, declaration, decl_container))
+            }
+        }
+    }
+    // declaration is after usage, but it can still be legal if usage is deferred:
+    // 1. inside an export specifier
+    // 2. inside a function
+    // 3. inside an instance property initializer, a reference to a non-instance property
+    //    (except when emitStandardClassFields: true and the reference is to a parameter property)
+    // 4. inside a static property initializer, a reference to a static method in the same class
+    // 5. inside a TS export= declaration (since we will move the export statement during emit to avoid TDZ)
+    //
+    // Export specifiers do not use the variable, they only make it available for use. When resolving symbols for
+    // exports, the `usage` location passed in can be the export site directly.
+    if a.is_export_specifier(a.up(usage)) || is_export_equals(a, a.up(usage)) || is_export_equals(a, usage) { return true }
+    if !c.is_used_in_function_or_instance_property(p, usage, declaration, decl_container) { return false }
+    let a = c.at(p)
+    if c.emit_standard_class_fields
+        && a.get_containing_class(declaration).is_some()
+        && (a.is_property_declaration(declaration) || a.is_parameter_property_declaration(declaration, a.up(declaration)))
+    {
+        return !c.is_property_immediately_referenced_within_declaration(p, declaration, usage, true)
+    }
+    true
+}
+
+priv fn is_export_equals(a: ast.Ast<ast.Both>, node: ast.NodeId) -> bool { a.is_export_assignment(node) && a.export_assignment_is_export_equals(node) }
+
+/// The case of a class in Go's `isBlockScopedNameDeclaredBeforeUse`, where the class starts before the usage.
+priv fn Checker.is_class_declared_before_use(c: Checker, p: Program, declaration: ast.NodeId, usage: ast.NodeId) -> bool {
+    let a = c.at(p)
+    // still might be illegal if the usage is within a computed property name in the class (eg class A { static p = "a"; [A.p]() {} })
+    // or when used within a decorator in the class (e.g. `@dec(A.x) class A { static x = "x" }`),
+    // except when used in a function that is not an IIFE (e.g., `@dec(() => A.x) class A { ... }`)
+    let container = usage
+    loop {
+        if container == ast.NodeId.NONE || container == declaration { return true }
+        let kind = a.kind(container)
+        if kind == .ComputedPropertyName && a.up(a.up(container)) == declaration { return false }
+        if kind == .Decorator && !c.legacy_decorators && is_decorator_within_class(a, a.up(container), declaration) { break }
+        container = a.up(container)
+    }
+    let n = usage
+    while n != container {
+        if a.is_function_like(n) && a.get_immediately_invoked_function_expression(n).is_none() { return true }
+        n = a.up(n)
+    }
+    false
+}
+
+/// Whether `decorated` is a class, or one of its members or their parameters.
+priv fn is_decorator_within_class(a: ast.Ast<ast.Both>, decorated: ast.NodeId, class: ast.NodeId) -> bool {
+    if decorated == class { return true }
+    match a.kind(decorated) {
+        .MethodDeclaration | .GetAccessor | .SetAccessor | .PropertyDeclaration => a.up(decorated) == class,
+        .Parameter => a.up(a.up(decorated)) == class,
+        _ => false,
+    }
+}
+
+pub fn Checker.is_used_in_function_or_instance_property(mut c: Checker, p: Program, usage: ast.NodeId, declaration: ast.NodeId, decl_container: ast.NodeId) -> bool {
+    let current = usage
+    while current != ast.NodeId.NONE {
+        if current == decl_container { return false }
+        let a = c.at(p)
+        if a.is_function_like(current) {
+            if a.get_immediately_invoked_function_expression(current).is_none() { return true }
+            current = a.up(current)
+            continue
+        }
+        if a.is_class_static_block_declaration(current) {
+            if a.pos(declaration) < a.pos(usage) { return true }
+            current = a.up(current)
+            continue
+        }
+        let parent = a.up(current)
+        if a.is_property_declaration(parent) && a.initializer(parent) == .Some(current) {
+            if a.is_static(parent) {
+                if a.is_method_declaration(declaration) { return true }
+                if a.is_property_declaration(declaration)
+                    && a.get_containing_class(usage) == a.get_containing_class(declaration)
+                    && c.is_initialized_in_static_block_before(p, declaration, a.pos(current))
+                {
+                    return true
+                }
+            } else {
+                let is_declaration_instance_property = a.is_property_declaration(declaration) && !a.is_static(declaration)
+                if !is_declaration_instance_property || a.get_containing_class(usage) != a.get_containing_class(declaration) { return true }
+            }
+        }
+        let a = c.at(p)
+        if a.is_decorator(parent) && a.decorator_expression(parent) == current {
+            let decorated = a.up(parent)
+            if a.is_parameter_declaration(decorated) { return c.is_used_in_function_or_instance_property(p, a.up(a.up(decorated)), declaration, decl_container) }
+            if a.is_method_declaration(decorated) { return c.is_used_in_function_or_instance_property(p, a.up(decorated), declaration, decl_container) }
+        }
+        current = parent
+    }
+    false
+}
+
+/// Whether a static block of its class, before `end`, gives the property of `declaration` its value.
+priv fn Checker.is_initialized_in_static_block_before(mut c: Checker, p: Program, declaration: ast.NodeId, end: u32) -> bool {
+    let prop_name = core.unwrap(c.at(p).name(declaration))
+    if !(c.at(p).kind(prop_name) is .Identifier | .PrivateIdentifier) { return false }
+    let symbol = c.get_symbol_of_declaration(p, declaration)
+    let t = c.get_type_of_symbol(p, symbol)
+    let a = c.at(p)
+    let class = a.up(declaration)
+    let static_blocks = [ast.NodeId { ix } for ix in a.view_nodes(a.members(class)) if a.is_class_static_block_declaration(ast.NodeId { ix })]
+    c.is_property_initialized_in_static_blocks(p, prop_name, t, static_blocks, a.pos(class), end)
+}
+
+pub fn Checker.is_immediately_used_in_initializer_of_block_scoped_variable(c: Checker, p: Program, declaration: ast.NodeId, usage: ast.NodeId, decl_container: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let grandparent = a.up(a.up(declaration))
+    // variable statement/for/for-of statement case,
+    // use site should not be inside variable declaration (initializer of declaration or binding element)
+    if a.kind(grandparent) is .VariableStatement | .ForStatement | .ForOfStatement && is_same_scope_descendent_of(a, usage, .Some(declaration), decl_container) { return true }
+    // ForIn/ForOf case - use site should not be used in expression part
+    a.is_for_in_or_of_statement(grandparent) && is_same_scope_descendent_of(a, usage, a.expression(grandparent), decl_container)
+}
+
+/// Starting from `initial` walk up the parent chain until `stop_at` is reached. If at any point the current node is
+/// `parent`, return true. If it is an IIFE, continue walking up. Return false if `stop_at` or a function is reached.
+priv fn is_same_scope_descendent_of(a: ast.Ast<ast.Both>, initial: ast.NodeId, parent: Option<ast.NodeId>, stop_at: ast.NodeId) -> bool {
+    if parent is .None { return false }
+    let n = initial
+    while n != ast.NodeId.NONE {
+        if parent == .Some(n) { return true }
+        if n == stop_at { return false }
+        if a.is_function_like(n)
+            && (a.get_immediately_invoked_function_expression(n).is_none() || a.get_function_flags(n) & ast.FunctionFlags.AsyncGenerator != 0)
+        {
+            return false
+        }
+        n = a.up(n)
+    }
+    false
+}
+
+/// Used for detecting ES-standard class field use-before-def errors.
+pub fn Checker.is_property_immediately_referenced_within_declaration(c: Checker, p: Program, declaration: ast.NodeId, usage: ast.NodeId, stop_at_any_property_declaration: bool) -> bool {
+    let a = c.at(p)
+    // always legal if usage is after declaration
+    if a.end(usage) > a.end(declaration) { return false }
+    // still might be legal if usage is deferred (e.g. x: any = () => this.x)
+    // otherwise illegal if immediately referenced within the declaration (e.g. x: any = this.x)
+    let node = usage
+    while node != ast.NodeId.NONE && node != declaration {
+        match a.kind(node) {
+            .ArrowFunction => { return false }
+            .PropertyDeclaration => {
+                // even when stopping at any property declaration, they need to come from the same class
+                return stop_at_any_property_declaration
+                    && (a.is_property_declaration(declaration) && a.up(node) == a.up(declaration)
+                        || a.is_parameter_property_declaration(declaration, a.up(declaration)) && a.up(node) == a.up(a.up(declaration)))
+            }
+            .Block => { if a.kind(a.up(node)) is .MethodDeclaration | .GetAccessor | .SetAccessor { return false } }
+            _ => {}
+        }
+        node = a.up(node)
+    }
+    true
+}

@@ -1,0 +1,334 @@
+/// The symbol that a node stands for, as a language service asks for it (Go checker.go, from `getSymbolAtLocation` to
+/// `getSymbolOfNameOrPropertyAccessExpression`).
+namespace checker
+
+/// The symbol associated with a given AST node. Do *not* use this function in the checker itself! It should
+/// be used only by the language service and external tools. The semantics of the function are deliberately "fuzzy"
+/// and aim to just return *some* symbol for the node. To obtain the symbol associated with a node for type checking
+/// purposes, use appropriate function for the context, e.g. `get_resolved_symbol` for an expression identifier,
+/// `get_symbol_of_declaration` for a declaration, etc.
+pub fn Checker.get_symbol_at_location(mut c: Checker, p: Program, node: ast.NodeId, ignore_errors: bool) -> ast.SymbolId {
+    let a = c.at(p)
+    if a.is_source_file(node) { return if a.is_external_or_common_js_module(node) { c.get_merged_symbol(p, a.symbol(node)) } else { ast.SymbolId.NONE } }
+    // We cannot answer semantic questions within a with block, do not proceed any further
+    if a.flags(node) & ast.NodeFlags.InWithStatement != 0 { return ast.SymbolId.NONE }
+    let parent = a.up(node)
+    let grand_parent = a.up(parent)
+    if a.is_declaration_name_or_import_property_name(node) {
+        // This is a declaration, call get_symbol_of_node
+        let parent_symbol = c.get_symbol_of_declaration(p, parent)
+        let a = c.at(p)
+        let is_property_name = a.is_import_or_export_specifier(parent) && a.property_name(parent) == .Some(node)
+        return if is_property_name { c.get_immediate_aliased_symbol(p, parent_symbol) } else { parent_symbol }
+    }
+    if a.is_literal_computed_property_declaration_name(node) { return c.get_symbol_of_declaration(p, grand_parent) }
+    if a.is_identifier(node) {
+        if c.get_symbol_of_special_identifier(p, node) is .Some(symbol) { return symbol }
+    }
+    let a = c.at(p)
+    match a.kind(node) {
+        .Identifier | .PrivateIdentifier | .PropertyAccessExpression | .QualifiedName => if a.is_this_in_type_query(node) {
+            c.get_symbol_of_this(p, node)
+        } else {
+            c.get_symbol_of_name_or_property_access_expression(p, node)
+        }
+        .ThisKeyword => c.get_symbol_of_this(p, node)
+        .ThisType => {
+            let t = c.get_type_from_this_type_node(p, node)
+            c.type_symbol(t)
+        }
+        .SuperKeyword | .MetaProperty => {
+            let t = c.check_expression(p, node)
+            c.type_symbol(t)
+        }
+        // constructor keyword for an overload, should take us to the definition if it exist
+        .ConstructorKeyword => if a.kind(parent) == .Constructor { a.symbol(grand_parent) } else { ast.SymbolId.NONE }
+        .StringLiteral | .NoSubstitutionTemplateLiteral => {
+            if a.is_module_name_for_location(node) {
+                let import_attributes_type = c.get_import_attributes_type_for_module_specifier(p, node)
+                return c.resolve_external_module_name(p, node, node, ignore_errors, import_attributes_type)
+            }
+            if a.is_call_expression(parent)
+                && a.is_bindable_object_define_property_call(parent)
+                && a.at(a.arguments(parent), 1) == node
+            {
+                return c.get_symbol_of_declaration(p, parent)
+            }
+            c.get_symbol_of_index_access(p, node)
+        }
+        .NumericLiteral => c.get_symbol_of_index_access(p, node)
+        .DefaultKeyword | .FunctionKeyword | .EqualsGreaterThanToken | .ClassKeyword => c.get_symbol_of_node(p, parent)
+        .ImportType => {
+            if !a.is_literal_import_type_node(node) { return ast.SymbolId.NONE }
+            c.get_symbol_at_location(p, a.literal_type_node_literal(a.import_type_node_argument(node)), ignore_errors)
+        }
+        .ExportKeyword => {
+            if !a.is_export_assignment(parent) { return ast.SymbolId.NONE }
+            assert(a.symbol(parent) != ast.SymbolId.NONE)
+            a.symbol(parent)
+        }
+        .ImportKeyword | .NewKeyword => {
+            if !a.is_meta_property(parent) || a.kind(node) == .ImportKeyword && a.is_import_phase_meta_property(parent) {
+                return ast.SymbolId.NONE
+            }
+            let t = c.check_meta_property_keyword(p, parent)
+            c.type_symbol(t)
+        }
+        .InstanceOfKeyword => {
+            if !a.is_binary_expression(parent) { return ast.SymbolId.NONE }
+            let t = c.get_type_of_expression(p, a.binary_expression_right(parent))
+            if c.get_symbol_has_instance_method_of_object_type(p, t) is .Some(method_type) {
+                let symbol = c.type_symbol(method_type)
+                if symbol != ast.SymbolId.NONE { return symbol }
+            }
+            c.type_symbol(t)
+        }
+        .JsxNamespacedName => {
+            if !a.is_jsx_tag_name(node) || !c.is_jsx_intrinsic_tag_name(p, node) { return ast.SymbolId.NONE }
+            let symbol = c.get_intrinsic_tag_symbol(p, parent)
+            c.known_symbol_or_none(symbol)
+        }
+        _ => ast.SymbolId.NONE
+    }
+}
+
+priv fn Checker.known_symbol_or_none(c: Checker, symbol: ast.SymbolId) -> ast.SymbolId { if symbol == c.unknown_symbol { ast.SymbolId.NONE } else { symbol } }
+
+/// An identifier that its parent gives a meaning to. `.None` if it is a name as any other.
+priv fn Checker.get_symbol_of_special_identifier(mut c: Checker, p: Program, node: ast.NodeId) -> Option<ast.SymbolId> {
+    if c.is_in_right_side_of_import_or_export_assignment(p, node) { return .Some(c.get_symbol_of_name_or_property_access_expression(p, node)) }
+    let a = c.at(p)
+    let parent = a.up(node)
+    match a.kind(parent) {
+        .BindingElement => {
+            let pattern = a.up(parent)
+            if !a.is_object_binding_pattern(pattern) || a.property_name(parent) != .Some(node) { return .None }
+            let type_of_pattern = c.get_type_of_node(p, pattern)
+            let property = c.get_property_of_type(p, type_of_pattern, c.at(p).identifier_name(node))
+            if property == ast.SymbolId.NONE { .None } else { .Some(property) }
+        }
+        .MetaProperty => {
+            if a.meta_property_name(parent) != node { return .None }
+            let keyword_token = a.meta_property_keyword_token(parent)
+            if keyword_token == .NewKeyword && a.text_is(a.text(node), "target") {
+                // `target` in `new.target`
+                let t = c.check_new_target_meta_property(p, parent)
+                return .Some(c.type_symbol(t))
+            }
+            // The `meta` in `import.meta` could be given `get_type_of_node(parent)`'s symbol (the `ImportMeta` interface
+            // symbol), but we have a fake expression type made for other reasons already, whose transient `meta`
+            // member should more exactly be the kind of (declarationless) symbol we want.
+            // (See #44364 and #45031 for relevant implementation PRs)
+            if keyword_token == .ImportKeyword && a.text_is(a.text(node), "meta") {
+                let t = c.get_global_import_meta_expression_type(p)
+                return .Some(c.get_member(p, t, c.at(p).identifier_name(node)))
+            }
+            // no other meta properties are valid syntax, thus no others should have symbols
+            .Some(ast.SymbolId.NONE)
+        }
+        .JSDocParameterTag => {
+            if a.name(parent) != .Some(node) { return .None }
+            let file = core.unwrap(a.get_source_file_of_node(node))
+            let function = a.node_at_position(a.file(file), a.pos(node))
+            if !a.is_function_like(function) { return .None }
+            let parameters = a.parameters(function)
+            for i in 0..parameters.count {
+                let name = core.unwrap(a.name(a.at(parameters, i)))
+                if a.is_identifier(name) && a.same_text(a.text(name), a.text(node)) { return .Some(c.get_symbol_of_node(p, a.at(parameters, i))) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn Checker.get_symbol_of_this(mut c: Checker, p: Program, node: ast.NodeId) -> ast.SymbolId {
+    let container = c.at(p).get_this_container(node, .{})
+    if c.at(p).is_function_like(container) {
+        let signature = c.get_signature_from_declaration(p, container)
+        let this_parameter = c.this_parameter(signature)
+        if this_parameter != ast.SymbolId.NONE { return this_parameter }
+    }
+    let t = if c.at(p).is_in_expression_context(node) { c.check_expression(p, node) } else { c.get_type_from_this_type_node(p, node) }
+    c.type_symbol(t)
+}
+
+/// 1). import x = require("./mo/*gotToDefinitionHere*/d")
+/// 2). External module name in an import declaration
+/// 3). Require in Javascript
+/// 4). type A = import("./f/*gotToDefinitionHere*/oo")
+priv fn ast.Ast.is_module_name_for_location<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> bool {
+    let parent = a.up(node)
+    let grand_parent = a.up(parent)
+    a.is_external_module_import_equals_declaration(grand_parent)
+            && a.get_external_module_import_equals_declaration_expression(grand_parent) == node
+        || a.kind(parent) is .ImportDeclaration | .JSImportDeclaration | .ExportDeclaration
+            && a.get_external_module_name(parent) == .Some(node)
+        || a.is_variable_declaration_initialized_to_require(grand_parent)
+        || a.is_import_call(parent)
+        || a.is_literal_type_node(parent)
+            && a.is_literal_import_type_node(grand_parent)
+            && a.import_type_node_argument(grand_parent) == parent
+}
+
+priv fn Checker.get_symbol_of_index_access(mut c: Checker, p: Program, node: ast.NodeId) -> ast.SymbolId {
+    let a = c.at(p)
+    let parent = a.up(node)
+    let object_type = if a.is_element_access_expression(parent) {
+        if a.element_access_expression_argument_expression(parent) != node { return ast.SymbolId.NONE }
+        c.get_type_of_expression(p, core.unwrap(a.expression(parent)))
+    } else if a.is_literal_type_node(parent) && a.is_indexed_access_type_node(a.up(parent)) {
+        c.get_type_from_type_node(p, a.indexed_access_type_node_object_type(a.up(parent)))
+    } else {
+        return ast.SymbolId.NONE
+    }
+    c.get_property_of_type(p, object_type, c.at(p).name_at(c.at(p).text(node)))
+}
+
+pub fn Checker.get_symbol_of_name_or_property_access_expression(mut c: Checker, p: Program, start: ast.NodeId) -> ast.SymbolId {
+    let name = start
+    let a = c.at(p)
+    if a.is_declaration_name(name) { return c.get_symbol_of_node(p, a.up(name)) }
+    if a.kind(a.up(name)) == .ExportAssignment && a.is_entity_name_expression(name) {
+        // Even an entity name expression that doesn't resolve as an entityname may still typecheck as a property access expression
+        let success = c.resolve_entity_name(p, name, ANY_MEANING | ast.SymbolFlags.Alias, .{ ignore_errors: true })
+        if success != ast.SymbolId.NONE && success != c.unknown_symbol { return success }
+    } else if a.is_entity_name(name) && c.is_in_right_side_of_import_or_export_assignment(p, name) {
+        // Since we already checked for ExportAssignment, this really could only be an Import
+        return c.get_symbol_of_part_of_right_hand_side_of_import_equals(p, name)
+    }
+    if c.at(p).is_entity_name(name) {
+        if c.is_import_type_qualifier_part(p, name) is .Some(possible_import_node) {
+            let _ = c.get_type_from_type_node(p, possible_import_node)
+            let symbol = c.get_resolved_symbol_or_nil(p, name)
+            return c.known_symbol_or_none(symbol)
+        }
+    }
+    while c.at(p).is_right_side_of_qualified_name_or_property_access(name) { name = c.at(p).up(name) }
+    if c.is_in_name_of_expression_with_type_arguments_or_heritage_type_reference(p, name) {
+        let meaning = c.at(p).meaning_of_heritage_name(name) | ast.SymbolFlags.Alias
+        if c.at(p).is_entity_name_expression(name) {
+            let symbol = c.resolve_entity_name(p, name, meaning, .{ ignore_errors: true })
+            if symbol != ast.SymbolId.NONE { return symbol }
+        }
+    }
+    let a = c.at(p)
+    if a.is_expression_node(name) {
+        // Missing entity name.
+        if a.node_is_missing(name) { return ast.SymbolId.NONE }
+        match a.kind(name) {
+            .Identifier => return c.get_symbol_of_identifier_expression(p, name)
+            .PrivateIdentifier => return c.get_symbol_for_private_identifier_expression(p, name)
+            .PropertyAccessExpression | .QualifiedName => return c.get_symbol_of_access(p, name)
+            _ => {}
+        }
+    } else if a.is_entity_name(name) && c.is_type_reference_identifier(p, name) {
+        let meaning = if a.kind(a.up(name)) == .TypeReference { ast.SymbolFlags.Type } else { ast.SymbolFlags.Namespace }
+        let symbol = c.resolve_entity_name(p, name, meaning, .{ ignore_errors: true, dont_resolve_alias: true })
+        if symbol != ast.SymbolId.NONE && symbol != c.unknown_symbol { return symbol }
+        if c.at(p).is_name_of_heritage_clause_type_reference(name) { return ast.SymbolId.NONE }
+        return c.get_unresolved_symbol_for_entity_name(p, name)
+    }
+    if c.at(p).kind(c.at(p).up(name)) != .TypePredicate { return ast.SymbolId.NONE }
+    c.resolve_entity_name(p, name, ast.SymbolFlags.FunctionScopedVariable, .{ ignore_errors: true })
+}
+
+priv fn ast.Ast.meaning_of_heritage_name<S: ast.TreeStore>(a: ast.Ast<S>, name: ast.NodeId) -> u32 {
+    let parent = a.up(name)
+    if !(a.kind(parent) is .ExpressionWithTypeArguments | .TypeReference) { return ast.SymbolFlags.Namespace }
+    // A heritage element name may appear in type space, value space, or both;
+    // ensure the meaning matches its context.
+    let meaning = if a.is_part_of_type_node(name) { ast.SymbolFlags.Type } else { ast.SymbolFlags.Value }
+    // In a class 'extends' clause we are also looking for a value.
+    if a.is_expression_with_type_arguments_in_class_extends_clause(parent) { meaning | ast.SymbolFlags.Value } else { meaning }
+}
+
+priv fn Checker.get_symbol_of_identifier_expression(mut c: Checker, p: Program, name: ast.NodeId) -> ast.SymbolId {
+    let a = c.at(p)
+    if a.is_jsx_tag_name(name) && c.is_jsx_intrinsic_tag_name(p, name) {
+        let symbol = c.get_intrinsic_tag_symbol(p, a.up(name))
+        return c.known_symbol_or_none(symbol)
+    }
+    if !a.is_jsdoc_name_reference_context(name) { return c.resolve_entity_name(p, name, ast.SymbolFlags.Value, .{ ignore_errors: true, dont_resolve_alias: true }) }
+    let location = a.get_host_signature_from_jsdoc(name)
+    let result = c.resolve_entity_name(p, name, ANY_MEANING, .{ ignore_errors: true, dont_resolve_alias: true, location })
+    if result != ast.SymbolId.NONE { return result }
+    let a = c.at(p)
+    let .Some(container) = a.find_ancestor(name) { n, _ => a.is_class_or_interface_like(n) } else { return result }
+    let symbol = c.get_symbol_of_declaration(p, container)
+    // Handle unqualified references to class static members and class or interface instance members
+    let exports = c.get_exports_of_symbol(p, symbol)
+    let text = c.at(p).identifier_name(name)
+    let static_member = c.get_symbol(p, exports, text, ANY_MEANING)
+    if static_member != ast.SymbolId.NONE { return c.get_merged_symbol(p, static_member) }
+    let declared_type = c.get_declared_type_of_symbol(p, symbol)
+    c.get_property_of_type(p, declared_type, text)
+}
+
+/// The symbol of `a.b` as an expression, or as a name with a dot.
+priv fn Checker.get_symbol_of_access(mut c: Checker, p: Program, name: ast.NodeId) -> ast.SymbolId {
+    let known = c.resolved_symbol(name)
+    if known != ast.SymbolId.NONE { return known }
+    let a = c.at(p)
+    if a.is_qualified_name(name) {
+        let _ = c.check_qualified_name(p, name, CheckMode.Normal)
+        let symbol = c.resolved_symbol(name)
+        let may_be_member = symbol == ast.SymbolId.NONE && c.at(p).is_jsdoc_name_reference_context(name)
+        return if may_be_member { c.resolve_jsdoc_member_name(p, name) } else { symbol }
+    }
+    let _ = c.check_property_access_expression(p, name, CheckMode.Normal, false)
+    let symbol = c.resolved_symbol(name)
+    let a = c.at(p)
+    let property_name = core.unwrap(a.name(name))
+    if symbol != ast.SymbolId.NONE || a.is_private_identifier(property_name) { return symbol }
+    let object_type = c.check_expression_cached(p, core.unwrap(a.expression(name)))
+    let key_type = c.get_literal_type_from_property_name(p, property_name)
+    let index_symbol = c.get_applicable_index_symbol(p, object_type, key_type)
+    c.set_resolved_symbol(name, index_symbol)
+    index_symbol
+}
+
+pub fn Checker.resolve_jsdoc_member_name(mut c: Checker, p: Program, name: ast.NodeId) -> ast.SymbolId {
+    let a = c.at(p)
+    if !a.is_entity_name(name) { return ast.SymbolId.NONE }
+    let location = a.get_host_signature_from_jsdoc(name)
+    let symbol = c.resolve_entity_name(p, name, ANY_MEANING, .{ ignore_errors: true, dont_resolve_alias: true, location })
+    if symbol != ast.SymbolId.NONE || !c.at(p).is_qualified_name(name) { return symbol }
+    let owner = c.resolve_jsdoc_member_name(p, c.at(p).qualified_name_left(name))
+    if owner == ast.SymbolId.NONE { return owner }
+    let prototype = if c.at(p).symbol_flags(owner) & ast.SymbolFlags.Value == 0 {
+        ast.SymbolId.NONE
+    } else {
+        let type_of_owner = c.get_type_of_symbol(p, owner)
+        c.get_property_of_type(p, type_of_owner, c.at(p).name_at(ast.NameId.PROTOTYPE))
+    }
+    let t = if prototype == ast.SymbolId.NONE { c.get_declared_type_of_symbol(p, owner) } else { c.get_type_of_symbol(p, prototype) }
+    c.get_property_of_type(p, t, c.at(p).identifier_name(c.at(p).qualified_name_right(name)))
+}
+
+/// The symbol of the index signature that gives `t` a member with a key of `key_type`.
+pub fn Checker.get_applicable_index_symbol(mut c: Checker, p: Program, t: TypeId, key_type: TypeId) -> ast.SymbolId {
+    let .Some(info) = c.get_applicable_index_info(p, t, key_type) else { return ast.SymbolId.NONE }
+    if info == c.any_base_type_index_info { return ast.SymbolId.NONE }
+    let known = c.index_symbol(info)
+    if known != ast.SymbolId.NONE { return known }
+    let declarations: Vec<ast.NodeId> = []
+    if c.index_declaration(info) is .Some(declaration) {
+        declarations.push(declaration)
+    } else {
+        let index_infos = c.get_index_infos_of_type(p, t)
+        for i in 0..index_infos.count {
+            let other = index_infos.at(c, i)
+            let .Some(declaration) = c.index_declaration(other) else { continue }
+            if c.is_applicable_index_type(p, key_type, c.key_type(other)) { declarations.push(declaration) }
+        }
+    }
+    if declarations.is_empty() { return ast.SymbolId.NONE }
+    let symbol = c.new_symbol_ex(ast.SymbolFlags.Property, ast.NameId.INDEX, ast.CheckFlags.IndexSymbol)
+    c.own.set_declarations(symbol, declarations)
+    c.own.set_value_declaration(symbol, declarations[0])
+    c.own.set_symbol_parent(symbol, c.type_symbol(t))
+    c.set_resolved_type_of_symbol(symbol, c.value_type(info))
+    c.set_index_symbol(info, symbol)
+    symbol
+}

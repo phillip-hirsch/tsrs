@@ -1,0 +1,267 @@
+/// Prepares a checker: fills the table of global names and finds the types of the library (Go checker.go).
+namespace checker
+
+/// Go `initializeChecker`.
+pub fn Checker.initialize_checker(mut c: Checker, p: Program) {
+    let files = p.files.as_ast()
+    let global_this = c.at(p).name_at(c.at(p).symbol_name(c.global_this_symbol))
+    let ambient_module_symbols: Vec<ast.SymbolId> = []
+    let augmentations: Vec<ast.NodeId> = []
+    for i in 0..p.open.program.files.len() {
+        let root = p.open.program.files[i].root
+        if !files.is_external_or_common_js_module(root) { c.merge_locals_of_script(p, files.locals(root), global_this, mut ambient_module_symbols) }
+        let file: view ast.FileInfo = files.file(root)
+        let lists: view ast.FileLists = files.lists_of(file)
+        for module in file.pattern_ambient_modules.of(lists.pattern_ambient_modules) { c.pattern_ambient_modules.push(module) }
+        for augmentation in file.module_augmentations.of(lists.module_augmentations) { augmentations.push(augmentation) }
+        if files.symbol(root) != ast.SymbolId.NONE {
+            // Merge in UMD exports with first-in-wins semantics (see #9771)
+            let exports = file.global_exports
+            for j in 0..files.table_len(exports) {
+                let name = files.table_entry_name(exports, j)
+                if c.at(p).table_find(c.globals, name).is_none() { c.own.table_set_shared(p.files, c.globals, name, files.table_symbol(exports, j)) }
+            }
+        }
+    }
+    // Global augmentations come before module augmentations and before the global types are made, because they
+    //  1. Affect global types. We won't have the correct global types until global augmentations are merged. Also,
+    //  2. Module augmentation instantiation requires creating the type of a module, which, in turn, can require
+    //       checking for an export or property on the module (if export=) which, in turn, can fall back to the
+    //       apparent type of the module - either global_object_type or global_function_type - which wouldn't exist if we
+    //       did module augmentations prior to finalizing the global types.
+    for augmentation in augmentations {
+        // This needs to be done after the global symbol table is initialized to make sure that all ambient modules are
+        // indexed
+        if files.is_global_scope_augmentation(files.up(augmentation)) { c.merge_module_augmentation(p, augmentation) }
+    }
+    c.add_undefined_to_globals_or_error_on_redeclaration(p)
+    c.set_resolved_type_of_symbol(c.undefined_symbol, c.undefined_widening_type)
+    let arguments_type = c.get_library_type(p, "IArguments", 0, true)
+    c.set_resolved_type_of_symbol(c.arguments_symbol, arguments_type)
+    c.set_resolved_type_of_symbol(c.unknown_symbol, c.error_type)
+    let type_of_global_this = c.new_object_type(ObjectFlags.Anonymous, c.global_this_symbol)
+    c.set_resolved_type_of_symbol(c.global_this_symbol, type_of_global_this)
+    // Initialize special types
+    c.global_array_type = c.get_library_type(p, "Array", 1, true)
+    c.global_object_type = c.get_library_type(p, "Object", 0, true)
+    c.global_function_type = c.get_library_type(p, "Function", 0, true)
+    c.global_callable_function_type = c.get_global_strict_function_type(p, c.intern("CallableFunction"))
+    c.global_newable_function_type = c.get_global_strict_function_type(p, c.intern("NewableFunction"))
+    c.global_string_type = c.get_library_type(p, "String", 0, true)
+    c.global_number_type = c.get_library_type(p, "Number", 0, true)
+    c.global_boolean_type = c.get_library_type(p, "Boolean", 0, true)
+    c.global_reg_exp_type = c.get_library_type(p, "RegExp", 0, true)
+    c.any_array_type = c.create_array_type(c.any_type)
+    c.auto_array_type = c.create_array_type(c.auto_type)
+    // `auto_array_type` is a marker, so it needs to be a unique type even if the global Array type is not defined
+    if c.auto_array_type == c.empty_object_type { c.auto_array_type = c.new_empty_anonymous_type(ast.SymbolId.NONE) }
+    c.global_readonly_array_type = c.get_library_type(p, "ReadonlyArray", 1, false)
+    if c.global_readonly_array_type == c.empty_generic_type { c.global_readonly_array_type = c.global_array_type }
+    let any_argument = c.new_types([c.any_type])
+    c.any_readonly_array_type = c.create_type_from_generic_global_type(c.global_readonly_array_type, any_argument)
+    c.global_this_type = c.get_library_type(p, "ThisType", 1, false)
+    // Now merge global ambient module declarations
+    for symbol in ambient_module_symbols {
+        let name = c.at(p).name_at(c.at(p).symbol_name(symbol))
+        c.merge_global_symbol(p, name, symbol)
+    }
+    c.merge_pattern_ambient_modules(p)
+    // Merge nonglobal module augmentations. This needs to be done after the global symbol table is initialized to make
+    // sure that all ambient modules are indexed
+    for augmentation in augmentations {
+        if !files.is_global_scope_augmentation(files.up(augmentation)) { c.merge_module_augmentation(p, augmentation) }
+    }
+}
+
+/// Merges the top-level names of a file that is no module into the global ones. Those of ambient modules go into
+/// `ambient_module_symbols`: they may require other global symbols and types to be resolved first. See
+/// https://github.com/microsoft/TypeScript/issues/2953.
+priv fn Checker.merge_locals_of_script(mut c: Checker, p: Program, locals: ast.TableId, global_this: ast.Name, mut ambient_module_symbols: Vec<ast.SymbolId>) {
+    let files = p.files.as_ast()
+    // It is an error for a non-external-module (i.e. script) to declare its own `globalThis`.
+    let file_global_this_symbol = c.at(p).table_get(locals, global_this)
+    if file_global_this_symbol != ast.SymbolId.NONE {
+        for ix in files.view_nodes(files.declarations(file_global_this_symbol)) {
+            c.error(p, .Some(ast.NodeId { ix }), diagnostics.DECLARATION_NAME_CONFLICTS_WITH_BUILT_IN_GLOBAL_IDENTIFIER_0, ["globalThis"])
+        }
+    }
+    for i in 0..files.table_len(locals) {
+        let symbol = files.table_symbol(locals, i)
+        if files.symbol_flags(symbol) & ast.SymbolFlags.Module != 0 && ast.is_ambient_module_symbol_name(files.bytes(files.symbol_name(symbol))) {
+            ambient_module_symbols.push(symbol)
+            continue
+        }
+        let name = files.table_entry_name(locals, i)
+        // The entry has the hash of its name, which almost always is the name of the symbol.
+        if name.id != files.symbol_name(symbol) { name = files.name_at(files.symbol_name(symbol)) }
+        c.merge_global_symbol(p, name, symbol)
+    }
+}
+
+/// Go `mergeGlobalSymbol`, where `name` is the name of `symbol`.
+priv fn Checker.merge_global_symbol(mut c: Checker, p: Program, name: ast.Name, symbol: ast.SymbolId) {
+    let place = c.at(p).table_place(c.globals, name)
+    let merged = if place.symbol != ast.SymbolId.NONE { c.merge_symbol(p, place.symbol, symbol, false) } else { c.get_merged_symbol(p, symbol) }
+    c.own.set_place_shared(p.files, c.globals, place, name, merged)
+}
+
+/// Pattern ambient modules are merged together if they have the same pattern and identical import attributes type.
+priv fn Checker.merge_pattern_ambient_modules(mut c: Checker, p: Program) {
+    let grouped: Vec<ast.PatternAmbientModule> = []
+    for i in 0..c.pattern_ambient_modules.len() {
+        let module = c.pattern_ambient_modules[i]
+        let attributes_type = c.get_type_of_module_import_attributes(p, module.symbol)
+        let group: Option<u64> = .None
+        for j in 0..grouped.len() {
+            if !c.at(p).same_text(grouped[j].text, module.text) { continue }
+            let type_of_group = c.get_type_of_module_import_attributes(p, grouped[j].symbol)
+            if c.is_type_identical_to(p, attributes_type, type_of_group) {
+                group = .Some(j)
+                break
+            }
+        }
+        if group is .Some(j) { grouped[j].symbol = c.merge_symbol(p, grouped[j].symbol, module.symbol, false) } else { grouped.push(module) }
+    }
+    for i in 0..c.pattern_ambient_modules.len() {
+        let symbol = c.pattern_ambient_modules[i].symbol
+        let name = c.at(p).name_at(c.at(p).symbol_name(symbol))
+        let place = c.at(p).table_place(c.globals, name)
+        if place.symbol == ast.SymbolId.NONE { continue }
+        let merged = c.get_merged_symbol(p, symbol)
+        c.own.set_place_shared(p.files, c.globals, place, name, merged)
+    }
+    c.pattern_ambient_modules = grouped
+}
+
+priv fn Checker.merge_module_augmentation(mut c: Checker, p: Program, module_name: ast.NodeId) {
+    let files = p.files.as_ast()
+    let module_node = files.up(module_name)
+    let augmentation = files.symbol(module_node)
+    // The symbol of several augmentations within the same file already has the information of all declarations, so it is
+    // added just once, for the first declaration.
+    if files.first(files.declarations(augmentation)) != .Some(module_node) { return }
+    let globals = c.globals
+    if files.is_global_scope_augmentation(module_node) { return c.merge_symbol_table(p, globals, files.symbol_exports(augmentation), false, ast.SymbolId.NONE) }
+    // Find the module that is about to be augmented. Names of augmentations in an ambient context are not validated.
+    let module_not_found_error: Option<diagnostics.Message> = .None
+    if files.flags(files.up(module_node)) & ast.NodeFlags.Ambient == 0 { module_not_found_error = .Some(diagnostics.INVALID_MODULE_NAME_IN_AUGMENTATION_MODULE_0_CANNOT_BE_FOUND) }
+    // We ban import attributes on module augmentation declarations.
+    let main_module = c.resolve_external_module_name_worker(p, module_name, module_name, module_not_found_error, .{ is_for_augmentation: true })
+    if main_module == ast.SymbolId.NONE { return }
+    // Obtain the item referenced by 'export='
+    main_module = c.resolve_external_module_symbol(p, main_module, false)
+    if c.at(p).symbol_flags(main_module) & ast.SymbolFlags.Namespace == 0 {
+        // The name is a StringLiteral since this is not `declare global`.
+        c.error(p, .Some(module_name), diagnostics.CANNOT_AUGMENT_MODULE_0_BECAUSE_IT_RESOLVES_TO_A_NON_MODULE_ENTITY, [c.display_name(p, files.text(module_name))])
+        return
+    }
+    // If we're merging an augmentation to a pattern ambient module, we want to perform the merge unidirectionally from
+    // the augmentation ('a.foo') to the pattern ('*.foo'), so that `get_merged_symbol` on a.foo gives you all the exports
+    // both from the pattern and from the augmentation, but `get_merged_symbol` on *.foo only gives you exports from *.foo.
+    if c.pattern_ambient_modules.any({ module => main_module == c.get_merged_symbol(p, module.symbol) }) {
+        let merged = c.merge_symbol(p, augmentation, main_module, true)
+        let name = files.name_at(files.text(module_name))
+        if c.pattern_ambient_module_augmentations == ast.TableId.NONE { c.pattern_ambient_module_augmentations = c.own.new_symbol_table() }
+        c.own.table_set_shared(p.files, c.pattern_ambient_module_augmentations, name, merged)
+        if c.pattern_ambient_module_augmentation_targets == ast.TableId.NONE { c.pattern_ambient_module_augmentation_targets = c.own.new_symbol_table() }
+        c.own.table_set_shared(p.files, c.pattern_ambient_module_augmentation_targets, name, main_module)
+        return
+    }
+    let exports = files.symbol_exports(augmentation)
+    let export_star = files.name_at(ast.NameId.EXPORT_STAR)
+    if c.at(p).table_get(c.at(p).symbol_exports(main_module), export_star) != ast.SymbolId.NONE && files.table_len(exports) != 0 {
+        // We may need to merge the module augmentation's exports into the target symbols of the resolved exports
+        let resolved_exports = c.get_resolved_members_or_exports_of_symbol(p, main_module, .ResolvedExports)
+        for i in 0..files.table_len(exports) {
+            let a = c.at(p)
+            let key = files.table_entry_name(exports, i)
+            let resolved = a.table_get(resolved_exports, key)
+            if resolved != ast.SymbolId.NONE && a.table_get(a.symbol_exports(main_module), key) == ast.SymbolId.NONE {
+                c.merge_symbol(p, resolved, files.table_symbol(exports, i), false)
+            }
+        }
+    }
+    let _ = c.merge_symbol(p, main_module, augmentation, false)
+}
+
+priv fn Checker.add_undefined_to_globals_or_error_on_redeclaration(mut c: Checker, p: Program) {
+    let name = c.at(p).name_at(c.at(p).symbol_name(c.undefined_symbol))
+    let target_symbol = c.at(p).table_get(c.globals, name)
+    if target_symbol == ast.SymbolId.NONE { return c.own.table_set_shared(p.files, c.globals, name, c.undefined_symbol) }
+    let declarations = c.at(p).declarations(target_symbol)
+    for i in 0..declarations.count {
+        let declaration = c.at(p).at(declarations, i)
+        if !c.at(p).is_type_declaration(declaration) {
+            c.error(p, .Some(declaration), diagnostics.DECLARATION_NAME_CONFLICTS_WITH_BUILT_IN_GLOBAL_IDENTIFIER_0, ["undefined"])
+        }
+    }
+}
+
+// Go's `getGlobalType` and its siblings
+
+priv fn Checker.get_library_type(mut c: Checker, p: Program, name: str, arity: u32, report_errors: bool) -> TypeId { c.get_global_type(p, c.intern(name), arity, report_errors) }
+
+pub fn Checker.get_global_type_alias_symbol(mut c: Checker, p: Program, name: ast.Name, arity: u32, report_errors: bool) -> ast.SymbolId {
+    let symbol = c.get_global_symbol(p, name, ast.SymbolFlags.TypeAlias, if report_errors { .Some(diagnostics.CANNOT_FIND_GLOBAL_TYPE_0) } else { .None })
+    if symbol == ast.SymbolId.NONE { return symbol }
+    // Resolve the declared type of the symbol. This resolves type parameters for the type alias so that we can check
+    // arity.
+    c.get_declared_type_of_symbol(p, symbol)
+    let links = c.type_alias_links.find(symbol.ix)
+    if c.type_alias_links.values[links].type_parameters.count != arity {
+        if report_errors {
+            let declaration = c.at(p).get_declaration_of_kind(symbol, .TypeAliasDeclaration)
+            c.error(p, declaration, diagnostics.GLOBAL_TYPE_0_MUST_HAVE_1_TYPE_PARAMETER_S, [core.display(c.at(p).symbol_display_name(symbol)), "$arity"])
+        }
+        return ast.SymbolId.NONE
+    }
+    symbol
+}
+
+pub fn Checker.get_global_type(mut c: Checker, p: Program, name: ast.Name, arity: u32, report_errors: bool) -> TypeId {
+    let symbol = c.get_global_symbol(p, name, ast.SymbolFlags.Type, if report_errors { .Some(diagnostics.CANNOT_FIND_GLOBAL_TYPE_0) } else { .None })
+    if symbol != ast.SymbolId.NONE {
+        if c.at(p).symbol_flags(symbol) & (ast.SymbolFlags.Class | ast.SymbolFlags.Interface) != 0 {
+            let t = c.get_declared_type_of_symbol(p, symbol)
+            if c.interface_type_parameters(t).count == arity { return t }
+            if report_errors {
+                c.error(p, c.get_global_type_declaration(p, symbol), diagnostics.GLOBAL_TYPE_0_MUST_HAVE_1_TYPE_PARAMETER_S, [core.display(c.at(p).symbol_display_name(symbol)), "$arity"])
+            }
+        } else if report_errors {
+            c.error(p, c.get_global_type_declaration(p, symbol), diagnostics.GLOBAL_TYPE_0_MUST_BE_A_CLASS_OR_INTERFACE_TYPE, [core.display(c.at(p).symbol_display_name(symbol))])
+        }
+    }
+    if arity != 0 { c.empty_generic_type } else { c.empty_object_type }
+}
+
+priv fn Checker.get_global_type_declaration(c: Checker, p: Program, symbol: ast.SymbolId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    for ix in a.view_nodes(a.declarations(symbol)) {
+        if a.kind(ast.NodeId { ix }) is .ClassDeclaration | .InterfaceDeclaration | .EnumDeclaration | .TypeAliasDeclaration { return .Some(ast.NodeId { ix }) }
+    }
+    .None
+}
+
+/// Go `getGlobalSymbol`. Without `diagnostic` nothing is reported if there is none.
+pub fn Checker.get_global_symbol(mut c: Checker, p: Program, name: ast.Name, meaning: u32, diagnostic: Option<diagnostics.Message>) -> ast.SymbolId {
+    c.resolve_name(p, ast.NodeId.NONE, name, meaning, diagnostic, .{})
+}
+
+// Small functions around types that mark something
+
+pub fn Checker.report_unreliable_worker(mut c: Checker, t: TypeId) -> TypeId {
+    if c.is_marker_type(t) { c.reliability_flags |= RelationComparisonResult.ReportsUnreliable }
+    t
+}
+
+pub fn Checker.report_unmeasurable_worker(mut c: Checker, t: TypeId) -> TypeId {
+    if c.is_marker_type(t) { c.reliability_flags |= RelationComparisonResult.ReportsUnmeasurable }
+    t
+}
+
+@inline(always)
+priv fn Checker.is_marker_type(c: Checker, t: TypeId) -> bool { t == c.marker_super_type || t == c.marker_sub_type || t == c.marker_other_type }
+
+pub fn Checker.contains_missing_type(c: Checker, t: TypeId) -> bool {
+    t == c.missing_type || c.flags(t) & TypeFlags.Union != 0 && c.types(t).at(c, 0) == c.missing_type
+}
