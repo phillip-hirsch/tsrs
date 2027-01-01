@@ -52,7 +52,7 @@ repository root:
   `cases.go`: the options of the printer, copies without positions, trees that a visitor changed at random, nodes that the factory and its helpers make, generated names, each node alone, the writer of the change tracker, and source maps through a
   span map. The random files are changed test files (comments, line breaks and escapes in odd places, broken code), literals, expressions with parentheses in odd places, and very long and very deep ones.
   `--mode NAME` runs one way, `--list FILE` other files, `--seed N` and `--count N` choose the random ones. Go panics on some files; the count is in the output. Then the ways are compared one by one.
-- `node tools/oracle/modulespecifiers/blood.mjs` compares the names that files get in an import: 19 handcrafted projects, 6,000 random ones with about 15 questions each (`paths`, `exports`, `imports`, `typesVersions`, links, `rootDirs`,
+- `node tools/oracle/modulespecifiers/blood.mjs` compares the names that files get in an import: 25 handcrafted projects, 6,000 random ones with about 15 questions each (`paths`, `exports`, `imports`, `typesVersions`, links, `rootDirs`,
   referenced projects, all endings and preferences), and 3,000 random regular expressions that exclude names, on 56 texts each. `--seed N` and `--count N` choose the random ones, `--files FILE` runs the scenarios in a file. Go looks through the
   links in the order of a map, so where Blood differs Go runs 40 times, and one of its answers has to match. Questions that Go panics on are left out and counted.
 - `node tools/oracle/astnav/blood.mjs` asks every function of `astnav` at every position of the conformance and library files and of 4,000 random ones (at samples of the positions in long files), also in broken code and JSDoc.
@@ -732,7 +732,7 @@ std.sync.Shared.with(data, { d => o.with_module_specifier_host(d, { host =>
 
 - **No trait for the host.** Go's `ModuleSpecifierGenerationHost` is always the program. Here the program fills `modulespecifiers.Host`, a struct of views, and what Go asks about a file is made once for each file: `ImportingFile` has its mode, the ending that
   its imports suggest and the first import that leads to each file, and `ImportedFile` its output and redirects. Go goes through all imports again for each path that it tries.
-- **`NameCache`** keeps the name through `node_modules`, the name from `paths` and whether an `index` must stay, by the file and all else that the answer depends on. Threads share it behind a lock. `Program.update` empties it, because another file on the
+- **`NameCache`** keeps the name through `node_modules`, the name from `paths` and whether an `index` must stay, by the file and all else that the answer depends on. Threads share it behind a lock. It starts again after 65,536 names, since a language server can ask for names of files that don't exist yet. `Program.update` empties it, because another file on the
   disk can change an answer. A new step that goes in there needs each of its inputs in the `Question`.
 - A relative name is made only if there is no better one. Nearly all `exports` are ruled out by their text (`Target.may_be_below`) before a path is made, since packages with thousands of them exist.
 - `OpenProgram.package_names` and `ModuleSpecifierData.symlinks` are Go's `collectPackageNames` and `GetSymlinkCache`. Both are made at the first question, behind a lock.
@@ -747,23 +747,23 @@ std.sync.Shared.with(data, { d => o.with_module_specifier_host(d, { host =>
 
 ### Numbers for module specifiers
 
-Rust / Blood, the least of runs that took turns, on an M-series Mac, for one round over the list. "First time" makes all that is remembered anew, and "again" is one of five rounds that share it. The memory is the peak of the
+Rust / Blood, the least of runs that took turns, on an M-series Mac, for one round over the list. "First time" makes all that is remembered anew, and "again" is the mean of four more rounds that share it. The memory is the peak of the
 process with the loaded program. All of them are projects made for this, and none is a real one.
 
 | Work | ms, 1 thread | ms, 4 threads | Million instructions | MB, 1 thread | MB, 4 threads | PGO: ms, 1 thread | PGO: ms, 4 threads | PGO: million instructions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Packages of a monorepo, first time | 289 / 40 | 85 / 12 | 5,482 / 791 | 27 / 16 | 27 / 16 | 220 / 31 | 66 / 9.86 | 4,494 / 670 |
-| Packages of a monorepo, again | 285 / 38 | 83 / 11 | 5,420 / 762 | 27 / 16 | 27 / 16 | 222 / 29 | 64 / 8.63 | 4,439 / 649 |
-| An app, first time | 35 / 8.47 | 10 / 3.95 | 648 / 175 | 19 / 12 | 19 / 12 | 26 / 6.96 | 7.88 / 3.76 | 525 / 154 |
-| An app, again | 34 / 8.13 | 10 / 3.74 | 643 / 170 | 19 / 12 | 19 / 12 | 25 / 6.51 | 7.59 / 3.45 | 520 / 148 |
-| 1,000 `paths`, first time | 27 / 4.37 | 8.07 / 2.31 | 531 / 93 | 16 / 12 | 16 / 12 | 19 / 3.67 | 6.09 / 2.16 | 428 / 82 |
-| 1,000 `paths`, again | 20 / 3.84 | 5.96 / 1.87 | 389 / 81 | 16 / 12 | 16 / 12 | 14 / 3.13 | 4.37 / 1.75 | 308 / 72 |
-| Packages with many `exports`, first time | 326 / 30 | 93 / 8.97 | 6,763 / 634 | 18 / 12 | 18 / 12 | 246 / 24 | 71 / 7.09 | 5,530 / 555 |
-| Packages with many `exports`, again | 68 / 6.54 | 20 / 2.22 | 1,413 / 140 | 18 / 12 | 18 / 12 | 52 / 5.27 | 15 / 1.73 | 1,154 / 123 |
-| Deep folders, first time | 59 / 5.04 | 19 / 1.94 | 1,123 / 92 | 27 / 16 | 28 / 16 | 47 / 4.36 | 15 / 1.67 | 931 / 85 |
-| Deep folders, again | 60 / 4.81 | 18 / 1.79 | 1,124 / 93 | 27 / 16 | 28 / 16 | 47 / 3.99 | 15 / 1.54 | 930 / 85 |
+| Packages of a monorepo, first time | 304 / 43 | 85 / 12 | 5,481 / 793 | 27 / 16 | 26 / 16 | 237 / 33 | 66 / 9.82 | 4,496 / 676 |
+| Packages of a monorepo, again | 299 / 40 | 82 / 11 | 5,396 / 755 | 27 / 16 | 27 / 16 | 233 / 30 | 63 / 8.35 | 4,419 / 641 |
+| An app, first time | 37 / 8.8 | 10 / 3.97 | 648 / 176 | 19 / 12 | 19 / 12 | 27 / 7.45 | 7.93 / 3.7 | 524 / 154 |
+| An app, again | 36 / 8.45 | 9.99 / 3.64 | 641 / 168 | 19 / 12 | 19 / 12 | 27 / 6.68 | 7.48 / 3.38 | 518 / 148 |
+| 1,000 `paths`, first time | 28 / 4.55 | 8.12 / 2.32 | 531 / 93 | 16 / 12 | 16 / 12 | 21 / 3.67 | 6.09 / 2.32 | 428 / 82 |
+| 1,000 `paths`, again | 19 / 3.89 | 5.45 / 2.11 | 354 / 78 | 16 / 12 | 16 / 12 | 13 / 3.17 | 3.9 / 1.61 | 278 / 69 |
+| Packages with many `exports`, first time | 345 / 31 | 93 / 8.9 | 6,763 / 635 | 18 / 12 | 18 / 12 | 265 / 25 | 72 / 7.21 | 5,528 / 554 |
+| Packages with many `exports`, again | 3.6 / 0.55 | 1.18 / 0.35 | 77 / 17 | 18 / 12 | 18 / 12 | 2.98 / 0.66 | 0.68 / 0.37 | 59 / 15 |
+| Deep folders, first time | 64 / 5.01 | 19 / 1.91 | 1,123 / 93 | 27 / 16 | 28 / 16 | 51 / 4.29 | 15 / 1.66 | 931 / 86 |
+| Deep folders, again | 64 / 4.94 | 18 / 1.73 | 1,125 / 93 | 27 / 16 | 28 / 16 | 51 / 4.22 | 15 / 1.48 | 930 / 85 |
 
-With many links between folders (150 packages that link to 30 others each) Rust takes 16 s and Blood 0.08 s, since Rust makes each path again for each link. Package names and the links between folders
+With many links between folders (200 packages that link to each other) Rust takes 16 s and Blood 0.08 s, since Rust makes each path again for each link. Package names and the links between folders
 were measured only as a part of "first time".
 
 ## Tokens at a position, and types from syntax
@@ -786,22 +786,22 @@ were measured only as a part of "first time".
 ### Numbers for tokens and types from syntax
 
 Rust / Blood, the least of runs that took turns, on an M-series Mac, for one round over the list. The first three lists have files that nothing was tuned on; the large files are generated. "Tokens" asks for the token at and before each of many positions, "again" with the
-tokens that the first rounds made. "Types" asks for the type of each declaration and signature. The memory is the peak of the process with the trees of the files.
+tokens that the first round made. "Types" asks for the type of each declaration and signature. The memory is the peak of the process with the trees of the files.
 
 | Work | ms, 1 thread | ms, 4 threads | Million instructions | MB, 1 thread | MB, 4 threads | PGO: ms, 1 thread | PGO: ms, 4 threads | PGO: million instructions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Tokens, small tests | 687 / 303 | 187 / 83 | 13,822 / 5,410 | 27 / 21 | 29 / 23 | 583 / 261 | 156 / 70 | 11,813 / 4,725 |
-| Tokens again, small tests | 684 / 301 | 185 / 82 | 13,581 / 5,594 | 32 / 21 | 34 / 24 | 584 / 258 | 155 / 70 | 11,809 / 4,713 |
-| Tokens, tests with much code | 440 / 191 | 121 / 53 | 8,384 / 3,632 | 42 / 28 | 45 / 29 | 369 / 163 | 104 / 46 | 7,301 / 3,068 |
-| Tokens again, tests with much code | 433 / 189 | 121 / 53 | 8,352 / 3,626 | 68 / 28 | 71 / 30 | 369 / 161 | 103 / 45 | 7,271 / 3,051 |
-| Tokens, library files | 194 / 94 | 54 / 27 | 4,187 / 1,946 | 11 / 12 | 13 / 12 | 176 / 87 | 48 / 25 | 3,844 / 1,798 |
-| Tokens again, library files | 193 / 93 | 54 / 27 | 4,171 / 1,940 | 11 / 12 | 13 / 12 | 174 / 86 | 47 / 25 | 3,831 / 1,779 |
-| Tokens, large files | 61 / 19 | 24 / 5.44 | 758 / 267 | 145 / 128 | 147 / 128 | 478 / 17 | 199 / 4.92 | 7,643 / 232 |
-| Tokens again, large files | 61 / 17 | 24 / 4.88 | 732 / 256 | 146 / 128 | 149 / 129 | 479 / 15 | 198 / 4.44 | 7,617 / 216 |
-| Types, small tests | 0.55 / 0.21 | 0.21 / 0.08 | 8.73 / 4 | 20 / 17 | 23 / 18 | 0.54 / 0.18 | 0.19 / 0.07 | 7.92 / 4.14 |
-| Types, tests with much code | 0.68 / 0.41 | 0.32 / 0.19 | 9.23 / 8.42 | 29 / 25 | 31 / 26 | 0.57 / 0.36 | 0.27 / 0.16 | 7.94 / 6.87 |
-| Types, library files | 0.13 / 0.06 | 0.09 / 0.05 | 2.07 / 1.65 | 12 / 9 | 16 / 10 | 0.12 / 0.05 | 0.07 / 0.04 | 1.78 / 1.4 |
-| Types, large files | 9.73 / 6.04 | 4.18 / 2.91 | 104 / 93 | 187 / 154 | 199 / 154 | 7.84 / 4.9 | 3.55 / 2.35 | 89 / 74 |
+| Tokens, small tests | 684 / 300 | 185 / 82 | 13,605 / 5,610 | 27 / 21 | 29 / 23 | 583 / 260 | 156 / 70 | 11,832 / 4,729 |
+| Tokens again, small tests | 680 / 298 | 182 / 82 | 13,555 / 5,577 | 32 / 21 | 34 / 24 | 575 / 250 | 153 / 69 | 11,769 / 4,697 |
+| Tokens, tests with much code | 434 / 190 | 121 / 53 | 8,382 / 3,644 | 42 / 28 | 45 / 29 | 370 / 161 | 104 / 45 | 7,301 / 3,069 |
+| Tokens again, tests with much code | 432 / 188 | 119 / 52 | 8,334 / 3,618 | 68 / 28 | 71 / 30 | 366 / 160 | 103 / 45 | 7,256 / 3,043 |
+| Tokens, library files | 194 / 93 | 54 / 27 | 4,185 / 1,959 | 11 / 12 | 13 / 12 | 174 / 86 | 48 / 25 | 3,843 / 1,799 |
+| Tokens again, library files | 192 / 91 | 53 / 27 | 4,165 / 1,930 | 11 / 12 | 13 / 12 | 174 / 84 | 47 / 24 | 3,823 / 1,770 |
+| Tokens, large files | 65 / 19 | 25 / 5.32 | 756 / 270 | 145 / 128 | 148 / 128 | 493 / 17 | 201 / 4.9 | 7,637 / 230 |
+| Tokens again, large files | 61 / 17 | 24 / 4.66 | 716 / 248 | 146 / 128 | 149 / 129 | 485 / 15 | 202 / 4.16 | 7,601 / 208 |
+| Types, small tests | 0.59 / 0.23 | 0.21 / 0.08 | 8.73 / 5.01 | 20 / 17 | 23 / 18 | 0.54 / 0.2 | 0.19 / 0.07 | 7.91 / 4.24 |
+| Types, tests with much code | 0.7 / 0.43 | 0.34 / 0.2 | 9.23 / 8.5 | 29 / 25 | 31 / 26 | 0.58 / 0.36 | 0.29 / 0.17 | 7.94 / 6.9 |
+| Types, library files | 0.13 / 0.07 | 0.09 / 0.05 | 2.07 / 1.68 | 12 / 9 | 16 / 10 | 0.12 / 0.05 | 0.08 / 0.04 | 1.78 / 1.4 |
+| Types, large files | 9.64 / 5.81 | 4.68 / 2.41 | 103 / 93 | 187 / 154 | 198 / 154 | 7.9 / 4.8 | 3.54 / 1.9 | 88 / 75 |
 
 - Tokens in library files take 1 MB more than in Rust with one thread, because `own` gets a copy of the text of each file whose JSDoc is asked for. Measure this again with the checker (2d).
 - The PGO build of Rust is slow on tokens in large files (480 ms, and 61 ms without PGO). This is one program of Rust's compiler that turned out badly, so compare those rows with the plain build.
