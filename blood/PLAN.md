@@ -15,8 +15,8 @@ Line counts are Go lines without tests, at the pinned commit. "Same as Go" means
 | 2b2 | tsconfig and command-line parsing, `--showConfig`, output paths | 8k | `tools/oracle/tsoptions`: options, file lists, their order and the config diagnostics same as Go | Merged (PR 13) |
 | 2b3 | Content mapper process, loading a program | 9k | File lists, their order, include reasons and the loading diagnostics same as Go; every project in `bench/projects.json` that is tried loads the same files | Merged (PR 14) |
 | 2c | What the checker imports, first half: printer, nodes made by code, source maps, evaluator | 13k | `tools/oracle/printer` and `sourcemap` same as Go | Merged (PR 20) |
-| Style | The Blood code of all parts so far, written the way Blood itself is written ([rules](PORTING.md#how-blood-code-is-written-here)) | | Every comparison same as Go and no part slower than before | Done, in review |
-| 2c2 | What the checker imports, second half: pseudochecker, astnav, module specifiers with `collectPackageNames` and `GetSymlinkCache` of `program.go` | 4k | `tools/oracle/modulespecifiers` and new comparisons for the other two same as Go | |
+| Style | The Blood code of all parts so far, written the way Blood itself is written ([rules](PORTING.md#how-blood-code-is-written-here)) | | Every comparison same as Go and no part slower than before | Merged (PR 27) |
+| 2c2 | What the checker imports, second half: pseudochecker, astnav, module specifiers with `collectPackageNames` and `GetSymlinkCache` of `program.go` | 4k | `tools/oracle/modulespecifiers`, `astnav` and `pseudochecker` same as Go | Done, in review |
 | 2d | Checker, first half, and the test runner | 30k | Every conformance test that reaches no unported function matches its baselines; the others are listed; walks to ancestors measured again ([why](PORTING.md#numbers)) | |
 | 2e | Checker, second half | 33k | All `.errors.txt`, `.types` and `.symbols` baselines pass that the Rust version passes | |
 | 2f | Checker threads, speed and memory of the whole check | | Same results at 1, 4 and 8 checkers; the speed rule holds for complete checks, against the default and the fast mode of Rust | |

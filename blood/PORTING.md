@@ -52,9 +52,14 @@ repository root:
   `cases.go`: the options of the printer, copies without positions, trees that a visitor changed at random, nodes that the factory and its helpers make, generated names, each node alone, the writer of the change tracker, and source maps through a
   span map. The random files are changed test files (comments, line breaks and escapes in odd places, broken code), literals, expressions with parentheses in odd places, and very long and very deep ones.
   `--mode NAME` runs one way, `--list FILE` other files, `--seed N` and `--count N` choose the random ones. Go panics on some files; the count is in the output. Then the ways are compared one by one.
+- `node tools/oracle/modulespecifiers/blood.mjs` compares the names that files get in an import: 19 handcrafted projects, 6,000 random ones with about 15 questions each (`paths`, `exports`, `imports`, `typesVersions`, links, `rootDirs`,
+  referenced projects, all endings and preferences), and 3,000 random regular expressions that exclude names, on 56 texts each. `--seed N` and `--count N` choose the random ones, `--files FILE` runs the scenarios in a file. Go looks through the
+  links in the order of a map, so where Blood differs Go runs 40 times, and one of its answers has to match. Questions that Go panics on are left out and counted.
+- `node tools/oracle/astnav/blood.mjs` asks every function of `astnav` at every position of the conformance and library files and of 4,000 random ones (at samples of the positions in long files), also in broken code and JSDoc.
+  `node tools/oracle/pseudochecker/blood.mjs` asks every function of `pseudochecker` about each node that the checker may pass it. Both take `--list FILE`, `--seed N` and `--count N`.
 - `node tools/oracle/sourcemap/blood.mjs` compares the source map generator, the decoder, the source mapper, the line tables, the number operators and the evaluator for constant expressions on random input, the maps of all baselines and
   the initializers of the test suite. `--only NAME` runs one group, `--seed N` and `--count N` choose the random input.
-- `node tools/oracle/program/blood.mjs` loads programs and compares the files and their order, the texts of `--explainFiles`, what each name in each file leads to, the project references, and all
+- `node tools/oracle/program/blood.mjs` loads programs and compares the files and their order, the texts of `--explainFiles`, what each name in each file leads to, the project references, the package names, the links between folders, and all
   errors that don't need a checker. It takes the scenarios of the test suite, random projects in memory and on the disk, projects with content mappers that run, and edits of one file. Each is loaded
   with one thread and then with four, twice. `--group NAME` runs one group (`commandBaselines`, `caseScenarios`, `withRealLibs`, `edited`, `special`, `random`, `randomOnDisk`, `mappers` or `randomMappers`), `--seed N` and
   `--count N` choose the random ones, and `--project CONFIG` loads an installed project. Go walks some maps in random order. Where Blood differs, Go runs 40 times more, and one of its answers has to match.
@@ -80,7 +85,7 @@ A generated file is known by its first line, `Code generated`, and not by its na
 named after what is in them, such as `ast/kind.blood`.
 
 The programs in `oracle/` print what the comparisons need: `oracle.parser`, `oracle.binder`, `oracle.module`, `oracle.tsoptions`, `oracle.program`,
-`oracle.contentmapper`, `oracle.sourcemap` and `oracle.printer`. All but the first and `oracle.contentmapper` also measure (see their `main.blood`).
+`oracle.contentmapper`, `oracle.sourcemap`, `oracle.printer`, `oracle.modulespecifiers`, `oracle.astnav` and `oracle.pseudochecker`. All but the first and `oracle.contentmapper` also measure (see their `main.blood`).
 `oracle.binder` takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit`, `climb` or `containers`), rounds and threads, and
 `crates/tsrs_binder/examples/binder_oracle.rs` does the same work in Rust.
 
@@ -650,9 +655,9 @@ p.release()
 - All errors outside a tree are `ast.FileDiagnostic`, which replaces 2b2's `tsoptions.Diagnostic`. It names its file where Go points to it. `Ast.file_diagnostic` makes one of a `Diagnostic` in a tree.
 - The errors of loading (`p.program_diagnostics`, `include_diagnostics` and those of content mappers) are worked out once in `Program.new`. Go does it when somebody asks.
 
-### For parts 2c2 and 2d
+### For part 2d
 
-- `program.go` has more that belongs to later parts. Module specifiers (2c2): `collectPackageNames` and what uses it, `GetSymlinkCache` (`symlinks` itself is here). Checker (2d): the pool, `GetSemanticDiagnostics` and its neighbors,
+- `program.go` has more that belongs to later parts. Checker (2d): the pool, `GetSemanticDiagnostics` and its neighbors,
   `applyContentMapperDiagnosticDirectives`, and the filter for `ReportsUnnecessary` in `filterAndSortDiagnostics`. Emit (3a, 3b): `Emit`, `GetDeclarationDiagnostics`, `HandleNoEmitOptions`.
 - The lines about `@ts-ignore` and `@ts-expect-error` are ported (`Program.get_diagnostics_with_preceding_directives`), since errors about includes need them.
 - A checker shares the trees as a `Forest` ("Threads and checkers"). `p.trees` has one `Ast` or more for each thread that loaded, and one more for each edited file.
@@ -714,6 +719,92 @@ name. The rest are `target/suite` and small projects that each repeat one kind o
 - System calls with nothing cached, on 1 thread, Rust / Blood: 3,000 almost empty files 18,186 / 12,304, `Compiler` 277 / 259.
 - A new tree must ask for room for its source once, and for the largest amount first. `realloc` copies what a `Vec` could hold, not what it holds, and so a second request made 2 to 4 MB of memory dirty.
 - Parser, binder, resolver and configs take the same time as before this part, and 0.99 to 1.01 of the instructions.
+
+## Module specifiers
+
+```blood
+let data = o.module_specifier_data() // of an `OpenProgram`; keep it, and give it back with `program.release_module_specifier_data`
+let importing = o.importing_file(file) // keep it for all imports of the file
+std.sync.Shared.with(data, { d => o.with_module_specifier_host(d, { host =>
+    modulespecifiers.get_module_specifiers_for_file(importing, o.imported_file(other), host, user, mode, false)
+}) })
+```
+
+- **No trait for the host.** Go's `ModuleSpecifierGenerationHost` is always the program. Here the program fills `modulespecifiers.Host`, a struct of views, and what Go asks about a file is made once for each file: `ImportingFile` has its mode, the ending that
+  its imports suggest and the first import that leads to each file, and `ImportedFile` its output and redirects. Go goes through all imports again for each path that it tries.
+- **`NameCache`** keeps the name through `node_modules`, the name from `paths` and whether an `index` must stay, by the file and all else that the answer depends on. Threads share it behind a lock. `Program.update` empties it, because another file on the
+  disk can change an answer. A new step that goes in there needs each of its inputs in the `Question`.
+- A relative name is made only if there is no better one. Nearly all `exports` are ruled out by their text (`Target.may_be_below`) before a path is made, since packages with thousands of them exist.
+- `OpenProgram.package_names` and `ModuleSpecifierData.symlinks` are Go's `collectPackageNames` and `GetSymlinkCache`. Both are made at the first question, behind a lock.
+- `autoImportSpecifierExcludeRegexes` run in the package `regex`, which Blood's author keeps, pinned in `package.blood`. `modulespecifiers/exclude_patterns.blood` first translates a pattern from Go's syntax (RE2), or refuses it where Go reports an error.
+- The checker implements `CheckerShape` to find the names of ambient modules. The comparison has only a small one that can't follow an alias in the way the real one does, so compare this again with the checker (2d).
+
+### Not the same as Go
+
+- Go takes the first link that it finds to a folder, in the order of a map. Here it is the first in the order of the files and their imports, which is always one of Go's answers.
+- Patterns that exclude names: more than about 30 groups inside each other, scripts that only Unicode 17 has, and patterns that expand to more than about 2 million steps are refused. A `.` doesn't match a byte that isn't UTF-8.
+- Go stops with "mixed posix and windows paths" or "empty path" on some questions that no program asks. Here they have an answer that nothing checked.
+
+### Numbers for module specifiers
+
+Rust / Blood, the least of runs that took turns, on an M-series Mac, for one round over the list. "First time" makes all that is remembered anew, and "again" is one of five rounds that share it. The memory is the peak of the
+process with the loaded program. All of them are projects made for this, and none is a real one.
+
+| Work | ms, 1 thread | ms, 4 threads | Million instructions | MB, 1 thread | MB, 4 threads | PGO: ms, 1 thread | PGO: ms, 4 threads | PGO: million instructions |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Packages of a monorepo, first time | 289 / 40 | 85 / 12 | 5,482 / 791 | 27 / 16 | 27 / 16 | 220 / 31 | 66 / 9.86 | 4,494 / 670 |
+| Packages of a monorepo, again | 285 / 38 | 83 / 11 | 5,420 / 762 | 27 / 16 | 27 / 16 | 222 / 29 | 64 / 8.63 | 4,439 / 649 |
+| An app, first time | 35 / 8.47 | 10 / 3.95 | 648 / 175 | 19 / 12 | 19 / 12 | 26 / 6.96 | 7.88 / 3.76 | 525 / 154 |
+| An app, again | 34 / 8.13 | 10 / 3.74 | 643 / 170 | 19 / 12 | 19 / 12 | 25 / 6.51 | 7.59 / 3.45 | 520 / 148 |
+| 1,000 `paths`, first time | 27 / 4.37 | 8.07 / 2.31 | 531 / 93 | 16 / 12 | 16 / 12 | 19 / 3.67 | 6.09 / 2.16 | 428 / 82 |
+| 1,000 `paths`, again | 20 / 3.84 | 5.96 / 1.87 | 389 / 81 | 16 / 12 | 16 / 12 | 14 / 3.13 | 4.37 / 1.75 | 308 / 72 |
+| Packages with many `exports`, first time | 326 / 30 | 93 / 8.97 | 6,763 / 634 | 18 / 12 | 18 / 12 | 246 / 24 | 71 / 7.09 | 5,530 / 555 |
+| Packages with many `exports`, again | 68 / 6.54 | 20 / 2.22 | 1,413 / 140 | 18 / 12 | 18 / 12 | 52 / 5.27 | 15 / 1.73 | 1,154 / 123 |
+| Deep folders, first time | 59 / 5.04 | 19 / 1.94 | 1,123 / 92 | 27 / 16 | 28 / 16 | 47 / 4.36 | 15 / 1.67 | 931 / 85 |
+| Deep folders, again | 60 / 4.81 | 18 / 1.79 | 1,124 / 93 | 27 / 16 | 28 / 16 | 47 / 3.99 | 15 / 1.54 | 930 / 85 |
+
+With many links between folders (150 packages that link to 30 others each) Rust takes 16 s and Blood 0.08 s, since Rust makes each path again for each link. Package names and the links between folders
+were measured only as a part of "first time".
+
+## Tokens at a position, and types from syntax
+
+- `astnav.Navigator` has the functions of Go's `astnav`. One thread has one, with what Go keeps on the source file: the tokens that it made and the parser for JSDoc. The new nodes go into `own`, which every function takes. It must always be the same
+  `Ast`, with a range of ids of its own and `set_adopts(false)`. `Navigator.reset` belongs to an `own` that starts again.
+- The checker (2d) should have one `Navigator` and use its `parser` for all JSDoc that it asks for. With a second parser there are two copies of each comment, and of the text of its file.
+- Go's nil for a start node or a container is the file.
+- `PseudoChecker` gives a `Type`, which is a value and not an object. Its parts are in the lists of `PseudoChecker.parts`. Take `parts.mark()` before the first question and call `parts.reset_to(mark)` when the answer is used up. The type parameters of a signature are those of
+  its node. `MaybeConstLocation` makes its two types when asked.
+- `PseudoChecker.contexts` has the answers for the last ancestor, so that a deep tree isn't climbed for each of its nodes. Each public question starts without any, so the trees may change in between.
+- `CouldAlreadyReferToUndefinedType` of a location that may be `const` is always false, since its regular type is a keyword other than `undefined`.
+- Nothing in Go reads `exactOptionalPropertyTypes` of the pseudochecker, so `PseudoChecker.new` doesn't take it.
+- `scanner.FileScanner` doesn't remember its file. Each call gets the tree and the `FileInfo`.
+
+### Not the same as Go
+
+- Go stops ("did not expect", "Cannot create token from reparsed node", "Token cache mismatch") at some positions in broken code and in JSDoc of JavaScript. Blood stops there, too. The comparison leaves them out: 3,113 questions in the test files.
+
+### Numbers for tokens and types from syntax
+
+Rust / Blood, the least of runs that took turns, on an M-series Mac, for one round over the list. The first three lists have files that nothing was tuned on; the large files are generated. "Tokens" asks for the token at and before each of many positions, "again" with the
+tokens that the first rounds made. "Types" asks for the type of each declaration and signature. The memory is the peak of the process with the trees of the files.
+
+| Work | ms, 1 thread | ms, 4 threads | Million instructions | MB, 1 thread | MB, 4 threads | PGO: ms, 1 thread | PGO: ms, 4 threads | PGO: million instructions |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Tokens, small tests | 687 / 303 | 187 / 83 | 13,822 / 5,410 | 27 / 21 | 29 / 23 | 583 / 261 | 156 / 70 | 11,813 / 4,725 |
+| Tokens again, small tests | 684 / 301 | 185 / 82 | 13,581 / 5,594 | 32 / 21 | 34 / 24 | 584 / 258 | 155 / 70 | 11,809 / 4,713 |
+| Tokens, tests with much code | 440 / 191 | 121 / 53 | 8,384 / 3,632 | 42 / 28 | 45 / 29 | 369 / 163 | 104 / 46 | 7,301 / 3,068 |
+| Tokens again, tests with much code | 433 / 189 | 121 / 53 | 8,352 / 3,626 | 68 / 28 | 71 / 30 | 369 / 161 | 103 / 45 | 7,271 / 3,051 |
+| Tokens, library files | 194 / 94 | 54 / 27 | 4,187 / 1,946 | 11 / 12 | 13 / 12 | 176 / 87 | 48 / 25 | 3,844 / 1,798 |
+| Tokens again, library files | 193 / 93 | 54 / 27 | 4,171 / 1,940 | 11 / 12 | 13 / 12 | 174 / 86 | 47 / 25 | 3,831 / 1,779 |
+| Tokens, large files | 61 / 19 | 24 / 5.44 | 758 / 267 | 145 / 128 | 147 / 128 | 478 / 17 | 199 / 4.92 | 7,643 / 232 |
+| Tokens again, large files | 61 / 17 | 24 / 4.88 | 732 / 256 | 146 / 128 | 149 / 129 | 479 / 15 | 198 / 4.44 | 7,617 / 216 |
+| Types, small tests | 0.55 / 0.21 | 0.21 / 0.08 | 8.73 / 4 | 20 / 17 | 23 / 18 | 0.54 / 0.18 | 0.19 / 0.07 | 7.92 / 4.14 |
+| Types, tests with much code | 0.68 / 0.41 | 0.32 / 0.19 | 9.23 / 8.42 | 29 / 25 | 31 / 26 | 0.57 / 0.36 | 0.27 / 0.16 | 7.94 / 6.87 |
+| Types, library files | 0.13 / 0.06 | 0.09 / 0.05 | 2.07 / 1.65 | 12 / 9 | 16 / 10 | 0.12 / 0.05 | 0.07 / 0.04 | 1.78 / 1.4 |
+| Types, large files | 9.73 / 6.04 | 4.18 / 2.91 | 104 / 93 | 187 / 154 | 199 / 154 | 7.84 / 4.9 | 3.55 / 2.35 | 89 / 74 |
+
+- Tokens in library files take 1 MB more than in Rust with one thread, because `own` gets a copy of the text of each file whose JSDoc is asked for. Measure this again with the checker (2d).
+- The PGO build of Rust is slow on tokens in large files (480 ms, and 61 ms without PGO). This is one program of Rust's compiler that turned out badly, so compare those rows with the plain build.
 
 ## Content mappers
 
