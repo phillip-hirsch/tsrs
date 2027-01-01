@@ -23,24 +23,10 @@ priv struct Output {
     pub lines: Vec<str>
 }
 
-/// Bytes that aren't UTF-8 are written in a way that JSON keeps, as in main.go.
-priv fn show(v: [u8]) -> str {
-    let text = core.display(v)
-    if v.eq(text) { return text }
-    let result: Vec<u8> = []
-    let i: u64 = 0
-    while i < v.len() {
-        let (r, size) = stringutil.decode_rune(v[i..])
-        if r == 0xfffd && size == 1 {
-            let digits = std.bytes.of_str("0123456789abcdef")
-            result.append_cloned([92, 'x', digits[(v[i] >> 4).to_u64()], digits[(v[i] & 15).to_u64()]])
-        } else { for b in v[i..i + size] { result.push(b) } }
-        i += size
-    }
-    core.display(result)
-}
-
-priv fn yes(v: bool) -> str { if v { "true" } else { "false" } }
+priv fn show(v: [u8]) -> str { oracle.tsoptions.show(v) }
+priv fn flag(n: std.json.DocNode, key: str) -> bool { oracle.tsoptions.flag(n, key) }
+priv fn latin1(text: [u8]) -> Vec<u8> { oracle.tsoptions.latin1(text) }
+priv fn yes(v: bool) -> str { "$v" }
 
 pub fn Lines.add(mut out: Lines, name: str, values: [str]) {
     let line = name.clone()
@@ -51,22 +37,11 @@ pub fn Lines.add(mut out: Lines, name: str, values: [str]) {
     out.list.push(line)
 }
 
-priv fn hex(value: u64) -> str {
-    let digits = std.bytes.of_str("0123456789abcdef")
-    let text: Vec<u8> = []
-    for i in 0..16 { text.push(digits[(value >> (60 - 4 * i) & 15)]) }
-    core.display(text)
-}
-
 /// A long text by its length and a hash.
 priv fn short(text: [u8]) -> str {
     if text.len() <= 500 { return show(text) }
-    let hash: u64 = 0xcbf2_9ce4_8422_2325
-    for b in text { hash = (hash ^ b.to_u64()).wrapping_mul(0x100_0000_01b3) }
-    "${text.len()} bytes ${hex(hash)}"
+    "${text.len()} bytes ${std.text.fmt_hex_u64(std.hash.fnv1a(text), 16)}"
 }
-
-priv fn short_text(text: str) -> str { short(std.bytes.of_str(text)) }
 
 priv fn text(n: std.json.DocNode, key: str) -> Vec<u8> {
     if n.get(key) is .Some(v) && v.as_str() is .Some(s) { return std.bytes.of_str(s) }
@@ -78,8 +53,6 @@ priv fn number(n: std.json.DocNode, key: str) -> u64 {
     0
 }
 
-priv fn flag(n: std.json.DocNode, key: str) -> bool { n.get(key) is .Some(v) && v.as_bool() == .Some(true) }
-
 priv fn texts(n: std.json.DocNode, key: str) -> Vec<Vec<u8>> {
     let .Some(all) = n.get(key) else { return [] }
     [if core.unwrap(all.at(i)).as_str() is .Some(s) { std.bytes.of_str(s) } else { [] } for i in 0..all.len()]
@@ -90,26 +63,9 @@ priv fn numbers(n: std.json.DocNode, key: str) -> Vec<i64> {
     [if core.unwrap(all.at(i)).as_f64() is .Some(value) { value.to_i64() } else { 0 } for i in 0..all.len()]
 }
 
-/// The mappers of a scenario.
 priv fn mappers_of(n: std.json.DocNode) -> Vec<contentmapper.Mapper> {
     let .Some(all) = n.get("mappers") else { return [] }
     [mapper_of(core.unwrap(all.at(i))) for i in 0..all.len()]
-}
-
-/// Every character of `text` stands for a byte.
-priv fn latin1(text: [u8]) -> Vec<u8> {
-    let result: Vec<u8> = []
-    let i: u64 = 0
-    while i < text.len() {
-        if text[i] < 0x80 {
-            result.push(text[i])
-            i += 1
-        } else {
-            result.push((text[i] & 3) << 6 | (text[i + 1] & 0x3f))
-            i += 2
-        }
-    }
-    result
 }
 
 priv fn mapper_of(n: std.json.DocNode) -> contentmapper.Mapper {
@@ -141,11 +97,10 @@ priv fn mapper_of(n: std.json.DocNode) -> contentmapper.Mapper {
 
 priv fn compiler_options(options: [u8]) -> core.CompilerOptions needs { std.os.Libc, std.tasks.Tasks } {
     if options.is_empty() { return core.CompilerOptions {} }
-    let config: Vec<u8> = []
-    config.push_bytes("{\"files\":[\"a.ts\"],\"compilerOptions\":")
+    let config = b"{\"files\":[\"a.ts\"],\"compilerOptions\":".to_vec()
     config.push_bytes(options)
     config.push('}')
-    let name: Vec<u8> = b"/p/tsconfig.json".to_vec()
+    let name = b"/p/tsconfig.json".to_vec()
     let fs = vfs.FS.from_map([vfs.MapFile { path: name.clone(), text: config.clone() }], .CaseSensitive)
     let (value, _) = tsoptions.parse_config_file_text_to_json(name, config, fs)
     let result = tsoptions.parse_json_config_file_content(value, tsoptions.ParseConfigHost { fs, workspace: .None }, "/p", core.CompilerOptions {}, name, .None).compiler_options.clone()
@@ -159,22 +114,25 @@ priv fn run_file(file: str, threads: u64) needs { std.os.Libc, std.sys.Clock, st
     let at: u64 = 0
     while at < input.len() {
         let end = input.view_of().find_byte(at, input.len(), '\n')
-        let doc = std.json.Doc.parse_bytes(input.view_of()[at..end])?
+        let doc = std.json.Doc.parse_bytes(input[at..end])?
         at = end + 1
         let n = doc.root()
         let out = Lines {}
         let kind = core.display(text(n, "kind"))
-        if kind == "host" {
-            run_host(n, mut out, threads)
-            check_leaks(mut out, inherited)
-        } else if kind == "spanmap" { span_map(n, mut out) }
-        else if kind == "framing" { framing(n, mut out) }
-        else if kind == "message" { for t in texts(n, "texts") { message(mut out, latin1(t)) } }
-        else if kind == "results" { for t in texts(n, "texts") { results(mut out, latin1(t)) } }
-        else if kind == "text" { for t in texts(n, "texts") { about_text(mut out, latin1(t)) } }
-        else {
-            assert(kind == "identity")
-            identity(n, mut out)
+        match kind {
+            "host" => {
+                run_host(n, mut out, threads)
+                check_leaks(mut out, inherited)
+            }
+            "spanmap" => span_map(n, mut out)
+            "framing" => framing(n, mut out)
+            "message" => { for t in texts(n, "texts") { message(mut out, latin1(t)) } }
+            "results" => { for t in texts(n, "texts") { results(mut out, latin1(t)) } }
+            "text" => { for t in texts(n, "texts") { about_text(mut out, latin1(t)) } }
+            _ => {
+                assert(kind == "identity")
+                identity(n, mut out)
+            }
         }
         let line = std.json.encode(Output { name: core.display(text(n, "name")), lines: out.list })
         line.push("\n")

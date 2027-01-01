@@ -6,8 +6,6 @@
 ///     tsrs-blood-printer bench KIND THREADS ROUNDS < list    see `bench.blood`
 namespace oracle.printer
 
-priv const STACK: u64 = 512 * 1024 * 1024 // of address space, as in Go and Rust
-
 /// What prints the files, one after the other.
 pub struct Session {
     pub e: printer.EmitContext
@@ -76,7 +74,8 @@ priv fn Session.print_file(mut s: Session, f: ast.ForestReader, root: ast.NodeId
         return
     }
     s.e.reset()
-    match mode {
+    let cut = std.text.split_once(mode, ":") ?? std.text.Pair { before: mode.clone(), after: "" }
+    match cut.before {
         "default" | "nocomments" | "omitsemi" | "preserve" => {
             s.p.reset(options(mode))
             out.append_copy(s.p.emit_source_file_text(mut s.e, f, root))
@@ -86,49 +85,44 @@ priv fn Session.print_file(mut s: Session, f: ast.ForestReader, root: ast.NodeId
         "parts" => s.print_parts(f, root, mut out)
         "nodes" => s.print_nodes(f, root, mut out)
         "position" | "position-clone" => s.print_positions(f, root, mode, mut out)
-        _ => {
-            if mode.starts_with("mapped:") {
-                let o = printer.Options {}
-                o.source_map = true
-                o.inline_sources = true
-                o.omit_brace_source_map_positions = true
-                s.p.reset(o)
-                s.p.map_positions_of(root)
-                // Some nodes get another range, which may start or end inside a character.
-                let c = Choices.of(f, root, number(mode["mapped:".len()..]) + 1)
-                let nodes: Vec<ast.NodeId> = [root]
-                push_nodes(s.e.at(f), root, mut nodes)
-                let len = f.as_ast().end(root)
-                for node in nodes {
-                    if c.below(12) != 0 { continue }
-                    let pos = c.below(len + 1)
-                    let end = std.num.min(pos + c.below(5), len)
-                    s.e.set_source_map_range(node, core.TextRange { pos, end })
-                }
-                let node = root
-                if number(mode["mapped:".len()..]) % 8 >= 4 {
-                    // Another tree of the same name than the source of the map.
-                    let statements = s.e.own.copy_list(f, f.as_ast().source_file_statements(root))
-                    node = s.e.update_source_file(f, root, statements, f.as_ast().source_file_end_of_file_token(root))
-                }
-                return s.write_with_map(f, root, node, root, o, mut out)
-            }
-            if mode.starts_with("source:") { return s.print_with_source(f, root, number(mode["source:".len()..]), mut out) }
-            if mode.starts_with("factory:") { return s.print_factory(f, root, number(mode["factory:".len()..]), mut out) }
-            if mode.starts_with("kept:") { return s.print_kept(f, root, number(mode["kept:".len()..]), mut out) }
-            if mode.starts_with("writer:") { return print_writer(f, root, number(mode["writer:".len()..]), mut out) }
-            assert(mode.starts_with("change:"))
-            // The mask has one digit.
-            let at = "change:".len()
-            s.print_changed(f, root, number(mode[at..at + 1]), number(mode[at + 2..]), mut out)
-        }
+        "mapped" => s.print_mapped(f, root, number(cut.after), mut out)
+        "source" => s.print_with_source(f, root, number(cut.after), mut out)
+        "factory" => s.print_factory(f, root, number(cut.after), mut out)
+        "kept" => s.print_kept(f, root, number(cut.after), mut out)
+        "writer" => print_writer(f, root, number(cut.after), mut out)
+        // The mask has one digit.
+        "change" => s.print_changed(f, root, number(cut.after[..1]), number(cut.after[2..]), mut out)
+        _ => assert(false)
     }
 }
 
-priv fn number(s: str) -> u32 {
-    let n = 0
-    for b in std.bytes.of_str(s) { n = n * 10 + (b - 48).to_u32() }
-    n
+priv fn number(s: str) -> u32 { (std.text.parse_u64(s) ?? core.unreachable()).to_u32() }
+
+priv fn Session.print_mapped(mut s: Session, f: ast.ForestReader, root: ast.NodeId, seed: u32, mut out: Vec<u8>) {
+    let o = printer.Options {}
+    o.source_map = true
+    o.inline_sources = true
+    o.omit_brace_source_map_positions = true
+    s.p.reset(o)
+    s.p.map_positions_of(root)
+    // Some nodes get another range, which may start or end inside a character.
+    let c = Choices.of(f, root, seed + 1)
+    let nodes: Vec<ast.NodeId> = [root]
+    push_nodes(s.e.at(f), root, mut nodes)
+    let len = f.as_ast().end(root)
+    for node in nodes {
+        if c.below(12) != 0 { continue }
+        let pos = c.below(len + 1)
+        let end = std.num.min(pos + c.below(5), len)
+        s.e.set_source_map_range(node, core.TextRange { pos, end })
+    }
+    let node = root
+    if seed % 8 >= 4 {
+        // Another tree of the same name than the source of the map.
+        let statements = s.e.own.copy_list(f, f.as_ast().source_file_statements(root))
+        node = s.e.update_source_file(f, root, statements, f.as_ast().source_file_end_of_file_token(root))
+    }
+    s.write_with_map(f, root, node, root, o, mut out)
 }
 
 priv fn Session.print_titled(mut s: Session, f: ast.ForestReader, root: ast.NodeId, mode: str, mut out: Vec<u8>) {
@@ -452,21 +446,21 @@ priv fn map_content(mut a: ast.Ast, root: ast.NodeId, seed: u32) {
 priv fn parse(mut p: parser.Parser, job: Job) -> Vec<Option<ast.NodeId>> needs { std.sys.Fs } {
     let roots: Vec<Option<ast.NodeId>> = []
     for i in 0..job.paths.len() {
-        let root: Option<ast.NodeId> = .None
-        let is_there = true
-        let bytes = std.sys.Fs.read(job.paths[i]) catch {
-            std.sys.IoError { kind: _, path: _ } => {
-                is_there = false
-                []
-            }
-        }
-        if is_there { root = .Some(oracle.parser.parse(mut p, job.paths[i], job.flags[i], oracle.parser.decode_bytes(bytes))) }
+        let root: Option<ast.NodeId> = try {
+            let text = vfs.decode_bytes(std.sys.Fs.read(job.paths[i])?)
+            .Some(oracle.parser.parse(mut p, job.paths[i], job.flags[i], text))
+        } catch { std.sys.IoError { .. } => .None }
         roots.push(root)
     }
-    let seed: Option<u32> = if job.mode == "all" { .Some(1) } else if job.mode.starts_with("mapped:") { .Some(number(job.mode["mapped:".len()..])) } else { .None }
+    let cut = std.text.split_once(job.mode, ":") ?? std.text.Pair { before: job.mode.clone(), after: "" }
+    let seed: Option<u32> = match cut.before {
+        "all" => .Some(1)
+        "mapped" => .Some(number(cut.after))
+        _ => .None
+    }
     if seed is .Some(seed) { for root in roots { if root is .Some(root) { map_content(mut p.ast, root, seed) } } }
     // As the Go program does it. The binder of Go panics on some broken files.
-    let is_bound = job.mode is "all" | "nodes" || job.mode.starts_with("change:") && number(job.mode["change:".len().."change:".len() + 1]) & 2 != 0
+    let is_bound = job.mode is "all" | "nodes" || cut.before == "change" && number(cut.after[..1]) & 2 != 0
     if !is_bound { return roots }
     let all: Vec<ast.NodeId> = []
     for root in roots { if root is .Some(root) { all.push(root) } }
@@ -490,12 +484,12 @@ priv fn work(move job: Job) -> Vec<u8> needs { std.sys.Fs } {
         text.clear()
         if !is_skipped { s.print_file(f, root, job.mode, mut text) }
         if job.prints && i == roots.len() - 1 { return text }
-        if is_skipped { out.push_str("SKIP") } else { out.push_hex(oracle.parser.fnv64a(text), 16, .Lower) }
+        if is_skipped { out.push_str("SKIP") } else { out.push_hex(std.hash.fnv1a(text), 16, .Lower) }
         out.push_str(" ")
         out.push_str(job.paths[i])
         out.push_str("\n")
     }
-    out.view_of().to_vec()
+    out.into_vec()
 }
 
 /// The same pseudo-random numbers as on the other side.
@@ -518,11 +512,11 @@ pub fn Choices.coin(mut c: Choices) -> bool { c.below(2) == 0 }
 
 pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
     let args = std.os.args()
-    let job = Job { mode: if args.len() > 1 { args[1].clone() } else { "" }, paths: [], flags: [], prints: false }
+    let job = Job { mode: args.get(1) ?? "", paths: [], flags: [], prints: false }
     if args.len() >= 3 && args[0] == "print" {
         job.prints = true
         job.paths.push(args[2].clone())
-        job.flags.push(if args.len() > 3 { args[3].clone() } else { "" })
+        job.flags.push(args.get(3) ?? "")
     } else if args.len() == 2 && args[0] is "hash" | "last" || args.len() == 4 && args[0] == "bench" {
         job.prints = args[0] == "last"
         let lines = std.io.StdinLineReader.new(std.io.Options.default())
@@ -532,11 +526,11 @@ pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std
             job.flags.push(flags)
         }
     } else {
-        return std.sys.Stdio.eprintln("usage: tsrs-blood-printer print MODE FILE [FLAGS] | hash MODE")
+        return std.sys.Stdio.eprintln("usage: tsrs-blood-printer print MODE FILE [FLAGS] | hash MODE | last MODE | bench KIND THREADS ROUNDS")
     }
     if args[0] == "bench" { return bench(job, number(args[2]).to_u64(), number(args[3]).to_u64()) }
     // On a thread, because a tree may be deep.
-    let text = match std.sys.Thread.spawn(job, .{ stack_bytes: .Some(STACK) }, work) {
+    let text = match std.sys.Thread.spawn(job, .{ stack_bytes: .Some(oracle.parser.STACK) }, work) {
         .Ok(t) => std.sys.Thread.join(t)
         .Err(_) => core.unreachable()
     }

@@ -26,25 +26,26 @@ priv fn run_host(n: std.json.DocNode, mut out: Lines, threads: u64) needs { std.
     let mappers = mappers_of(n)
     let specs: Vec<contentmapper.ProjectSpec> = []
     let all = core.unwrap(n.get("projects"))
-    for at in 0..all.len() {
-        let p = core.unwrap(all.at(at))
+    let items = all.elems()
+    while items.next(all) is .Some(p) {
         specs.push(contentmapper.ProjectSpec.new(text(p, "config"), [mappers[i.to_u64()].clone() for i in numbers(p, "mappers")], compiler_options(text(p, "compilerOptions"))))
     }
     let logger = if flag(n, "logger") { ipc.Logger.keeping() } else { ipc.Logger.Silent }
     let host = contentmapper.Host.new(text(n, "locale"), contentmapper.HostOptions { logger: logger.share() })
     let r = Runner { host, mappers, specs, projects: Vec.new_linear(), leases: Vec.new_linear(), logger, threads }
     let steps = core.unwrap(n.get("steps"))
-    for i in 0..steps.len() { r.change(core.unwrap(steps.at(i)), mut out) }
+    let each = steps.elems()
+    while each.next(steps) is .Some(step) { r.change(step, mut out) }
     let Runner { host, projects, leases, logger, .. } = move r
     host.release()
-    projects.drain_with({ move slot =>
+    projects.drain_with { move slot =>
         let Slot { project, .. } = move slot
         project.discard()
-    })
-    leases.drain_with({ move lease =>
+    }
+    leases.drain_with { move lease =>
         let Lease { lease, .. } = move lease
         lease.release()
-    })
+    }
     logger.release()
 }
 
@@ -52,63 +53,57 @@ priv fn run_host(n: std.json.DocNode, mut out: Lines, threads: u64) needs { std.
 priv fn Runner.change(mut r: Runner, s: std.json.DocNode, mut out: Lines) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads, std.tasks.Tasks } {
     let op = core.display(text(s, "op"))
     let slot = number(s, "slot")
-    if op == "project" {
-        let spec = number(s, "spec")
-        let project = r.host.project(r.specs[spec])
-        out.add("project", [yes(project.is_some())])
-        if move project is .Some(project) {
-            if r.place_of(slot) is .Some(i) {
-                if move r.projects.try_remove(i) is .Some(old) {
-                    let Slot { project, .. } = move old
-                    project.discard()
+    match op {
+        "project" => {
+            let spec = number(s, "spec")
+            let project = r.host.project(r.specs[spec])
+            out.add("project", [yes(project.is_some())])
+            if move project is .Some(project) {
+                if r.place_of(slot) is .Some(i) {
+                    if move r.projects.try_remove(i) is .Some(old) {
+                        let Slot { project, .. } = move old
+                        project.discard()
+                    }
                 }
+                r.projects.push_linear(Slot { number: slot, spec, project })
             }
-            r.projects.push_linear(Slot { number: slot, spec, project })
         }
-    } else if op == "acquire" {
-        r.leases.push_linear(Lease { number: slot, lease: r.host.acquire([r.mappers[i.to_u64()].clone() for i in numbers(s, "mappers")]) })
-    } else if op == "release" {
-        let i = lease_place(r, slot)
-        if move r.leases.try_remove(i) is .Some(lease) {
-            let Lease { lease, .. } = move lease
-            lease.release()
+        "acquire" => r.leases.push_linear(Lease { number: slot, lease: r.host.acquire([r.mappers[i.to_u64()].clone() for i in numbers(s, "mappers")]) })
+        "release" => {
+            let i = core.unwrap(r.leases.find_index { l => l.number == slot })
+            if move r.leases.try_remove(i) is .Some(lease) {
+                let Lease { lease, .. } = move lease
+                lease.release()
+            }
         }
-    } else if op == "parallel" { r.together(s, r.threads, mut out) }
-    else if op == "during" { r.together(s, 0, mut out) }
-    else { r.step(op, s, mut out) }
+        "parallel" => r.together(s, r.threads, mut out)
+        "during" => r.together(s, 0, mut out)
+        _ => r.step(op, s, mut out)
+    }
 }
 
 /// Runs the steps on some threads and prints them in their order. Then it prints what the `then` steps said, which ran at the same time.
 priv fn Runner.together(r: Runner, s: std.json.DocNode, threads: u64, mut out: Lines) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads, std.tasks.Tasks } {
     let steps = core.unwrap(s.get("steps"))
     let count = steps.len() + if s.get("then").is_some() { 1 } else { 0 }
-    let outputs = std.tasks.for_n_bounded(count, if threads == 0 { count } else { threads }, { i =>
+    let outputs = std.tasks.for_n_bounded(count, if threads == 0 { count } else { threads }) { i =>
         let lines = Lines {}
         if i < steps.len() {
             let step = core.unwrap(steps.at(i))
             r.step(core.display(text(step, "op")), step, mut lines)
         } else if s.get("then") is .Some(then) {
             sleep(number(s, "ms"))
-            for i in 0..then.len() {
-                let step = core.unwrap(then.at(i))
-                r.step(core.display(text(step, "op")), step, mut lines)
-            }
+            let items = then.elems()
+            while items.next(then) is .Some(step) { r.step(core.display(text(step, "op")), step, mut lines) }
         }
         lines.list
-    })
+    }
     for lines in outputs { out.list.append_cloned(lines) }
 }
 
 /// Where the project of a slot is in `projects`.
 priv fn Runner.place_of(r: Runner, slot: u64) -> Option<u64> {
-    for i in 0..r.projects.len() { if r.projects[i].number == slot { return .Some(i) } }
-    .None
-}
-
-priv fn lease_place(r: Runner, slot: u64) -> u64 {
-    let i: u64 = 0
-    while r.leases[i].number != slot { i += 1 }
-    i
+    r.projects.view_linear().find_index { p => p.number == slot }
 }
 
 priv fn sleep(milliseconds: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(milliseconds.to_i64())) }
@@ -138,11 +133,7 @@ priv fn Runner.step(r: Runner, op: str, s: std.json.DocNode, mut out: Lines) nee
     }
     if op == "timings" {
         let t = r.host.timings()
-        let lines: Vec<str> = []
-        for i in 0..t.mappers.len() {
-            let m = t.mappers[i].1
-            lines.push("${show(t.mappers[i].0)}|${m.spawn.count}|${m.initialize.count}|${m.open_project.count}|${m.close_project.count}|${m.transform.count}")
-        }
+        let lines = ["${show(name)}|${m.spawn.count}|${m.initialize.count}|${m.open_project.count}|${m.close_project.count}|${m.transform.count}" for (name, m) in t.mappers]
         lines.sort()
         for line in lines { out.add("timings", [line.clone()]) }
         return
@@ -154,33 +145,32 @@ priv fn Runner.step(r: Runner, op: str, s: std.json.DocNode, mut out: Lines) nee
     }
     let slot = number(s, "slot")
     let i = core.unwrap(r.place_of(slot))
-    if op == "transform" {
-        try { out.result("transform", r.projects[i].project.transform(mapper, request)?) } catch { error => out.error("transform", error) }
-    } else if op == "parse" {
-        let identity = if mapper < r.specs[r.projects[i].spec].mappers.len() { r.specs[r.projects[i].spec].mappers[mapper].identity() } else { [] }
-        out.parse(r.projects[i].project, mapper, identity, s, content)
-    } else if op == "identity" {
-        try { out.add("identity", [show(r.projects[i].project.identity(mapper)?)]) } catch { error => out.error("identity", error) }
-    } else if op == "identities" {
-        try { out.add("identities", [std.text.join([show(v) for v in r.projects[i].project.identities()?], ",")]) } catch { error => out.error("identities", error) }
-    } else if op == "watched" {
-        try { out.add("watched", ["[${std.text.join([show(v) for v in r.projects[i].project.watched_files()?], " ")}]"]) } catch { error => out.error("watched", error) }
-    } else if op == "diagnostics" {
-        for d in r.projects[i].project.diagnostics() {
-            let path = std.text.join([match segment { .Property(name) => json.quoted(name), .Index(at) => "$at" } for segment in d.path], ".")
-            out.add("option diagnostic", ["${d.mapper}", path, show(d.source), "${d.code}", show(d.message_text)])
+    match op {
+        "transform" => try { out.result("transform", r.projects[i].project.transform(mapper, request)?) } catch { error => out.error("transform", error) }
+        "parse" => {
+            let identity = if mapper < r.specs[r.projects[i].spec].mappers.len() { r.specs[r.projects[i].spec].mappers[mapper].identity() } else { [] }
+            out.parse(r.projects[i].project, mapper, identity, s, content)
         }
-    } else if op == "refresh" {
-        try {
+        "identity" => try { out.add("identity", [show(r.projects[i].project.identity(mapper)?)]) } catch { error => out.error("identity", error) }
+        "identities" => try { out.add("identities", [std.text.join([show(v) for v in r.projects[i].project.identities()?], ",")]) } catch { error => out.error("identities", error) }
+        "watched" => try { out.add("watched", ["[${std.text.join([show(v) for v in r.projects[i].project.watched_files()?], " ")}]"]) } catch { error => out.error("watched", error) }
+        "diagnostics" => {
+            for d in r.projects[i].project.diagnostics() {
+                let path = std.text.join([match segment { .Property(name) => json.quoted(name), .Index(at) => "$at" } for segment in d.path], ".")
+                out.add("option diagnostic", ["${d.mapper}", path, show(d.source), "${d.code}", show(d.message_text)])
+            }
+        }
+        "refresh" => try {
             r.projects[i].project.refresh()?
             out.add("refresh", [])
         } catch { error => out.error("refresh", error) }
-    } else {
-        assert(op == "close")
-        try {
-            r.projects[i].project.close()?
-            out.add("close", [])
-        } catch { error => out.error("close", error) }
+        _ => {
+            assert(op == "close")
+            try {
+                r.projects[i].project.close()?
+                out.add("close", [])
+            } catch { error => out.error("close", error) }
+        }
     }
 }
 
@@ -229,7 +219,7 @@ pub fn Lines.diagnostic(mut out: Lines, name: str, d: ast.Diagnostic) {
 
 pub fn Lines.mapped(mut out: Lines, name: str, r: contentmapper.MappedResult) {
     out.add(name, [show(r.virtual_extension), short(r.text)])
-    out.add("  mappings", [short_text(tuples_text(r.mappings))])
+    out.add("  mappings", [short(tuples_text(r.mappings))])
     if r.diagnostic_directives.len() > 0 { out.add("  directives", [directives_text(r.diagnostic_directives)]) }
 }
 
@@ -252,7 +242,7 @@ pub fn Lines.file(mut out: Lines, name: str, a: ast.Ast, root: ast.NodeId) {
     out.add("  text", [short(a.source(f)), short(a.original_text(f))])
     let supplemental = if a.supplemental_source_files(f) is .Some(files) { files.len() } else { 0 }
     out.add("  mapper", [yes(f.is_content_mapped()), show(a.content_mapper(f)), yes(a.is_content_mapper_failure_stub(f)), show(a.content_mapper_transform_identity(f)), yes(a.is_content_mapper_supplemental(f)), "$supplemental"])
-    out.add("  mappings", [if a.span_map(f) is .Some(m) { short_text(tuples_text(m)) } else { "nil" }])
+    out.add("  mappings", [if a.span_map(f) is .Some(m) { short(tuples_text(m)) } else { "nil" }])
     out.add("  directives", [if a.diagnostic_directives(f) is .Some(list) { directives_text(list[..]) } else { "" }])
     for d in f.diagnostics.of(a.store.lists.diagnostics) { out.diagnostic("  diagnostic", d) }
 }
@@ -272,7 +262,7 @@ pub fn Lines.parse(mut out: Lines, project: contentmapper.Project, mapper: u64, 
         assert(file.file_name.view_of().eq(p.ast.file_name(p.ast.file(file.root))))
         out.add("  canonical", [yes(p.ast.canonical_source_file(p.ast.file(file.root)) == .Some(files.canonical)), show(file.suffix)])
     }
-    try { contentmapper.check_supplemental_file_name_collisions(files, { name => name.ends_with(".1.ts") })? } catch { error => out.error("collisions", error) }
+    try { contentmapper.check_supplemental_file_name_collisions(files) { name => name.ends_with(".1.ts") }? } catch { error => out.error("collisions", error) }
 }
 
 priv fn once(project: contentmapper.Project, content: [u8]) -> u64 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads } {

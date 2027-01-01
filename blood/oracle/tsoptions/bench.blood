@@ -6,12 +6,12 @@ priv struct Bench {
     pub lines: std.sync.Shared<Vec<Vec<Vec<u8>>>>
 }
 
-priv fn Bench.share(b: Bench) -> Bench { Bench { fs: std.sync.Shared.share(b.fs), cache: std.sync.Shared.share(b.cache), lines: std.sync.Shared.share(b.lines) } }
+priv fn Bench.share(b: Bench) -> Bench { Bench { fs: b.fs.share(), cache: b.cache.share(), lines: b.lines.share() } }
 
 priv fn Bench.release(move b: Bench) {
     let Bench { fs, cache, lines } = move b
-    std.sync.Shared.release_with(move fs, { move f => f.release() })
-    std.sync.Shared.release_with(move cache, { move c => c.release() })
+    std.sync.Shared.release_with(move fs) { move f => f.release() }
+    std.sync.Shared.release_with(move cache) { move c => c.release() }
     std.sync.Shared.release(move lines)
 }
 
@@ -30,7 +30,7 @@ priv fn BenchJob.release(move job: BenchJob) {
 
 /// Reads its share of the configs, or of the command lines, and counts files and errors.
 priv fn BenchJob.run(move job: BenchJob) -> (u64, u64) needs { std.os.Libc, std.tasks.Tasks } {
-    let answer = std.sync.Shared.with(job.bench.fs, { fs => std.sync.Shared.with(job.bench.cache, { cache => std.sync.Shared.with(job.bench.lines, { lines =>
+    let answer = job.bench.fs.with { fs => job.bench.cache.with { cache => job.bench.lines.with { lines =>
         let (files, errors): (u64, u64) = (0, 0)
         let options = core.CompilerOptions {}
         for _ in 0..job.rounds {
@@ -53,13 +53,15 @@ priv fn BenchJob.run(move job: BenchJob) -> (u64, u64) needs { std.os.Libc, std.
             }
         }
         (files, errors)
-    }) }) })
+    } } }
     job.release()
     answer
 }
 
 priv fn Bench.run(b: Bench, threads: u64, rounds: u64, is_command: bool) -> (u64, u64) needs { std.sys.Threads, std.os.Libc, std.tasks.Tasks } {
-    let results = on_threads(threads, { i => BenchJob { bench: b.share(), thread: i, threads, rounds, is_command } }, { move job => job.run() }, { move job => job.release() })
+    let results = oracle.parser.on_threads(
+        threads, { i => BenchJob { bench: b.share(), thread: i, threads, rounds, is_command } }, { move job => job.run() },
+    ) { move job => job.release() }
     let (files, errors): (u64, u64) = (0, 0)
     for (a, second) in results {
         files += a
@@ -92,20 +94,21 @@ priv fn bench(file: str, threads: u64, rounds: u64, kind: str) needs { std.sys.T
     if kind != "cold" { let _ = bench.run(threads, 1, is_command) }
     let result: (u64, u64) = (0, 0)
     let started = std.sys.Clock.now()
-    let released = started - started
-    if kind == "all" || is_command { result = bench.run(threads, rounds, is_command) }
-    for _ in 0..if kind == "all" || is_command { 0 } else { rounds } {
-        // The Rust version never frees what it read, so that time counts for itself.
-        let before = std.sys.Clock.now()
-        let Bench { fs, cache, lines } = move bench
-        std.sync.Shared.release_with(move cache, { move c => c.release() })
-        if kind == "cold" {
-            std.sync.Shared.release_with(move fs, { move f => f.release() })
-            fs = try { new_fs()? } catch { std.sys.IoError { .. } => core.unreachable() }
+    let released: u64 = 0
+    if kind == "all" || is_command { result = bench.run(threads, rounds, is_command) } else {
+        for _ in 0..rounds {
+            // The Rust version never frees what it read, so that time counts for itself.
+            let before = std.sys.Clock.now()
+            let Bench { fs, cache, lines } = move bench
+            std.sync.Shared.release_with(move cache) { move c => c.release() }
+            if kind == "cold" {
+                std.sync.Shared.release_with(move fs) { move f => f.release() }
+                fs = try { new_fs()? } catch { std.sys.IoError { .. } => core.unreachable() }
+            }
+            bench = Bench { fs, cache: std.sync.Shared.new(tsoptions.ExtendedConfigCache.new()), lines }
+            released += std.sys.Clock.now() - before
+            result = bench.run(threads, 1, false)
         }
-        bench = Bench { fs, cache: std.sync.Shared.new(tsoptions.ExtendedConfigCache.new()), lines }
-        released += std.sys.Clock.now() - before
-        result = bench.run(threads, 1, false)
     }
     let ns = (std.sys.Clock.now() - started - released) / rounds
     bench.release()

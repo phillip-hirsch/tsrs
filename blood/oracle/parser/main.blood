@@ -1,5 +1,5 @@
-/// The AST oracle: prints a parsed file in the format of `ts-ref/tsc/cmd/tsrs-oracle-ast` and
-/// `crates/tsrs_parser/examples/ast_oracle`, so `tools/oracle/ast/run.mjs` can compare the three parsers.
+/// The AST oracle: prints a parsed file in the format of `tools/oracle/ast/main.go` and
+/// `crates/tsrs_parser/examples/ast_oracle`. `tools/oracle/ast/blood.mjs` compares it with Go's.
 ///
 ///     tsrs-blood dump FILE [FLAGS]   print the tree and the other results of FILE
 ///     tsrs-blood hash < list         print "hash path" for every "path[\tFLAGS]" line of stdin
@@ -27,18 +27,18 @@ priv fn Dumper.escaped(mut d: Dumper, bytes: [u8]) {
     d.out.push_byte('"')
 }
 
-pub fn Dumper.num(mut d: Dumper, n: u32) { d.out.push_u64(n.to_u64()) }
+pub fn Dumper.number(mut d: Dumper, n: u32) { d.out.push_u64(n.to_u64()) }
 
 /// A position; Go prints a missing one as -1.
-pub fn Dumper.pos(mut d: Dumper, pos: u32) { if pos == core.NO_POS { d.out.push_str("-1") } else { d.num(pos) } }
+pub fn Dumper.pos(mut d: Dumper, pos: u32) { if pos == core.NO_POS { d.out.push_str("-1") } else { d.number(pos) } }
 
 /// Go `TextRange.Len`, which is negative for the range of a missing name.
 pub fn Dumper.length(mut d: Dumper, loc: core.TextRange) {
     if loc.end < loc.pos {
         d.out.push_byte('-')
-        d.num(loc.pos - loc.end)
+        d.number(loc.pos - loc.end)
     } else {
-        d.num(loc.end - loc.pos)
+        d.number(loc.end - loc.pos)
     }
 }
 
@@ -71,7 +71,7 @@ pub fn Dumper.list(mut d: Dumper, name: str, list: Option<ast.ListId>, flags: bo
     d.out.push_byte(',')
     d.pos(d.p.ast.list_end(given))
     d.out.push_byte(',')
-    d.num(d.p.ast.nodes_of(given).count)
+    d.number(d.p.ast.nodes_of(given).count)
     if flags {
         d.out.push_byte(',')
         d.hex(d.p.ast.list_modifier_flags(given))
@@ -132,22 +132,17 @@ priv struct Entry { pub node: ast.NodeId, pub depth: u32, pub parent: Option<ast
 
 pub fn Dumper.tree(mut d: Dumper, root: ast.NodeId) {
     let stack: Vec<Entry> = [Entry { node: root, depth: 0, parent: .None, tag: 'N' }]
-    while !stack.is_empty() {
-        let e = stack[stack.len() - 1]
-        stack.truncate(stack.len() - 1)
+    while stack.try_pop() is .Some(e) {
         let below = d.node(e.node, e.depth, e.parent, e.tag)
-        let i = below.len()
-        while i > 0 {
-            i -= 1
-            stack.push(below[i])
-        }
+        below.reverse()
+        stack.append_copy(below)
     }
 }
 
 /// Prints one node and returns the ones below it.
 pub fn Dumper.node(mut d: Dumper, n: ast.NodeId, depth: u32, parent: Option<ast.NodeId>, tag: u8) -> Vec<Entry> {
     d.out.push_byte(tag)
-    d.num(depth)
+    d.number(depth)
     d.out.push_byte(' ')
     d.out.push_str(d.p.ast.kind(n).name())
     d.out.push_byte(' ')
@@ -179,9 +174,9 @@ pub fn Dumper.diagnostics(mut d: Dumper, tag: str, list: [ast.Diagnostic]) {
     for diagnostic in list {
         d.out.push_str(tag)
         d.out.push_byte(' ')
-        d.num(diagnostic.message.code())
+        d.number(diagnostic.message.code())
         d.out.push_byte(' ')
-        d.num(match diagnostic.message.category() {
+        d.number(match diagnostic.message.category() {
             .Warning => 0
             .Error => 1
             .Suggestion => 2
@@ -196,7 +191,7 @@ pub fn Dumper.diagnostics(mut d: Dumper, tag: str, list: [ast.Diagnostic]) {
         d.out.push_str(" C0 R")
         for r in diagnostic.related_information {
             d.out.push_byte(' ')
-            d.num(r.message.code())
+            d.number(r.message.code())
             d.out.push_byte(':')
             d.pos(r.loc.pos)
             d.out.push_byte(':')
@@ -290,7 +285,7 @@ priv fn dump(mut p: parser.Parser, path: str, flags: [u8], text: [u8]) -> std.by
         let r = pragma.comment_range
         d.out.push_str("PRAGMA ${pragma.name} ${r.kind.to_u32()} ${r.pos} ${r.end} ${r.has_trailing_new_line}")
         let args = pragma.args.clone()
-        args.sort_by({ a, b => a.name.cmp(b.name) })
+        args.sort_by { a, b => a.name.cmp(b.name) }
         for a in args {
             d.out.push_str(" ${a.name}=(${a.loc.pos},${a.loc.end},")
             d.escaped(a.name)
@@ -314,41 +309,6 @@ priv fn dump(mut p: parser.Parser, path: str, flags: [u8], text: [u8]) -> std.by
     d.out
 }
 
-/// Go `decodeBytes` of `internal/vfs`: the text of a file, without its byte order mark.
-pub fn decode_bytes(move bytes: Vec<u8>) -> Vec<u8> {
-    if bytes[..].starts_with([0xFF, 0xFE]) { return decode_utf16(bytes, 0) }
-    if bytes[..].starts_with([0xFE, 0xFF]) { return decode_utf16(bytes, 1) }
-    if bytes[..].starts_with([0xEF, 0xBB, 0xBF]) { return bytes[3..].to_vec() }
-    bytes
-}
-
-/// `low` is the index of the low byte in each pair.
-priv fn decode_utf16(bytes: [u8], low: u64) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let i: u64 = 2
-    while i + 1 < bytes.len() {
-        let unit = utf16_unit(bytes, i, low)
-        i += 2
-        if stringutil.is_high_surrogate(unit) && i + 1 < bytes.len() {
-            let next = utf16_unit(bytes, i, low)
-            if stringutil.is_low_surrogate(next) {
-                unit = stringutil.surrogate_pair_to_code_point(unit, next)
-                i += 2
-            }
-        }
-        stringutil.push_rune(mut out, unit)
-    }
-    out
-}
-
-priv fn utf16_unit(bytes: [u8], at: u64, low: u64) -> u32 { bytes[at + 1 - low].to_u32() << 8 | bytes[at + low].to_u32() }
-
-pub fn fnv64a(data: [u8]) -> u64 {
-    let h: u64 = 0xCBF2_9CE4_8422_2325
-    for b in data { h = (h ^ b.to_u64()).wrapping_mul(0x0000_0100_0000_01B3) }
-    h
-}
-
 /// The path and the flags of a list line.
 pub fn split_line(line: str) -> (str, str) {
     let bytes: [u8] = line
@@ -357,12 +317,53 @@ pub fn split_line(line: str) -> (str, str) {
     (line[..tab].clone(), flags)
 }
 
+/// The next line of a list of questions: a name, and its arguments in hex. Moves `at` behind the line.
+pub fn next_question(input: [u8], mut at: u64) -> (str, Vec<Vec<u8>>) fails { std.Malformed } {
+    let end = input.find_byte(at, input.len(), '\n')
+    let i = input.find_byte(at, end, ' ')
+    let name = std.bytes.to_str(input[at..i])?
+    let words: Vec<Vec<u8>> = []
+    while i < end {
+        let next = input.find_byte(i + 1, end, ' ')
+        words.push(std.enc.hex_decode_vec(std.bytes.to_str(input[i + 1..next])?)?)
+        i = next
+    }
+    at = end + 1
+    (name, words)
+}
+
+pub const STACK: u64 = 512 << 20 // of address space, as in Go and Rust
+
+/// Runs `entry` on `count` threads, each with the job that `new_job` makes for it.
+pub fn on_threads<J: ?Discard + std.Portable + std.Storable, R: std.Portable + std.Storable>(
+    count: u64,
+    new_job: u64 -> J,
+    entry: (move J) -> R,
+    drop_job: (move J) -> (),
+) -> Vec<R> needs { std.sys.Threads } {
+    let threads: Vec<std.sys.Thread<R>> = Vec.new_linear()
+    for i in 0..count {
+        match std.sys.Thread.spawn(new_job(i), .{ stack_bytes: .Some(STACK) }, entry) {
+            .Ok(t) => threads.push_linear(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move e
+                drop_job(move arg)
+                assert(false) // cannot start a thread
+            }
+        }
+    }
+    let results: Vec<R> = []
+    threads.drain_with { move t => results.push(std.sys.Thread.join(move t)) }
+    results
+}
+
 pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.io.TooLong, std.Overflow } {
     let args = std.os.args()
     let p = parser.Parser.new()
     if args.len() >= 2 && args[0] == "dump" {
-        let text = decode_bytes(std.sys.Fs.read(args[1])?)
-        let out = dump(mut p, args[1], if args.len() > 2 { args[2] } else { "" }, text)
+        let text = vfs.decode_bytes(std.sys.Fs.read(args[1])?)
+        let flags = args.get(2) ?? ""
+        let out = dump(mut p, args[1], flags, text)
         let w = std.io.StdoutWriter.new()
         w.write_bytes(out.view_of())?
         return w.finish()?
@@ -371,11 +372,10 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fa
     if args.len() == 1 && args[0] == "hash" {
         while lines.next_line()? is .Some(line) {
             let (path, flags) = split_line(line)
-            let text = decode_bytes(std.sys.Fs.read(path)?)
-            let out = std.bytes.Bytes.new()
-            out.push_hex(fnv64a(dump(mut p, path, flags, text).view_of()), 16, .Lower)
+            let text = vfs.decode_bytes(std.sys.Fs.read(path)?)
+            let hash = std.hash.fnv1a(dump(mut p, path, flags, text).view_of())
             // Written at once, so a crash on a later file leaves these.
-            std.sys.Stdio.write_out("${out.to_str()?} $path\n")?
+            std.sys.Stdio.write_out("${std.text.fmt_hex_u64(hash, 16)} $path\n")?
         }
         return
     }
@@ -390,7 +390,7 @@ priv fn bench(mut lines: std.io.StdinLineReader, rounds: u64) needs { std.sys.Fs
     let total: u64 = 0
     while lines.next_line()? is .Some(line) {
         let (path, file_flags) = split_line(line)
-        let text = decode_bytes(std.sys.Fs.read(path)?)
+        let text = vfs.decode_bytes(std.sys.Fs.read(path)?)
         total += text.len()
         paths.push(path)
         flags.push(file_flags)
