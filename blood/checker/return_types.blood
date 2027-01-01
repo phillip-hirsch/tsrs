@@ -1,0 +1,138 @@
+/// The types that functions and accessors return (Go `checker.go`).
+namespace checker
+
+@inline(always)
+pub fn Checker.get_return_type_of_signature(mut c: Checker, p: Program, sig: SignatureId) -> TypeId {
+    if c.resolved_return_type(sig) is .Some(known) { known } else { c.resolve_return_type(p, sig) }
+}
+
+priv fn Checker.resolve_return_type(mut c: Checker, p: Program, sig: SignatureId) -> TypeId {
+    if !c.push_type_resolution(sig.ix, .ResolvedReturnType) { return c.error_type }
+    let t = c.compute_return_type(p, sig)
+    let flags = c.signature_flags(sig)
+    if flags & SignatureFlags.IsInnerCallChain != 0 {
+        t = c.add_optional_type_marker(p, t)
+    } else if flags & SignatureFlags.IsOuterCallChain != 0 { t = c.get_optional_type(p, t, false) }
+    if !c.pop_type_resolution() {
+        if c.signature_declaration(sig) is .Some(declaration) { c.report_circular_return_type(p, declaration) }
+        t = c.any_type
+    }
+    if c.resolved_return_type(sig) is .Some(known) { return known }
+    c.set_resolved_return_type(sig, t)
+    t
+}
+
+priv fn Checker.compute_return_type(mut c: Checker, p: Program, sig: SignatureId) -> TypeId {
+    if c.signature_target(sig) is .Some(target) {
+        let t = c.get_return_type_of_signature(p, target)
+        return c.instantiate_type(p, t, c.signature_mapper(sig))
+    }
+    if c.composite(sig) is .Some(composite) {
+        let types: Vec<TypeId> = []
+        for i in 0..composite.signatures.count { types.push(c.get_return_type_of_signature(p, composite.signatures.at(c, i))) }
+        let t = c.get_union_or_intersection_type(p, types, composite.is_union, .Subtype)
+        return c.instantiate_type(p, t, c.signature_mapper(sig))
+    }
+    let declaration = core.unwrap(c.signature_declaration(sig))
+    if c.get_return_type_from_annotation(p, declaration) is .Some(t) { return t }
+    let has_body = c.at(p).body(declaration) is .Some(body) && !c.at(p).node_is_missing(body)
+    if has_body { c.get_return_type_from_body(p, declaration, CheckMode.Normal) } else { c.any_type }
+}
+
+priv fn Checker.report_circular_return_type(mut c: Checker, p: Program, declaration: ast.NodeId) {
+    let type_node = c.at(p).type_node(declaration)
+    if type_node.is_some() {
+        let _ = c.error(p, type_node, diagnostics.RETURN_TYPE_ANNOTATION_CIRCULARLY_REFERENCES_ITSELF, [])
+    } else if c.no_implicit_any {
+        let name = c.at(p).get_name_of_declaration(declaration)
+        if name is .Some(node) {
+            let text = scanner.declaration_name_to_string(c.at(p), node)
+            let message = diagnostics.X_0_IMPLICITLY_HAS_RETURN_TYPE_ANY_BECAUSE_IT_DOES_NOT_HAVE_A_RETURN_TYPE_ANNOTATION_AND_IS_REFERENCED_DIRECTL_7023
+            let _ = c.error(p, name, message, [std.text.from_utf8_lossy(text)])
+        } else {
+            let message = diagnostics.FUNCTION_IMPLICITLY_HAS_RETURN_TYPE_ANY_BECAUSE_IT_DOES_NOT_HAVE_A_RETURN_TYPE_ANNOTATION_AND_IS_REFERENCED_DI_7024
+            let _ = c.error(p, .Some(declaration), message, [])
+        }
+    }
+}
+
+pub fn Checker.get_return_type_from_annotation(mut c: Checker, p: Program, declaration: ast.NodeId) -> Option<TypeId> {
+    let kind = c.at(p).kind(declaration)
+    if kind == .Constructor { return .Some(c.get_declared_type_of_constructor(p, declaration)) }
+    if c.at(p).type_node(declaration) is .Some(node) { return .Some(c.get_type_from_type_node(p, node)) }
+    if kind == .GetAccessor && c.has_bindable_name(p, declaration) {
+        let symbol = c.get_symbol_of_declaration(p, declaration)
+        return c.get_annotated_accessor_type(p, c.at(p).get_declaration_of_kind(symbol, .SetAccessor))
+    }
+    c.get_return_type_of_full_signature(p, declaration)
+}
+
+/// The signature in the `@type` tag of a function in a JavaScript file.
+@inline(always)
+pub fn Checker.get_signature_of_full_signature_type(mut c: Checker, p: Program, node: ast.NodeId) -> Option<SignatureId> {
+    if c.at(p).flags(node) & ast.NodeFlags.JavaScriptFile == 0 { return .None }
+    let a = c.at(p)
+    let can_have_tag = a.kind(node) is .FunctionDeclaration | .MethodDeclaration | .FunctionExpression | .ArrowFunction
+    if !can_have_tag { return .None }
+    let .Some(full_signature) = a.any_function_like_full_signature(node) else { return .None }
+    c.get_single_call_signature(p, c.get_type_from_type_node(p, full_signature))
+}
+
+pub fn Checker.get_parameter_type_of_full_signature(mut c: Checker, p: Program, node: ast.NodeId, parameter: ast.NodeId) -> Option<TypeId> {
+    let .Some(signature) = c.get_signature_of_full_signature_type(p, node) else { return .None }
+    let a = c.at(p)
+    let position = 0u32
+    for ix in a.view_nodes(a.parameters(node)) {
+        if ix == parameter.ix { break }
+        position += 1
+    }
+    if a.is_rest_parameter(parameter) { return .Some(c.get_rest_type_at_position(p, signature, position, false)) }
+    .Some(c.get_type_at_position(p, signature, position))
+}
+
+pub fn Checker.get_return_type_of_full_signature(mut c: Checker, p: Program, node: ast.NodeId) -> Option<TypeId> {
+    let .Some(signature) = c.get_signature_of_full_signature_type(p, node) else { return .None }
+    .Some(c.get_return_type_of_signature(p, signature))
+}
+
+pub fn Checker.get_annotated_accessor_type(mut c: Checker, p: Program, accessor: Option<ast.NodeId>) -> Option<TypeId> {
+    let .Some(node) = c.get_annotated_accessor_type_node(p, accessor) else { return .None }
+    .Some(c.get_type_from_type_node(p, node))
+}
+
+pub fn Checker.get_annotated_accessor_type_node(c: Checker, p: Program, accessor: Option<ast.NodeId>) -> Option<ast.NodeId> {
+    let .Some(node) = accessor else { return .None }
+    match c.at(p).kind(node) {
+        .GetAccessor | .PropertyDeclaration => c.at(p).type_node(node)
+        .SetAccessor => c.get_effective_set_accessor_type_annotation_node(p, node)
+        _ => .None
+    }
+}
+
+pub fn Checker.get_effective_set_accessor_type_annotation_node(c: Checker, p: Program, node: ast.NodeId) -> Option<ast.NodeId> {
+    let .Some(parameter) = c.get_set_accessor_value_parameter(p, node) else { return .None }
+    c.at(p).type_node(parameter)
+}
+
+pub fn Checker.get_set_accessor_value_parameter(c: Checker, p: Program, accessor: ast.NodeId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    let parameters = a.parameters(accessor)
+    if parameters.count == 0 { return .None }
+    let first = a.at(parameters, 0)
+    .Some(if parameters.count == 2 && a.is_this_parameter(first) { a.at(parameters, 1) } else { first })
+}
+
+/// A `Promise<T>` type where `T` is the promised type.
+pub fn Checker.create_promise_type(mut c: Checker, p: Program, promised_type: TypeId) -> TypeId {
+    let global_promise_type = c.global_type(p, .PromiseTypeChecked)
+    if global_promise_type == c.empty_generic_type { return c.unknown_type }
+    // if the promised type is itself a promise, get the underlying type; otherwise, fallback to the promised type
+    // Unwrap an `Awaited<T>` to `T` to improve inference.
+    let awaited = c.get_awaited_type_no_alias(p, c.unwrap_awaited_type(p, promised_type))
+    let type_arguments = c.new_types([awaited ?? c.unknown_type])
+    c.create_type_reference(global_promise_type, type_arguments)
+}
+
+pub fn Checker.add_optional_type_marker(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if c.strict_null_checks { c.get_union_type(p, [t, c.optional_type]) } else { t }
+}

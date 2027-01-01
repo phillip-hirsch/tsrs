@@ -1,0 +1,221 @@
+/// Finds which members a type has (Go `checker.go`, from `resolveStructuredTypeMembers` to `createMemberLayout`).
+namespace checker
+
+/// Afterwards the accessors of structured_types.blood can read the members of `t`.
+@inline(always)
+pub fn Checker.resolve_structured_type_members(mut c: Checker, p: Program, t: TypeId) {
+    if c.object_flags(t) & ObjectFlags.MembersResolved == 0 { c.resolve_members_by_kind(p, t) }
+}
+
+priv fn Checker.resolve_members_by_kind(mut c: Checker, p: Program, t: TypeId) {
+    let flags = c.flags(t)
+    let object_flags = c.object_flags(t)
+    if flags & TypeFlags.Object != 0 {
+        if object_flags & (ObjectFlags.ClassOrInterface | ObjectFlags.Reference) != 0 { return c.resolve_object_type_members(p, t) }
+        if object_flags & ObjectFlags.ReverseMapped != 0 { return c.resolve_reverse_mapped_type_members(p, t) }
+        if object_flags & ObjectFlags.Anonymous != 0 { return c.resolve_anonymous_type_members(p, t) }
+        assert(object_flags & ObjectFlags.Mapped != 0)
+        return c.resolve_mapped_type_members(p, t)
+    }
+    if flags & TypeFlags.Union != 0 { return c.resolve_union_type_members(p, t) }
+    assert(flags & TypeFlags.Intersection != 0)
+    c.resolve_intersection_type_members(p, t)
+}
+
+/// The members of a class, an interface or a reference to one.
+priv fn Checker.resolve_object_type_members(mut c: Checker, p: Program, t: TypeId) {
+    let source = c.get_target_type(t)
+    let type_parameters = Types.NONE
+    let type_arguments = Types.NONE
+    if c.object_flags(t) & ObjectFlags.Reference != 0 {
+        type_parameters = c.all_type_parameters(source)
+        type_arguments = c.get_type_arguments(p, t)
+        if type_arguments.count + 1 == type_parameters.count { type_arguments = c.append_type(type_arguments, t) }
+    }
+    c.resolve_declared_members(p, source)
+    let mapper = MapperId.NONE
+    let call_signatures = c.declared_call_signatures(source)
+    let construct_signatures = c.declared_construct_signatures(source)
+    let index_infos = c.declared_index_infos(source)
+    if c.run(type_parameters.start, type_parameters.count) != c.run(type_arguments.start, type_arguments.count) {
+        mapper = c.new_type_mapper(type_parameters, type_arguments)
+        call_signatures = c.instantiate_signatures(p, call_signatures, mapper)
+        construct_signatures = c.instantiate_signatures(p, construct_signatures, mapper)
+        index_infos = c.instantiate_index_infos(p, index_infos, mapper)
+    }
+    let base_types = c.get_base_types(p, source)
+    // Declared members are available while the base types are instantiated,
+    // as their type arguments can refer back to this type.
+    let place = c.resolving_object_type_stack.len()
+    c.resolving_object_type_stack.push(ResolvingObjectType {
+        type_id: t,
+        mapper,
+        base_types: Types.NONE,
+        resolved_members: ast.TableId.NONE,
+    })
+    if base_types.count != 0 && type_arguments.count != 0 {
+        let this_argument = type_arguments.at(c, type_arguments.count - 1)
+        base_types = c.instantiate_base_types(p, base_types, mapper, this_argument)
+    }
+    c.resolving_object_type_stack[place].base_types = base_types
+    // Member layout must be computed before inherited signatures, which may circularly depend on it
+    let layout = c.get_member_layout(p, t, base_types)
+    for i in 0..base_types.count {
+        let base_type = base_types.at(c, i)
+        let inherited_calls = c.get_signatures_of_type(p, base_type, .Call)
+        call_signatures = c.concatenate_signatures(call_signatures, inherited_calls)
+        let inherited_constructs = c.get_signatures_of_type(p, base_type, .Construct)
+        construct_signatures = c.concatenate_signatures(construct_signatures, inherited_constructs)
+        let inherited_index_infos = if base_type == c.any_type {
+            c.new_index_infos([c.any_base_type_index_info])
+        } else { c.get_index_infos_of_type(p, base_type) }
+        index_infos = c.inherit_index_infos(index_infos, inherited_index_infos)
+    }
+    c.set_structured_type_members(p, t, ast.TableId.NONE, call_signatures, construct_signatures, index_infos)
+    let lazy = c.new_lazy_state(layout, mapper, base_types)
+    c.set_lazy_state(t, lazy)
+    c.propagate_resolved_declared_members(p, c.resolving_object_type_stack[place])
+    c.resolving_object_type_stack.truncate(place)
+}
+
+priv fn Checker.instantiate_base_types(mut c: Checker, p: Program, base_types: Types, mapper: MapperId, this_argument: TypeId) -> Types {
+    let start = c.scratch.len()
+    for i in 0..base_types.count {
+        let base_type = c.instantiate_type(p, base_types.at(c, i), mapper)
+        let with_this = c.get_type_with_this_argument(p, base_type, .Some(this_argument), false)
+        c.scratch.push(with_this.ix)
+    }
+    let result = c.new_types_from_scratch(start, c.scratch.len())
+    c.scratch.truncate(start)
+    result
+}
+
+/// The list with one more type at the end.
+pub fn Checker.append_type(mut c: Checker, types: Types, t: TypeId) -> Types {
+    let start = c.new_list(types.count.to_u64() + 1)
+    c.words.copy_within(start, types.start.to_u64(), types.count.to_u64())
+    c.words[start + types.count.to_u64()] = t.ix
+    Types { start: start.to_u32(), count: types.count + 1 }
+}
+
+/// Go `core.Concatenate`.
+priv fn Checker.concatenate_signatures(mut c: Checker, first: Signatures, second: Signatures) -> Signatures {
+    if second.count == 0 { return first }
+    if first.count == 0 { return second }
+    let both = first.to_vec(c)
+    both.append_copy(second.to_vec(c))
+    c.new_signatures(both)
+}
+
+/// Adds the index infos with a key that isn't there yet.
+priv fn Checker.inherit_index_infos(mut c: Checker, index_infos: IndexInfos, inherited: IndexInfos) -> IndexInfos {
+    if inherited.count == 0 { return index_infos }
+    if index_infos.count == 0 { return inherited }
+    let both = index_infos.to_vec(c)
+    for i in 0..inherited.count {
+        let info = inherited.at(c, i)
+        if c.find_index_info(index_infos, c.key_type(info)).is_none() { both.push(info) }
+    }
+    if both.len() == index_infos.count.to_u64() { index_infos } else { c.new_index_infos(both) }
+}
+
+/// Propagates members resolved by `get_declared_property_of_resolving_type`.
+priv fn Checker.propagate_resolved_declared_members(mut c: Checker, p: Program, r: ResolvingObjectType) {
+    let layout = c.lazy_layout(c.lazy_state(r.type_id))
+    for i in 0..c.at(p).table_len(r.resolved_members) {
+        let a = c.at(p)
+        let symbol = a.table_symbol(r.resolved_members, i)
+        if a.table_find(c.layout_members(layout), a.name_at(a.symbol_name(symbol))) is .Some(index) {
+            c.set_property_at(r.type_id, layout, index, symbol)
+        }
+    }
+}
+
+/// Types whose base types have the same members share a layout.
+priv fn Checker.get_member_layout(mut c: Checker, p: Program, t: TypeId, base_types: Types) -> MemberLayoutId {
+    if c.object_flags(t) & ObjectFlags.Reference == 0 { return c.create_member_layout(p, t, base_types) }
+    let source = c.get_target_type(t)
+    let key = c.get_member_layout_key(p, source, base_types)
+    let known = c.cache.get(key)
+    if known != 0 { return MemberLayoutId { ix: known } }
+    let layout = c.create_member_layout(p, source, base_types)
+    c.cache.set(key, layout.ix)
+    layout
+}
+
+priv fn Checker.get_member_layout_key(mut c: Checker, p: Program, t: TypeId, base_types: Types) -> CacheKey {
+    // Late binding may add new declared members, so include the declared member count in the key
+    let key = CacheKey.of(.MemberLayout, t.ix).with(c.at(p).table_len(c.declared_members(t)), base_types.count)
+    for i in 0..base_types.count {
+        let base_type = base_types.at(c, i)
+        if c.object_flags(base_type) & ObjectFlags.Reference != 0 {
+            c.resolve_structured_type_members(p, base_type)
+            key = key.with(1, c.lazy_layout(c.lazy_state(base_type)).ix)
+        } else { key = key.with(0, base_type.ix) }
+    }
+    key
+}
+
+/// A layout that is being made.
+priv struct LayoutBuilder {
+    priv members: ast.TableId
+    priv base_indices: Vec<u32>
+}
+
+priv fn Checker.create_member_layout(mut c: Checker, p: Program, t: TypeId, base_types: Types) -> MemberLayoutId {
+    // The declared members come first. They are on `scratch` until all base types are resolved, because then the table
+    // can be made in its final size.
+    let start = c.scratch.len()
+    let declared = c.declared_members(t)
+    for i in 0..c.at(p).table_len(declared) {
+        let (symbol, id) = (c.at(p).table_symbol(declared, i), c.at(p).table_entry_name(declared, i))
+        if c.is_named_member(p, symbol, id) { c.scratch.push(symbol.ix) }
+    }
+    let end = c.scratch.len()
+    let count = (end - start).to_u32()
+    for i in 0..base_types.count {
+        let base_type = base_types.at(c, i)
+        count += if c.has_layout(base_type) {
+            c.resolve_structured_type_members(p, base_type)
+            c.layout_member_count(c.lazy_layout(c.lazy_state(base_type)))
+        } else { c.get_properties_of_type(p, base_type).count }
+    }
+    let b = LayoutBuilder { members: ast.TableId.NONE, base_indices: [] }
+    if count != 0 { b.members = c.own.new_symbol_table_with_capacity(count.to_u64()) }
+    b.base_indices.reserve(count.to_u64())
+    for i in start..end {
+        let symbol = ast.SymbolId { ix: c.scratch[i] }
+        c.add_layout_member(p, mut b, symbol, c.at(p).name_at(c.at(p).symbol_name(symbol)), 0)
+    }
+    c.scratch.truncate(start)
+    for i in 0..base_types.count {
+        let base_type = base_types.at(c, i)
+        if c.has_layout(base_type) {
+            let inherited = c.layout_members(c.lazy_layout(c.lazy_state(base_type)))
+            for j in 0..c.at(p).table_len(inherited) {
+                let (symbol, name) = (c.at(p).table_symbol(inherited, j), c.at(p).table_entry_name(inherited, j))
+                if !c.is_static_private_identifier_property(p, symbol) { c.add_layout_member(p, mut b, symbol, name, i + 1) }
+            }
+        } else {
+            let inherited = c.get_properties_of_type(p, base_type)
+            for j in 0..inherited.count {
+                let symbol = inherited.at(c, j)
+                if c.is_static_private_identifier_property(p, symbol) { continue }
+                c.add_layout_member(p, mut b, symbol, c.at(p).name_at(c.at(p).symbol_name(symbol)), i + 1)
+            }
+        }
+    }
+    c.new_member_layout(b.members, b.base_indices)
+}
+
+priv fn Checker.has_layout(c: Checker, t: TypeId) -> bool {
+    c.object_flags(t) & (ObjectFlags.Reference | ObjectFlags.ClassOrInterface) != 0
+}
+
+/// Adds a member if there is none with its name. `base` is one more than the place of its base type, or 0.
+@inline(always)
+priv fn Checker.add_layout_member(mut c: Checker, p: Program, mut b: LayoutBuilder, symbol: ast.SymbolId, name: ast.Name, base: u32) {
+    if c.at(p).table_find(b.members, name).is_some() { return }
+    c.own.table_set_shared(p.files, b.members, name, symbol)
+    b.base_indices.push(base)
+}

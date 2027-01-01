@@ -1,0 +1,176 @@
+/// The signatures of declarations, and names that are known only when their expression is checked (Go `checker.go`).
+namespace checker
+
+pub fn Checker.get_signatures_of_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> Signatures {
+    let declarations = c.at(p).declarations(symbol)
+    let result: Vec<SignatureId> = []
+    for i in 0..declarations.count {
+        let a = c.at(p)
+        let declaration = a.at(declarations, i)
+        if !a.is_function_like(declaration) { continue }
+        // Don't include signature if node is the implementation of an overloaded function. A node is considered
+        // an implementation node if it has a body and the previous node is of the same kind and immediately
+        // precedes the implementation node (i.e. has the same parent and ends where the implementation starts).
+        if i > 0 && a.body(declaration).is_some() {
+            let previous = a.at(declarations, i - 1)
+            if a.up(declaration) == a.up(previous)
+                && a.kind(declaration) == a.kind(previous)
+                && (a.pos(declaration) == a.end(previous) || a.flags(previous) & ast.NodeFlags.Reparsed != 0) { continue }
+        }
+        // If this is a function or method declaration, get the signature from the @type tag for the sake of optional parameters.
+        // Exclude contextually-typed kinds because we already apply the @type tag to the context, plus applying it here to the
+        // initializer would suppress checks that the two are compatible.
+        let full = c.get_signature_of_full_signature_type(p, declaration)
+        result.push(full ?? c.get_signature_from_declaration(p, declaration))
+    }
+    if result.is_empty() { Signatures.NONE } else { c.new_signatures(result) }
+}
+
+pub fn Checker.get_signature_from_declaration(mut c: Checker, p: Program, declaration: ast.NodeId) -> SignatureId {
+    if c.resolved_signature(declaration) is .Some(known) { return known }
+    let kind = c.at(p).kind(declaration)
+    let flags = SignatureFlags.None
+    let iife = c.at(p).get_immediately_invoked_function_expression(declaration)
+    if iife.is_none() && c.is_untyped_signature_in_js_file(p, declaration) { flags |= SignatureFlags.IsUntypedSignatureInJSFile }
+    let nodes = c.at(p).parameters(declaration)
+    let parameters: Vec<ast.SymbolId> = []
+    let this_parameter = ast.SymbolId.NONE
+    let min_argument_count = 0u32
+    for i in 0..nodes.count {
+        let parameter = c.at(p).at(nodes, i)
+        let declared = c.at(p).symbol(parameter)
+        let symbol = declared
+        // Include parameter symbol instead of property symbol in the signature
+        if c.at(p).symbol_flags(symbol) & ast.SymbolFlags.Property != 0
+            && !c.at(p).is_binding_pattern(c.at(p).parameter_declaration_name(parameter)) {
+            symbol = c.resolve_name(p, parameter, c.at(p).name_at(c.at(p).symbol_name(symbol)), ast.SymbolFlags.Value, .None, .{})
+        }
+        let a = c.at(p)
+        if i == 0 && a.same_text(a.symbol_name(symbol), ast.NameId.THIS) { this_parameter = declared } else { parameters.push(symbol) }
+        let type_node = a.type_node(parameter)
+        if type_node is .Some(node) && a.kind(node) == .LiteralType { flags |= SignatureFlags.HasLiteralTypes }
+        // Record a new minimum argument count if this is not an optional parameter
+        let is_optional = a.has_question_token(parameter)
+            || a.initializer(parameter).is_some()
+            || a.is_rest_parameter(parameter)
+            || iife is .Some(call) && parameters.len() > a.arguments(call).count.to_u64() && type_node.is_none()
+        if !is_optional { min_argument_count = parameters.len().to_u32() }
+    }
+    // If only one accessor includes a this-type annotation, the other behaves as if it had the same type annotation
+    if kind is .GetAccessor | .SetAccessor && c.has_bindable_name(p, declaration) && this_parameter == ast.SymbolId.NONE {
+        let symbol = c.get_symbol_of_declaration(p, declaration)
+        let other = c.at(p).get_declaration_of_kind(symbol, if kind == .GetAccessor { .SetAccessor } else { .GetAccessor })
+        if other is .Some(accessor) { this_parameter = c.get_annotated_accessor_this_parameter(p, accessor) }
+    }
+    let type_parameters = if kind == .Constructor {
+        c.local_type_parameters(c.get_declared_type_of_constructor(p, declaration))
+    } else { c.get_type_parameters_from_declaration(p, declaration) }
+    let a = c.at(p)
+    if a.has_rest_parameter(declaration) { flags |= SignatureFlags.HasRestParameter }
+    if kind is .ConstructorType | .Constructor | .ConstructSignature { flags |= SignatureFlags.Construct }
+    let is_abstract = kind == .ConstructorType && a.has_syntactic_modifier(declaration, ast.ModifierFlags.Abstract)
+        || kind == .Constructor && a.has_syntactic_modifier(a.up(declaration), ast.ModifierFlags.Abstract)
+    if is_abstract { flags |= SignatureFlags.Abstract }
+    let list = if parameters.is_empty() { Symbols.NONE } else { c.new_symbols(parameters) }
+    let signature = c.new_signature(flags, .{
+        declaration: .Some(declaration),
+        type_parameters,
+        this_parameter,
+        parameters: list,
+        min_argument_count,
+    })
+    c.set_resolved_signature(declaration, .Some(signature))
+    signature
+}
+
+/// The type of the class that a constructor is in.
+pub fn Checker.get_declared_type_of_constructor(mut c: Checker, p: Program, declaration: ast.NodeId) -> TypeId {
+    let class_symbol = c.get_merged_symbol(p, c.at(p).symbol(c.at(p).up(declaration)))
+    c.get_declared_type_of_class_or_interface(p, class_symbol)
+}
+
+priv fn Checker.is_untyped_signature_in_js_file(mut c: Checker, p: Program, declaration: ast.NodeId) -> bool {
+    let a = c.at(p)
+    if !a.is_in_js_file(declaration) { return false }
+    let can_have_context = a.kind(declaration) is .FunctionExpression
+        | .ArrowFunction
+        | .MethodDeclaration
+        | .GetAccessor
+        | .SetAccessor
+        | .FunctionDeclaration
+        | .Constructor
+    if !can_have_context { return false }
+    for ix in a.view_nodes(a.parameters(declaration)) { if a.type_node(ast.NodeId { ix }).is_some() { return false } }
+    c.get_contextual_type(p, declaration, ContextFlags.Signature).is_none()
+}
+
+pub fn Checker.get_type_parameters_from_declaration(mut c: Checker, p: Program, declaration: ast.NodeId) -> Types {
+    if c.get_signature_of_full_signature_type(p, declaration) is .Some(sig) { return c.signature_type_parameters(sig) }
+    let nodes = c.at(p).type_parameters(declaration)
+    if nodes.count == 0 { return Types.NONE }
+    let result: Vec<TypeId> = []
+    for i in 0..nodes.count {
+        let t = c.get_declared_type_of_type_parameter(c.at(p).symbol(c.at(p).at(nodes, i)))
+        if !result.contains(t) { result.push(t) }
+    }
+    c.new_types(result)
+}
+
+pub fn Checker.get_annotated_accessor_this_parameter(c: Checker, p: Program, accessor: ast.NodeId) -> ast.SymbolId {
+    if c.get_accessor_this_parameter(p, accessor) is .Some(parameter) { c.at(p).symbol(parameter) } else { ast.SymbolId.NONE }
+}
+
+pub fn Checker.get_accessor_this_parameter(c: Checker, p: Program, accessor: ast.NodeId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    let count: u32 = if a.kind(accessor) == .GetAccessor { 1 } else { 2 }
+    if a.parameters(accessor).count == count { a.get_this_parameter(accessor) } else { .None }
+}
+
+/// Whether a declaration has an early-bound name or a dynamic name that can be late-bound.
+pub fn Checker.has_bindable_name(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    !c.at(p).has_dynamic_name(node) || c.has_late_bindable_name(p, node)
+}
+
+/// Whether a declaration has a late-bindable dynamic name.
+pub fn Checker.has_late_bindable_name(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    c.at(p).get_name_of_declaration(node) is .Some(name) && c.is_late_bindable_name(p, name)
+}
+
+/// Whether a declaration name is definitely late-bindable.
+/// A declaration name is only late-bindable if:
+/// - It is a `ComputedPropertyName`.
+/// - Its expression is an `Identifier` or either a `PropertyAccessExpression` an
+/// `ElementAccessExpression` consisting only of these same three types of nodes.
+/// - The type of its expression is a string or numeric literal type, or is a `unique symbol` type.
+pub fn Checker.is_late_bindable_name(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    c.get_type_of_late_bindable_name(p, node) is .Some(t) && c.is_type_usable_as_property_name(t)
+}
+
+pub fn Checker.has_late_bindable_index_signature(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    c.at(p).get_name_of_declaration(node) is .Some(name) && c.is_late_bindable_index_signature(p, name)
+}
+
+pub fn Checker.is_late_bindable_index_signature(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    c.get_type_of_late_bindable_name(p, node) is .Some(t) && c.is_type_usable_as_index_signature_declaration(p, t)
+}
+
+/// The type of the expression in a name that is an entity name, as Go's `isLateBindableAST` demands.
+priv fn Checker.get_type_of_late_bindable_name(mut c: Checker, p: Program, node: ast.NodeId) -> Option<TypeId> {
+    let a = c.at(p)
+    match a.kind(node) {
+        .ComputedPropertyName => {
+            if !a.is_entity_name_expression(a.computed_property_name_expression(node)) { return .None }
+            .Some(c.check_computed_property_name(p, node))
+        }
+        .ElementAccessExpression => {
+            let argument = a.element_access_expression_argument_expression(node)
+            if !a.is_entity_name_expression(argument) { return .None }
+            .Some(c.check_expression_cached(p, argument))
+        }
+        _ => .None
+    }
+}
+
+pub fn Checker.is_type_usable_as_index_signature_declaration(mut c: Checker, p: Program, t: TypeId) -> bool {
+    c.is_type_assignable_to(p, t, c.string_number_symbol_type)
+}

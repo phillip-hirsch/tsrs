@@ -1,0 +1,285 @@
+/// Signatures, index infos and symbols with other types in the place of type parameters, and the members of anonymous
+/// types (Go `checker.go`).
+namespace checker
+
+@inline(always)
+pub fn Checker.instantiate_signature(mut c: Checker, p: Program, sig: SignatureId, m: MapperId) -> SignatureId {
+    c.instantiate_signature_ex(p, sig, m, m == c.permissive_mapper)
+}
+
+pub fn Checker.instantiate_signature_ex(mut c: Checker, p: Program, sig: SignatureId, m: MapperId, erase_type_parameters: bool) -> SignatureId {
+    let type_parameters = c.signature_type_parameters(sig)
+    let fresh_type_parameters = Types.NONE
+    let mapper = m
+    if type_parameters.count != 0 && !erase_type_parameters {
+        // First create a fresh set of type parameters, then include a mapping from the old to the
+        // new type parameters in the mapper function. Finally store this mapper in the new type
+        // parameters such that we can use it when instantiating constraints.
+        let fresh: Vec<TypeId> = []
+        for i in 0..type_parameters.count { fresh.push(c.clone_type_parameter(type_parameters.at(c, i))) }
+        fresh_type_parameters = c.new_types(fresh)
+        mapper = c.combine_type_mappers(c.new_type_mapper(type_parameters, fresh_type_parameters), m)
+        for parameter in fresh { c.set_mapper(parameter, mapper) }
+    }
+    // Don't compute the return type and the type predicate now,
+    // because using `mapper` now could trigger inferences to become fixed. (See `create_inference_context`.)
+    // See GH#17600.
+    let this_parameter = c.instantiate_symbol(p, c.this_parameter(sig), mapper)
+    let parameters = c.instantiate_symbols(p, c.parameters(sig), mapper)
+    let result = c.new_signature(c.signature_flags(sig) & SignatureFlags.PropagatingFlags, .{
+        declaration: c.signature_declaration(sig),
+        type_parameters: fresh_type_parameters,
+        this_parameter,
+        parameters,
+        min_argument_count: c.min_argument_count(sig),
+    })
+    c.set_signature_target(result, sig)
+    c.set_signature_mapper(result, mapper)
+    result
+}
+
+pub fn Checker.instantiate_index_info(mut c: Checker, p: Program, info: IndexInfoId, m: MapperId) -> IndexInfoId {
+    let value_type = c.instantiate_type(p, c.value_type(info), m)
+    if value_type == c.value_type(info) { return info }
+    let known = c.index_info(info)
+    c.new_index_info(.{ key_type: known.key_type, value_type, is_readonly: known.is_readonly, declaration: known.declaration }, c.index_components(info))
+}
+
+pub fn Checker.resolve_anonymous_type_members(mut c: Checker, p: Program, t: TypeId) {
+    if c.instantiation_target(t) is .Some(target) { return c.resolve_instantiated_anonymous_type_members(p, t, target) }
+    let symbol = c.get_merged_symbol(p, c.type_symbol(t))
+    let flags = c.at(p).symbol_flags(symbol)
+    if flags & ast.SymbolFlags.TypeLiteral != 0 {
+        c.set_structured_type_members(p, t, ast.TableId.NONE, Signatures.NONE, Signatures.NONE, IndexInfos.NONE)
+        let members = c.get_members_of_symbol(p, symbol)
+        let calls = c.get_signatures_of_member(p, members, ast.NameId.CALL)
+        let constructs = c.get_signatures_of_member(p, members, ast.NameId.NEW)
+        let index_infos = c.get_index_infos_of_symbol(p, symbol)
+        return c.set_structured_type_members(p, t, members, calls, constructs, index_infos)
+    }
+    // Combinations of function, class, enum and module
+    let members = c.get_exports_of_symbol(p, symbol)
+    if symbol == c.global_this_symbol { members = c.select_global_variables(p, members) }
+    let base_constructor_index_info: Option<IndexInfoId> = .None
+    if flags & ast.SymbolFlags.Class != 0 {
+        let class_type = c.get_declared_type_of_class_or_interface(p, symbol)
+        let base_constructor_type = c.get_base_constructor_type_of_class(p, class_type)
+        if c.flags(base_constructor_type) & (TypeFlags.Object | TypeFlags.Intersection | TypeFlags.TypeVariable) != 0 {
+            members = c.inherit_static_members(p, members, base_constructor_type)
+        } else if base_constructor_type == c.any_type { base_constructor_index_info = .Some(c.any_base_type_index_info) }
+    }
+    c.set_structured_type_members(p, t, members, Signatures.NONE, Signatures.NONE, IndexInfos.NONE)
+    let index_symbol = c.at(p).table_get(members, c.at(p).name_at(ast.NameId.INDEX))
+    if index_symbol != ast.SymbolId.NONE {
+        let index_infos = c.get_index_infos_of_index_symbol(p, index_symbol, members)
+        c.set_index_infos(t, index_infos)
+    } else {
+        let index_infos: Vec<IndexInfoId> = []
+        if base_constructor_index_info is .Some(info) { index_infos.push(info) }
+        if flags & ast.SymbolFlags.Enum != 0 && c.has_numeric_members(p, t, symbol) { index_infos.push(c.enum_number_index_info) }
+        if !index_infos.is_empty() { c.set_index_infos(t, c.new_index_infos(index_infos)) }
+    }
+    // We resolve the members before computing the signatures because a signature may use
+    // typeof with a qualified name expression that circularly references the type we are
+    // in the process of resolving (see issue #6072). The temporarily empty signature list
+    // will never be observed because a qualified name can't reference signatures.
+    if flags & (ast.SymbolFlags.Function | ast.SymbolFlags.Method) != 0 {
+        let signatures = c.get_signatures_of_symbol(p, symbol)
+        c.set_type_signatures(t, signatures, Signatures.NONE)
+    }
+    // And likewise for construct signatures for classes
+    if flags & ast.SymbolFlags.Class != 0 {
+        let class_type = c.get_declared_type_of_class_or_interface(p, symbol)
+        let signatures = c.get_signatures_of_member(p, c.at(p).symbol_members(symbol), ast.NameId.CONSTRUCTOR)
+        if signatures.count == 0 { signatures = c.get_default_construct_signatures(p, class_type) }
+        if signatures.count != 0 { c.set_type_signatures(t, c.call_signatures(t), signatures) }
+    }
+}
+
+priv fn Checker.resolve_instantiated_anonymous_type_members(mut c: Checker, p: Program, t: TypeId, target: TypeId) {
+    c.set_structured_type_members(p, t, ast.TableId.NONE, Signatures.NONE, Signatures.NONE, IndexInfos.NONE)
+    let mapper = c.mapper(t)
+    let members = c.create_instantiated_symbol_table(p, c.get_properties_of_object_type(p, target), mapper)
+    let calls = c.instantiate_signatures(p, c.get_signatures_of_type(p, target, .Call), mapper)
+    let constructs = c.instantiate_signatures(p, c.get_signatures_of_type(p, target, .Construct), mapper)
+    let index_infos = c.instantiate_index_infos(p, c.get_index_infos_of_type(p, target), mapper)
+    c.set_structured_type_members(p, t, members, calls, constructs, index_infos)
+}
+
+/// The members of `globalThis`: without what `let`, `const` and `class` declare, and without ambient modules.
+priv fn Checker.select_global_variables(mut c: Checker, p: Program, members: ast.TableId) -> ast.TableId {
+    let result = c.own.new_symbol_table()
+    for i in 0..c.at(p).table_len(members) {
+        let a = c.at(p)
+        let symbol = a.table_symbol(members, i)
+        let flags = a.symbol_flags(symbol)
+        if flags & ast.SymbolFlags.BlockScoped != 0 { continue }
+        if flags & ast.SymbolFlags.ValueModule != 0 && c.has_only_ambient_modules(p, symbol) { continue }
+        c.own.table_set_shared(p.files, result, a.name_at(a.symbol_name(symbol)), symbol)
+    }
+    result
+}
+
+priv fn Checker.has_only_ambient_modules(c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    let declarations = a.view_nodes(a.declarations(symbol))
+    !declarations.is_empty() && declarations.all { ix => a.is_ambient_module(ast.NodeId { ix }) }
+}
+
+/// The static members of a class with those of its base class.
+priv fn Checker.inherit_static_members(mut c: Checker, p: Program, members: ast.TableId, base_constructor_type: TypeId) -> ast.TableId {
+    // Base static members are usually all shadowed (e.g. 'prototype'), in which case
+    // the exports table can be used as is.
+    let base_props = c.get_properties_of_type(p, base_constructor_type)
+    let i = 0u32
+    while i < base_props.count && !c.is_inherited_member(p, members, base_props.at(c, i)) { i += 1 }
+    if i == base_props.count { return members }
+    let all = if members == ast.TableId.NONE { c.own.new_symbol_table() } else { c.own.clone_table_shared(p.files, members) }
+    c.add_inherited_members(p, all, base_props, i)
+    all
+}
+
+priv fn Checker.has_numeric_members(mut c: Checker, p: Program, t: TypeId, symbol: ast.SymbolId) -> bool {
+    if c.flags(c.get_declared_type_of_symbol(p, symbol)) & TypeFlags.Enum != 0 { return true }
+    let properties = c.get_properties(p, t)
+    for i in 0..properties.count {
+        if c.flags(c.get_type_of_symbol(p, properties.at(c, i))) & TypeFlags.NumberLike != 0 { return true }
+    }
+    false
+}
+
+pub fn Checker.create_instantiated_symbol_table(mut c: Checker, p: Program, symbols: Symbols, m: MapperId) -> ast.TableId {
+    if symbols.count == 0 { return ast.TableId.NONE }
+    let result = c.own.new_symbol_table_with_capacity(symbols.count.to_u64())
+    for i in 0..symbols.count {
+        let symbol = symbols.at(c, i)
+        let instantiated = c.instantiate_symbol(p, symbol, m)
+        c.own.table_set_shared(p.files, result, c.at(p).name_at(c.at(p).symbol_name(symbol)), instantiated)
+    }
+    result
+}
+
+pub fn Checker.instantiate_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId, m: MapperId) -> ast.SymbolId {
+    if symbol == ast.SymbolId.NONE || m == MapperId.NONE { return symbol }
+    if c.maps_this_only(m) && c.is_thisless(p, symbol) { return symbol }
+    // If the type of the symbol is already resolved, and if that type could not possibly
+    // be affected by instantiation, simply return the symbol itself.
+    if c.resolved_type_of_symbol(symbol) is .Some(t) && !c.could_contain_type_variables(p, t) {
+        if c.at(p).symbol_flags(symbol) & ast.SymbolFlags.SetAccessor == 0 { return symbol }
+        // If we're a setter, check the write type.
+        if c.write_type_of_links(symbol) is .Some(w) && !c.could_contain_type_variables(p, w) { return symbol }
+    }
+    let check_flags = c.at(p).symbol_check_flags(symbol)
+    let target = symbol
+    let mapper = m
+    if check_flags & ast.CheckFlags.Instantiated != 0 {
+        // If symbol being instantiated is itself a instantiation, fetch the original target and combine the
+        // type mappers. This ensures that original type identities are properly preserved and that aliases
+        // always reference a non-aliases.
+        target = c.symbol_target(symbol)
+        mapper = c.combine_type_mappers(c.symbol_mapper(symbol), m)
+        check_flags = c.at(p).symbol_check_flags(target)
+    }
+    // Create a new transient symbol that shares the underlying data with the original symbol.
+    let kept = ast.CheckFlags.Readonly | ast.CheckFlags.Late | ast.CheckFlags.OptionalParameter | ast.CheckFlags.RestParameter
+    let result = c.new_shared_data_symbol(p, target, ast.CheckFlags.Instantiated | check_flags & kept)
+    c.set_symbol_target(result, target)
+    c.set_symbol_mapper(result, mapper)
+    c.set_name_type_of_links(result, c.name_type_of_links(symbol))
+    result
+}
+
+/// Returns true if the parameter or class/interface member given by the symbol is free of "this" references. The
+/// function may return false for symbols that are actually free of "this" references because it is not
+/// feasible to perform a complete analysis in all cases. In particular, property members with types
+/// inferred from their initializers and function members with inferred return types are conservatively
+/// assumed not to be free of "this" references.
+pub fn Checker.is_thisless(c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    let declarations = a.declarations(symbol)
+    if declarations.count != 1 { return false }
+    let declaration = a.at(declarations, 0)
+    match a.kind(declaration) {
+        .Parameter | .PropertyDeclaration | .PropertySignature => is_thisless_variable_like_declaration(a, declaration)
+        .MethodDeclaration | .MethodSignature | .Constructor | .GetAccessor | .SetAccessor => is_thisless_function_like_declaration(a, declaration)
+        _ => false
+    }
+}
+
+/// A variable-like declaration is free of this references if it has a type annotation
+/// that is thisless, or if it has no type annotation and no initializer (and is thus of type any).
+priv fn is_thisless_variable_like_declaration(a: ast.Ast<ast.Both>, node: ast.NodeId) -> bool {
+    if a.type_node(node) is .Some(type_node) { is_thisless_type(a, type_node) } else { a.initializer(node).is_none() }
+}
+
+/// A type is free of this references if it's the any, string, number, boolean, symbol, or void keyword, a string
+/// literal type, an array with an element type that is free of this references, or a type reference that is
+/// free of this references.
+priv fn is_thisless_type(a: ast.Ast<ast.Both>, node: ast.NodeId) -> bool {
+    match a.kind(node) {
+        .AnyKeyword
+        | .UnknownKeyword
+        | .StringKeyword
+        | .NumberKeyword
+        | .BigIntKeyword
+        | .BooleanKeyword
+        | .SymbolKeyword
+        | .ObjectKeyword
+        | .VoidKeyword
+        | .UndefinedKeyword
+        | .NeverKeyword
+        | .LiteralType => true
+        .ArrayType => is_thisless_type(a, a.array_type_node_element_type(node))
+        .TypeReference => a.view_nodes(a.type_arguments(node)).all { ix => is_thisless_type(a, ast.NodeId { ix }) }
+        _ => false
+    }
+}
+
+/// A function-like declaration is considered free of `this` references if it has a return type
+/// annotation that is free of this references and if each parameter is thisless and if
+/// each type parameter (if present) is thisless.
+priv fn is_thisless_function_like_declaration(a: ast.Ast<ast.Both>, node: ast.NodeId) -> bool {
+    let has_thisless_return = a.kind(node) == .Constructor || a.type_node(node) is .Some(return_type) && is_thisless_type(a, return_type)
+    has_thisless_return
+        && a.view_nodes(a.parameters(node)).all { ix => is_thisless_variable_like_declaration(a, ast.NodeId { ix }) }
+        && a.view_nodes(a.type_parameters(node)).all { ix => is_thisless_type_parameter(a, ast.NodeId { ix }) }
+}
+
+/// A type parameter is thisless if its constraint is thisless, or if it has no constraint.
+priv fn is_thisless_type_parameter(a: ast.Ast<ast.Both>, node: ast.NodeId) -> bool {
+    a.type_parameter_declaration_constraint(node) is .None || is_thisless_type(a, core.unwrap(a.type_parameter_declaration_constraint(node)))
+}
+
+/// The construct signatures of a class without a constructor: those of its base class.
+priv fn Checker.get_default_construct_signatures(mut c: Checker, p: Program, class_type: TypeId) -> Signatures {
+    let base_constructor_type = c.get_base_constructor_type_of_class(p, class_type)
+    let base_signatures = c.get_signatures_of_type(p, base_constructor_type, .Construct)
+    let declaration = c.at(p).get_class_like_declaration_of_symbol(c.type_symbol(class_type))
+    let is_abstract = declaration is .Some(d) && c.at(p).has_syntactic_modifier(d, ast.ModifierFlags.Abstract)
+    let type_parameters = c.local_type_parameters(class_type)
+    if base_signatures.count == 0 {
+        let flags = SignatureFlags.Construct | (if is_abstract { SignatureFlags.Abstract } else { 0 })
+        return c.new_signatures([c.new_signature(flags, .{ type_parameters, return_type: .Some(class_type) })])
+    }
+    let base_type_node = core.unwrap(c.get_base_type_node_of_class(p, class_type))
+    let is_java_script = declaration is .Some(d) && c.at(p).is_in_js_file(d)
+    let type_arguments = c.get_type_arguments_from_node(p, base_type_node)
+    let result: Vec<SignatureId> = []
+    for i in 0..base_signatures.count {
+        let base = base_signatures.at(c, i)
+        let base_parameters = c.signature_type_parameters(base)
+        let min_type_argument_count = c.get_min_type_argument_count(p, base_parameters)
+        let fits = type_arguments.count >= min_type_argument_count && type_arguments.count <= base_parameters.count
+        if !is_java_script && !fits { continue }
+        let sig = if base_parameters.count != 0 {
+            let filled = c.fill_missing_type_arguments(p, type_arguments, base_parameters, min_type_argument_count, is_java_script)
+            c.create_signature_instantiation(p, base, filled)
+        } else { c.clone_signature(base) }
+        c.set_signature_type_parameters(sig, type_parameters)
+        c.set_resolved_return_type(sig, class_type)
+        let flags = c.signature_flags(sig) & ~SignatureFlags.Abstract
+        c.set_signature_flags(sig, if is_abstract { flags | SignatureFlags.Abstract } else { flags })
+        result.push(sig)
+    }
+    if result.is_empty() { Signatures.NONE } else { c.new_signatures(result) }
+}

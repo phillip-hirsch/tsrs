@@ -1,0 +1,396 @@
+/// Union types (Go checker.go, from `getUnionType` to `removeConstrainedTypeVariables`). Lists of types are on the
+/// stack of type_stack.blood.
+namespace checker
+
+/// What a union was made from.
+@derive(Copy)
+priv enum UnionOrigin {
+    Plain
+    Type(TypeId)
+    /// A union of the types from this place to the end of the stack. Go makes it before it looks whether the union is
+    /// known. Here it is made only for a new union.
+    Union(u64)
+}
+
+pub fn Checker.get_union_or_intersection_type(
+    mut c: Checker,
+    p: Program,
+    types: [TypeId],
+    is_union: bool,
+    union_reduction: UnionReduction,
+) -> TypeId {
+    if is_union { return c.get_union_type_ex(p, types, union_reduction, AliasId.NONE, .None) }
+    c.get_intersection_type(p, types)
+}
+
+pub fn Checker.get_union_type(mut c: Checker, p: Program, types: [TypeId]) -> TypeId {
+    c.get_union_type_ex(p, types, .Literal, AliasId.NONE, .None)
+}
+
+pub fn Checker.get_union_type_ex(
+    mut c: Checker,
+    p: Program,
+    types: [TypeId],
+    union_reduction: UnionReduction,
+    alias: AliasId,
+    origin: Option<TypeId>,
+) -> TypeId {
+    let from = c.scratch.len()
+    c.push_all_types(types)
+    c.union_of_stack(p, from, union_reduction, alias, origin)
+}
+
+/// Go `getUnionTypeEx` for the list from `from`, which it takes off the stack.
+///
+/// The types are sorted, and each is kept once. With `Subtype` only those stay that aren't subtypes of others. That is
+/// expensive for large unions, and it is possible only if the types are known not to refer to the union itself, as it
+/// is with the unions that expressions make, such as array literals and `||` and `?:`. A named type can refer to
+/// itself, so its declaration can't be reduced by subtypes: `type Item = string | (() => Item)`.
+pub fn Checker.union_of_stack(
+    mut c: Checker,
+    p: Program,
+    from: u64,
+    union_reduction: UnionReduction,
+    alias: AliasId,
+    origin: Option<TypeId>,
+) -> TypeId {
+    let count = c.scratch.len() - from
+    if count == 0 { return c.never_type }
+    let first = c.stacked_type(from)
+    if count == 1 {
+        c.scratch.truncate(from)
+        return first
+    }
+    // A union with one more type, such as `undefined`, is frequent, so it has a cache of its own.
+    if count == 2 && origin.is_none() {
+        let second = c.stacked_type(from + 1)
+        if (c.flags(first) | c.flags(second)) & TypeFlags.Union != 0 {
+            let (id1, id2) = (std.num.min(first.ix, second.ix), std.num.max(first.ix, second.ix))
+            let key = c.with_alias(CacheKey.of(.UnionOfUnion, union_reduction.tag().to_u32()).with(id1, id2), alias)
+            if c.cached_type(key) is .Some(known) {
+                c.scratch.truncate(from)
+                return known
+            }
+            let t = c.get_union_type_worker(p, from, union_reduction, alias, .None)
+            c.cache.set(key, t.ix)
+            return t
+        }
+    }
+    c.get_union_type_worker(p, from, union_reduction, alias, origin)
+}
+
+/// Takes the list from `from` off the stack.
+priv fn Checker.get_union_type_worker(
+    mut c: Checker,
+    p: Program,
+    from: u64,
+    union_reduction: UnionReduction,
+    alias: AliasId,
+    origin: Option<TypeId>,
+) -> TypeId {
+    let set = c.scratch.len()
+    let includes = c.add_types_to_union(p, from)
+    let result: Option<TypeId> = if union_reduction == .Unset { .None } else { c.reduce_union(p, set, includes, union_reduction) }
+    let t = result ?? c.union_of_set(p, from, set, includes, alias, origin)
+    c.scratch.truncate(from)
+    t
+}
+
+/// The part of Go `getUnionTypeWorker` that reduces the set from `set`. It returns the type if the union isn't one.
+priv fn Checker.reduce_union(
+    mut c: Checker,
+    p: Program,
+    set: u64,
+    includes: u32,
+    union_reduction: UnionReduction,
+) -> Option<TypeId> {
+    if includes & TypeFlags.AnyOrUnknown != 0 {
+        if includes & TypeFlags.Any == 0 { return .Some(c.unknown_type) }
+        if includes & TypeFlags.IncludesWildcard != 0 { return .Some(c.wildcard_type) }
+        if includes & TypeFlags.IncludesError != 0 { return .Some(c.error_type) }
+        return .Some(c.any_type)
+    }
+    // Of `undefined_type` and `missing_type` only the first stays.
+    if includes & TypeFlags.Undefined != 0
+        && c.scratch.len() - set >= 2
+        && c.stacked_type(set) == c.undefined_type
+        && c.stacked_type(set + 1) == c.missing_type { c.drop_stacked_type(set + 1) }
+    if includes & (TypeFlags.Enum | TypeFlags.Literal | TypeFlags.UniqueESSymbol | TypeFlags.TemplateLiteral | TypeFlags.StringMapping) != 0
+        || includes & TypeFlags.Void != 0 && includes & TypeFlags.Undefined != 0 {
+        c.remove_redundant_literal_types(p, set, includes, union_reduction == .Subtype)
+    }
+    if includes & TypeFlags.StringLiteral != 0 && includes & (TypeFlags.TemplateLiteral | TypeFlags.StringMapping) != 0 {
+        c.remove_string_literals_matched_by_template_literals(p, set)
+    }
+    if includes & TypeFlags.IncludesConstrainedTypeVariable != 0 { c.remove_constrained_type_variables(p, set) }
+    if union_reduction == .Subtype && !c.remove_subtypes(p, set, includes & TypeFlags.Object != 0) {
+        return .Some(c.error_type)
+    }
+    if c.scratch.len() > set { return .None }
+    let is_widening = includes & TypeFlags.IncludesNonWideningType == 0
+    if includes & TypeFlags.Null != 0 { return .Some(if is_widening { c.null_widening_type } else { c.null_type }) }
+    if includes & TypeFlags.Undefined != 0 { return .Some(if is_widening { c.undefined_widening_type } else { c.undefined_type }) }
+    .Some(c.never_type)
+}
+
+/// The rest of Go `getUnionTypeWorker`: the union of the set from `set`, which was made from the types from `from`.
+priv fn Checker.union_of_set(
+    mut c: Checker,
+    p: Program,
+    from: u64,
+    set: u64,
+    includes: u32,
+    alias: AliasId,
+    origin: Option<TypeId>,
+) -> TypeId {
+    let named = c.scratch.len()
+    let made_from: UnionOrigin = if origin is .Some(t) { .Type(t) } else { .Plain }
+    if origin.is_none() && includes & TypeFlags.Union != 0 {
+        for i in from..set { c.add_named_unions(named, c.stacked_type(i)) }
+        // For each type of the set a word that says whether a named union has it.
+        let marks = c.scratch.len()
+        for _ in set..named { c.scratch.push(0) }
+        let named_types_count: u64 = 0
+        for i in named..marks {
+            named_types_count += c.mark_named_types(p, c.types(c.stacked_type(i)), set, named, marks)
+        }
+        let reduced = c.scratch.len()
+        for i in set..named { if c.scratch[marks + i - set] == 0 { c.scratch.push(c.scratch[i]) } }
+        if alias == AliasId.NONE && marks - named == 1 && c.scratch.len() == reduced { return c.stacked_type(named) }
+        // The union gets an origin, which isn't normalized, only if it was made from named unions (those with an alias
+        // or an origin), and if no two of these have a type in common.
+        if named_types_count + (c.scratch.len() - reduced) == named - set {
+            for i in named..marks { c.insert_type(p, reduced, c.stacked_type(i)) }
+            made_from = .Union(reduced)
+        }
+    }
+    let object_flags = (if includes & TypeFlags.NotPrimitiveUnion != 0 { 0 } else { ObjectFlags.PrimitiveUnion })
+        | (if includes & TypeFlags.Intersection != 0 { ObjectFlags.ContainsIntersections } else { 0 })
+    c.get_union_type_from_sorted_list(set, named, object_flags, alias, made_from)
+}
+
+/// Sets the words from `marks` for the types of a named union that are in the set from `set` to `end`. Returns how many
+/// types the named union has. Both lists are sorted, so the next type is mostly the next one of the set.
+priv fn Checker.mark_named_types(mut c: Checker, p: Program, types: Types, set: u64, end: u64, marks: u64) -> u64 {
+    let at = set
+    for i in 0..types.count {
+        let t = types.at(c, i)
+        if at == end || c.scratch[at] != t.ix {
+            let (place, known) = c.find_sorted(p, c.scratch[at..end], t)
+            at += place
+            if !known { continue }
+        }
+        c.scratch[marks + at - set] = 1
+        at += 1
+    }
+    types.count.to_u64()
+}
+
+/// The union of a part of the stack that is sorted and has no type twice.
+pub fn Checker.get_union_type_from_sorted_list(
+    mut c: Checker,
+    from: u64,
+    to: u64,
+    precomputed_object_flags: u32,
+    alias: AliasId,
+    origin: UnionOrigin,
+) -> TypeId {
+    // Go has made the union that is the origin already, so it counts also if nobody needs it.
+    let unused: u32 = if origin is .Union(_) { 1 } else { 0 }
+    if to - from < 2 {
+        c.type_count += unused
+        return if to == from { c.never_type } else { c.stacked_type(from) }
+    }
+    let key = c.with_alias(c.union_key(from, to, origin), alias)
+    if c.cached_type(key) is .Some(known) {
+        c.type_count += unused
+        return known
+    }
+    let origin_word = match origin {
+        .Plain => 0
+        .Type(t) => t.ix
+        .Union(start) => c.new_type_of_stack(TypeFlags.Union, ObjectFlags.None, start, c.scratch.len()).ix
+    }
+    let (first, second) = (c.stacked_type(from), c.stacked_type(from + 1))
+    let is_boolean = to - from == 2 && c.flags(first) & TypeFlags.BooleanLiteral != 0 && c.flags(second) & TypeFlags.BooleanLiteral != 0
+    let flags = if is_boolean { TypeFlags.Union | TypeFlags.Boolean } else { TypeFlags.Union }
+    let t = c.new_type_of_stack(flags, precomputed_object_flags | c.propagating_flags(from, to), from, to)
+    c.set_word(t.ix, ORIGIN, origin_word)
+    c.set_alias(t, alias)
+    c.cache.set(key, t.ix)
+    t
+}
+
+/// Go `getUnionKey` without the alias.
+priv fn Checker.union_key(c: Checker, from: u64, to: u64, origin: UnionOrigin) -> CacheKey {
+    let types: view [u32] = c.scratch[from..to]
+    match origin {
+        .Plain => CacheKey.of(.Union).with_words(types)
+        .Union(start) => CacheKey.of(.Union, 1).with_words(c.scratch[start..])
+        .Type(t) => {
+            let flags = c.flags(t)
+            if flags & TypeFlags.UnionOrIntersection != 0 {
+                let list = c.types(t)
+                return CacheKey.of(.Union, if flags & TypeFlags.Union != 0 { 1 } else { 2 }).with_words(c.run(list.start, list.count))
+            }
+            assert(flags & TypeFlags.Index != 0)
+            // The id of the origin isn't enough. `keyof x` can stand for several types while `x` is being resolved.
+            CacheKey.of(.Union, 3).with(t.ix).with_words(types)
+        }
+    }
+}
+
+/// Pushes the types of a union of the list from `from`, sorted and each once. Returns the flags of what it saw.
+priv fn Checker.add_types_to_union(mut c: Checker, p: Program, from: u64) -> u32 {
+    let set = c.scratch.len()
+    let includes = 0u32
+    let last_type = 0u32
+    for i in from..set {
+        let t = c.stacked_type(i)
+        if t.ix == last_type { continue }
+        last_type = t.ix
+        if c.flags(t) & TypeFlags.Union == 0 {
+            includes = c.add_type_to_union(includes, t)
+            continue
+        }
+        if c.alias(t) != AliasId.NONE || c.origin(t).is_some() { includes |= TypeFlags.Union }
+        let types = c.types(t)
+        for j in 0..types.count { includes = c.add_type_to_union(includes, types.at(c, j)) }
+    }
+    c.sort_types(p, set)
+    includes
+}
+
+priv fn Checker.add_type_to_union(mut c: Checker, known_includes: u32, t: TypeId) -> u32 {
+    let includes = known_includes
+    let flags = c.flags(t)
+    // `never` adds nothing to a union.
+    if flags & TypeFlags.Never != 0 { return includes }
+    includes |= flags & TypeFlags.IncludesMask
+    if flags & TypeFlags.Instantiable != 0 { includes |= TypeFlags.IncludesInstantiable }
+    if flags & TypeFlags.Intersection != 0 && c.object_flags(t) & ObjectFlags.IsConstrainedTypeVariable != 0 {
+        includes |= TypeFlags.IncludesConstrainedTypeVariable
+    }
+    if t == c.wildcard_type { includes |= TypeFlags.IncludesWildcard }
+    if c.is_error_type(t) { includes |= TypeFlags.IncludesError }
+    if !c.strict_null_checks && flags & TypeFlags.Nullable != 0 {
+        if c.object_flags(t) & ObjectFlags.ContainsWideningType == 0 { includes |= TypeFlags.IncludesNonWideningType }
+        return includes
+    }
+    c.push_type(t)
+    includes
+}
+
+/// Adds the named unions in `t` to the list from `named`, each once.
+priv fn Checker.add_named_unions(mut c: Checker, named: u64, t: TypeId) {
+    if c.flags(t) & TypeFlags.Union == 0 { return }
+    let origin = c.origin(t)
+    let is_union_of_unions = origin is .Some(o) && c.flags(o) & TypeFlags.Union != 0
+    if c.alias(t) != AliasId.NONE || origin.is_some() && !is_union_of_unions {
+        if !c.stack_has(named, c.scratch.len(), t) { c.push_type(t) }
+    } else if is_union_of_unions {
+        let types = c.types(core.unwrap(origin))
+        for i in 0..types.count { c.add_named_unions(named, types.at(c, i)) }
+    }
+}
+
+priv fn Checker.remove_redundant_literal_types(
+    mut c: Checker,
+    p: Program,
+    set: u64,
+    includes: u32,
+    reduce_void_undefined: bool,
+) {
+    // A type with one of these flags is redundant.
+    let string_literals = TypeFlags.StringLiteral | TypeFlags.TemplateLiteral | TypeFlags.StringMapping
+    let redundant = (if includes & TypeFlags.String != 0 { string_literals } else { 0 })
+        | (if includes & TypeFlags.Number != 0 { TypeFlags.NumberLiteral } else { 0 })
+        | (if includes & TypeFlags.BigInt != 0 { TypeFlags.BigIntLiteral } else { 0 })
+        | (if includes & TypeFlags.ESSymbol != 0 { TypeFlags.UniqueESSymbol } else { 0 })
+        | (if reduce_void_undefined && includes & TypeFlags.Void != 0 { TypeFlags.Undefined } else { 0 })
+    let kept = set
+    let has_fresh = false
+    for i in set..c.scratch.len() {
+        let t = c.stacked_type(i)
+        if c.flags(t) & redundant != 0 { continue }
+        has_fresh = has_fresh || c.is_fresh_literal_type(t)
+        c.scratch[kept] = t.ix
+        kept += 1
+    }
+    c.scratch.truncate(kept)
+    if !has_fresh { return }
+    // A fresh literal goes if its regular type is there, which itself stays. Go does both in one walk from the end. The
+    // result is the same, because a fresh literal and its regular type have the same flags.
+    for i in set..kept {
+        let t = c.stacked_type(i)
+        let is_redundant = c.is_fresh_literal_type(t) && c.has_sorted(p, c.scratch[set..kept], c.regular_type(t))
+        c.scratch.push(if is_redundant { 0 } else { t.ix })
+    }
+    c.scratch.copy_within(set, kept, kept - set)
+    c.scratch.truncate(kept)
+    c.drop_zeros(set)
+}
+
+priv fn Checker.remove_string_literals_matched_by_template_literals(mut c: Checker, p: Program, set: u64) {
+    let templates = c.scratch.len()
+    for i in set..templates { if c.is_pattern_literal_type(c.stacked_type(i)) { c.push_type(c.stacked_type(i)) } }
+    let end = c.scratch.len()
+    if end == templates { return }
+    let i = templates
+    while i > set {
+        i -= 1
+        let t = c.stacked_type(i)
+        if c.flags(t) & TypeFlags.StringLiteral == 0 { continue }
+        for j in templates..end {
+            if c.is_type_matched_by_template_literal_or_string_mapping(p, t, c.stacked_type(j)) {
+                c.scratch[i] = 0
+                break
+            }
+        }
+    }
+    c.scratch.truncate(templates)
+    c.drop_zeros(set)
+}
+
+/// The type variable and the other type of an intersection that constrains a type variable, or nothing for other types.
+priv fn Checker.constrained_type_variable(c: Checker, t: TypeId) -> Option<(TypeId, TypeId)> {
+    if c.flags(t) & TypeFlags.Intersection == 0 || c.object_flags(t) & ObjectFlags.IsConstrainedTypeVariable == 0 {
+        return .None
+    }
+    let types = c.types(t)
+    let (first, second) = (types.at(c, 0), types.at(c, 1))
+    .Some(if c.flags(first) & TypeFlags.TypeVariable == 0 { (second, first) } else { (first, second) })
+}
+
+priv fn Checker.remove_constrained_type_variables(mut c: Checker, p: Program, set: u64) {
+    // First the type variables that occur in constraining intersections.
+    let type_variables: Vec<TypeId> = []
+    for i in set..c.scratch.len() {
+        if c.constrained_type_variable(c.stacked_type(i)) is .Some((variable, _)) && !type_variables.contains(variable) {
+            type_variables.push(variable)
+        }
+    }
+    // If the intersections for a type variable cover all of its constraint, the type variable takes their place.
+    for type_variable in type_variables {
+        let primitives = c.scratch.len()
+        for i in set..primitives {
+            if c.constrained_type_variable(c.stacked_type(i)) is .Some((variable, primitive)) && variable == type_variable {
+                c.insert_type(p, primitives, primitive)
+            }
+        }
+        let constraint = core.unwrap(c.get_base_constraint_of_type(p, type_variable))
+        let is_covered = c.every_type(constraint) { mut c, t => c.has_sorted(p, c.scratch[primitives..], t) }
+        if is_covered {
+            for i in set..primitives {
+                if c.constrained_type_variable(c.stacked_type(i)) is .Some((variable, primitive))
+                    && variable == type_variable
+                    && c.has_sorted(p, c.scratch[primitives..], primitive) { c.scratch[i] = 0 }
+            }
+        }
+        c.scratch.truncate(primitives)
+        if is_covered {
+            c.drop_zeros(set)
+            c.insert_type(p, set, type_variable)
+        }
+    }
+}

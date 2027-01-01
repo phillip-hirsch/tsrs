@@ -1,0 +1,246 @@
+/// The types that a class, an interface or a tuple inherits from (Go `checker.go`).
+namespace checker
+
+pub fn Checker.get_base_types(mut c: Checker, p: Program, t: TypeId) -> Types {
+    if c.object_flags(t) & (ObjectFlags.ClassOrInterface | ObjectFlags.Tuple) == 0 { return Types.NONE }
+    if !c.base_types_resolved(t) { c.resolve_base_types(p, t) }
+    c.resolved_base_types(t)
+}
+
+priv fn Checker.resolve_base_types(mut c: Checker, p: Program, t: TypeId) {
+    if !c.push_type_resolution(t.ix, .ResolvedBaseTypes) { return }
+    let symbol = c.type_symbol(t)
+    if c.object_flags(t) & ObjectFlags.Tuple != 0 {
+        let base_type = c.get_tuple_base_type(p, t)
+        let base_types = c.new_types([base_type])
+        c.set_resolved_base_types(t, base_types)
+    } else {
+        let flags = c.at(p).symbol_flags(symbol)
+        assert(flags & (ast.SymbolFlags.Class | ast.SymbolFlags.Interface) != 0)
+        if flags & ast.SymbolFlags.Class != 0 { c.resolve_base_types_of_class(p, t) }
+        if flags & ast.SymbolFlags.Interface != 0 { c.resolve_base_types_of_interface(p, t) }
+    }
+    if !c.pop_type_resolution() {
+        let declarations = c.at(p).declarations(symbol)
+        for i in 0..declarations.count {
+            let declaration = c.at(p).at(declarations, i)
+            if c.at(p).kind(declaration) is .ClassDeclaration | .InterfaceDeclaration { c.report_circular_base_type(p, declaration, t) }
+        }
+    }
+    // In general, base type resolution always precedes member resolution. However, it is possible
+    // for resolution of type parameter defaults to cause circularity errors, possibly leaving
+    // members partially resolved. Here we ensure any such partial resolution is reset.
+    // See https://github.com/microsoft/TypeScript/issues/16861 for an example.
+    c.set_object_flags(t, c.object_flags(t) & ~ObjectFlags.MembersResolved)
+    c.set_base_types_resolved(t)
+}
+
+priv fn Checker.get_tuple_base_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let type_parameters = c.interface_type_parameters(t)
+    let element_types: Vec<TypeId> = []
+    for i in 0..type_parameters.count {
+        let parameter = type_parameters.at(c, i)
+        let is_variadic = c.element_flags(t, i) & ElementFlags.Variadic != 0
+        let number_type = c.number_type
+        element_types.push(if is_variadic { c.get_indexed_access_type(p, parameter, number_type) } else { parameter })
+    }
+    let element_type = c.get_union_type(p, element_types)
+    c.create_array_type_ex(element_type, c.is_readonly(t))
+}
+
+priv fn Checker.resolve_base_types_of_class(mut c: Checker, p: Program, t: TypeId) {
+    let base_constructor_type = c.get_apparent_type(p, c.get_base_constructor_type_of_class(p, t))
+    let flags = c.flags(base_constructor_type)
+    if flags & (TypeFlags.Object | TypeFlags.Intersection | TypeFlags.Any) == 0 { return }
+    let base_type_node = core.unwrap(c.get_base_type_node_of_class(p, t))
+    let constructor_symbol = c.type_symbol(base_constructor_type)
+    let original_base_type: Option<TypeId> = .None
+    if constructor_symbol != ast.SymbolId.NONE { original_base_type = .Some(c.get_declared_type_of_symbol(p, constructor_symbol)) }
+    let base_type = if c.at(p).symbol_flags(constructor_symbol) & ast.SymbolFlags.Class != 0
+        && c.are_all_outer_type_parameters_applied(p, core.unwrap(original_base_type)) {
+        // When base constructor type is a class with no captured type arguments we know that the constructors all have the same
+        // type parameters as the class and all return the instance type of the class. There is no need for further checks and we
+        // can apply the type arguments in the same manner as a type reference to get the same error reporting experience.
+        c.get_type_from_class_or_interface_reference(p, base_type_node, constructor_symbol)
+    } else if flags & TypeFlags.Any != 0 {
+        base_constructor_type
+    } else {
+        // The class derives from a "class-like" constructor function, check that we have at least one construct signature
+        // with a matching number of type parameters and use the return type of the first instantiated signature. Elsewhere
+        // we check that all instantiated signatures return the same type.
+        let nodes = c.at(p).type_arguments(base_type_node)
+        let constructors = c.get_instantiated_constructors_for_type_arguments(p, base_constructor_type, nodes, base_type_node)
+        if constructors.count == 0 {
+            c.error(p, c.at(p).expression(base_type_node), diagnostics.NO_BASE_CONSTRUCTOR_HAS_THE_SPECIFIED_NUMBER_OF_TYPE_ARGUMENTS, [])
+            return
+        }
+        c.get_return_type_of_signature(p, constructors.at(c, 0))
+    }
+    if c.is_error_type(base_type) { return }
+    let reduced_base_type = c.get_reduced_type(p, base_type)
+    if !c.is_valid_base_type(p, reduced_base_type) {
+        let error_node = core.unwrap(c.at(p).expression(base_type_node))
+        let chain = c.elaborate_never_intersection(p, .None, error_node, base_type)
+        let args = [c.type_to_string(p, reduced_base_type)]
+        let message = diagnostics.BASE_CONSTRUCTOR_RETURN_TYPE_0_IS_NOT_AN_OBJECT_TYPE_OR_INTERSECTION_OF_OBJECT_TYPES_WITH_STATICALLY_KNOWN_MEMBERS
+        c.add_diagnostic(c.new_diagnostic_chain_for_node(p, chain, .Some(error_node), message, args))
+        return
+    }
+    if t == reduced_base_type || c.has_base_type(p, reduced_base_type, t) {
+        let declaration = c.at(p).value_declaration(c.type_symbol(t))
+        let args = [c.type_to_string(p, t)]
+        c.error(p, declaration, diagnostics.TYPE_0_RECURSIVELY_REFERENCES_ITSELF_AS_A_BASE_TYPE, args)
+        return
+    }
+    let base_types = c.new_types([reduced_base_type])
+    c.set_resolved_base_types(t, base_types)
+}
+
+pub fn Checker.get_base_type_node_of_class(c: Checker, p: Program, t: TypeId) -> Option<ast.NodeId> {
+    let .Some(declaration) = c.at(p).get_class_like_declaration_of_symbol(c.type_symbol(t)) else { return .None }
+    c.at(p).get_class_extends_heritage_element(declaration)
+}
+
+priv fn Checker.resolve_base_types_of_interface(mut c: Checker, p: Program, t: TypeId) {
+    let declarations = c.at(p).declarations(c.type_symbol(t))
+    for i in 0..declarations.count {
+        let declaration = c.at(p).at(declarations, i)
+        if c.at(p).kind(declaration) != .InterfaceDeclaration { continue }
+        let nodes = c.at(p).get_heritage_elements(declaration, .ExtendsKeyword)
+        for j in 0..nodes.count {
+            let node = c.at(p).at(nodes, j)
+            let base_type = c.get_reduced_type(p, c.get_type_from_type_node(p, node))
+            if c.is_error_type(base_type) { continue }
+            if !c.is_valid_base_type(p, base_type) {
+                let message = diagnostics.AN_INTERFACE_CAN_ONLY_EXTEND_AN_OBJECT_TYPE_OR_INTERSECTION_OF_OBJECT_TYPES_WITH_STATICALLY_KNOWN_MEMBERS
+                c.error(p, .Some(node), message, [])
+            } else if t != base_type && !c.has_base_type(p, base_type, t) {
+                // A circular question reads the list while it grows.
+                let base_types = c.append_type(c.resolved_base_types(t), base_type)
+                c.set_resolved_base_types(t, base_types)
+            } else { c.report_circular_base_type(p, declaration, t) }
+        }
+    }
+}
+
+priv fn Checker.are_all_outer_type_parameters_applied(mut c: Checker, p: Program, t: TypeId) -> bool {
+    // An unapplied type parameter has its symbol still the same as the matching argument symbol.
+    // Since parameters are applied outer-to-inner, only the last outer parameter needs to be checked.
+    let outer_type_parameters = c.outer_type_parameters(t)
+    if outer_type_parameters.count == 0 { return true }
+    let last = outer_type_parameters.count - 1
+    let type_arguments = c.get_type_arguments(p, t)
+    c.type_symbol(outer_type_parameters.at(c, last)) != c.type_symbol(type_arguments.at(c, last))
+}
+
+priv fn Checker.report_circular_base_type(mut c: Checker, p: Program, node: ast.NodeId, t: TypeId) {
+    let args = [c.type_to_string_ex(p, t, .None, nodebuilder.Flags.WriteArrayAsGenericType)]
+    let _ = c.error(p, .Some(node), diagnostics.TYPE_0_RECURSIVELY_REFERENCES_ITSELF_AS_A_BASE_TYPE, args)
+}
+
+/// A valid base type is `any`, an object type or intersection of object types.
+pub fn Checker.is_valid_base_type(mut c: Checker, p: Program, t: TypeId) -> bool {
+    if c.flags(t) & TypeFlags.TypeParameter != 0 && c.get_base_constraint_of_type(p, t) is .Some(constraint) {
+        return c.is_valid_base_type(p, constraint)
+    }
+    if c.flags(t) & (TypeFlags.Object | TypeFlags.NonPrimitive | TypeFlags.Any) != 0 && !c.is_generic_mapped_type(p, t) { return true }
+    c.flags(t) & TypeFlags.Intersection != 0 && c.every_of(c.types(t)) { mut c, s => c.is_valid_base_type(p, s) }
+}
+
+pub fn Checker.has_base_type(mut c: Checker, p: Program, t: TypeId, check_base: TypeId) -> bool {
+    let visited = IdSet.new()
+    c.has_base_type_worker(p, t, check_base, mut visited)
+}
+
+/// Paths through base types only branch at types with several base types and at
+/// intersections. Searching each of those once keeps shared base types from making
+/// the search exponential, and single inheritance allocates nothing.
+priv fn Checker.has_base_type_worker(mut c: Checker, p: Program, t: TypeId, check_base: TypeId, mut visited: IdSet) -> bool {
+    let types = if c.object_flags(t) & (ObjectFlags.ClassOrInterface | ObjectFlags.Reference) != 0 {
+        let target = c.get_target_type(t)
+        if target == check_base { return true }
+        let base_types = c.get_base_types(p, target)
+        if base_types.count >= 2 && !visited.add(target.ix) { return false }
+        base_types
+    } else {
+        if c.flags(t) & TypeFlags.Intersection == 0 || !visited.add(t.ix) { return false }
+        c.types(t)
+    }
+    for i in 0..types.count { if c.has_base_type_worker(p, types.at(c, i), check_base, mut visited) { return true } }
+    false
+}
+
+@inline(always)
+pub fn Checker.get_target_type(c: Checker, t: TypeId) -> TypeId {
+    if c.object_flags(t) & ObjectFlags.Reference != 0 { c.target(t) } else { t }
+}
+
+pub fn Checker.get_type_with_this_argument(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    this_argument: Option<TypeId>,
+    need_apparent_type: bool,
+) -> TypeId {
+    if c.object_flags(t) & ObjectFlags.Reference != 0 {
+        let target = c.target(t)
+        let type_arguments = c.get_type_arguments(p, t)
+        if c.interface_type_parameters(target).count != type_arguments.count { return t }
+        let all = c.append_type(type_arguments, this_argument ?? core.unwrap(c.this_type(target)))
+        let result = c.create_type_reference(target, all)
+        // A type that was there before has its own list.
+        if result.ix < all.start { c.drop_types(all) }
+        return result
+    }
+    if c.flags(t) & TypeFlags.Intersection != 0 {
+        let types = c.types(t)
+        let start = c.scratch.len()
+        let is_same = true
+        for i in 0..types.count {
+            let constituent = types.at(c, i)
+            let with_this = c.get_type_with_this_argument(p, constituent, this_argument, need_apparent_type)
+            if with_this != constituent { is_same = false }
+            c.push_type(with_this)
+        }
+        let result = if is_same { t } else { c.get_intersection_type(p, [TypeId { ix } for ix in c.scratch[start..]]) }
+        c.scratch.truncate(start)
+        return result
+    }
+    if need_apparent_type { c.get_apparent_type(p, t) } else { t }
+}
+
+/// Adds the base symbols from `from` on that the table doesn't have.
+pub fn Checker.add_inherited_members(mut c: Checker, p: Program, symbols: ast.TableId, base_symbols: Symbols, from: u32) {
+    for i in from..base_symbols.count {
+        let base = base_symbols.at(c, i)
+        if c.is_inherited_member(p, symbols, base) {
+            c.own.table_set_shared(p.files, symbols, c.at(p).name_at(c.at(p).symbol_name(base)), base)
+        }
+    }
+}
+
+/// Whether `add_inherited_members` would add the base symbol to the given symbols.
+pub fn Checker.is_inherited_member(c: Checker, p: Program, symbols: ast.TableId, base: ast.SymbolId) -> bool {
+    if c.is_static_private_identifier_property(p, base) { return false }
+    let a = c.at(p)
+    a.symbol_flags(a.table_get(symbols, a.name_at(a.symbol_name(base)))) & ast.SymbolFlags.Value == 0
+}
+
+pub fn Checker.resolve_declared_members(mut c: Checker, p: Program, t: TypeId) {
+    if c.declared_members_resolved(t) { return }
+    let symbol = c.type_symbol(t)
+    let members = c.get_members_of_symbol(p, symbol)
+    c.set_declared_members_resolved(t)
+    c.set_declared_members(t, members)
+    let calls = c.get_signatures_of_member(p, members, ast.NameId.CALL)
+    c.set_declared_call_signatures(t, calls)
+    let constructs = c.get_signatures_of_member(p, members, ast.NameId.NEW)
+    c.set_declared_construct_signatures(t, constructs)
+    let index_infos = c.get_index_infos_of_symbol(p, symbol)
+    c.set_declared_index_infos(t, index_infos)
+}
+
+/// The signatures of the member with a name from `ast.NameId`.
+pub fn Checker.get_signatures_of_member(mut c: Checker, p: Program, members: ast.TableId, name: ast.NameId) -> Signatures {
+    c.get_signatures_of_symbol(p, c.at(p).table_get(members, c.at(p).name_at(name)))
+}

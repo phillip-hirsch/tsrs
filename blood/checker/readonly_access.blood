@@ -1,0 +1,98 @@
+/// Which accesses to a property may write, and those of `this` in a constructor (Go checker.go, from `isSelfTypeAccess`
+/// to `getDeclaringConstructor`).
+namespace checker
+
+pub fn Checker.is_self_type_access(mut c: Checker, p: Program, name: ast.NodeId, parent: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    if a.kind(name) == .ThisKeyword { return true }
+    parent != ast.SymbolId.NONE && a.is_entity_name_expression(name) && parent == c.get_resolved_symbol(p, a.get_first_identifier(name))
+}
+
+pub fn Checker.is_assignment_to_readonly_entity(
+    mut c: Checker,
+    p: Program,
+    expr: ast.NodeId,
+    symbol: ast.SymbolId,
+    assignment_kind: AssignmentKind,
+) -> bool {
+    // Without an assignment it doesn't matter whether it is readonly.
+    if assignment_kind == .Unset { return false }
+    let is_access = c.at(p).is_access_expression(expr)
+    if is_access {
+        // `module.exports` of CommonJS is never readonly.
+        let object_symbol = c.get_symbol_of_accessed_identifier(p, expr)
+        if object_symbol != ast.SymbolId.NONE && c.at(p).symbol_flags(object_symbol) & ast.SymbolFlags.ModuleExports != 0 {
+            return false
+        }
+    }
+    if c.is_readonly_symbol(p, symbol) {
+        // The constructor of the class that declares a readonly property may assign it.
+        let a = c.at(p)
+        if a.symbol_flags(symbol) & ast.SymbolFlags.Property == 0
+            || !is_access
+            || a.kind(core.unwrap(a.expression(expr))) != .ThisKeyword { return true }
+        let .Some(constructor) = c.get_control_flow_container(p, expr) else { return true }
+        if !a.is_constructor_declaration(constructor) { return true }
+        let .Some(declaration) = a.value_declaration(symbol) else { return true }
+        let is_local_property_declaration = a.up(constructor) == a.up(declaration)
+        let is_local_parameter_property = constructor == a.up(declaration)
+        if is_local_property_declaration || is_local_parameter_property { return false }
+        // `this.x = ...` in the class, or in a constructor function
+        if !a.is_binary_expression(declaration) { return true }
+        let owner = a.value_declaration(a.symbol_parent(symbol)) ?? ast.NodeId.NONE
+        return owner != a.up(constructor) && owner != constructor
+    }
+    if is_access {
+        // What a namespace import refers to is readonly.
+        let object_symbol = c.get_symbol_of_accessed_identifier(p, expr)
+        if object_symbol != ast.SymbolId.NONE && c.at(p).symbol_flags(object_symbol) & ast.SymbolFlags.Alias != 0 {
+            return c.get_declaration_of_alias_symbol(p, object_symbol) is .Some(declaration) && c.at(p).is_namespace_import(declaration)
+        }
+    }
+    false
+}
+
+/// The symbol of `a` in the access `a.b` or `(a)["b"]`, or `NONE` if the object isn't an identifier.
+priv fn Checker.get_symbol_of_accessed_identifier(mut c: Checker, p: Program, expr: ast.NodeId) -> ast.SymbolId {
+    let a = c.at(p)
+    let node = a.skip_parentheses(core.unwrap(a.expression(expr)))
+    if a.is_identifier(node) { c.get_resolved_symbol(p, node) } else { ast.SymbolId.NONE }
+}
+
+pub fn Checker.is_this_property_access_in_constructor(
+    mut c: Checker,
+    p: Program,
+    node: ast.NodeId,
+    prop: ast.SymbolId,
+) -> bool {
+    let (kind, location) = c.is_constructor_declared_this_property(p, prop)
+    let constructor: Option<ast.NodeId> = if kind == .Constructor {
+        location
+    } else if c.is_this_property(p, node) && c.is_auto_typed_property(p, prop) {
+        c.get_declaring_constructor(p, prop)
+    } else {
+        .None
+    }
+    constructor is .Some(found) && c.at(p).get_this_container(node, .{ include_arrow_functions: true }) == found
+}
+
+/// With `noImplicitAny` a property gets its type from the assignments to it if its declaration has neither a type nor
+/// an initializer.
+pub fn Checker.is_auto_typed_property(c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    a.value_declaration(symbol) is .Some(declaration)
+        && a.is_property_declaration(declaration)
+        && a.type_node(declaration).is_none()
+        && a.initializer(declaration).is_none()
+        && c.no_implicit_any
+}
+
+pub fn Checker.get_declaring_constructor(c: Checker, p: Program, symbol: ast.SymbolId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    let declarations = a.declarations(symbol)
+    for i in 0..declarations.count {
+        let container = a.get_this_container(a.at(declarations, i), .{})
+        if container != ast.NodeId.NONE && a.is_constructor_declaration(container) { return .Some(container) }
+    }
+    .None
+}

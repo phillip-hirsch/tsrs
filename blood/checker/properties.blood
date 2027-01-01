@@ -1,0 +1,247 @@
+/// The properties and signatures of any type (Go `checker.go`).
+namespace checker
+
+pub fn Checker.get_properties_of_type(mut c: Checker, p: Program, t: TypeId) -> Symbols {
+    let apparent = c.get_reduced_apparent_type(p, t)
+    if c.flags(apparent) & TypeFlags.UnionOrIntersection != 0 { return c.get_properties_of_union_or_intersection_type(p, apparent) }
+    c.get_properties_of_object_type(p, apparent)
+}
+
+pub fn Checker.get_properties_of_object_type(mut c: Checker, p: Program, t: TypeId) -> Symbols {
+    if c.flags(t) & TypeFlags.Object == 0 { return Symbols.NONE }
+    c.resolve_structured_type_members(p, t)
+    c.get_properties(p, t)
+}
+
+/// For classes and interfaces, the layout properties of the type are uninstantiated symbols from
+/// the shared member layout. When operations only process the declaration, flags, and/or name
+/// of members (and not their type), using the layout properties helps defer instantiation of
+/// the members. For example, `keyof T` can be computed entirely from layout properties.
+pub fn Checker.get_layout_properties_of_type(mut c: Checker, p: Program, t: TypeId) -> Symbols {
+    let apparent = c.get_reduced_apparent_type(p, t)
+    let lazy = c.get_lazy_state_of_type(p, apparent)
+    if lazy == LazyStateId.NONE { return c.get_properties_of_type(p, apparent) }
+    let layout = c.lazy_layout(lazy)
+    if c.layout_properties(layout).is_nil() {
+        let members = c.layout_members(layout)
+        let count = c.layout_member_count(layout)
+        let start = c.new_list(count.to_u64()).to_u32()
+        for i in 0..count {
+            let symbol = c.at(p).table_symbol(members, i)
+            c.set_word(start, i.to_u64(), symbol.ix)
+        }
+        c.set_layout_properties(layout, Symbols { start, count })
+    }
+    c.layout_properties(layout)
+}
+
+pub fn Checker.get_property_count_of_type(mut c: Checker, p: Program, t: TypeId) -> u32 {
+    let apparent = c.get_reduced_apparent_type(p, t)
+    let lazy = c.get_lazy_state_of_type(p, apparent)
+    if lazy != LazyStateId.NONE { return c.layout_member_count(c.lazy_layout(lazy)) }
+    c.get_properties_of_type(p, apparent).count
+}
+
+pub fn Checker.get_lazy_state_of_type(mut c: Checker, p: Program, t: TypeId) -> LazyStateId {
+    if c.flags(t) & TypeFlags.Object == 0 { return LazyStateId.NONE }
+    c.resolve_structured_type_members(p, t)
+    c.get_lazy_state(t)
+}
+
+pub fn Checker.get_properties_of_union_or_intersection_type(mut c: Checker, p: Program, t: TypeId) -> Symbols {
+    let known = c.resolved_properties(t)
+    if !known.is_nil() { return known }
+    let is_union = c.flags(t) & TypeFlags.Union != 0
+    let types = c.types(t)
+    if is_union && c.find_smallest_type(p, types) is .Some(i) { types = types.part(i, i + 1) }
+    // The properties of one type have different names.
+    let checked: core.ByteMap<()> = core.ByteMap.new()
+    let props: Vec<ast.SymbolId> = []
+    for i in 0..types.count {
+        let list = c.get_properties_of_type(p, types.at(c, i))
+        for j in 0..list.count {
+            let a = c.at(p)
+            let name = a.name_at(a.symbol_name(list.at(c, j)))
+            if types.count > 1 {
+                let bytes = a.bytes(name.id)
+                let hash = core.hash_bytes(bytes)
+                if checked.find_hashed(hash, bytes).is_some() { continue }
+                checked.insert_new_hashed(hash, bytes, ())
+            }
+            let combined = c.get_property_of_union_or_intersection_type(p, t, name, !is_union)
+            if combined != ast.SymbolId.NONE { props.push(combined) }
+        }
+    }
+    let result = c.new_symbols(props)
+    c.set_resolved_properties(t, result)
+    result
+}
+
+/// The constituent type of a union with the fewest properties and no index signature. This type is used
+/// as the representative for checking properties of the union, as all properties must be present in all constituent types.
+priv fn Checker.find_smallest_type(mut c: Checker, p: Program, types: Types) -> Option<u32> {
+    let smallest: Option<u32> = .None
+    let smallest_count = 0u32
+    for i in 0..types.count {
+        let current = types.at(c, i)
+        if c.get_index_infos_of_type(p, current).count != 0 { continue }
+        let count = c.get_property_count_of_type(p, current)
+        if smallest.is_some() && count >= smallest_count { continue }
+        smallest = .Some(i)
+        smallest_count = count
+        if count == 0 { break }
+    }
+    smallest
+}
+
+pub fn Checker.get_property_of_type(mut c: Checker, p: Program, t: TypeId, name: ast.Name) -> ast.SymbolId {
+    c.get_property_of_type_ex(p, t, name, false, false)
+}
+
+/// The symbol for the property with the given name in the given type. Creates synthetic union properties when
+/// necessary, maps primitive types and type parameters are to their apparent types, and augments with properties from
+/// Object and Function as appropriate.
+pub fn Checker.get_property_of_type_ex(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    name: ast.Name,
+    skip_object_function_property_augment: bool,
+    include_type_only_members: bool,
+) -> ast.SymbolId {
+    let apparent = c.get_reduced_apparent_type(p, t)
+    let flags = c.flags(apparent)
+    if flags & TypeFlags.Object != 0 {
+        if c.object_flags(apparent) & ObjectFlags.MembersResolved == 0 && !c.resolving_object_type_stack.is_empty() {
+            let declared = c.get_declared_property_of_resolving_type(p, apparent, name)
+            if declared != ast.SymbolId.NONE { return declared }
+        }
+        c.resolve_structured_type_members(p, apparent)
+        let symbol = c.get_member(p, apparent, name)
+        if symbol != ast.SymbolId.NONE {
+            if !include_type_only_members && c.is_type_only_export(p, c.type_symbol(apparent), name) { return ast.SymbolId.NONE }
+            if c.symbol_is_value_ex(p, symbol, include_type_only_members) { return symbol }
+        }
+        if skip_object_function_property_augment { return ast.SymbolId.NONE }
+        return c.get_augmented_property(p, apparent, name)
+    }
+    if flags & TypeFlags.Intersection != 0 {
+        let prop = c.get_property_of_union_or_intersection_type(p, apparent, name, true)
+        if prop != ast.SymbolId.NONE || skip_object_function_property_augment { return prop }
+        return c.get_property_of_union_or_intersection_type(p, apparent, name, false)
+    }
+    if flags & TypeFlags.Union != 0 {
+        return c.get_property_of_union_or_intersection_type(p, apparent, name, skip_object_function_property_augment)
+    }
+    ast.SymbolId.NONE
+}
+
+/// If this is the type of a module, its members might have effectively skipped over
+/// an `export type * from './foo'`, leaving `symbol_is_value` unable to see that the symbol is being
+/// viewed through a type-only export.
+@inline(always)
+priv fn Checker.is_type_only_export(c: Checker, p: Program, symbol: ast.SymbolId, name: ast.Name) -> bool {
+    let a = c.at(p)
+    if a.symbol_flags(symbol) & ast.SymbolFlags.ValueModule == 0 { return false }
+    let links = c.module_symbol_links.values[c.module_symbol_links.find(symbol.ix)]
+    links.type_only_export_star_map is .Some(map) && c.type_only_export_star_maps[map.to_u64()].contains(a.bytes(name.id))
+}
+
+/// A property that every object has, or every function.
+priv fn Checker.get_augmented_property(mut c: Checker, p: Program, t: TypeId, name: ast.Name) -> ast.SymbolId {
+    let function_type: Option<TypeId> = if t == c.any_function_type {
+        .Some(c.global_function_type)
+    } else if c.call_signatures(t).count != 0 {
+        .Some(c.global_callable_function_type)
+    } else if c.construct_signatures(t).count != 0 { .Some(c.global_newable_function_type) } else { .None }
+    if function_type is .Some(f) {
+        let symbol = c.get_property_of_object_type(p, f, name)
+        if symbol != ast.SymbolId.NONE { return symbol }
+    }
+    let global_object_type = c.global_object_type
+    c.get_property_of_object_type(p, global_object_type, name)
+}
+
+/// We allow accessing declared members of a class or interface while building its member layout. This
+/// means that base classes of a class or interface can access members declared in the class or interface
+/// during its resolution without causing a circularity error. Members resolved by this function are
+/// eventually propagated into the resolved members of the class or interface.
+priv fn Checker.get_declared_property_of_resolving_type(mut c: Checker, p: Program, t: TypeId, name: ast.Name) -> ast.SymbolId {
+    let i = c.resolving_object_type_stack.len()
+    loop {
+        if i == 0 { return ast.SymbolId.NONE }
+        i -= 1
+        if c.resolving_object_type_stack[i].type_id == t { break }
+    }
+    let resolving = c.resolving_object_type_stack[i]
+    let known = c.at(p).table_get(resolving.resolved_members, name)
+    if known != ast.SymbolId.NONE { return known }
+    let target = c.get_target_type(t)
+    c.resolve_declared_members(p, target)
+    let resolved = ast.SymbolId.NONE
+    let symbol = c.at(p).table_get(c.declared_members(target), name)
+    if symbol != ast.SymbolId.NONE && c.is_named_member(p, symbol, name) {
+        resolved = c.instantiate_symbol(p, symbol, resolving.mapper)
+    } else {
+        for j in 0..resolving.base_types.count {
+            let inherited = c.get_property_of_type_ex(p, resolving.base_types.at(c, j), name, true, false)
+            if inherited != ast.SymbolId.NONE && !c.is_static_private_identifier_property(p, inherited) {
+                resolved = inherited
+                break
+            }
+        }
+    }
+    if resolved != ast.SymbolId.NONE {
+        // The calls above may have made the table.
+        let members = c.resolving_object_type_stack[i].resolved_members
+        if members == ast.TableId.NONE {
+            members = c.own.new_symbol_table_with_capacity(1)
+            c.resolving_object_type_stack[i].resolved_members = members
+        }
+        c.own.table_set_shared(p.files, members, name, resolved)
+    }
+    resolved
+}
+
+/// Looks up a value member on a non-mapped object type whose members are already resolved, as
+/// `get_property_of_type_ex(p, t, name, skip_object_function_property_augment, false)` does.
+/// Nothing when full lookup is needed (unresolved, mapped, or value-module types,
+/// symbols without `SymbolFlags.Value`, or missing members when Object/Function augmentation applies).
+pub fn Checker.get_value_member_of_resolved_object_type(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    name: ast.Name,
+    skip_object_function_property_augment: bool,
+) -> Option<ast.SymbolId> {
+    let kinds = ObjectFlags.Mapped | ObjectFlags.MembersResolved
+    if c.flags(t) != TypeFlags.Object || c.object_flags(t) & kinds != ObjectFlags.MembersResolved { return .None }
+    if c.at(p).symbol_flags(c.type_symbol(t)) & ast.SymbolFlags.ValueModule != 0 { return .None }
+    let prop = c.get_member(p, t, name)
+    let is_known = if prop == ast.SymbolId.NONE {
+        skip_object_function_property_augment
+    } else { c.at(p).symbol_flags(prop) & ast.SymbolFlags.Value != 0 }
+    if is_known { .Some(prop) } else { .None }
+}
+
+/// The type of the given property in the given type, or nothing if no such property exists.
+pub fn Checker.get_type_of_property_of_type(mut c: Checker, p: Program, t: TypeId, name: ast.Name) -> Option<TypeId> {
+    let prop = c.get_property_of_type(p, t, name)
+    if prop == ast.SymbolId.NONE { .None } else { .Some(c.get_type_of_symbol(p, prop)) }
+}
+
+pub fn Checker.get_signatures_of_type(mut c: Checker, p: Program, t: TypeId, kind: SignatureKind) -> Signatures {
+    c.get_signatures_of_structured_type(p, c.get_reduced_apparent_type(p, t), kind)
+}
+
+pub fn Checker.get_signatures_of_structured_type(mut c: Checker, p: Program, t: TypeId, kind: SignatureKind) -> Signatures {
+    if c.flags(t) & TypeFlags.StructuredType == 0 { return Signatures.NONE }
+    if c.object_flags(t) & (ObjectFlags.Mapped | ObjectFlags.ReverseMapped) != 0 { return Signatures.NONE }
+    c.resolve_structured_type_members(p, t)
+    if kind == .Call { c.call_signatures(t) } else { c.construct_signatures(t) }
+}
+
+pub fn Checker.is_static_private_identifier_property(c: Checker, p: Program, s: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    a.value_declaration(s) is .Some(declaration) && a.is_private_identifier_class_element_declaration(declaration) && a.is_static(declaration)
+}

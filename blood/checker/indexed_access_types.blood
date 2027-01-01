@@ -1,0 +1,596 @@
+/// Types of the form `T[K]` (Go checker.go, from `getIndexedAccessType` to `indexTypeLessThan`).
+namespace checker
+
+pub fn Checker.get_indexed_access_type(mut c: Checker, p: Program, object_type: TypeId, index_type: TypeId) -> TypeId {
+    c.get_indexed_access_type_ex(p, object_type, index_type, AccessFlags.None, .None, AliasId.NONE)
+}
+
+pub fn Checker.get_indexed_access_type_ex(
+    mut c: Checker,
+    p: Program,
+    object_type: TypeId,
+    index_type: TypeId,
+    access_flags: u32,
+    access_node: Option<ast.NodeId>,
+    alias: AliasId,
+) -> TypeId {
+    let result = c.get_indexed_access_type_or_undefined(p, object_type, index_type, access_flags, access_node, alias)
+    result ?? (if access_node.is_some() { c.error_type } else { c.unknown_type })
+}
+
+pub fn Checker.get_indexed_access_type_or_undefined(
+    mut c: Checker,
+    p: Program,
+    original_object_type: TypeId,
+    original_index_type: TypeId,
+    original_access_flags: u32,
+    access_node: Option<ast.NodeId>,
+    alias: AliasId,
+) -> Option<TypeId> {
+    if original_object_type == c.wildcard_type || original_index_type == c.wildcard_type {
+        return .Some(c.wildcard_type)
+    }
+    let object_type = c.get_reduced_type(p, original_object_type)
+    let index_type = original_index_type
+    // If the object type has only an index signature for strings, the result is always the type of that one.
+    if c.is_string_index_signature_only_type(p, object_type)
+        && c.flags(index_type) & TypeFlags.Nullable == 0
+        && c.is_type_assignable_to_kind(p, index_type, TypeFlags.String | TypeFlags.Number) { index_type = c.string_type }
+    // With `noUncheckedIndexedAccess` an access in an expression that reads gets `undefined` too, if it finds an index
+    // signature.
+    let access_flags = original_access_flags
+    if p.options().no_unchecked_indexed_access == .True && access_flags & AccessFlags.ExpressionPosition != 0 {
+        access_flags |= AccessFlags.IncludeUndefined
+    }
+    // If the index type is generic, the access is of a higher order, and the properties of the object type say nothing.
+    // So it is if the object type is generic, unless the access is in an expression or takes only the fixed part of a
+    // tuple. For a generic T and a K that isn't generic, T[K] in an expression is resolved at once. Older versions did
+    // so too: an access such as `this["foo"]` always used the constraint of `this` at that place.
+    if c.should_defer_indexed_access_type(p, object_type, index_type, access_node) {
+        if c.flags(object_type) & TypeFlags.AnyOrUnknown != 0 { return .Some(object_type) }
+        let persistent_access_flags = access_flags & AccessFlags.Persistent
+        let key = c.with_alias(CacheKey.of(.IndexedAccess).with(object_type.ix, index_type.ix).with(persistent_access_flags), alias)
+        if c.cached_type(key) is .Some(known) { return .Some(known) }
+        let t = c.new_indexed_access_type(object_type, index_type, persistent_access_flags)
+        c.set_alias(t, alias)
+        c.cache.set(key, t.ix)
+        return .Some(t)
+    }
+    // From here T[K] is the type of the property of T that K names. `boolean` isn't taken apart like other unions, so
+    // that errors say `boolean` and not `true`.
+    let apparent_object_type = c.get_reduced_apparent_type(p, object_type)
+    let access = IndexAccess {
+        original_object_type: object_type,
+        object_type: apparent_object_type,
+        full_index_type: index_type,
+        access_node,
+    }
+    if c.flags(index_type) & TypeFlags.Union == 0 || c.flags(index_type) & TypeFlags.Boolean != 0 {
+        return c.get_property_type_for_index_type(p, access, index_type, access_flags | AccessFlags.CacheSymbol | AccessFlags.ReportDeprecated)
+    }
+    let from = c.scratch.len()
+    let was_missing_prop = false
+    let types = c.types(index_type)
+    for i in 0..types.count {
+        let suppress = if was_missing_prop { AccessFlags.SuppressNoImplicitAnyError } else { 0 }
+        if c.get_property_type_for_index_type(p, access, types.at(c, i), access_flags | suppress) is .Some(prop_type) {
+            c.push_type(prop_type)
+            continue
+        }
+        was_missing_prop = true
+        // Without a node no errors are reported, so the rest doesn't matter. With one all errors are.
+        if access_node.is_none() { break }
+    }
+    if was_missing_prop {
+        c.scratch.truncate(from)
+        return .None
+    }
+    if access_flags & AccessFlags.Writing != 0 {
+        return .Some(c.intersection_of_stack(p, from, IntersectionFlags.None, alias))
+    }
+    .Some(c.union_of_stack(p, from, .Literal, alias, .None))
+}
+
+/// What the accesses with each type of a union have in common.
+@derive(Copy)
+priv struct IndexAccess {
+    priv original_object_type: TypeId
+    priv object_type: TypeId // the apparent type
+    priv full_index_type: TypeId
+    priv access_node: Option<ast.NodeId>
+}
+
+/// `access_node` if it is an element access.
+priv fn IndexAccess.expression(access: IndexAccess, c: Checker, p: Program) -> Option<ast.NodeId> {
+    if access.access_node is .Some(node) && c.at(p).is_element_access_expression(node) { .Some(node) } else { .None }
+}
+
+priv fn Checker.get_property_type_for_index_type(
+    mut c: Checker,
+    p: Program,
+    access: IndexAccess,
+    index_type: TypeId,
+    access_flags: u32,
+) -> Option<TypeId> {
+    let (object_type, access_node) = (access.object_type, access.access_node)
+    let access_expression = access.expression(c, p)
+    let prop_name: Option<ast.Name> = .None
+    if !(access_node is .Some(node) && c.at(p).is_private_identifier(node)) {
+        let name = c.get_property_name_from_index(p, index_type, access_node)
+        if name.id != ast.NameId.MISSING { prop_name = .Some(name) }
+    }
+    if prop_name is .Some(name) {
+        if access_flags & AccessFlags.Contextual != 0 {
+            return .Some(c.get_type_of_property_of_contextual_type(p, object_type, name) ?? c.any_type)
+        }
+        let prop = c.get_property_of_type(p, object_type, name)
+        if prop != ast.SymbolId.NONE { return c.get_type_of_accessed_property(p, access, prop, name, access_flags) }
+        if c.every_type(object_type, { mut c, t => c.is_tuple_type(t) }) && jsnum.is_numeric_literal_name(c.at(p).bytes(name.id)) {
+            let index = jsnum.from_string(c.at(p).bytes(name.id))
+            if access_node is .Some(node)
+                && c.every_type(object_type, { mut c, t => c.combined_flags(c.target(t)) & ElementFlags.Variable == 0 })
+                && access_flags & AccessFlags.AllowMissing == 0 {
+                let index_node: Option<ast.NodeId> = .Some(c.get_index_node_for_access_expression(p, node))
+                let name_text = core.display(c.at(p).bytes(name.id))
+                if c.is_tuple_type(object_type) {
+                    if index < 0.0 {
+                        c.error(p, index_node, diagnostics.A_TUPLE_TYPE_CANNOT_BE_INDEXED_WITH_A_NEGATIVE_VALUE, [])
+                        return .Some(c.undefined_type)
+                    }
+                    let type_text = c.type_to_string(p, object_type)
+                    let arity = c.get_type_reference_arity(object_type)
+                    c.error(
+                        p,
+                        index_node,
+                        diagnostics.TUPLE_TYPE_0_OF_LENGTH_1_HAS_NO_ELEMENT_AT_INDEX_2,
+                        [type_text, "$arity", name_text],
+                    )
+                } else {
+                    let type_text = c.type_to_string(p, object_type)
+                    c.error(p, index_node, diagnostics.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1, [name_text, type_text])
+                }
+            }
+            if index >= 0.0 {
+                let number_type = c.number_type
+                let number_index_info = c.get_index_info_of_type(p, object_type, number_type)
+                c.error_if_writing_to_readonly_index(p, number_index_info, object_type, access_expression)
+                let undefined_like_type: Option<TypeId> = .None
+                if access_flags & AccessFlags.IncludeUndefined != 0 { undefined_like_type = .Some(c.missing_type) }
+                return c.get_tuple_element_type_out_of_start_count(p, object_type, index, undefined_like_type)
+            }
+        }
+    }
+    if c.flags(index_type) & TypeFlags.Nullable == 0
+        && c.is_type_assignable_to_kind(p, index_type, TypeFlags.StringLike | TypeFlags.NumberLike | TypeFlags.ESSymbolLike) {
+        if c.flags(object_type) & (TypeFlags.Any | TypeFlags.Never) != 0 { return .Some(object_type) }
+        // If no index signature fits, the one for strings does. So it applies also to an access with a symbol.
+        let index_info = c.get_applicable_index_info(p, object_type, index_type)
+        let string_type = c.string_type
+        if index_info.is_none() { index_info = c.get_index_info_of_type(p, object_type, string_type) }
+        if index_info is .Some(info) {
+            return c.get_type_of_accessed_index_info(p, access, info, index_type, access_flags)
+        }
+        if c.flags(index_type) & TypeFlags.Never != 0 { return .Some(c.never_type) }
+        if c.is_js_literal_type(p, object_type) { return .Some(c.any_type) }
+        if access_expression is .Some(expression) && !c.is_const_enum_object_type(p, object_type) {
+            return c.report_missing_index_signature(p, access, expression, prop_name, index_type, access_flags)
+        }
+    }
+    if access_flags & AccessFlags.AllowMissing != 0 && c.is_object_literal_type(object_type) {
+        return .Some(c.undefined_type)
+    }
+    if c.is_js_literal_type(p, object_type) { return .Some(c.any_type) }
+    if access_node is .Some(node) {
+        let index_node = c.get_index_node_for_access_expression(p, node)
+        let is_big_int = c.at(p).kind(index_node) == .BigIntLiteral
+        if !is_big_int && c.flags(index_type) & (TypeFlags.StringLiteral | TypeFlags.NumberLiteral) != 0 {
+            let type_text = c.type_to_string(p, object_type)
+            c.error(
+                p,
+                .Some(index_node),
+                diagnostics.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1,
+                [c.literal_value_to_string(p, index_type), type_text],
+            )
+        } else if c.flags(index_type) & (TypeFlags.String | TypeFlags.Number) != 0 {
+            let type_text = c.type_to_string(p, object_type)
+            let index_text = c.type_to_string(p, index_type)
+            c.error(
+                p,
+                .Some(index_node),
+                diagnostics.TYPE_0_HAS_NO_MATCHING_INDEX_SIGNATURE_FOR_TYPE_1,
+                [type_text, index_text],
+            )
+        } else {
+            let type_text = if is_big_int { "bigint" } else { c.type_to_string(p, index_type) }
+            c.error(p, .Some(index_node), diagnostics.TYPE_0_CANNOT_BE_USED_AS_AN_INDEX_TYPE, [type_text])
+        }
+    }
+    if c.is_type_any(.Some(index_type)) { .Some(index_type) } else { .None }
+}
+
+/// The value of a string or number literal type, for a message.
+priv fn Checker.literal_value_to_string(c: Checker, p: Program, t: TypeId) -> str {
+    if c.flags(t) & TypeFlags.StringLiteral != 0 { return core.display(c.at(p).bytes(c.string_value(t))) }
+    core.display(jsnum.spell(c.number_value(t)).bytes())
+}
+
+/// The part of Go `getPropertyTypeForIndexType` for a property that exists.
+priv fn Checker.get_type_of_accessed_property(
+    mut c: Checker,
+    p: Program,
+    access: IndexAccess,
+    prop: ast.SymbolId,
+    name: ast.Name,
+    access_flags: u32,
+) -> Option<TypeId> {
+    let access_expression = access.expression(c, p)
+    if access_flags & AccessFlags.ReportDeprecated != 0
+        && access.access_node is .Some(node)
+        && c.at(p).declarations(prop).count != 0
+        && c.is_deprecated_symbol(p, prop)
+        && c.is_uncalled_function_reference(p, node, prop) {
+        let a = c.at(p)
+        let is_indexed = access_expression.is_some() || a.is_indexed_access_type_node(node)
+        let deprecated_node = if is_indexed { c.get_index_node_for_access_expression(p, node) } else { node }
+        c.add_deprecated_suggestion(p, deprecated_node, a.copy_nodes(a.declarations(prop)), core.display(a.bytes(name.id)))
+    }
+    if access_expression is .Some(expression) {
+        let object = core.unwrap(c.at(p).expression(expression))
+        let is_self_type_access = c.is_self_type_access(p, object, c.type_symbol(access.object_type))
+        c.mark_property_as_referenced(p, prop, .Some(expression), is_self_type_access)
+        if c.is_assignment_to_readonly_entity(p, expression, prop, c.get_assignment_target_kind(p, expression)) {
+            let argument = c.at(p).element_access_expression_argument_expression(expression)
+            let prop_text = c.symbol_to_string(p, prop)
+            c.error(p, .Some(argument), diagnostics.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_A_READ_ONLY_PROPERTY, [prop_text])
+            return .None
+        }
+        if access_flags & AccessFlags.CacheSymbol != 0 { c.set_resolved_symbol(expression, prop) }
+        if c.is_this_property_access_in_constructor(p, expression, prop) { return .Some(c.auto_type) }
+    }
+    let is_writing = access_flags & AccessFlags.Writing != 0
+    let prop_type = if is_writing { c.get_write_type_of_symbol(p, prop) } else { c.get_type_of_symbol(p, prop) }
+    if access_expression is .Some(expression) && c.get_assignment_target_kind(p, expression) != .Definite {
+        return .Some(c.get_flow_type_of_reference(p, expression, prop_type))
+    }
+    if access.access_node is .Some(node) && c.at(p).is_indexed_access_type_node(node) && c.contains_missing_type(prop_type) {
+        return .Some(c.get_union_type(p, [prop_type, c.undefined_type]))
+    }
+    .Some(prop_type)
+}
+
+/// The part of Go `getPropertyTypeForIndexType` for an index signature that applies.
+priv fn Checker.get_type_of_accessed_index_info(
+    mut c: Checker,
+    p: Program,
+    access: IndexAccess,
+    info: IndexInfoId,
+    index_type: TypeId,
+    access_flags: u32,
+) -> Option<TypeId> {
+    let object_type = access.object_type
+    let access_expression = access.expression(c, p)
+    if access_flags & AccessFlags.NoIndexSignatures != 0 && c.key_type(info) != c.number_type {
+        if access_expression.is_some() {
+            if access_flags & AccessFlags.Writing != 0 {
+                let type_text = c.type_to_string(p, access.original_object_type)
+                c.error(
+                    p,
+                    access_expression,
+                    diagnostics.TYPE_0_IS_GENERIC_AND_CAN_ONLY_BE_INDEXED_FOR_READING,
+                    [type_text],
+                )
+            } else {
+                let index_text = c.type_to_string(p, index_type)
+                let type_text = c.type_to_string(p, access.original_object_type)
+                c.error(
+                    p,
+                    access_expression,
+                    diagnostics.TYPE_0_CANNOT_BE_USED_TO_INDEX_TYPE_1,
+                    [index_text, type_text],
+                )
+            }
+        }
+        return .None
+    }
+    let value_type = c.value_type(info)
+    let include_undefined = access_flags & AccessFlags.IncludeUndefined != 0
+    if access.access_node is .Some(node)
+        && c.key_type(info) == c.string_type
+        && !c.is_type_assignable_to_kind(p, index_type, TypeFlags.String | TypeFlags.Number) {
+        let index_node = c.get_index_node_for_access_expression(p, node)
+        let index_text = c.type_to_string(p, index_type)
+        c.error(p, .Some(index_node), diagnostics.TYPE_0_CANNOT_BE_USED_AS_AN_INDEX_TYPE, [index_text])
+        return .Some(if include_undefined { c.get_union_type(p, [value_type, c.missing_type]) } else { value_type })
+    }
+    c.error_if_writing_to_readonly_index(p, .Some(info), object_type, access_expression)
+    // An access to the object of an enum with its own type has no `undefined`: `E[E.A]` for `enum E { A }`.
+    if include_undefined && !c.is_enum_object_with_own_index(p, object_type, index_type) {
+        return .Some(c.get_union_type(p, [value_type, c.missing_type]))
+    }
+    .Some(value_type)
+}
+
+priv fn Checker.is_enum_object_with_own_index(
+    mut c: Checker,
+    p: Program,
+    object_type: TypeId,
+    index_type: TypeId,
+) -> bool {
+    let (object_symbol, index_symbol) = (c.type_symbol(object_type), c.type_symbol(index_type))
+    object_symbol != ast.SymbolId.NONE
+        && c.at(p).symbol_flags(object_symbol) & (ast.SymbolFlags.RegularEnum | ast.SymbolFlags.ConstEnum) != 0
+        && index_symbol != ast.SymbolId.NONE
+        && c.flags(index_type) & TypeFlags.EnumLiteral != 0
+        && c.get_parent_of_symbol(p, index_symbol) == object_symbol
+}
+
+/// The part of Go `getPropertyTypeForIndexType` for an element access that finds neither a property nor an index
+/// signature.
+priv fn Checker.report_missing_index_signature(
+    mut c: Checker,
+    p: Program,
+    access: IndexAccess,
+    expression: ast.NodeId,
+    prop_name: Option<ast.Name>,
+    index_type: TypeId,
+    access_flags: u32,
+) -> Option<TypeId> {
+    let object_type = access.object_type
+    let index_flags = c.flags(index_type)
+    let node: Option<ast.NodeId> = .Some(expression)
+    if c.is_object_literal_type(object_type) {
+        if c.no_implicit_any && index_flags & (TypeFlags.StringLiteral | TypeFlags.NumberLiteral) != 0 {
+            let type_text = c.type_to_string(p, object_type)
+            let arguments = [c.literal_value_to_string(p, index_type), type_text]
+            let diagnostic = c.create_diagnostic_for_node(p, node, diagnostics.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1, arguments)
+            c.add_diagnostic(move diagnostic)
+            return .Some(c.undefined_type)
+        }
+        if index_flags & (TypeFlags.Number | TypeFlags.String) != 0 {
+            let from = c.scratch.len()
+            let props = c.get_properties(p, object_type)
+            for i in 0..props.count {
+                let prop_type = c.get_type_of_symbol(p, props.at(c, i))
+                c.push_type(prop_type)
+            }
+            c.push_type(c.undefined_type)
+            return .Some(c.union_of_stack(p, from, .Literal, AliasId.NONE, .None))
+        }
+    }
+    if prop_name is .Some(name) && c.type_symbol(object_type) == c.global_this_symbol && c.is_block_scoped_global(p, name) {
+        let type_text = c.type_to_string(p, object_type)
+        c.error(
+            p,
+            node,
+            diagnostics.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1,
+            [core.display(c.at(p).bytes(name.id)), type_text],
+        )
+        return .None
+    }
+    if !c.no_implicit_any || access_flags & AccessFlags.SuppressNoImplicitAnyError != 0 { return .None }
+    let argument = c.at(p).element_access_expression_argument_expression(expression)
+    if prop_name is .Some(name) && c.type_has_static_property(p, name, object_type) {
+        let type_name = c.type_to_string(p, object_type)
+        let a = c.at(p)
+        let file = core.unwrap(a.get_source_file_of_node(argument))
+        let argument_text = core.display(scanner.get_source_text_of_node_from_source_file(a, file, argument, false))
+        let message = diagnostics.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1_DID_YOU_MEAN_TO_ACCESS_THE_STATIC_MEMBER_2_INSTEAD
+        c.error(p, node, message, [core.display(a.bytes(name.id)), type_name.clone(), "$type_name[$argument_text]"])
+        return .None
+    }
+    let number_type = c.number_type
+    if c.get_index_type_of_type(p, object_type, number_type).is_some() {
+        c.error(
+            p,
+            .Some(argument),
+            diagnostics.ELEMENT_IMPLICITLY_HAS_AN_ANY_TYPE_BECAUSE_INDEX_EXPRESSION_IS_NOT_OF_TYPE_NUMBER,
+            [],
+        )
+        return .None
+    }
+    if prop_name is .Some(name) {
+        let suggestion = c.get_suggestion_for_nonexistent_property(p, name, object_type)
+        if !suggestion.is_empty() {
+            let type_text = c.type_to_string(p, object_type)
+            c.error(
+                p,
+                .Some(argument),
+                diagnostics.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1_DID_YOU_MEAN_2,
+                [core.display(c.at(p).bytes(name.id)), type_text, suggestion],
+            )
+            return .None
+        }
+    }
+    let suggestion = c.get_suggestion_for_nonexistent_index_signature(p, object_type, expression, index_type)
+    if !suggestion.is_empty() {
+        let type_text = c.type_to_string(p, object_type)
+        c.error(
+            p,
+            node,
+            diagnostics.ELEMENT_IMPLICITLY_HAS_AN_ANY_TYPE_BECAUSE_TYPE_0_HAS_NO_INDEX_SIGNATURE_DID_YOU_MEAN_TO_CALL_1,
+            [type_text, suggestion],
+        )
+        return .None
+    }
+    let reason = c.get_missing_index_signature_reason(p, expression, object_type, index_type)
+    let full_index_text = c.type_to_string(p, access.full_index_type)
+    let type_text = c.type_to_string(p, object_type)
+    let message = diagnostics.ELEMENT_IMPLICITLY_HAS_AN_ANY_TYPE_BECAUSE_EXPRESSION_OF_TYPE_0_CAN_T_BE_USED_TO_INDEX_TYPE_1
+    let diagnostic = c.new_diagnostic_chain_for_node(p, move reason, node, message, [full_index_text, type_text])
+    c.add_diagnostic(move diagnostic)
+    .None
+}
+
+priv fn Checker.is_block_scoped_global(c: Checker, p: Program, name: ast.Name) -> bool {
+    let a = c.at(p)
+    let symbol = a.table_get(a.symbol_exports(c.global_this_symbol), name)
+    symbol != ast.SymbolId.NONE && a.symbol_flags(symbol) & ast.SymbolFlags.BlockScoped != 0
+}
+
+/// The error below the one that says that a type can't be used as an index, if there is more to say.
+priv fn Checker.get_missing_index_signature_reason(
+    mut c: Checker,
+    p: Program,
+    expression: ast.NodeId,
+    object_type: TypeId,
+    index_type: TypeId,
+) -> Option<ast.FileDiagnostic> {
+    let flags = c.flags(index_type)
+    let message = diagnostics.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1
+    let subject = if flags & TypeFlags.EnumLiteral != 0 {
+        let index_text = c.type_to_string(p, index_type)
+        "[$index_text]"
+    } else if flags & TypeFlags.UniqueESSymbol != 0 {
+        let symbol_name = c.get_fully_qualified_name(p, c.type_symbol(index_type), expression)
+        "[$symbol_name]"
+    } else if flags & (TypeFlags.StringLiteral | TypeFlags.NumberLiteral) != 0 {
+        c.literal_value_to_string(p, index_type)
+    } else if flags & (TypeFlags.Number | TypeFlags.String) != 0 {
+        message = diagnostics.NO_INDEX_SIGNATURE_WITH_A_PARAMETER_OF_TYPE_0_WAS_FOUND_ON_TYPE_1
+        c.type_to_string(p, index_type)
+    } else {
+        return .None
+    }
+    let type_text = c.type_to_string(p, object_type)
+    .Some(c.new_diagnostic_for_node(p, .Some(expression), message, [subject, type_text]))
+}
+
+pub fn Checker.type_has_static_property(
+    mut c: Checker,
+    p: Program,
+    prop_name: ast.Name,
+    containing_type: TypeId,
+) -> bool {
+    let symbol = c.type_symbol(containing_type)
+    if symbol == ast.SymbolId.NONE { return false }
+    let prop = c.get_property_of_type(p, c.get_type_of_symbol(p, symbol), prop_name)
+    let a = c.at(p)
+    prop != ast.SymbolId.NONE && a.value_declaration(prop) is .Some(declaration) && a.is_static(declaration)
+}
+
+/// Returns an empty text if there is no suggestion.
+pub fn Checker.get_suggestion_for_nonexistent_property(
+    mut c: Checker,
+    p: Program,
+    name: ast.Name,
+    containing_type: TypeId,
+) -> str {
+    let properties = c.get_properties_of_type(p, containing_type).to_vec(c)
+    let symbol = c.get_spelling_suggestion_for_name(p, name, properties, ast.SymbolFlags.Value)
+    let a = c.at(p)
+    if symbol == ast.SymbolId.NONE { "" } else { core.display(a.bytes(a.symbol_name(symbol))) }
+}
+
+/// Suggests to call `get` or `set` of the object. Returns an empty text if it has no such method.
+pub fn Checker.get_suggestion_for_nonexistent_index_signature(
+    mut c: Checker,
+    p: Program,
+    object_type: TypeId,
+    expr: ast.NodeId,
+    keyed_type: TypeId,
+) -> str {
+    let suggested_method = if c.at(p).is_assignment_target(expr) { "set" } else { "get" }
+    if !c.has_keyed_method(p, object_type, suggested_method, keyed_type) { return "" }
+    let object = core.unwrap(c.at(p).expression(expr))
+    let suggestion = c.try_get_property_access_or_identifier_to_string(p, object)
+    if suggestion.is_empty() { suggested_method } else { "$suggestion.$suggested_method" }
+}
+
+/// Go `hasProp`: whether the type has a method of this name whose first parameter takes the key.
+priv fn Checker.has_keyed_method(
+    mut c: Checker,
+    p: Program,
+    object_type: TypeId,
+    method: str,
+    keyed_type: TypeId,
+) -> bool {
+    let name = c.intern(method)
+    let prop = c.get_property_of_object_type(p, object_type, name)
+    if prop == ast.SymbolId.NONE { return false }
+    let .Some(signature) = c.get_single_call_signature(p, c.get_type_of_symbol(p, prop)) else { return false }
+    c.get_min_argument_count(p, signature) >= 1 && c.is_type_assignable_to(p, keyed_type, c.get_type_at_position(p, signature, 0))
+}
+
+pub fn Checker.get_index_node_for_access_expression(c: Checker, p: Program, access_node: ast.NodeId) -> ast.NodeId {
+    let a = c.at(p)
+    match a.kind(access_node) {
+        .ElementAccessExpression => a.element_access_expression_argument_expression(access_node)
+        .IndexedAccessType => a.indexed_access_type_node_index_type(access_node)
+        .ComputedPropertyName => a.computed_property_name_expression(access_node)
+        _ => access_node
+    }
+}
+
+pub fn Checker.error_if_writing_to_readonly_index(
+    mut c: Checker,
+    p: Program,
+    index_info: Option<IndexInfoId>,
+    object_type: TypeId,
+    access_expression: Option<ast.NodeId>,
+) {
+    let .Some(info) = index_info else { return }
+    let .Some(expression) = access_expression else { return }
+    if !c.is_readonly_index(info) || !c.at(p).is_assignment_target(expression) && !c.is_delete_target(p, access_expression) {
+        return
+    }
+    let type_text = c.type_to_string(p, object_type)
+    let _ = c.error(p, access_expression, diagnostics.INDEX_SIGNATURE_IN_TYPE_0_ONLY_PERMITS_READING, [type_text])
+}
+
+pub fn Checker.get_property_name_from_index(
+    mut c: Checker,
+    p: Program,
+    index_type: TypeId,
+    access_node: Option<ast.NodeId>,
+) -> ast.Name {
+    if c.is_type_usable_as_property_name(index_type) { return c.get_property_name_from_type(p, index_type) }
+    if access_node is .Some(node) && c.at(p).is_property_name(node) {
+        return c.get_property_name_for_property_name_node(p, node)
+    }
+    c.at(p).name_at(ast.NameId.MISSING)
+}
+
+/// Go `isStringIndexSignatureOnlyType`.
+pub fn Checker.is_string_index_signature_only_type(mut c: Checker, p: Program, t: TypeId) -> bool {
+    let flags = c.flags(t)
+    let string_type = c.string_type
+    flags & TypeFlags.Object != 0
+        && c.object_flags(t) & (ObjectFlags.ClassOrInterface | ObjectFlags.Reference) == 0
+        && !c.is_generic_mapped_type(p, t)
+        && c.get_property_count_of_type(p, t) == 0
+        && c.get_index_infos_of_type(p, t).count == 1
+        && c.get_index_info_of_type(p, t, string_type).is_some()
+        || flags & TypeFlags.UnionOrIntersection != 0 && c.every_of(c.types(t), { mut c, s => c.is_string_index_signature_only_type(p, s) })
+}
+
+pub fn Checker.should_defer_indexed_access_type(
+    mut c: Checker,
+    p: Program,
+    object_type: TypeId,
+    index_type: TypeId,
+    access_node: Option<ast.NodeId>,
+) -> bool {
+    if c.is_generic_index_type(p, index_type) { return true }
+    if access_node is .Some(node) && !c.at(p).is_indexed_access_type_node(node) {
+        return c.is_generic_tuple_type(object_type) && !c.is_index_in_fixed_part(p, object_type, index_type)
+    }
+    c.is_generic_object_type(p, object_type) && !(c.is_tuple_type(object_type) && c.is_index_in_fixed_part(p, object_type, index_type))
+        || c.is_generic_reducible_type(p, object_type)
+}
+
+priv fn Checker.is_index_in_fixed_part(mut c: Checker, p: Program, tuple: TypeId, index_type: TypeId) -> bool {
+    c.index_type_less_than(p, index_type, c.get_total_fixed_element_count(c.target(tuple)))
+}
+
+pub fn Checker.index_type_less_than(mut c: Checker, p: Program, index_type: TypeId, limit: u32) -> bool {
+    c.every_type(index_type) { mut c, t =>
+        if c.flags(t) & TypeFlags.StringOrNumberLiteral == 0 {
+            false
+        } else {
+            let name = c.get_property_name_from_type(p, t).id
+            let text = c.at(p).bytes(name)
+            let index = jsnum.from_string(text)
+            jsnum.is_numeric_literal_name(text) && index >= 0.0 && index < limit.to_f64()
+        }
+    }
+}

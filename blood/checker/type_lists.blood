@@ -1,0 +1,172 @@
+/// Functions that map, filter or test the types of a union (Go checker.go, `mapType`, `filterType` and their siblings).
+namespace checker
+
+pub fn Checker.map_type_with_alias(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    f: (mut Checker, TypeId) -> TypeId,
+    alias: AliasId,
+) -> TypeId {
+    if c.flags(t) & TypeFlags.Union == 0 || alias == AliasId.NONE { return c.map_type(p, t, f) }
+    let from = c.scratch.len()
+    let types = c.types(t)
+    for i in 0..types.count {
+        let mapped = f(mut c, types.at(c, i))
+        c.push_type(mapped)
+    }
+    c.union_of_stack(p, from, .Literal, alias, .None)
+}
+
+/// Go `mapType` with a callback that never returns nil.
+pub fn Checker.map_type(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    f: (mut Checker, TypeId) -> TypeId,
+) -> TypeId {
+    c.map_type_ex(p, t, f, false)
+}
+
+/// Go `mapType` with a callback that returns nothing for a type that goes.
+pub fn Checker.map_type_or_none(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    f: (mut Checker, TypeId) -> Option<TypeId>,
+) -> Option<TypeId> {
+    c.map_type_or_none_ex(p, t, f, false)
+}
+
+pub fn Checker.map_type_ex(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    f: (mut Checker, TypeId) -> TypeId,
+    no_reductions: bool,
+) -> TypeId {
+    core.unwrap(c.map_type_or_none_ex(p, t, { mut c, s => .Some(f(mut c, s)) }, no_reductions))
+}
+
+pub fn Checker.map_type_or_none_ex(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    f: (mut Checker, TypeId) -> Option<TypeId>,
+    no_reductions: bool,
+) -> Option<TypeId> {
+    let flags = c.flags(t)
+    if flags & TypeFlags.Never != 0 { return .Some(t) }
+    if flags & TypeFlags.Union == 0 { return f(mut c, t) }
+    let types = c.types(t)
+    if c.origin(t) is .Some(origin) && c.flags(origin) & TypeFlags.Union != 0 { types = c.types(origin) }
+    let from = c.scratch.len()
+    let changed = false
+    for i in 0..types.count {
+        let s = types.at(c, i)
+        let mapped = if c.flags(s) & TypeFlags.Union != 0 { c.map_type_or_none_ex(p, s, f, no_reductions) } else { f(mut c, s) }
+        if !changed {
+            if mapped == .Some(s) { continue }
+            changed = true
+            c.push_types(types.part(0, i))
+        }
+        if mapped is .Some(m) { c.push_type(m) }
+    }
+    if !changed { return .Some(t) }
+    if c.scratch.len() == from { return .None }
+    .Some(c.union_of_stack(p, from, if no_reductions { .Unset } else { .Literal }, AliasId.NONE, .None))
+}
+
+// The callbacks of these get the checker, because most of them need it to change something.
+
+pub fn Checker.for_each_type(mut c: Checker, t: TypeId, f: (mut Checker, TypeId) -> ()) {
+    if c.flags(t) & TypeFlags.Union == 0 { return f(mut c, t) }
+    let types = c.types(t)
+    for i in 0..types.count { f(mut c, types.at(c, i)) }
+}
+
+/// Go `core.Some` for a list of types.
+pub fn Checker.some_of(mut c: Checker, types: Types, f: (mut Checker, TypeId) -> bool) -> bool {
+    for i in 0..types.count { if f(mut c, types.at(c, i)) { return true } }
+    false
+}
+
+/// Go `core.Every` for a list of types.
+pub fn Checker.every_of(mut c: Checker, types: Types, f: (mut Checker, TypeId) -> bool) -> bool {
+    for i in 0..types.count { if !f(mut c, types.at(c, i)) { return false } }
+    true
+}
+
+pub fn Checker.some_type(mut c: Checker, t: TypeId, f: (mut Checker, TypeId) -> bool) -> bool {
+    if c.flags(t) & TypeFlags.Union != 0 { c.some_of(c.types(t), f) } else { f(mut c, t) }
+}
+
+pub fn Checker.every_type(mut c: Checker, t: TypeId, f: (mut Checker, TypeId) -> bool) -> bool {
+    if c.flags(t) & TypeFlags.Union != 0 { c.every_of(c.types(t), f) } else { f(mut c, t) }
+}
+
+pub fn Checker.some_contained_type(mut c: Checker, t: TypeId, f: (mut Checker, TypeId) -> bool) -> bool {
+    if c.flags(t) & TypeFlags.UnionOrIntersection != 0 { c.some_of(c.types(t), f) } else { f(mut c, t) }
+}
+
+pub fn Checker.filter_type(mut c: Checker, p: Program, t: TypeId, f: (mut Checker, TypeId) -> bool) -> TypeId {
+    let flags = c.flags(t)
+    if flags & TypeFlags.Union == 0 { return if flags & TypeFlags.Never != 0 || f(mut c, t) { t } else { c.never_type } }
+    let types = c.types(t)
+    let first_removed = 0u32
+    while first_removed < types.count && f(mut c, types.at(c, first_removed)) { first_removed += 1 }
+    if first_removed == types.count { return t }
+    let from = c.scratch.len()
+    c.push_types(types.part(0, first_removed))
+    for i in first_removed + 1..types.count {
+        let u = types.at(c, i)
+        if f(mut c, u) { c.push_type(u) }
+    }
+    let to = c.scratch.len()
+    let new_origin: UnionOrigin = .Plain
+    if c.origin(t) is .Some(origin) && c.flags(origin) & TypeFlags.Union != 0 {
+        // The origin is a union that isn't normalized. Filter those of its types that aren't unions. If fewer types go
+        // than from the normalized ones, some of them are inside the unions of the origin, and there is no new origin.
+        // Otherwise the one type that is left of the origin is the result, or the filtered types are the new origin.
+        let origin_types = c.types(origin)
+        for i in 0..origin_types.count {
+            let u = origin_types.at(c, i)
+            if c.flags(u) & TypeFlags.Union != 0 || f(mut c, u) { c.push_type(u) }
+        }
+        let kept = c.scratch.len() - to
+        if origin_types.count.to_u64() - kept == types.count.to_u64() - (to - from) {
+            if kept == 1 {
+                let only = c.stacked_type(to)
+                c.scratch.truncate(from)
+                return only
+            }
+            new_origin = .Union(to)
+        }
+    }
+    // `ContainsIntersections` can be wrong if an intersection went. It is only a hint for speed, so that does no harm.
+    let object_flags = c.object_flags(t) & (ObjectFlags.PrimitiveUnion | ObjectFlags.ContainsIntersections)
+    let result = c.get_union_type_from_sorted_list(from, to, object_flags, AliasId.NONE, new_origin)
+    c.scratch.truncate(from)
+    result
+}
+
+pub fn Checker.remove_type(mut c: Checker, p: Program, t: TypeId, target_type: TypeId) -> TypeId {
+    if c.flags(t) & TypeFlags.Union == 0 { return if t == target_type { c.never_type } else { t } }
+    if c.origin(t) is .Some(origin) && c.flags(origin) & TypeFlags.Union != 0 && c.contains_type(p, c.types(origin), target_type) {
+        return c.filter_type(p, t) { _, u => u != target_type }
+    }
+    let types = c.types(t)
+    if types.count == 2 {
+        let (first, second) = (types.at(c, 0), types.at(c, 1))
+        return if target_type == first { second } else if target_type == second { first } else { t }
+    }
+    let (place, known) = c.find_sorted(p, c.run(types.start, types.count), target_type)
+    if !known { return t }
+    let from = c.scratch.len()
+    c.push_types(types.part(0, place.to_u32()))
+    c.push_types(types.part(place.to_u32() + 1, types.count))
+    let object_flags = c.object_flags(t) & (ObjectFlags.PrimitiveUnion | ObjectFlags.ContainsIntersections)
+    let result = c.get_union_type_from_sorted_list(from, c.scratch.len(), object_flags, AliasId.NONE, .Plain)
+    c.scratch.truncate(from)
+    result
+}

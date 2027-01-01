@@ -1,0 +1,170 @@
+/// Lists of types under construction (Go `temporaryTypeSet` and `orderedSet`).
+///
+/// They are on one stack, `Checker.scratch`, so that a union or an intersection that is known already costs no memory.
+/// A list is the part of the stack from its first place to its end. Who starts one remembers `scratch.len()` and cuts
+/// the stack back to it. A callback, and every function that is called in between, leaves the stack as it found it.
+namespace checker
+
+/// The list is shorter than this if a look at each item is quicker than a binary search.
+priv const SHORT_LIST: u64 = 64
+
+/// The most items that `sort_types` puts in their places one by one.
+priv const FEW_UNSORTED: u64 = 20
+
+@inline(always)
+pub fn Checker.push_type(mut c: Checker, t: TypeId) { c.scratch.push(t.ix) }
+
+pub fn Checker.push_types(mut c: Checker, types: Types) {
+    c.scratch.reserve(types.count.to_u64())
+    for i in 0..types.count { c.scratch.push(c.words[(types.start + i).to_u64()]) }
+}
+
+pub fn Checker.push_all_types(mut c: Checker, types: [TypeId]) { for t in types { c.scratch.push(t.ix) } }
+
+/// Pushes a copy of a part of the stack.
+pub fn Checker.push_again(mut c: Checker, from: u64, to: u64) { for i in from..to { c.scratch.push(c.scratch[i]) } }
+
+@inline(always)
+pub fn Checker.stacked_type(c: Checker, at: u64) -> TypeId { TypeId { ix: c.scratch[at] } }
+
+/// Takes one item out of the list that ends the stack.
+pub fn Checker.drop_stacked_type(mut c: Checker, at: u64) {
+    let last = c.scratch.len() - 1
+    c.scratch.copy_within(at, at + 1, last - at)
+    c.scratch.truncate(last)
+}
+
+/// Takes the items that were set to 0 out of the list from `start`.
+pub fn Checker.drop_zeros(mut c: Checker, start: u64) {
+    let kept = start
+    for i in start..c.scratch.len() {
+        let ix = c.scratch[i]
+        if ix != 0 {
+            c.scratch[kept] = ix
+            kept += 1
+        }
+    }
+    c.scratch.truncate(kept)
+}
+
+/// Go `slices.Contains` for a part of the stack.
+pub fn Checker.stack_has(c: Checker, from: u64, to: u64, t: TypeId) -> bool {
+    for ix in c.scratch[from..to] { if ix == t.ix { return true } }
+    false
+}
+
+// The order of the types in a union
+
+pub fn Checker.get_sort_order_flags(c: Checker, t: TypeId) -> u32 {
+    // All unit types of an enum count as `Enum`. Their symbols sort them.
+    let flags = c.flags(t)
+    if flags & (TypeFlags.EnumLiteral | TypeFlags.Enum) != 0 && flags & TypeFlags.Union == 0 { TypeFlags.Enum } else { flags }
+}
+
+/// `compare_types`, which decides the most frequent cases without a call.
+@inline
+priv fn Checker.order_of(c: Checker, p: Program, t1: TypeId, t2: TypeId) -> Ordering {
+    if t1 == t2 { return .Equal }
+    let (flags1, flags2) = (c.get_sort_order_flags(t1), c.get_sort_order_flags(t2))
+    if flags1 != flags2 { return flags1.cmp(flags2) }
+    c.compare_types(p, .Some(t1), .Some(t2))
+}
+
+/// Where `t` is in a sorted list, or where it belongs, and whether it is there.
+pub fn Checker.find_sorted(c: Checker, p: Program, list: [u32], t: TypeId) -> (u64, bool) {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let middle = (low + high) / 2
+        match c.order_of(p, TypeId { ix: list[middle] }, t) {
+            .Less => { low = middle + 1 }
+            .Equal => { return (middle, true) }
+            .Greater => { high = middle }
+        }
+    }
+    (low, false)
+}
+
+/// Go `containsType`. Only the same type compares as equal, so in a short list the ids are enough.
+pub fn Checker.has_sorted(c: Checker, p: Program, list: [u32], t: TypeId) -> bool {
+    if list.len() > SHORT_LIST { return c.find_sorted(p, list, t).1 }
+    for ix in list { if ix == t.ix { return true } }
+    false
+}
+
+pub fn Checker.contains_type(c: Checker, p: Program, types: Types, t: TypeId) -> bool {
+    c.has_sorted(p, c.run(types.start, types.count), t)
+}
+
+/// Go `insertType`, for the sorted list from `start`. Returns false if `t` was there.
+pub fn Checker.insert_type(mut c: Checker, p: Program, start: u64, t: TypeId) -> bool {
+    let end = c.scratch.len()
+    let (place, known) = c.find_sorted(p, c.scratch[start..end], t)
+    if known { return false }
+    let at = start + place
+    c.scratch.push(t.ix)
+    if at < end {
+        c.scratch.copy_within(at + 1, at, end - at)
+        c.scratch[at] = t.ix
+    }
+    true
+}
+
+/// Sorts the list from `start` and drops what is in it twice. Most lists are sorted already, or are a sorted one with a
+/// few types behind it.
+pub fn Checker.sort_types(mut c: Checker, p: Program, start: u64) {
+    let end = c.scratch.len()
+    let sorted = start + 1
+    while sorted < end && c.order_of(p, c.stacked_type(sorted - 1), c.stacked_type(sorted)) == .Less { sorted += 1 }
+    if sorted >= end { return }
+    if end - sorted > FEW_UNSORTED { return c.sort_many_types(p, start) }
+    for i in sorted..end {
+        let t = c.stacked_type(i)
+        let (place, known) = c.find_sorted(p, c.scratch[start..sorted], t)
+        if known { continue }
+        let at = start + place
+        c.scratch.copy_within(at + 1, at, sorted - at)
+        c.scratch[at] = t.ix
+        sorted += 1
+    }
+    c.scratch.truncate(sorted)
+}
+
+priv fn Checker.sort_many_types(mut c: Checker, p: Program, start: u64) {
+    let list = c.scratch[start..].to_vec()
+    list.sort_by { t1, t2 => c.order_of(p, TypeId { ix: t1 }, TypeId { ix: t2 }) }
+    c.scratch.truncate(start)
+    let last = 0u32
+    for ix in list {
+        if ix != last { c.scratch.push(ix) }
+        last = ix
+    }
+}
+
+// The types that are made of a list
+
+/// Go `getPropagatingFlagsOfTypes` without the nullable types, for a part of the stack.
+pub fn Checker.propagating_flags(c: Checker, from: u64, to: u64) -> u32 {
+    let result = 0u32
+    for ix in c.scratch[from..to] {
+        let t = TypeId { ix }
+        if c.flags(t) & TypeFlags.Nullable == 0 { result |= c.object_flags(t) }
+    }
+    result & ObjectFlags.PropagatingFlags
+}
+
+/// A new union or intersection of a part of the stack.
+pub fn Checker.new_type_of_stack(mut c: Checker, flags: u32, object_flags: u32, from: u64, to: u64) -> TypeId {
+    let start = c.new_list(to - from)
+    for i in 0..to - from { c.words[start + i] = c.scratch[from + i] }
+    let t = c.new_type(flags, object_flags, UNION_OR_INTERSECTION_WORDS)
+    c.set_word(t.ix, TYPES, start.to_u32())
+    t
+}
+
+/// The key with an alias, if there is one.
+pub fn Checker.with_alias(c: Checker, key: CacheKey, alias: AliasId) -> CacheKey {
+    if alias == AliasId.NONE { return key }
+    let arguments = c.alias_type_arguments(alias)
+    key.with(c.alias_symbol(alias).ix, 1).with_words(c.run(arguments.start, arguments.count))
+}

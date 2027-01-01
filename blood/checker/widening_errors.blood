@@ -1,0 +1,90 @@
+/// Reports types that are `any` only because `null` and `undefined` widen to it (Go `checker.go`).
+namespace checker
+
+pub fn Checker.report_errors_from_widening(mut c: Checker, p: Program, declaration: ast.NodeId, t: TypeId, widening_kind: WideningKind) {
+    if !c.no_implicit_any || c.object_flags(t) & ObjectFlags.ContainsWideningType == 0 { return }
+    let is_reported = widening_kind == .Normal
+        || c.at(p).is_function_like_declaration(declaration)
+        && c.should_report_errors_from_widening_with_contextual_signature(p, declaration, widening_kind)
+    // Report implicit any error within type if possible, otherwise report error on declaration
+    if is_reported && !c.report_widening_errors_in_type(p, t) { c.report_implicit_any(p, declaration, t, widening_kind) }
+}
+
+priv fn Checker.should_report_errors_from_widening_with_contextual_signature(
+    mut c: Checker,
+    p: Program,
+    declaration: ast.NodeId,
+    widening_kind: WideningKind,
+) -> bool {
+    let .Some(signature) = c.get_contextual_signature_for_function_like_declaration(p, declaration) else { return true }
+    let return_type = c.get_return_type_of_signature(p, signature)
+    let flags = c.at(p).get_function_flags(declaration)
+    let is_async = flags & ast.FunctionFlags.Async != 0
+    match widening_kind {
+        .FunctionReturn => {
+            if flags & ast.FunctionFlags.Generator != 0 {
+                return_type = c.get_iteration_type_of_generator_function_return_type(p, .Return, return_type, is_async) ?? return_type
+            } else if is_async { return_type = c.get_awaited_type_no_alias(p, return_type) ?? return_type }
+            c.is_generic_type(p, return_type)
+        }
+        .GeneratorYield => {
+            let yield_type = c.get_iteration_type_of_generator_function_return_type(p, .Yield, return_type, is_async)
+            yield_type is .Some(t) && c.is_generic_type(p, t)
+        }
+        .GeneratorNext => {
+            let next_type = c.get_iteration_type_of_generator_function_return_type(p, .Next, return_type, is_async)
+            next_type is .Some(t) && c.is_generic_type(p, t)
+        }
+        .Normal => false
+    }
+}
+
+/// Reports implicit any errors that occur as a result of widening 'null' and 'undefined'
+/// to 'any'. A call to `report_widening_errors_in_type` is normally accompanied by a call to
+/// `get_widened_type`. But in some cases `get_widened_type` is called without reporting errors
+/// (type argument inference is an example).
+///
+/// The return value indicates whether an error was in fact reported. The particular circumstances
+/// are on a best effort basis. Currently, if the null or undefined that causes widening is inside
+/// an object literal property (arbitrarily deeply), this function reports an error. If no error is
+/// reported, `report_implicit_any` is a suitable fallback to report a general error.
+pub fn Checker.report_widening_errors_in_type(mut c: Checker, p: Program, t: TypeId) -> bool {
+    if c.object_flags(t) & ObjectFlags.ContainsWideningType == 0 { return false }
+    if c.flags(t) & TypeFlags.Union != 0 {
+        let types = c.types(t)
+        if c.some_of(types, { mut c, s => c.is_empty_object_type(p, s) }) { return true }
+        return c.some_of(types) { mut c, s => c.report_widening_errors_in_type(p, s) }
+    }
+    if c.is_array_or_tuple_type(t) {
+        return c.some_of(c.get_type_arguments(p, t)) { mut c, s => c.report_widening_errors_in_type(p, s) }
+    }
+    let error_reported = false
+    if c.is_object_literal_type(t) {
+        let properties = c.get_properties_of_object_type(p, t)
+        for i in 0..properties.count {
+            let property = properties.at(c, i)
+            let s = c.get_type_of_symbol(p, property)
+            if c.object_flags(s) & ObjectFlags.ContainsWideningType == 0 { continue }
+            error_reported = c.report_widening_errors_in_type(p, s)
+            if error_reported { continue }
+            // we need to account for property types coming from object literal type normalization in unions
+            let declaration = c.find_declaration_in(p, property, c.at(p).value_declaration(c.type_symbol(t)))
+            if declaration.is_some() {
+                let args = [c.symbol_to_string(p, property), c.type_to_string(p, c.get_widened_type(p, s))]
+                c.error(p, declaration, diagnostics.OBJECT_LITERAL_S_PROPERTY_0_IMPLICITLY_HAS_AN_1_TYPE, args)
+                error_reported = true
+            }
+        }
+    }
+    error_reported
+}
+
+/// The first declaration of a property whose symbol was declared in `parent`.
+priv fn Checker.find_declaration_in(c: Checker, p: Program, property: ast.SymbolId, parent: Option<ast.NodeId>) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    for ix in a.view_nodes(a.declarations(property)) {
+        let declaration = ast.NodeId { ix }
+        if a.value_declaration(a.symbol(declaration)) is .Some(value) && a.parent(value) == parent { return .Some(declaration) }
+    }
+    .None
+}
