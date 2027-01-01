@@ -48,12 +48,18 @@ priv struct PatternFlags {
     priv dot_has_newline: bool = false
 }
 
+/// The last repeat of an atom. `Optional`, `Plus` and `Star` also stand for `{0,1}`, `{1,}` and `{0,}`.
+@derive(Copy, Eq)
+priv enum Repeat { Missing, Never, Optional, Plus, Star, Counted }
+
+priv fn Repeat.is_loop(r: Repeat) -> bool { r is .Optional | .Plus | .Star }
+
 /// The part that a repeat is for.
 @derive(Copy)
 priv struct Atom {
     priv start: u64 // in `out`
     priv copies: u32 = 1 // of its innermost part, by all counted repeats
-    priv is_repeat: bool = false
+    priv repeat: Repeat = .Missing
     priv others: u32 // the most copies of what comes before it in the group
 }
 
@@ -98,14 +104,14 @@ priv fn translate(text: [u8]) -> str fails { BadPattern } {
             '.' => t.take(1, if t.flags.dot_has_newline { "[\\x{0}-\\x{10ffff}]" } else { "[^\\x{a}]" })
             '[' => t.class()?
             '*' | '+' | '?' => {
-                let symbol: str = if text[t.at] == '*' { "*" } else if text[t.at] == '+' { "+" } else { "?" }
+                let (min, max): (u32, Option<u32>) = match text[t.at] { '*' => (0, .None), '+' => (1, .None), _ => (0, .Some(1)) }
                 t.at += 1
-                t.repeat(symbol, 1, follows_repeat)?
+                t.repeat(min, max, follows_repeat)?
                 is_repeat = true
             }
             '{' => if t.counts() is .Some((min, max)) {
                 if min > MAX_COPIES || max is .Some(m) && (m > MAX_COPIES || m < min) { fail BadPattern {} }
-                t.repeat(if max is .Some(m) { "{$min,$m}" } else { "{$min,}" }, max ?? min, follows_repeat)?
+                t.repeat(min, max, follows_repeat)?
                 is_repeat = true
             } else {
                 t.at += 1
@@ -163,21 +169,37 @@ priv fn Translator.literal(mut t: Translator, rune: u32) {
 
 priv fn is_surrogate(rune: u32) -> bool { rune >= 0xd800 && rune < 0xe000 }
 
-priv fn Translator.repeat(mut t: Translator, symbol: str, count: u32, follows_repeat: bool) fails { BadPattern } {
+/// Repeats the last atom. A repeat that changes nothing isn't written, so that `a*(?i)*(?i)*` doesn't become groups in
+/// groups, of which the package takes only some.
+priv fn Translator.repeat(mut t: Translator, min: u32, max: Option<u32>, follows_repeat: bool) fails { BadPattern } {
     if t.rest().starts_with("?") { t.at += 1 } // lazy
     let .Some(atom) = t.atom else { fail BadPattern {} }
     if follows_repeat { fail BadPattern {} } // `a**`
-    if atom.is_repeat { // as in `a*(?i)*`
+    let count = max ?? min
+    // As in Go what is never there doesn't count.
+    let copies = if max == .Some(0) { 1 } else { atom.copies * std.num.max(count, 1) }
+    if copies > MAX_COPIES && count >= 2 { fail BadPattern {} }
+    t.copies = std.num.max(atom.others, copies)
+    let (repeat, symbol): (Repeat, str) = match (min, max) {
+        (_, .Some(0)) => (.Never, "{0}")
+        (0, .Some(1)) => (.Optional, "?")
+        (1, .Some(1)) => (.Missing, "")
+        (1, .None) => (.Plus, "+")
+        (0, .None) => (.Star, "*")
+        (_, .None) => (.Counted, "{$min,}")
+        (_, .Some(m)) => (.Counted, "{$min,$m}")
+    }
+    if repeat == .Missing || atom.repeat == .Never || repeat.is_loop() && (atom.repeat == repeat || atom.repeat == .Star) {
+        t.atom = .Some(Atom { copies, ..atom })
+        return
+    }
+    if atom.repeat != .Missing { // as in `a{2}(?i)*`
         t.wraps.push(atom.start)
         t.out.push(")")
     }
     t.out.push(symbol)
-    let is_counted = symbol.starts_with("{")
-    // As in Go what is never there doesn't count.
-    let copies = if is_counted && count == 0 && !symbol.ends_with(",}") { 1 } else { atom.copies * std.num.max(count, 1) }
-    if is_counted && copies > MAX_COPIES && count >= 2 { fail BadPattern {} }
-    t.copies = std.num.max(atom.others, copies)
-    t.atom = .Some(Atom { start: atom.start, copies, is_repeat: true, others: atom.others })
+    // `(a+)?`, `(a?)+` and the like are `a*`.
+    t.atom = .Some(Atom { start: atom.start, copies, repeat: if repeat.is_loop() && atom.repeat.is_loop() { .Star } else { repeat }, others: atom.others })
 }
 
 /// Reads `{2}`, `{2,}` or `{2,3}`. Anything else is a literal `{`.

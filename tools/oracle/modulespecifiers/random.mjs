@@ -290,12 +290,18 @@ function ambient(r, index) {
 
 export function randomScenarios(seed, count) {
     const r = random(seed * 7919 + 11);
-    return Array.from({ length: count }, (_, i) => (i % 40 === 0 ? ambient(r, i) : i % 40 === 1 ? volumes(r, i) : project(r, i)));
+    return Array.from({ length: count }, (_, i) => (i % 40 === 0 ? ambient(r, i) : i % 40 === 1 ? volumes(r, i) : i % 40 < 5 ? foreign(project(r, i)) : project(r, i)));
+}
+
+/// The same project with folders whose letters have several small forms, which a host that ignores case tells apart or not.
+function foreign(scenario) {
+    const names = { "/w/app": "/w/σ", "/w/packages": "/w/ς", "/other": "/ß", "sub/": "ſ/", "internal/": "s/", "lib/": "\u212a/", "dist/": "k/" };
+    return JSON.parse(Object.entries(names).reduce((text, [from, to]) => text.replaceAll(from, to), JSON.stringify(scenario)));
 }
 
 const ATOMS = ["a", "b", "/", "\\/", "@", "\\.", ".", "-", "\\d", "\\w", "\\s", "\\D", "\\W", "\\S", "[a-c]", "[^/]", "[\\w-]", "[[:alpha:]]", "[a\\]b]", "é", "K", "ſ", "\\x61", "\\x{e9}", "\\pL", "\\p{Greek}", "\\P{L}", "\\p{^lu}", "\\p{Uppercase_Letter}", "\\p{Any}", "\\P{assigned}", "\\p{Latn}", "\\p{Alphabetic}", "\\p{IsGreek}", "\\p{ascii}", "\\p{Cs}", "\\p{sc=Greek}", "\\x{d800}", "[^\\x00-\\x{10FFFF}]", "[\\D\\w]", "[^\\W_]", "[[:^digit:]/]", "[:word:]", "[[:foo:]]", "[a-", "[z-a]", "[]a]", "[^]a]", "[é-ü]", "[\\x{d000}-\\x{f000}]", "[a-\\d]", "[&&a]", "[a--b]", "[a~~b]", "[[a]b]", "#", " ", "&", "~", "index", "\\Qa.b\\E", "\\n", "\\t", "\\07", "\\C", "\\1", "\\k<n>", "\\e", "\\u0061", "\\-", "\\_"];
 const GROUPS = ["(", "(", "(?:", "(?i:", "(?P<n>", "(?<n>", "(?=", "(?!", "(?<=", "(?i)(", "(?s:", "(?-i:", "(?U:", "(?m:", "(?x:", "(?#"];
-const REPEATS = ["*", "+", "?", "*?", "+?", "??", "{2}", "{1,2}", "{1,}", "{,2}", "{2,1}", "**", "{1001}", "{0}", "{", "*+", "{501}", "{0,0}", "*(?i)*", "+(?i)?", "{2}(?i){2}(?i)+"];
+const REPEATS = ["*", "+", "?", "*?", "+?", "??", "{2}", "{1,2}", "{1,}", "{,2}", "{2,1}", "**", "{1001}", "{0}", "{", "*+", "{501}", "{0,0}", "*(?i)*", "+(?i)?", "?(?i)+(?s)*", "{0,}(?i){1}(?i){0,1}", "{0}(?i)+", "{1,}(?i){2,}(?i)*(?i){0,0}", "{2}(?i){2}(?i)+"];
 const EDGES = ["^", "$", "\\b", "\\B", "\\A", "\\z", "\\Z", "\\<", "\\G"];
 
 function pattern(r, depth = 0) {
