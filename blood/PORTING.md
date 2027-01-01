@@ -17,14 +17,16 @@ diagnostics. This file covers what is different in Blood.
 
 ## Commands
 
-`package.blood` pins Blood 0.0.28. Run these in `blood/`:
+`package.blood` pins Blood 0.0.28. A computer with a newer default needs `BLOOD_TOOLCHAIN=0.0.28` in front of each command. Run these in `blood/`:
 
 ```sh
 blood check --all-errors
 blood lint
 blood test
-blood build --release --lto full -o ../target/tsrs-blood
+blood build oracle.binder.main --release --lto full -o ../target/tsrs-blood-binder
 ```
+
+`blood lint` must have no findings, and CI also fails on advice, for which `blood lint` alone exits with 0.
 
 The acceptance tests run every conformance and library file through the pinned Go code and through this one. Run them from the
 repository root:
@@ -68,12 +70,67 @@ can differ from itself.
 
 ## Layout
 
-One namespace per Go package, one file per Go file where the size allows it: `core`, `stringutil`, `jsnum`,
-`tspath`, `diagnostics`, `json`, `glob`, `semver`, `nativepath`, `vfs`, `vfsmatch`, `packagejson`, `contentmapper`, `module`, `ast`, `scanner`, `parser`, `binder`, `locale`, `outputpaths`, `tsoptions`,
-`bundled`, `symlinks`, `spanmap`, `jsonrpc`, `ipc`, `xxh3`, `program`, `sourcemap`, `evaluator`, `nodebuilder`, `printer`. Go's package `compiler` is `program` here, because Blood keeps the name `compiler` for itself.
-`vfs` has `osvfs`, `cachedvfs`, `iovfs`, `vfstest`, `internal` and `walkdir` of Go in one namespace, because they are the variants of one enum. The programs `oracle`,
-`oracle.binder`, `oracle.module`, `oracle.tsoptions`, `oracle.program`, `oracle.contentmapper`, `oracle.sourcemap` and `oracle.printer` print what the comparisons need. `oracle.module`, `oracle.tsoptions`, `oracle.program` and `oracle.printer` also measure (see their `main.blood`). So does `oracle.binder`: it takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit`, `climb` or `containers`),
-rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the same work in Rust.
+One package, one namespace per Go package, and one folder per namespace, directly in `blood/`. Go's package `compiler` is `program` here,
+because Blood keeps the name `compiler` for itself. `vfs` has `osvfs`, `cachedvfs`, `iovfs`, `vfstest`, `internal` and `walkdir` of Go in one
+namespace, because they are the variants of one enum.
+
+A file has one subject and is named after it, in snake_case: `parser/arrow_functions.blood`. No file has the name of its folder. A Go file of a few hundred lines
+stays one file (`resolver.go` is `module/resolver.blood`); a longer one is split by subject. Tests are in `*_tests.blood` beside the code, generated files are
+`generated.blood` or `*_generated.blood`.
+
+The programs in `oracle/` print what the comparisons need: `oracle.parser`, `oracle.binder`, `oracle.module`, `oracle.tsoptions`, `oracle.program`,
+`oracle.contentmapper`, `oracle.sourcemap` and `oracle.printer`. All but the first and `oracle.contentmapper` also measure (see their `main.blood`).
+`oracle.binder` takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit`, `climb` or `containers`), rounds and threads, and
+`crates/tsrs_binder/examples/binder_oracle.rs` does the same work in Rust.
+
+## How Blood code is written here
+
+Blood's own guide decides: `blood guide` (`style`, `naming`, `traps`, `testing`, `perf`), then `docs/style.md` of the Blood repository. The same answers as Go come first, then
+speed, then style. Before you write a helper, search the standard library: `blood map --sig 'std.*' | rg WORD`.
+
+- Every item, method and field has `pub` or `priv`. A file shows with `pub` what other files use, and nothing else.
+- No semicolons. `.Some(x)` and not `Option.Some(x)`. A short guard, match arm or argument list stays on one line of up to 120 columns. Comments keep to 120 columns too, and code may be wider where a break reads worse.
+- Go's names stay, in snake_case. A name that repeats its namespace loses that part (`printer.Printer` stays, `PrinterOptions` is `printer.Options`), and `opts` is `options`.
+- No variant is called `None`: say what is absent (`.Unset`, `.Absent`, `.Synthesized`). Sets of flags keep Go's `NodeFlags.None`, which is a constant and not a variant.
+- A public function takes at most one `bool`; two or more become an options struct with defaults, so that a call names what it turns on.
+- A number that may be missing is an `Option<std.NonMaxU32>`, which is as small as a `u32`. No number means "none" by itself.
+- A struct of more than 64 bytes isn't `Copy`. Copies of one are visible as `.clone()`.
+- A byte that stands for a character is written as one: `b'{'`, and not `0x7b`.
+- Don't write `let _ =` for a result that nobody needs, except at the end of a block. A function whose result no caller reads returns nothing, unless Go's returns it and a later part needs it.
+- `///` says what the signature doesn't. `//` says why.
+- A test has a sentence as its title and checks one thing.
+
+### Exceptions
+
+- **Ids have public numbers, and 0 is nil.** `NodeId`, `ListId`, `SymbolId` and the others are places in a vector of words (["Tree"](#tree)), and Go's nil is word 0. Blood's guide would hide the number
+  and wrap the id in an `Option`. Here a list of nodes is read as the plain words that it is, and maps use the number as their key, so other namespaces need it. Write `Option<NodeId>` where Go's pointer may be nil, and
+  `NodeId.NONE` only where the answer goes back into a word.
+- **Numbers that stay special:** `core.NO_POS` is Go's position -1, the `MISSING_*` of source maps are Go's constants, and `std.u64.MAX` is a real upper limit for "read as much as there is". A `core.SyncMap` stores plain
+  `u32`, so a missing value is written there as `std.u32.MAX` and read back with `std.NonMaxU32.new`.
+- **Generated code has members that nobody calls yet.** `blood lint --dead` lists about 2,400 items: accessors, factories and tables that the generators write for all of Go's nodes, and Go's functions for later
+  parts. Don't delete them. Look only at what isn't from Go.
+- **Names of Go that the lexicon wouldn't choose** stay if they are part of the port, such as `make_directories` or `get_resolved_module`. `get_` is dropped only from functions that Go doesn't have.
+- **Files above 800 lines** are fine if they have one subject. The longest are `parser/types.blood`, `ast/subtree_facts.blood` and `printer/emit_context.blood`.
+- **Private functions with several `bool` parameters** follow Go's signature. Blood 0.0.29 will point them out.
+- **Types that are `pub` though only their file names them.** In 0.0.28 the functions and constants of a `priv` type are visible only in the file of the type. If another file of the namespace
+  needs one, the type is `pub`.
+- **Kernel lines** are at the top of the two files whose hand-tuned code replaces a slow version that is still there to compare with: `scanner/keywords.blood` and `scanner/scan.blood`. They name a test by its title, so change both together.
+
+### The shorter form was slower
+
+Each was tried and measured in instructions. Leave the longer form, or measure again with a newer Blood.
+
+| Where | The form that would be usual | Cost |
+| --- | --- | --- |
+| `end_of_ascii` in `ast/position_map.blood` | `std.bytes.find_non_ascii` | 3.2 times on Cyrillic text |
+| `core.utf16_len` | `std.bytes.find_non_ascii` | +1.2% on source maps |
+| `Ast.deep_clone`, the loop over slots | `copy_words` | +1.2% on JSDoc |
+| `Ast.find_child_node` | `reverse` and `append_move` | +2.9% on a walk over the whole tree |
+| `sourcemap.first_from` | `std.slice.partition_point` | +5.7% on mapped positions |
+| `printer.State.EMPTY` | `State {}` | up to +0.33% in every row of the printer |
+| `tspath.is_normalized_slashes_relative_path` | `find_byte_opt` | up to +0.67% in the resolver |
+| `tsoptions.find_name` | `std.slice.binary_search_by` | +1.8% on command lines |
+| `jsnum.is_canonical`, `sourcemap/mapping_url.blood` | `is_empty()` for `len() == 0` | +0.37% on constant expressions, by other inlining |
 
 ## Tree
 
@@ -82,13 +139,13 @@ rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the 
   Go's nil. Go's `*Node` that can be nil is `Option<NodeId>`.
 - A node is a header of four words (kind and length, flags, position, parent) with its `u32` slots right after it, and then the
   fields that the binder writes. `Ast.end` adds the length to the position; a node whose length does not fit in its bits has its end
-  in `Ast.lists`. The generator decides the slot order and writes one accessor per field: `a.binary_expression_left(n)`.
+  in `Trees.lists`. The generator decides the slot order and writes one accessor per field: `a.binary_expression_left(n)`.
 - A list has a header of three words (count and list bits, position, end) with its nodes right after it, and after them the
   modifier flags if it is a modifier list. It has no parent: a node in a list stores the node that has the list.
 - Functions that only read a tree are methods of `Ast<S>` with `S: TreeStore`, so the parser, the binder and the checker share
   them. `Ast` alone is an `Ast<Trees>`, the only one that can be changed.
 - `ast.SourceFile` is the tree plus `FileInfo`, the fields of Go's `SourceFile`. Its slices (imports, diagnostics, pragmas)
-  are runs in `Ast.lists`, because most files have none.
+  are runs in `Trees.lists`, because most files have none.
 - JSDoc of a TypeScript file is parsed when `Parser.jsdoc_of` first asks for it, except that a comment with `@see`
   or a `@link` tag is parsed with the file, as in Go. Ask file by file, because turning
   to another file takes some work. A checker asks `Parser.jsdoc_of_shared` instead ("Threads and checkers").
@@ -111,7 +168,7 @@ rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the 
   code that saves a state and then parses something that can have a statement in it adds 1 to `held_states` until it is done.
 - Go makes a node and then calls `finishNode`. For the most frequent kinds the parser calls `new_finished_x` instead, which
   takes the range and the flags too. `FINISHED` in the generator lists these kinds. Those for tokens, identifiers and
-  literals are written by hand in `ast.blood`.
+  literals are written by hand in `ast/tree.blood`.
 - A new node becomes the parent of its children at once, also of those in its lists. In Go `finishNode` sets the parents, and a node
   that the factory makes around nodes of a finished tree leaves their parents alone. The parsed trees end up with the same parents. There is
   one exception: in a JavaScript file, Go leaves the name of a decorator that follows `/** @overload */` without a parent, and code that goes up from
@@ -136,9 +193,8 @@ rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the 
   states out of the frames that nest: in functions marked `@inline(never)`, or in a vector such as `arrow_tries`.
 - A view of one field can't be passed to a method of the whole parser that writes the field. It can be passed to a method of another field:
   `take_nodes` passes a view of `p.node_stack` to `p.ast`.
-- Parameters can't be reassigned, so a function that changes one starts with `let pos = pos;`. `blood-lint.json`
-  allows `shadowed_param` for this. It allows `bool_param_flag` because Go's signatures have such parameters, and
-  `large_copy_struct` because the parser saves its state by copying it.
+- Parameters can't be reassigned. Go's functions that change one start with a local of another name here, such as `let at = pos`.
+- A public function takes at most one `bool`. Where Go has more, they are fields of an options struct with defaults, such as `parser.ModifierOptions`.
 
 ## Symbols and flow nodes
 
@@ -150,7 +206,7 @@ rounds and threads, and `crates/tsrs_binder/examples/binder_oracle.rs` does the 
   same ids, so `ast.NameId.DEFAULT` can be compared as a number. Two other ids may name the same text: compare them with `same_text`,
   or look up `Ast.name_at(id)`, which has the hash. An identifier keeps the hash of its text, so `identifier_name(n)` is only a read.
 - If a table has a symbol under another name than its own, a small symbol with `SymbolFlags.NameProxy` stands in the entry. The functions
-  of `symbol.blood` hide it.
+  of `ast/symbol.blood` hide it.
 
 ## Threads and checkers
 
@@ -175,7 +231,7 @@ The rules that follow for the checker:
 - `Checker` is one struct and its functions are methods with `mut c: Checker`. The program is a second parameter, `p: ForestReader`, and not a
   field, because Blood does not let a function change `c` while it reads through a view in `c`. `c.at(p)` makes the reader for one expression.
 - A callback that needs the checker gets it as an argument: `{ mut c, node => ... }`. Collect the children of a node first if the callback changes
-  `c`, as `checker_tests.blood` does. That test is a small checker with all of this in it.
+  `c`, as `binder/checker_tests.blood` does. That test is a small checker with all of this in it.
 - A checker changes only its own `Ast`, so it copies a symbol or a table of a file before it changes it, as Go's `cloneSymbol` does. `table_set_shared`
   puts a symbol of any `Ast` into a table of the checker. `table_set` and `table_get_or_reserve` read names in one `Ast` only: they are for the binder.
 - Go up with `climb` when only the kind decides where to stop, and otherwise with `find_ancestor`, whose callback gets the kind. Both look at
@@ -283,7 +339,7 @@ The checker, the transformers and the language service make nodes that don't com
 
 - An `EmitContext` has its own `Ast`, `e.own`, whose range of ids comes from the `IdSpace` of the program, and tables with what Go keeps in the maps of its `EmitContext`: originals, emit flags, ranges, comments, helpers, generated names.
   One thread has one. The files are a `ForestReader` and a parameter `f` of each function, never a field. `e.at(f)` reads both.
-- A new node may have children from a file. They stay as they are, with their old parent, so nothing is copied or locked, and four threads can change and print the same files at once (`printer_tests.blood`, whose expected lines come from Go).
+- A new node may have children from a file. They stay as they are, with their old parent, so nothing is copied or locked, and four threads can change and print the same files at once (`printer/print_tests.blood`, whose expected lines come from Go).
   A new node has no parent, the flag `Synthesized` and no position, as in Go.
 - `e.own.new_x(...)` makes a node from ids. If a text is involved that isn't in `own` yet, use the functions of `printer/factory.blood` (`e.new_identifier(bytes)`), and `e.new_identifier_from(f, node)` for Go's `NewIdentifier(node.Text())`.
   `e.update_x(f, node, ...)` returns `node` if no child is another one, and otherwise a new node with its range, its flags and `node` as its original. `gen-blood.mjs` writes both.
@@ -310,7 +366,7 @@ What a checker (2d) must do:
 - Keep one `Printer` for each set of options and call `reset(options)` before each text. Go makes a new one each time. It must be done after a `reset` or `reset_to` of the context, since the printer remembers names by the ids of nodes. If it is missing, the
   next `write` stops the program. `Printer.new` is cheap too, but starts without memory for texts.
 - `p.set_symbol(identifier, symbol)` is Go's `IdToSymbol`. With `w.record_parts()` the `TextWriter` writes down each piece with its kind and symbol. That stands for the writers that Go's language service and baselines implement themselves.
-- Go's interfaces `EmitResolver` and `EmitHost` have no counterpart: code that uses them can name the checker and the program. Their result types are in `emitresolver.blood`, and the `SymbolTracker` is a trait in `nodebuilder`.
+- Go's interfaces `EmitResolver` and `EmitHost` have no counterpart: code that uses them can name the checker and the program. Their result types are in `printer/emit_resolver.blood`, and the `SymbolTracker` is a trait in `nodebuilder`.
 - A generated name differs from all names in the file (`e.is_file_level_unique_name`). They are collected once for each file. No one sets Go's `HasGlobalName`, so it is left out.
 
 ## Printer and source maps
@@ -391,7 +447,7 @@ The time and the instructions are for one round over the list. The memory is the
 - A thread entry can use only services that threads may share, such as `std.sys.Fs` and `std.sys.Threads`. Write `needs { std.sys.Fs }` on the entry function
   and on the function that starts the thread. `provide` works only in `main` and in tests.
 - Start a thread with `std.sys.Thread.spawn(job, .{ stack_bytes: .Some(512 << 20) }, entry)`. The stack takes memory only where the thread touches it.
-  Its argument and result must be `std.Portable`. `oracle.binder.main` has the whole pattern, with `std.sync.Shared` and a counter for the next file.
+  Its argument and result must be `std.Portable`. `oracle.parser.on_threads` starts and joins them, and `oracle.binder.main` has the rest of the pattern: `std.sync.Shared` and a counter for the next file.
 - Read each file on the thread that parses it, as `read_source` in `oracle.binder.main` does: open it, ask the open file for its size, read onto the
   end of the vector that `Ast.take_source` gives, put it back with `Ast.put_source`, and call `parse_added_source_file`. So no text is copied.
   Asking for the size by path walks the path once more, which costs about 15,000 instructions per file.
@@ -407,7 +463,7 @@ The time and the instructions are for one round over the list. The memory is the
 - A file that is in a list that the cache has of its directory exists, without a question to the system. Go asks once more for each file of an "include", and this only for the first one in each directory: some can be listed and not used. In a project of 3,000 small files that was 13% of the time. After the
   cache has removed a file, it doesn't trust its lists until `clear_cache`. If another program removes a file of an "include" just before it loads, Go reports it as not found, and here
   the program is without it and has no error.
-- `core.SyncMap` is the map behind the shared caches: many tables with a lock each, from bytes to a number. 64 are enough for most caches. The two of a resolver that several threads use have 256: with 64, four threads that found everything there took 1.23 times as long. Never call the system inside a lock.
+- `core.SyncMap` is the map behind the shared caches: many shards with a lock each, from bytes to a number. 64 are enough for most caches. The two of a resolver that several threads use have 256: with 64, four threads that found everything there took 1.23 times as long. Never call the system inside a lock.
 - `packagejson.InfoCache` keeps each `package.json` once for all resolvers. `get` returns an `Info` that you release. `list_entries`
   is Go's `Range` and `PackageJsonCacheEntries`, with each directory as the first caller wrote it.
 - A `module.Resolver` has no file system. Each call gets a `ResolutionHost` with the file system and the `InfoCache`, so several projects can share both.
@@ -538,19 +594,19 @@ cell is Rust, then Blood. Instructions and memory are for the whole run, which r
 ## Loading a program
 
 ```blood
-let host = program.CompilerHost.new(vfs.FS.cached(vfs.FS.with_bundled(vfs.FS.os()?)), vfs.BUNDLED_LIB_PATH, content_mapper_host);
-let p = program.Program.new(program.ProgramOptions { host: move host, config: std.sync.Shared.new(parsed), threads: 4 });
-p.open({ o => ... });      // questions that need the config and the project references
-p.release();
+let host = program.CompilerHost.new(vfs.FS.cached(vfs.FS.with_bundled(vfs.FS.os()?)), vfs.BUNDLED_LIB_PATH, content_mapper_host)
+let p = program.Program.new(program.Options { host: move host, config: std.sync.Shared.new(parsed), threads: 4 })
+p.open({ o => ... })      // questions that need the config and the project references
+p.release()
 ```
 
 - Call `Program.new` on a thread with `program.STACK_BYTES`. It returns when all files are read, parsed, bound and resolved. Nothing in the program changes after that, so checkers can read it from any thread.
 - **Two passes.** First the threads load files ahead, each into its own `Ast`. What comes of a file depends only on its name and on whether it is a library file. Then one thread goes through the tasks in
-  the order of Go with `--singleThreaded` (`filesparser.blood`) and takes what is loaded or loads what is missing. All that depends on the order happens there: the depth of JavaScript in packages, casing, copies of a package,
+  the order of Go with `--singleThreaded` (`program/files_parser.blood`) and takes what is loaded or loads what is missing. All that depends on the order happens there: the depth of JavaScript in packages, casing, copies of a package,
   include reasons, and the failures of content mappers. So the result doesn't depend on the threads. The threads know a depth, too, but only to choose the JavaScript of packages that they load ahead: it may be too large, and then the
   second pass loads the file. With `traceResolution` nothing is loaded ahead, because a trace shows what is in a cache.
-- A file is a `ProgramFile`: `p.tree_of(file)` has its tree and `file.root` the node in it. Names and paths are numbers (`p.name_of(file.file)`, `p.path_key_of(file)`). `p.files` starts with the library files.
-- `Program.open` gives an `OpenProgram` with the config and the project references at hand. A checker should open the program once for each thread and not for each question.
+- A file is a `program.File`: `p.tree_of(file)` has its tree and `file.root` the node in it. Names and paths are numbers (`p.name_of(file.file)`, `p.path_key_of(file)`). `p.files` starts with the library files.
+- `Program.open` gives an `OpenProgram` with the config and the project references at hand, and returns what the closure returns. A checker should open the program once for each thread and not for each question.
 - What a name in a file leads to is in `p.resolutions_of(file)`, in the order of the imports. `get_resolved_module` searches there. Results are numbers of the resolver.
 - **Library files** are the text constants in `bundled/generated.blood`. The alternative was a folder beside the program, as in Go's build with `noembed`. The constants need no system call and no copy: the `Ast` of a library file
   points into the program. The program stays one file, which grows by the 4 MB of the texts. `libs` in a scenario or `default_library_path` still reads a folder.
@@ -694,12 +750,14 @@ A file through a mapper that answers at once, Rust / Blood. Medians of 7 runs th
 - The length of an array must be written as a number.
 - A type that goes into `std.sync.Shared` must not say `linear struct`, even if it is linear by its fields.
 - `std.sync.Mutex.with` can't lend what is inside to the closure of a caller. Take a `Shared` out and lend that.
+- A `?` or `fail` in a closure for `std.sync.Mutex.with` leaves the function around it, and the lock is released. `std.sync.Shared.with` has no `fails`: write `unwrap(Shared.with(.., { h => try h.f() }))?`.
+- A function that lends a view to a closure and returns its result `R` needs `R: std.Storable`.
 - There is no lock for many readers and no cell that is written once. A thread that reads shared things often keeps its own handles, as `ResultReader` does.
 - `std.hash.wyhash` reads 8 bytes in each step. `core.hash_bytes` reads 48 in three lanes and takes less than half the time on a path.
 - A struct with a `[u8]` or `view [u8]` field can't be passed on as `mut` ("Where the shape differs from Go").
 - A view from `std.json.DocNode` borrows the local it was read from, so a helper can't return a list of them.
 - `std.sys.spawn_io` hides the process id and can't take a directory, wait for several pipes at once or keep the pipes from other children. `contentmapper/process.blood` calls `std.sys.ProcSys` for that reason.
-- `let x = if c { a.big } else { b.big }` and a `match` whose arms are lists copy the whole list, also deep in a tree. Return a view from a function (`made_by` in `fileloader.blood`), or index inside each arm. Find such copies with
+- `let x = if c { a.big } else { b.big }` and a `match` whose arms are lists copy the whole list, also deep in a tree. Return a view from a function (`made_by` in `program/files_parser.blood`), or index inside each arm. Find such copies with
   `blood profile NAMESPACE.main --release --alloc -- ARGS`.
 - `f(g(x).list)`, where `g` returns a view of a struct, copies the list with all that is in it before `f` borrows it. Give the view a name with its type first: `let v: view T = g(x);`, then `f(v.list)`. For the lists of a file (`Ast.lists_of`)
   this cost more than all other work on a file with type references.
