@@ -43,6 +43,13 @@ export function buildGoChecker(output, { stops = new Set(), counts = false } = {
         lines[f.body] = lines[f.body].endsWith("{") ? `${lines[f.body]} ${text}` : lines[f.body].replace("{ ", `{ ${text}; `);
     }
     for (const [file, lines] of byFile) write((replace[path.join(PACKAGE, file)] = path.join(folder, file)), lines.join("\n"));
+    // Go numbers a symbol when its number is first needed, and the numbers are the last resort in the order of types. In Blood every
+    // symbol has one from the start. So here a symbol of a file gets its number when the binder makes it.
+    const binder = path.join(TSC, "internal/binder/binder.go");
+    const made = "\tresult.SetName(name)\n\treturn result\n";
+    const parts = fs.readFileSync(binder, "utf8").split(made);
+    requireValue(parts.length === 2, "no single place where Go's binder makes a symbol");
+    write((replace[binder] = path.join(folder, "binder.go")), parts.join("\tresult.SetName(name)\n\tast.GetSymbolId(result)\n\treturn result\n"));
     const source = path.join(TSC, "cmd/tsrs-oracle-checker");
     fs.mkdirSync(source, { recursive: true });
     for (const file of ["main.go", "count.go"]) fs.copyFileSync(path.join(ROOT, "tools/oracle/checker", file), path.join(source, file));

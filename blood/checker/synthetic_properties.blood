@@ -66,12 +66,29 @@ priv struct FoundProperties {
     priv is_union: bool
     priv prop_flags: u32 = 0
     priv single_prop: ast.SymbolId = ast.SymbolId.NONE // the first one
-    priv prop_set: IdSet // empty if there is only one
-    priv index_types: Vec<TypeId> = []
+    priv props: StackSet // empty if there is only one
     priv check_flags: u32
     priv optional_flag: u32
     priv synthetic_flag: u32 = ast.CheckFlags.SyntheticMethod
     priv merged_instantiations: bool = false
+}
+
+/// A list of ids from `start` to the end of `Checker.scratch`, each once.
+priv struct StackSet {
+    priv start: u64
+    priv has: std.Set<u32> // empty up to `FEW` ids
+}
+
+priv fn StackSet.new(start: u64) -> StackSet { StackSet { start, has: std.Set.new() } }
+
+priv fn Checker.push_new(mut c: Checker, mut s: StackSet, id: u32) {
+    if c.scratch.len() - s.start < FEW {
+        for known in c.scratch[s.start..] { if known == id { return } }
+    } else {
+        if s.has.is_empty() { for known in c.scratch[s.start..] { s.has.insert(known) } }
+        if !s.has.insert(id) { return }
+    }
+    c.scratch.push(id)
 }
 
 pub fn Checker.create_union_or_intersection_property(
@@ -81,11 +98,27 @@ pub fn Checker.create_union_or_intersection_property(
     name: ast.Name,
     skip_object_function_property_augment: bool,
 ) -> ast.SymbolId {
+    let (start, index_start) = (c.scratch.len(), c.index_scratch.len())
+    let prop = c.combine_properties(p, containing_type, name, skip_object_function_property_augment)
+    c.scratch.truncate(start)
+    c.index_scratch.truncate(index_start)
+    prop
+}
+
+/// Leaves lists at the end of `scratch` and `index_scratch`.
+priv fn Checker.combine_properties(
+    mut c: Checker,
+    p: Program,
+    containing_type: TypeId,
+    name: ast.Name,
+    skip_object_function_property_augment: bool,
+) -> ast.SymbolId {
+    let (start, index_start) = (c.scratch.len(), c.index_scratch.len())
     let is_union = c.flags(containing_type) & TypeFlags.Union != 0
     let f = FoundProperties {
         containing_type,
         is_union,
-        prop_set: IdSet.new(),
+        props: StackSet.new(start),
         // Flags we want to propagate to the result if they exist in all source symbols
         check_flags: if is_union { 0 } else { ast.CheckFlags.Readonly },
         optional_flag: if is_union { 0 } else { ast.SymbolFlags.Optional },
@@ -93,12 +126,12 @@ pub fn Checker.create_union_or_intersection_property(
     let types = c.types(containing_type)
     for i in 0..types.count { c.find_property_in_constituent(p, mut f, types.at(c, i), name, skip_object_function_property_augment) }
     if f.single_prop == ast.SymbolId.NONE { return ast.SymbolId.NONE } // No property was found
-    let has_set = !f.prop_set.ids.is_empty()
+    let has_set = c.scratch.len() > start
     let is_restricted = f.check_flags & (ast.CheckFlags.ContainsPrivate | ast.CheckFlags.ContainsProtected | ast.CheckFlags.ContainsWritePrivate | ast.CheckFlags.ContainsWriteProtected) != 0
     if is_union
         && (has_set || f.check_flags & ast.CheckFlags.Partial != 0)
         && is_restricted
-        && !(has_set && c.has_common_declaration(p, f.prop_set.ids)) {
+        && !(has_set && c.has_common_declaration(p, c.scratch[start..])) {
         // A property in a union has a private or protected declaration in one constituent, but is missing
         // or has a different declaration in another constituent. If the private or protected declaration is
         // for reading, we don't create a property.
@@ -111,11 +144,11 @@ pub fn Checker.create_union_or_intersection_property(
             f.check_flags &= ~ast.CheckFlags.ContainsWritePublic
         }
     }
-    if !has_set && f.check_flags & ast.CheckFlags.ReadPartial == 0 && f.index_types.is_empty() {
+    if !has_set && f.check_flags & ast.CheckFlags.ReadPartial == 0 && c.index_scratch.len() == index_start {
         return if f.merged_instantiations { c.create_merged_instantiation(p, f) } else { f.single_prop }
     }
-    if !has_set { f.prop_set.add(f.single_prop.ix) }
-    c.create_synthetic_property(p, mut f, name)
+    if !has_set { c.scratch.push(f.single_prop.ix) }
+    c.create_synthetic_property(p, mut f, name, index_start)
 }
 
 priv fn Checker.find_property_in_constituent(
@@ -142,10 +175,10 @@ priv fn Checker.find_property_in_constituent(
         f.check_flags |= ast.CheckFlags.WritePartial
         if c.is_readonly_index(info) { f.check_flags |= ast.CheckFlags.Readonly }
         let index_type = if c.is_tuple_type(t) { c.get_rest_type_of_tuple_type(p, t) ?? c.undefined_type } else { c.value_type(info) }
-        f.index_types.push(index_type)
+        c.index_scratch.push(index_type.ix)
     } else if c.is_object_literal_type(t) && c.object_flags(t) & ObjectFlags.ContainsSpread == 0 {
         f.check_flags |= ast.CheckFlags.WritePartial
-        f.index_types.push(c.undefined_type)
+        c.index_scratch.push(c.undefined_type.ix)
     } else {
         f.check_flags |= ast.CheckFlags.ReadPartial
     }
@@ -177,8 +210,8 @@ priv fn Checker.add_found_property(mut c: Checker, p: Program, mut f: FoundPrope
             f.merged_instantiations = parent != ast.SymbolId.NONE
                 && c.get_local_type_parameters_of_class_or_interface_or_type_alias(p, parent).count != 0
         } else {
-            f.prop_set.add(f.single_prop.ix)
-            f.prop_set.add(prop.ix)
+            if c.scratch.len() == f.props.start { c.scratch.push(f.single_prop.ix) }
+            c.push_new(mut f.props, prop.ix)
         }
         // classes created by mixins are represented as intersections
         // and overriding a property in a derived class redefines it completely at runtime
@@ -234,24 +267,29 @@ priv fn Checker.create_merged_instantiation(mut c: Checker, p: Program, f: Found
     clone
 }
 
-priv fn Checker.create_synthetic_property(mut c: Checker, p: Program, mut f: FoundProperties, name: ast.Name) -> ast.SymbolId {
-    let declarations = IdSet.new()
-    let first_type: Option<TypeId> = .None
-    let name_type: Option<TypeId> = .None
-    let prop_types: Vec<TypeId> = []
-    let write_types: Vec<TypeId> = [] // empty until one differs from the type for reading
+/// The properties are on `scratch`, and the types of index signatures are on `index_scratch`, from `index_start`.
+priv fn Checker.create_synthetic_property(mut c: Checker, p: Program, mut f: FoundProperties, name: ast.Name, index_start: u64) -> ast.SymbolId {
+    let (props, declarations) = (f.props.start, c.scratch.len())
+    let declaration_set = StackSet.new(declarations)
     let first_value_declaration: Option<ast.NodeId> = .None
     let has_non_uniform_value_declaration = false
-    for i in 0..f.prop_set.ids.len() {
-        let prop = ast.SymbolId { ix: f.prop_set.ids[i] }
-        let a = c.at(p)
-        let value_declaration = a.value_declaration(prop)
+    for i in props..declarations {
+        let prop = c.stacked_symbol(i)
+        let value_declaration = c.at(p).value_declaration(prop)
         if first_value_declaration.is_none() {
             first_value_declaration = value_declaration
         } else if value_declaration.is_some() && value_declaration != first_value_declaration {
             has_non_uniform_value_declaration = true
         }
-        for declaration in a.view_nodes(a.declarations(prop)) { declarations.add(declaration) }
+        let nodes = c.at(p).declarations(prop)
+        for j in 0..nodes.count { c.push_new(mut declaration_set, c.at(p).at(nodes, j).ix) }
+    }
+    let types = c.scratch.len()
+    let first_type: Option<TypeId> = .None
+    let name_type: Option<TypeId> = .None
+    let write_types: Vec<TypeId> = [] // empty until one differs from the type for reading
+    for i in props..declarations {
+        let prop = c.stacked_symbol(i)
         let t = c.get_type_of_symbol(p, prop)
         if first_type.is_none() {
             first_type = .Some(t)
@@ -259,17 +297,17 @@ priv fn Checker.create_synthetic_property(mut c: Checker, p: Program, mut f: Fou
         }
         let write_type = c.get_write_type_of_symbol(p, prop)
         if !write_types.is_empty() || write_type != t {
-            if write_types.is_empty() { write_types.append_copy(prop_types) }
+            if write_types.is_empty() { for j in types..c.scratch.len() { write_types.push(c.stacked_type(j)) } }
             write_types.push(write_type)
         }
         if first_type != .Some(t) { f.check_flags |= ast.CheckFlags.HasNonUniformType }
         if c.is_literal_type(t) || c.is_pattern_literal_type(t) { f.check_flags |= ast.CheckFlags.HasLiteralType }
         if c.flags(t) & TypeFlags.Never != 0 && t != c.unique_literal_type { f.check_flags |= ast.CheckFlags.HasNeverType }
-        prop_types.push(t)
+        c.push_type(t)
     }
-    prop_types.append_copy(f.index_types)
+    for i in index_start..c.index_scratch.len() { c.scratch.push(c.index_scratch[i]) }
     let result = c.new_symbol_ex(f.prop_flags | f.optional_flag, name.id, f.check_flags | f.synthetic_flag)
-    c.own.set_declarations(result, [ast.NodeId { ix } for ix in declarations.ids])
+    c.own.set_declaration_ids(result, c.scratch[declarations..types])
     if !has_non_uniform_value_declaration && first_value_declaration is .Some(declaration) {
         c.own.set_value_declaration(result, declaration)
         // Inherit information about parent type.
@@ -278,16 +316,18 @@ priv fn Checker.create_synthetic_property(mut c: Checker, p: Program, mut f: Fou
     }
     c.set_containing_type(result, .Some(f.containing_type))
     c.set_name_type_of_links(result, name_type)
-    if prop_types.len() > 2 {
+    if c.scratch.len() - types > 2 {
         // When `prop_types` has the potential to explode in size when normalized, defer normalization until absolutely needed
         c.own.set_symbol_check_flags(result, c.own.symbol_check_flags(result) | ast.CheckFlags.DeferredType)
-        let constituents = c.new_types(prop_types)
+        let constituents = c.new_types_from_scratch(types, c.scratch.len())
         let write_constituents = if write_types.is_empty() { Types.NONE } else { c.new_types(write_types) }
         let links = c.deferred_symbol_links.get(result.ix)
         c.deferred_symbol_links.values[links] = DeferredSymbolLinks { parent: .Some(f.containing_type), constituents, write_constituents }
         return result
     }
-    let t = if f.is_union { c.get_union_type(p, prop_types) } else { c.get_intersection_type(p, prop_types) }
+    let t = if f.is_union {
+        c.union_of_stack(p, types, .Literal, AliasId.NONE, .None)
+    } else { c.intersection_of_stack(p, types, IntersectionFlags.None, AliasId.NONE) }
     c.set_resolved_type_of_symbol(result, t)
     if !write_types.is_empty() {
         let write_type = if f.is_union { c.get_union_type(p, write_types) } else { c.get_intersection_type(p, write_types) }

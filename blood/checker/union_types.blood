@@ -61,8 +61,36 @@ pub fn Checker.union_of_stack(
         c.scratch.truncate(from)
         return first
     }
+    if origin.is_some() || union_reduction == .Subtype { return c.union_of_types(p, from, union_reduction, alias, origin) }
+    let key = c.with_alias(CacheKey.of(.UnionInputs, union_reduction.tag().to_u32()).with_words(c.scratch[from..]), alias)
+    let recent = c.recent_unions.get(key)
+    if recent != 0 {
+        c.scratch.truncate(from)
+        return TypeId { ix: recent }
+    }
+    let (next, types, instantiations, unstable) = (c.used, c.type_count, c.total_instantiation_count, c.unstable_unions)
+    let t = c.union_of_types(p, from, union_reduction, alias, .None)
+    // The same call would do the same again if this one made nothing but the union.
+    let made = c.type_count - types
+    if (made == 0 || made == 1 && t.ix.to_u64() >= next)
+        && c.total_instantiation_count == instantiations
+        && c.unstable_unions == unstable
+        && t != c.error_type { c.recent_unions.set(key, t.ix) }
+    t
+}
+
+/// `union_of_stack` for a union that wasn't made lately.
+priv fn Checker.union_of_types(
+    mut c: Checker,
+    p: Program,
+    from: u64,
+    union_reduction: UnionReduction,
+    alias: AliasId,
+    origin: Option<TypeId>,
+) -> TypeId {
+    let first = c.stacked_type(from)
     // A union with one more type, such as `undefined`, is frequent, so it has a cache of its own.
-    if count == 2 && origin.is_none() {
+    if c.scratch.len() - from == 2 && origin.is_none() {
         let second = c.stacked_type(from + 1)
         if (c.flags(first) | c.flags(second)) & TypeFlags.Union != 0 {
             let (id1, id2) = (std.num.min(first.ix, second.ix), std.num.max(first.ix, second.ix))
@@ -89,8 +117,8 @@ priv fn Checker.get_union_type_worker(
     origin: Option<TypeId>,
 ) -> TypeId {
     let set = c.scratch.len()
-    let includes = c.add_types_to_union(p, from)
-    let result: Option<TypeId> = if union_reduction == .Unset { .None } else { c.reduce_union(p, set, includes, union_reduction) }
+    let (includes, has_fresh) = c.add_types_to_union(p, from)
+    let result: Option<TypeId> = if union_reduction == .Unset { .None } else { c.reduce_union(p, set, includes, union_reduction, has_fresh) }
     let t = result ?? c.union_of_set(p, from, set, includes, alias, origin)
     c.scratch.truncate(from)
     t
@@ -103,6 +131,7 @@ priv fn Checker.reduce_union(
     set: u64,
     includes: u32,
     union_reduction: UnionReduction,
+    has_fresh: bool,
 ) -> Option<TypeId> {
     if includes & TypeFlags.AnyOrUnknown != 0 {
         if includes & TypeFlags.Any == 0 { return .Some(c.unknown_type) }
@@ -118,6 +147,7 @@ priv fn Checker.reduce_union(
     if includes & (TypeFlags.Enum | TypeFlags.Literal | TypeFlags.UniqueESSymbol | TypeFlags.TemplateLiteral | TypeFlags.StringMapping) != 0
         || includes & TypeFlags.Void != 0 && includes & TypeFlags.Undefined != 0 {
         c.remove_redundant_literal_types(p, set, includes, union_reduction == .Subtype)
+        if has_fresh { c.remove_fresh_literal_types(p, set) }
     }
     if includes & TypeFlags.StringLiteral != 0 && includes & (TypeFlags.TemplateLiteral | TypeFlags.StringMapping) != 0 {
         c.remove_string_literals_matched_by_template_literals(p, set)
@@ -240,10 +270,12 @@ priv fn Checker.union_key(c: Checker, from: u64, to: u64, origin: UnionOrigin) -
     }
 }
 
-/// Pushes the types of a union of the list from `from`, sorted and each once. Returns the flags of what it saw.
-priv fn Checker.add_types_to_union(mut c: Checker, p: Program, from: u64) -> u32 {
+/// Pushes the types of a union of the list from `from`, sorted and each once. Returns the flags of what it saw, and
+/// whether a literal type was fresh.
+priv fn Checker.add_types_to_union(mut c: Checker, p: Program, from: u64) -> (u32, bool) {
     let set = c.scratch.len()
     let includes = 0u32
+    let sorted: u64 = 1
     let last_type = 0u32
     for i in from..set {
         let t = c.stacked_type(i)
@@ -255,11 +287,47 @@ priv fn Checker.add_types_to_union(mut c: Checker, p: Program, from: u64) -> u32
         }
         if c.alias(t) != AliasId.NONE || c.origin(t).is_some() { includes |= TypeFlags.Union }
         let types = c.types(t)
-        for j in 0..types.count { includes = c.add_type_to_union(includes, types.at(c, j)) }
+        let is_first = c.scratch.len() == set
+        let content = c.content_of_union(t, types)
+        if content & SPECIAL_CONTENT == 0 {
+            includes |= content
+            c.push_types(types)
+        } else {
+            for j in 0..types.count { includes = c.add_type_to_union(includes, types.at(c, j)) }
+        }
+        if is_first { sorted = c.scratch.len() - set }
     }
-    c.sort_types(p, set)
-    includes
+    c.sort_types(p, set, sorted)
+    (includes & ~HAS_FRESH, includes & HAS_FRESH != 0)
 }
+
+// The flags of the types in a union don't change, so the union keeps them.
+
+/// The union must be looked at type by type, because adding one of its types is more than adding its flags.
+priv const SPECIAL_CONTENT: u32 = TypeFlags.Reserved3
+
+/// Among the flags that `add_type_to_union` returns: a literal type was fresh.
+priv const HAS_FRESH: u32 = TypeFlags.Reserved3
+
+/// What `add_type_to_union` returns for all types of the union `t`.
+@inline
+priv fn Checker.content_of_union(mut c: Checker, t: TypeId, types: Types) -> u32 {
+    let known = c.word(t.ix, UNION_CONTENT)
+    if known != 0 { known } else { c.find_content_of_union(t, types) }
+}
+
+priv fn Checker.find_content_of_union(mut c: Checker, t: TypeId, types: Types) -> u32 {
+    let end = c.scratch.len()
+    let content = 0u32
+    for i in 0..types.count { content = c.add_type_to_union(content, types.at(c, i)) }
+    if c.scratch.len() - end != types.count.to_u64() { content |= SPECIAL_CONTENT }
+    c.scratch.truncate(end)
+    c.set_word(t.ix, UNION_CONTENT, content)
+    content
+}
+
+/// These have nothing that `add_type_to_union` looks for.
+priv const PLAIN_LITERAL: u32 = TypeFlags.StringLiteral | TypeFlags.NumberLiteral
 
 priv fn Checker.add_type_to_union(mut c: Checker, known_includes: u32, t: TypeId) -> u32 {
     let includes = known_includes
@@ -267,6 +335,11 @@ priv fn Checker.add_type_to_union(mut c: Checker, known_includes: u32, t: TypeId
     // `never` adds nothing to a union.
     if flags & TypeFlags.Never != 0 { return includes }
     includes |= flags & TypeFlags.IncludesMask
+    if flags & TypeFlags.Freshable != 0 && c.is_fresh_literal_type(t) { includes |= HAS_FRESH }
+    if flags & PLAIN_LITERAL != 0 {
+        c.push_type(t)
+        return includes
+    }
     if flags & TypeFlags.Instantiable != 0 { includes |= TypeFlags.IncludesInstantiable }
     if flags & TypeFlags.Intersection != 0 && c.object_flags(t) & ObjectFlags.IsConstrainedTypeVariable != 0 {
         includes |= TypeFlags.IncludesConstrainedTypeVariable
@@ -308,19 +381,22 @@ priv fn Checker.remove_redundant_literal_types(
         | (if includes & TypeFlags.BigInt != 0 { TypeFlags.BigIntLiteral } else { 0 })
         | (if includes & TypeFlags.ESSymbol != 0 { TypeFlags.UniqueESSymbol } else { 0 })
         | (if reduce_void_undefined && includes & TypeFlags.Void != 0 { TypeFlags.Undefined } else { 0 })
+    if includes & redundant == 0 { return }
     let kept = set
-    let has_fresh = false
     for i in set..c.scratch.len() {
         let t = c.stacked_type(i)
         if c.flags(t) & redundant != 0 { continue }
-        has_fresh = has_fresh || c.is_fresh_literal_type(t)
         c.scratch[kept] = t.ix
         kept += 1
     }
     c.scratch.truncate(kept)
-    if !has_fresh { return }
-    // A fresh literal goes if its regular type is there, which itself stays. Go does both in one walk from the end. The
-    // result is the same, because a fresh literal and its regular type have the same flags.
+}
+
+/// The part of Go `removeRedundantLiteralTypes` for fresh literals: one goes if its regular type is there, which itself
+/// stays. Go does all in one walk from the end. The result is the same, because a fresh literal and its regular type
+/// have the same flags.
+priv fn Checker.remove_fresh_literal_types(mut c: Checker, p: Program, set: u64) {
+    let kept = c.scratch.len()
     for i in set..kept {
         let t = c.stacked_type(i)
         let is_redundant = c.is_fresh_literal_type(t) && c.has_sorted(p, c.scratch[set..kept], c.regular_type(t))
@@ -336,6 +412,7 @@ priv fn Checker.remove_string_literals_matched_by_template_literals(mut c: Check
     for i in set..templates { if c.is_pattern_literal_type(c.stacked_type(i)) { c.push_type(c.stacked_type(i)) } }
     let end = c.scratch.len()
     if end == templates { return }
+    c.unstable_unions += 1
     let i = templates
     while i > set {
         i -= 1
@@ -370,6 +447,7 @@ priv fn Checker.remove_constrained_type_variables(mut c: Checker, p: Program, se
             type_variables.push(variable)
         }
     }
+    c.unstable_unions += 1
     // If the intersections for a type variable cover all of its constraint, the type variable takes their place.
     for type_variable in type_variables {
         let primitives = c.scratch.len()

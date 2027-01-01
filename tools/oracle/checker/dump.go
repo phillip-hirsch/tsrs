@@ -65,9 +65,6 @@ var OracleCounts bool
 // OracleRun asks a fresh checker. The order is "source", "backwards" (the files) or "types" (type nodes before symbols).
 func OracleRun(p Program, files []*ast.SourceFile, order string, skip map[string]string, hit func(key string)) OracleResult {
 	o := &oracle{skip: skip, fresh: map[string]string{}, types: map[*Type]int{}, symbols: map[*ast.Symbol]int{}, asked: map[*ast.Symbol]bool{}, hit: hit}
-	for _, file := range files {
-		oracleNumber(file.AsNode())
-	}
 	if !o.ask("new", func() string {
 		o.c, _ = NewChecker(p, nil)
 		return fmt.Sprint(o.c.TypeCount, " ", o.c.SymbolCount, " ", o.c.SignatureCount)
@@ -94,21 +91,6 @@ func OracleRun(p Program, files []*ast.SourceFile, order string, skip map[string
 		o.diagnostics()
 	}
 	return OracleResult{o.lines, o.fresh, o.crashed}
-}
-
-// oracleNumber gives the symbols of a file their numbers. Go numbers a symbol when its number is first needed, and the numbers are the
-// last resort in the order of types. In Blood the symbols of a file come before the copies that a checker makes, in the order of the binder.
-func oracleNumber(node *ast.Node) {
-	if symbol := node.LocalSymbol(); symbol != nil {
-		ast.GetSymbolId(symbol)
-	}
-	if symbol := node.Symbol(); symbol != nil {
-		ast.GetSymbolId(symbol)
-	}
-	node.ForEachChild(func(child *ast.Node) bool {
-		oracleNumber(child)
-		return false
-	})
 }
 
 // ask writes the answer of one question. It says whether there was one.
