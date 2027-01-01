@@ -703,11 +703,11 @@ impl Parser {
         self.jsdoc_has_common_js_construct = state.jsdoc_has_common_js_construct;
     }
 
-    /// Sets the parser's token to the scanner's, as every `rewind` does. At a lookahead the two differ only after a JSX
-    /// fragment without a closing tag. Code that answers in place of one of Go's lookaheads calls this where Go
-    /// rewinds; otherwise broken code parses to another tree than Go's.
+    /// What is left of Go's `p.rewind(p.mark())` when a shortcut skips a lookahead: `rewind` sets `p.token` from the
+    /// scanner. The two differ after `parse_jsx_children`, which rescans with the scanner only, stops at a conflict
+    /// marker.
     #[inline]
-    pub(crate) fn take_scanner_token(&mut self) {
+    pub(crate) fn sync_token(&mut self) {
         self.token = self.scanner.token();
     }
 
