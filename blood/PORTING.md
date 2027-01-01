@@ -107,15 +107,15 @@ speed, then style. Before you write a helper, search the standard library: `bloo
 - **Ids have public numbers, and 0 is nil.** `NodeId`, `ListId`, `SymbolId` and the others are places in a vector of words (["Tree"](#tree)), and Go's nil is word 0. Blood's guide would hide the number
   and wrap the id in an `Option`. Here a list of nodes is read as the plain words that it is, and maps use the number as their key, so other namespaces need it. Write `Option<NodeId>` where Go's pointer may be nil, and
   `NodeId.NONE` only where the answer goes back into a word.
-- **Numbers that stay special:** `core.NO_POS` is Go's position -1, the `MISSING_*` of source maps are Go's constants, and `std.u64.MAX` is a real upper limit for "read as much as there is". Two are bounds that
-  take part in comparisons as in Go, and no missing values: `PathState.lowest_depth` starts above every depth, and `vfsmatch.UNLIMITED_DEPTH` is so large that counting down from it never ends. A `core.SyncMap` stores plain
+- **Numbers that stay special:** `core.NO_POS` is Go's position -1, the `MISSING_*` of source maps are Go's constants, and `std.u64.MAX` is a real upper limit for "read as much as there is". Two are bounds
+  inside one calculation and no missing values: `PathState.lowest_depth` starts above every depth, and the walk of `vfsmatch` counts down from a number that it never gets through. A `core.SyncMap` stores plain
   `u32`, so a missing value is written there as `std.u32.MAX` and read back with `std.NonMaxU32.new`.
 - **Two reserved values in hot tables.** `ast.NO_SLOT` is 255 in tables with one byte for each kind of node, where an `Option<u8>` takes two. `scanner.Glance.UNKNOWN` is two words that
   the parser compares for nearly every token, and its place past the end of every file answers the next glance without a test.
 - **Generated code has members that nobody calls yet.** The generators write the accessors, factories and tables of all of Go's nodes, and some of Go's functions wait for a later part. `blood lint --dead` lists
   them. Don't delete them. Delete what isn't from Go and isn't used.
-- **Files with the same first word stay in one folder**, such as `printer/emit_*.blood` and `tsoptions/tsconfig_*.blood`. Blood's guide folds three or more into a folder. Here a folder is a namespace
-  and a package of Go, and these are the names of Go's files.
+- **Files with the same first word stay in one folder**, such as `printer/emit_*.blood` and `tsoptions/tsconfig_*.blood`. Blood's guide folds three or more into a
+  subfolder that keeps the namespace. Here a folder holds one package of Go, so that a file is as easy to find as Go's file of the same name.
 - **Names of Go that the lexicon wouldn't choose** stay if they are part of the port, such as `make_directories` or `get_resolved_module`. `get_` is dropped only from functions that Go doesn't have.
 - **Files above 800 lines** are fine if they have one subject. The longest are `parser/types.blood`, `ast/subtree_facts.blood` and `printer/emit_context.blood`.
 - **Types that are `pub` though only their file names them.** In 0.0.28 the functions and constants of a `priv` type are visible only in the file of the type. If another file of the namespace

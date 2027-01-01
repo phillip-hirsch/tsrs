@@ -347,7 +347,7 @@ function genFactory(out, n) {
     }
     if (n.name === "ArrowFunction") {
         values.set(l.byName.get("EqualsGreaterThanToken") ?? l.byName.get("equalsGreaterThanToken"), "arrow");
-        before.push("    let arrow = Option.Some(equals_greater_than_token ?? a.new_token(.EqualsGreaterThanToken))");
+        before.push("    let arrow: Option<NodeId> = .Some(equals_greater_than_token ?? a.new_token(.EqualsGreaterThanToken))");
     }
     if (members.some((m) => isStored(m) && ["string", "strings"].includes(storageOf(m)))) {
         before.push("    a.store.text_count += 1");

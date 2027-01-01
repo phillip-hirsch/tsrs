@@ -182,17 +182,19 @@ priv fn Printer.generate_name_for_node(mut p: Printer, mut e: EmitContext, f: as
         .Identifier | .PrivateIdentifier => {
             let text: Vec<u8> = []
             p.push_text_of_node(mut e, f, node, mut text)
-            p.make_unique_name(mut e, f, text, false, flags & GeneratedIdentifierFlags.Optimistic != 0, flags & GeneratedIdentifierFlags.ReservedInNestedScopes != 0, private_name, prefix, suffix)
+            p.make_unique_name(mut e, f, text, .{
+                optimistic: flags & GeneratedIdentifierFlags.Optimistic != 0, scoped: flags & GeneratedIdentifierFlags.ReservedInNestedScopes != 0, private_name, prefix, suffix,
+            })
         }
         .ModuleDeclaration | .EnumDeclaration => p.generate_name_for_module_or_enum(mut e, f, node)
         .ImportDeclaration | .JSImportDeclaration | .ExportDeclaration => p.generate_name_for_import_or_export_declaration(mut e, f, node)
         .FunctionDeclaration | .ClassDeclaration => {
             // Go looks whether the name is a generated one, and goes on in the same way in both cases.
             if e.at(f).name(node) is .Some(name) { return p.generate_name_for_node(mut e, f, name, false, flags, "", "") }
-            p.make_plain_unique_name(mut e, f, "default")
+            p.make_unique_name(mut e, f, "default", .{})
         }
-        .ExportAssignment => p.make_plain_unique_name(mut e, f, "default")
-        .ClassExpression => p.make_plain_unique_name(mut e, f, "class")
+        .ExportAssignment => p.make_unique_name(mut e, f, "default", .{})
+        .ClassExpression => p.make_unique_name(mut e, f, "class", .{})
         .MethodDeclaration | .GetAccessor | .SetAccessor => {
             let name = core.unwrap(e.at(f).name(node))
             if e.at(f).is_identifier(name) { return p.generate_name_for_node_cached(mut e, f, name, private_name, GeneratedIdentifierFlags.None, prefix, suffix) }
@@ -207,16 +209,16 @@ priv fn Printer.generate_name_for_module_or_enum(mut p: Printer, mut e: EmitCont
     p.push_text_of_node(mut e, f, core.unwrap(e.at(f).name(node)), mut text)
     // Use module/enum name itself if it is unique, otherwise make a unique variation
     if is_unique_local_name(mut e, f, text, node) { return p.names.push_name(text) }
-    p.make_plain_unique_name(mut e, f, text)
+    p.make_unique_name(mut e, f, text, .{})
 }
 
 priv fn Printer.generate_name_for_import_or_export_declaration(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> core.Text {
     let a = e.at(f)
     if a.get_external_module_name(node) is .Some(expr) && a.is_string_literal(expr) {
         let base = make_identifier_from_module_name(a.bytes(a.text(expr)))
-        return p.make_plain_unique_name(mut e, f, base)
+        return p.make_unique_name(mut e, f, base, .{})
     }
-    p.make_plain_unique_name(mut e, f, "module")
+    p.make_unique_name(mut e, f, "module", .{})
 }
 
 priv fn Printer.make_name(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, name: ast.NodeId, info: AutoGenerateInfo, private_name: bool, prefix: [u8], suffix: [u8]) -> core.Text {
@@ -229,7 +231,10 @@ priv fn Printer.make_name(mut p: Printer, mut e: EmitContext, f: ast.ForestReade
     }
     let text = e.at(f).bytes(e.at(f).text(name)).to_vec()
     if kind != GeneratedIdentifierFlags.Unique { return p.names.push_name(text) }
-    p.make_unique_name(mut e, f, text, info.flags & GeneratedIdentifierFlags.FileLevel != 0, info.flags & GeneratedIdentifierFlags.Optimistic != 0, reserved_in_nested_scopes, private_name, prefix, suffix)
+    p.make_unique_name(mut e, f, text, .{
+        unlike: if info.flags & GeneratedIdentifierFlags.FileLevel != 0 { .NamesInFile } else { .AllNames },
+        optimistic: info.flags & GeneratedIdentifierFlags.Optimistic != 0, scoped: reserved_in_nested_scopes, private_name, prefix, suffix,
+    })
 }
 
 /// Return the next available name in the pattern _a ... _z, _0, _1, ...
@@ -273,21 +278,35 @@ priv fn Printer.make_temp_variable_name(mut p: Printer, mut e: EmitContext, f: a
     }
 }
 
-priv fn Printer.make_plain_unique_name(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, base_name: [u8]) -> core.Text { p.make_unique_name(mut e, f, base_name, false, false, false, false, "", "") }
+/// Which names a new one must differ from: Go `checkFn`.
+@derive(Copy)
+priv enum Unlike {
+    NamesInFile
+    AllNames // the generated ones, too
+}
+
+@derive(Copy)
+priv struct UniqueNameOptions {
+    priv unlike: Unlike = .AllNames
+    priv optimistic: bool = false // The first one may be the base name itself, and not `name_1`.
+    priv scoped: bool = false // Nested scopes can't use it again.
+    priv private_name: bool = false
+    priv prefix: [u8] = ""
+    priv suffix: [u8] = ""
+}
 
 /// Generate a name that is unique within the current file and doesn't conflict with any names
 /// in global scope. The name is formed by adding an '_n' suffix to the specified base name,
 /// where n is a positive integer. Note that names generated by `make_temp_variable_name` and
 /// `make_unique_name` are guaranteed to never conflict.
-/// If `optimistic` is set, the first instance will use 'base_name' verbatim instead of 'base_name_1'.
-/// `file_level` is Go's `checkFn`: only the names in the file count.
-priv fn Printer.make_unique_name(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, base_name: [u8], file_level: bool, optimistic: bool, scoped: bool, private_name: bool, prefix: [u8], suffix: [u8]) -> core.Text {
+priv fn Printer.make_unique_name(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, base_name: [u8], options: UniqueNameOptions) -> core.Text {
+    let UniqueNameOptions { unlike, optimistic, scoped, private_name, prefix, suffix } = options
     let base: Vec<u8> = []
     base.push_bytes(remove_leading_hash(base_name))
     let full_name: Vec<u8> = []
     if optimistic {
         push_generated_name(private_name, prefix, base, suffix, mut full_name)
-        if p.check_unique_name(mut e, f, full_name, private_name, file_level) {
+        if p.check_unique_name(mut e, f, full_name, private_name, unlike) {
             p.names.reserve_name(full_name, private_name, scoped, false)
             return p.names.push_name(full_name)
         }
@@ -303,7 +322,7 @@ priv fn Printer.make_unique_name(mut p: Printer, mut e: EmitContext, f: ast.Fore
         base.push_u64(i)
         full_name.clear()
         push_generated_name(private_name, prefix, base, suffix, mut full_name)
-        if p.check_unique_name(mut e, f, full_name, private_name, file_level) {
+        if p.check_unique_name(mut e, f, full_name, private_name, unlike) {
             p.names.reserve_name(full_name, private_name, scoped, false)
             return p.names.push_name(full_name)
         }
@@ -311,14 +330,17 @@ priv fn Printer.make_unique_name(mut p: Printer, mut e: EmitContext, f: ast.Fore
     }
 }
 
-pub fn Printer.new_file_level_optimistic_unique_name(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, name: [u8]) -> core.Text { p.make_unique_name(mut e, f, name, true, true, false, false, "", "") }
+pub fn Printer.new_file_level_optimistic_unique_name(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, name: [u8]) -> core.Text { p.make_unique_name(mut e, f, name, .{ unlike: .NamesInFile, optimistic: true }) }
 
-priv fn Printer.check_unique_name(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, name: [u8], private_name: bool, file_level: bool) -> bool {
-    if file_level { p.is_file_level_unique_name_in_current_file(mut e, f, name) } else { p.is_unique_name(mut e, f, name, private_name) }
+priv fn Printer.check_unique_name(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, name: [u8], private_name: bool, unlike: Unlike) -> bool {
+    match unlike {
+        .NamesInFile => p.is_file_level_unique_name_in_current_file(mut e, f, name)
+        .AllNames => p.is_unique_name(mut e, f, name, private_name)
+    }
 }
 
 priv fn is_unique_local_name(mut e: EmitContext, f: ast.ForestReader, name: [u8], container: ast.NodeId) -> bool {
-    let next = Option.Some<ast.NodeId>(container)
+    let next: Option<ast.NodeId> = .Some(container)
     let key: Option<ast.Name> = .None
     while next is .Some(node) && e.at(f).is_node_descendant_of(node, container) && e.at(f).is_locals_container(node) {
         let locals = e.at(f).locals(node)
