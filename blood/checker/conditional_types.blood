@@ -1,0 +1,103 @@
+/// Conditional types, `T extends U ? X : Y` (Go `checker.go`). Part 2d2 resolves them.
+namespace checker
+
+// Go `ConditionalRoot`. Its instantiations are in `Checker.cache`, with the root as the owner.
+priv const ROOT_NODE: u64 = 0
+
+priv const ROOT_CHECK_TYPE: u64 = 1
+priv const ROOT_EXTENDS_TYPE: u64 = 2
+priv const ROOT_IS_DISTRIBUTIVE: u64 = 3
+priv const ROOT_INFER_TYPE_PARAMETERS: u64 = 4
+priv const ROOT_OUTER_TYPE_PARAMETERS: u64 = 5
+priv const ROOT_ALIAS: u64 = 6
+priv const ROOT_WORDS: u64 = 7
+
+/// What a `ConditionalRoot` is made from.
+@derive(Copy)
+pub struct ConditionalRoot {
+    pub node: ast.NodeId
+    pub check_type: TypeId
+    pub extends_type: TypeId
+    pub is_distributive: bool
+    pub infer_type_parameters: Types
+    pub outer_type_parameters: Types
+    pub alias: AliasId
+}
+
+pub fn Checker.new_conditional_root(mut c: Checker, root: ConditionalRoot) -> ConditionalRootId {
+    let r = ConditionalRootId { ix: c.take(ROOT_WORDS).to_u32() }
+    c.set_word(r.ix, ROOT_NODE, root.node.ix)
+    c.set_word(r.ix, ROOT_CHECK_TYPE, root.check_type.ix)
+    c.set_word(r.ix, ROOT_EXTENDS_TYPE, root.extends_type.ix)
+    c.set_word(r.ix, ROOT_IS_DISTRIBUTIVE, if root.is_distributive { 1 } else { 0 })
+    c.set_types_word(r.ix, ROOT_INFER_TYPE_PARAMETERS, root.infer_type_parameters)
+    c.set_types_word(r.ix, ROOT_OUTER_TYPE_PARAMETERS, root.outer_type_parameters)
+    c.set_word(r.ix, ROOT_ALIAS, root.alias.ix)
+    r
+}
+
+pub fn Checker.root_node(c: Checker, r: ConditionalRootId) -> ast.NodeId { ast.NodeId { ix: c.word(r.ix, ROOT_NODE) } }
+pub fn Checker.root_check_type(c: Checker, r: ConditionalRootId) -> TypeId { TypeId { ix: c.word(r.ix, ROOT_CHECK_TYPE) } }
+pub fn Checker.root_extends_type(c: Checker, r: ConditionalRootId) -> TypeId { TypeId { ix: c.word(r.ix, ROOT_EXTENDS_TYPE) } }
+pub fn Checker.is_distributive(c: Checker, r: ConditionalRootId) -> bool { c.word(r.ix, ROOT_IS_DISTRIBUTIVE) != 0 }
+pub fn Checker.infer_type_parameters(c: Checker, r: ConditionalRootId) -> Types { c.types_word(r.ix, ROOT_INFER_TYPE_PARAMETERS) }
+pub fn Checker.root_outer_type_parameters(c: Checker, r: ConditionalRootId) -> Types { c.types_word(r.ix, ROOT_OUTER_TYPE_PARAMETERS) }
+pub fn Checker.root_alias(c: Checker, r: ConditionalRootId) -> AliasId { AliasId { ix: c.word(r.ix, ROOT_ALIAS) } }
+
+pub fn Checker.get_conditional_type_instantiation(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    mapper: MapperId,
+    for_constraint: bool,
+    alias: AliasId,
+) -> TypeId {
+    let root = c.root(t)
+    let type_parameters = c.root_outer_type_parameters(root)
+    if type_parameters.count == 0 { return t }
+    // We are instantiating a conditional type that has one or more type parameters in scope. Apply the
+    // mapper to the type parameters to produce the effective list of type arguments, and compute the
+    // instantiation cache key from the type IDs of the type arguments.
+    let start = c.scratch.len()
+    for i in 0..type_parameters.count {
+        let mapped = c.map_with(p, mapper, type_parameters.at(c, i))
+        c.scratch.push(mapped.ix)
+    }
+    let alias_arguments = c.alias_type_arguments(alias)
+    let alias_words = c.run(alias_arguments.start, alias_arguments.count)
+    let key = instantiation_key(root.ix, c.scratch[start..], c.alias_symbol(alias), alias_words, for_constraint)
+    if c.cached_type(key) is .Some(known) {
+        c.scratch.truncate(start)
+        return known
+    }
+    let type_arguments = c.new_types_from_scratch(start, c.scratch.len())
+    c.scratch.truncate(start)
+    let new_mapper = c.new_type_mapper(type_parameters, type_arguments)
+    let check_type = c.root_check_type(root)
+    let distribution_type = check_type
+    if c.is_distributive(root) {
+        let mapped = c.get_mapped_type(p, check_type, new_mapper)
+        distribution_type = c.get_reduced_type(p, mapped)
+    }
+    // Distributive conditional types are distributed over union types. For example, when the
+    // distributive conditional type T extends U ? X : Y is instantiated with A | B for T, the
+    // result is (A extends U ? X : Y) | (B extends U ? X : Y).
+    let result = if check_type != distribution_type && c.flags(distribution_type) & (TypeFlags.Union | TypeFlags.Never) != 0 {
+        c.map_type_with_alias(p, distribution_type, { mut c, u =>
+            let mapper_of_constituent = c.prepend_type_mapping(check_type, u, new_mapper)
+            c.get_conditional_type(p, root, mapper_of_constituent, for_constraint, AliasId.NONE)
+        }, alias)
+    } else { c.get_conditional_type(p, root, new_mapper, for_constraint, alias) }
+    c.cache.set(key, result.ix)
+    result
+}
+
+/// The part of Go's `getLowerBoundOfKeyType` for conditional types.
+pub fn Checker.get_lower_bound_of_conditional_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if !c.is_distributive(c.root(t)) { return t }
+    let check_type = c.check_type(t)
+    let constraint = c.get_lower_bound_of_key_type(p, check_type)
+    if constraint == check_type { return t }
+    let mapper = c.prepend_type_mapping(c.root_check_type(c.root(t)), constraint, c.mapper(t))
+    c.get_conditional_type_instantiation(p, t, mapper, false, AliasId.NONE)
+}

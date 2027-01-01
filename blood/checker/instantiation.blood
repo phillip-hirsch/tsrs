@@ -1,0 +1,593 @@
+/// Instantiation: puts other types in the place of type parameters (Go `checker.go`).
+namespace checker
+
+// The limits of Go for types that never end.
+priv const MAX_INSTANTIATION_DEPTH: u64 = 100
+
+priv const MAX_INSTANTIATION_COUNT: u32 = 5_000_000
+
+@inline(always)
+pub fn Checker.instantiate_type(mut c: Checker, p: Program, t: TypeId, m: MapperId) -> TypeId {
+    if m == MapperId.NONE || !c.could_be_instantiated(p, t) { return t }
+    c.instantiate_type_with_mapper(p, t, m, AliasId.NONE)
+}
+
+@inline(always)
+pub fn Checker.instantiate_type_with_alias(mut c: Checker, p: Program, t: TypeId, m: MapperId, alias: AliasId) -> TypeId {
+    if m == MapperId.NONE || !c.could_be_instantiated(p, t) { return t }
+    c.instantiate_type_with_mapper(p, t, m, alias)
+}
+
+/// Checks for type variables in the alias too, so things like `type Brand<T> = number & {}` can potentially be copied with
+/// new alias type args, despite them being unreferenced. This is the behavior most people using aliases expect, and
+/// prevents the cache from leaking type parameters outside their scope of validity.
+/// tests/cases/compiler/declarationEmitArrowFunctionNoRenaming.ts contains an example of this.
+@inline(always)
+priv fn Checker.could_be_instantiated(mut c: Checker, p: Program, t: TypeId) -> bool {
+    c.could_contain_type_variables(p, t) || c.alias(t) != AliasId.NONE && c.any_could_contain_type_variables(p, c.alias_type_arguments(c.alias(t)))
+}
+
+priv fn Checker.any_could_contain_type_variables(mut c: Checker, p: Program, types: Types) -> bool {
+    for i in 0..types.count {
+        if c.could_contain_type_variables(p, types.at(c, i)) { return true }
+    }
+    false
+}
+
+priv fn Checker.instantiate_type_with_mapper(mut c: Checker, p: Program, t: TypeId, m: MapperId, alias: AliasId) -> TypeId {
+    if c.instantiation_stack.len() == MAX_INSTANTIATION_DEPTH || c.instantiation_count >= MAX_INSTANTIATION_COUNT {
+        return c.report_endless_instantiation(p)
+    }
+    let active = c.find_active_mapper(m)
+    let key = CacheKey { lo: 0, hi: 0 }
+    if active is .Some(index) {
+        key = c.get_active_mapper_cache_key(t, alias)
+        let known = c.active_type_mappers_caches[index].get(key)
+        if known != 0 { return TypeId { ix: known } }
+    } else {
+        // A newly pushed mapper has an empty cache, and the result is not cached below.
+        c.push_active_mapper(m)
+    }
+    c.total_instantiation_count += 1
+    c.instantiation_count += 1
+    c.instantiation_stack.push(t)
+    let result = c.instantiate_type_worker(p, t, m, alias)
+    if active is .Some(index) { c.active_type_mappers_caches[index].set(key, result.ix) } else { c.pop_active_mapper() }
+    c.instantiation_stack.truncate(c.instantiation_stack.len() - 1)
+    result
+}
+
+/// We have reached 100 recursive type instantiations, or 5M type instantiations caused by the same statement
+/// or expression. There is a very high likelihood we're dealing with a combination of infinite generic types
+/// that perpetually generate new type identities, so we stop the recursion here by yielding the error type.
+@cold
+priv fn Checker.report_endless_instantiation(mut c: Checker, p: Program) -> TypeId {
+    let names = c.get_circular_type_names(p)
+    if names.len() == 1 {
+        c.error(p, c.current_node, diagnostics.INSTANTIATIONS_OF_TYPE_0_APPEAR_INFINITELY_CIRCULAR, names)
+    } else if names.len() > 1 {
+        let message = diagnostics.INSTANTIATIONS_OF_THE_FOLLOWING_TYPES_APPEAR_INFINITELY_CIRCULAR_COLON_0
+        c.error(p, c.current_node, message, [c.quoted_and_comma_separated(names)])
+    } else {
+        c.error(p, c.current_node, diagnostics.TYPE_INSTANTIATION_IS_EXCESSIVELY_DEEP_AND_POSSIBLY_INFINITE, [])
+    }
+    c.error_type
+}
+
+/// Without an alias the key is just the id of the type, which avoids hashing. The high half of a hashed key is not zero
+/// with overwhelming probability, so the two kinds do not collide.
+@inline(always)
+priv fn Checker.get_active_mapper_cache_key(c: Checker, t: TypeId, alias: AliasId) -> CacheKey {
+    if alias == AliasId.NONE { return CacheKey { lo: t.ix.to_u64(), hi: 0 } }
+    let arguments = c.alias_type_arguments(alias)
+    CacheKey.of(.ActiveMapper, t.ix).with(c.alias_symbol(alias).ix).with_words(c.run(arguments.start, arguments.count))
+}
+
+/// The names of the types that are at least three times among those that are being instantiated.
+priv fn Checker.get_circular_type_names(mut c: Checker, p: Program) -> Vec<str> {
+    let counts: std.Map<u32, u32> = std.Map.new()
+    let names: Vec<str> = []
+    for i in 0..c.instantiation_stack.len() {
+        let t = c.instantiation_stack[i]
+        let count = (counts.get(t.ix) ?? 0) + 1
+        counts.insert(t.ix, count)
+        if count != 3 { continue }
+        let symbol = if c.alias(t) == AliasId.NONE { c.type_symbol(t) } else { c.alias_symbol(c.alias(t)) }
+        let bytes = c.at(p).bytes(c.at(p).symbol_name(symbol))
+        if bytes.is_empty() || bytes[0] == ast.INTERNAL_SYMBOL_NAME_PREFIX { continue }
+        let name = c.symbol_to_string(p, symbol)
+        if !names.contains(name) { names.push(name) }
+    }
+    names
+}
+
+priv fn Checker.push_active_mapper(mut c: Checker, mapper: MapperId) {
+    c.active_mappers.push(mapper)
+    // `pop_active_mapper` leaves its empty cache for the next one.
+    if c.active_type_mappers_caches.len() < c.active_mappers.len() { c.active_type_mappers_caches.push(Cache.new()) }
+}
+
+priv fn Checker.pop_active_mapper(mut c: Checker) {
+    let last = c.active_mappers.len() - 1
+    c.active_mappers.truncate(last)
+    c.active_type_mappers_caches[last].clear()
+}
+
+@inline(always)
+priv fn Checker.find_active_mapper(c: Checker, mapper: MapperId) -> Option<u64> {
+    let i = c.active_mappers.len()
+    while i > 0 {
+        i -= 1
+        if c.active_mappers[i] == mapper { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Checker.clear_active_mapper_caches(mut c: Checker) {
+    for i in 0..c.active_mappers.len() { c.active_type_mappers_caches[i].clear() }
+}
+
+/// Whether the given type could possibly reference a type parameter for which we perform type inference (i.e. a type
+/// parameter of a generic function).
+@inline(always)
+pub fn Checker.could_contain_type_variables(mut c: Checker, p: Program, t: TypeId) -> bool {
+    if c.flags(t) & TypeFlags.StructuredOrInstantiable == 0 { return false }
+    let object_flags = c.object_flags(t)
+    if object_flags & ObjectFlags.CouldContainTypeVariablesComputed != 0 {
+        return object_flags & ObjectFlags.CouldContainTypeVariables != 0
+    }
+    c.could_contain_type_variables_worker(p, t)
+}
+
+priv fn Checker.could_contain_type_variables_worker(mut c: Checker, p: Program, t: TypeId) -> bool {
+    let flags = c.flags(t)
+    let result = flags & TypeFlags.Instantiable != 0
+        || flags & TypeFlags.Object != 0 && !c.is_non_generic_top_level_type(p, t) && c.object_could_contain_type_variables(p, t)
+        || flags & TypeFlags.UnionOrIntersection != 0
+        && flags & TypeFlags.EnumLiteral == 0
+        && !c.is_non_generic_top_level_type(p, t)
+        && c.any_could_contain_type_variables(p, c.types(t))
+    c.add_object_flags(t, ObjectFlags.CouldContainTypeVariablesComputed | (if result { ObjectFlags.CouldContainTypeVariables } else { 0 }))
+    result
+}
+
+priv fn Checker.object_could_contain_type_variables(mut c: Checker, p: Program, t: TypeId) -> bool {
+    let object_flags = c.object_flags(t)
+    if object_flags & ObjectFlags.Reference != 0 {
+        if c.type_node(t).is_some() { return true }
+        if c.any_could_contain_type_variables(p, c.get_type_arguments(p, t)) { return true }
+    }
+    if object_flags & ObjectFlags.Anonymous != 0 {
+        let symbol = c.type_symbol(t)
+        let a = c.at(p)
+        let kinds = ast.SymbolFlags.Function | ast.SymbolFlags.Method | ast.SymbolFlags.Class | ast.SymbolFlags.TypeLiteral | ast.SymbolFlags.ObjectLiteral
+        if a.symbol_flags(symbol) & kinds != 0 && !a.declarations(symbol).is_empty() && !c.is_module_wrapper_symbol(p, symbol) { return true }
+    }
+    object_flags & (ObjectFlags.Mapped | ObjectFlags.ReverseMapped | ObjectFlags.ObjectRestType | ObjectFlags.InstantiationExpressionType) != 0
+}
+
+/// Whether the type is the one of an alias without type parameters that is not inside a function.
+priv fn Checker.is_non_generic_top_level_type(c: Checker, p: Program, t: TypeId) -> bool {
+    let alias = c.alias(t)
+    if alias == AliasId.NONE || c.alias_type_arguments(alias).count != 0 { return false }
+    let a = c.at(p)
+    let symbol = c.alias_symbol(alias)
+    let found = a.get_declaration_of_kind(symbol, .TypeAliasDeclaration)
+    if found.is_none() { found = a.get_declaration_of_kind(symbol, .JSTypeAliasDeclaration) }
+    let .Some(declaration) = found else { return false }
+    let n = a.up(declaration)
+    while n != ast.NodeId.NONE && a.kind(n) == .ModuleDeclaration { n = a.up(n) }
+    n != ast.NodeId.NONE && a.kind(n) == .SourceFile
+}
+
+priv fn Checker.instantiate_type_worker(mut c: Checker, p: Program, t: TypeId, m: MapperId, alias: AliasId) -> TypeId {
+    let flags = c.flags(t)
+    if flags & TypeFlags.TypeParameter != 0 { return c.get_mapped_type(p, t, m) }
+    if flags & TypeFlags.Object != 0 {
+        let object_flags = c.object_flags(t)
+        if object_flags & (ObjectFlags.Reference | ObjectFlags.Anonymous | ObjectFlags.Mapped) == 0 { return t }
+        if object_flags & ObjectFlags.Reference != 0 && c.type_node(t).is_none() {
+            let resolved_type_arguments = c.resolved_type_arguments(t)
+            let new_type_arguments = c.instantiate_types(p, resolved_type_arguments, m)
+            if new_type_arguments == resolved_type_arguments { return t }
+            let result = c.create_normalized_type_reference(p, c.target(t), new_type_arguments)
+            // A type that was there before has its own list.
+            if result.ix < new_type_arguments.start { c.drop_types(new_type_arguments) }
+            return result
+        }
+        if object_flags & ObjectFlags.ReverseMapped != 0 { return c.instantiate_reverse_mapped_type(p, t, m) }
+        return c.get_object_type_instantiation(p, t, m, alias)
+    }
+    if flags & TypeFlags.UnionOrIntersection != 0 { return c.instantiate_union_or_intersection(p, t, m, alias) }
+    if flags & TypeFlags.Index != 0 {
+        let target = c.instantiate_type(p, c.target(t), m)
+        return c.get_index_type(p, target)
+    }
+    if flags & TypeFlags.IndexedAccess != 0 {
+        let new_alias = if alias == AliasId.NONE { c.instantiate_type_alias(p, c.alias(t), m) } else { alias }
+        let object_type = c.instantiate_type(p, c.object_type(t), m)
+        let index_type = c.instantiate_type(p, c.index_type(t), m)
+        return c.get_indexed_access_type_ex(p, object_type, index_type, c.access_flags(t), .None, new_alias)
+    }
+    if flags & TypeFlags.TemplateLiteral != 0 {
+        let types = c.types(t)
+        let new_types: Vec<TypeId> = []
+        for i in 0..types.count { new_types.push(c.instantiate_type(p, types.at(c, i), m)) }
+        return c.get_template_literal_type(p, c.texts(t).to_vec(c), new_types)
+    }
+    if flags & TypeFlags.StringMapping != 0 {
+        let target = c.instantiate_type(p, c.target(t), m)
+        return c.get_string_mapping_type(p, c.type_symbol(t), target)
+    }
+    if flags & TypeFlags.Conditional != 0 {
+        let mapper = c.combine_type_mappers(c.mapper(t), m)
+        return c.get_conditional_type_instantiation(p, t, mapper, false, alias)
+    }
+    if flags & TypeFlags.Substitution != 0 { return c.instantiate_substitution_type(p, t, m) }
+    t
+}
+
+priv fn Checker.instantiate_union_or_intersection(mut c: Checker, p: Program, t: TypeId, m: MapperId, alias: AliasId) -> TypeId {
+    let source = t
+    if c.flags(t) & TypeFlags.Union != 0 && c.origin(t) is .Some(origin) && c.flags(origin) & TypeFlags.UnionOrIntersection != 0 { source = origin }
+    let types = c.types(source)
+    let new_types: Vec<TypeId> = []
+    let has_changed = false
+    for i in 0..types.count {
+        let constituent = types.at(c, i)
+        let mapped = c.instantiate_type(p, constituent, m)
+        if mapped != constituent && !has_changed {
+            has_changed = true
+            new_types.reserve(types.count.to_u64())
+            for j in 0..i { new_types.push(types.at(c, j)) }
+        }
+        if has_changed { new_types.push(mapped) }
+    }
+    if !has_changed {
+        if c.alias_symbol(alias) == c.alias_symbol(c.alias(t)) { return t }
+        new_types = types.to_vec(c)
+    }
+    let new_alias = if alias == AliasId.NONE { c.instantiate_type_alias(p, c.alias(t), m) } else { alias }
+    if c.flags(source) & TypeFlags.Intersection != 0 { return c.get_intersection_type_ex(p, new_types, IntersectionFlags.None, new_alias) }
+    c.get_union_type_ex(p, new_types, .Literal, new_alias, .None)
+}
+
+priv fn Checker.instantiate_substitution_type(mut c: Checker, p: Program, t: TypeId, m: MapperId) -> TypeId {
+    let new_base_type = c.instantiate_type(p, c.base_type(t), m)
+    if c.is_no_infer_type(t) { return c.get_no_infer_type(p, new_base_type) }
+    let new_constraint = c.instantiate_type(p, c.substitution_constraint(t), m)
+    let is_variable = c.flags(new_base_type) & TypeFlags.TypeVariable != 0
+    // A substitution type originates in the true branch of a conditional type and can be resolved
+    // to just the base type in the same cases as the conditional type resolves to its true branch
+    // (because the base type is then known to satisfy the constraint).
+    if is_variable && c.is_generic_type(p, new_constraint) { return c.get_substitution_type(new_base_type, new_constraint) }
+    if c.flags(new_constraint) & TypeFlags.AnyOrUnknown != 0 { return new_base_type }
+    let restrictive_base_type = c.get_restrictive_instantiation(p, new_base_type)
+    let restrictive_constraint = c.get_restrictive_instantiation(p, new_constraint)
+    if c.is_type_assignable_to(p, restrictive_base_type, restrictive_constraint) { return new_base_type }
+    if is_variable { return c.get_substitution_type(new_base_type, new_constraint) }
+    c.get_intersection_type(p, [new_constraint, new_base_type])
+}
+
+/// Handles instantiation of the following object types:
+/// anonymous types (ObjectFlags.Anonymous | ObjectFlags.SingleSignatureType),
+/// type references with a node (ObjectFlags.Reference),
+/// instantiation expression types (ObjectFlags.InstantiationExpressionType) and
+/// mapped types (ObjectFlags.Mapped)
+priv fn Checker.get_object_type_instantiation(mut c: Checker, p: Program, t: TypeId, m: MapperId, alias: AliasId) -> TypeId {
+    let object_flags = c.object_flags(t)
+    let declaration = if object_flags & (ObjectFlags.Reference | ObjectFlags.InstantiationExpressionType) != 0 {
+        core.unwrap(c.type_node(t))
+    } else { c.at(p).at(c.at(p).declarations(c.type_symbol(t)), 0) }
+    let target = if object_flags & ObjectFlags.Reference != 0 {
+        core.unwrap(c.resolved_type_of_node(declaration)) // Deferred type reference
+    } else if object_flags & ObjectFlags.Instantiated != 0 { c.target(t) } else { t }
+    let type_parameters = c.outer_type_parameters_of_node(declaration)
+    if type_parameters.is_nil() {
+        type_parameters = c.find_outer_type_parameters(p, t, target, declaration)
+        c.set_outer_type_parameters_of_node(declaration, type_parameters)
+    }
+    if type_parameters.count == 0 { return t }
+    // We are instantiating an anonymous type that has one or more type parameters in scope. Apply the
+    // mapper to the type parameters to produce the effective list of type arguments, and compute the
+    // instantiation cache key from the type IDs of the type arguments.
+    let start = c.scratch.len()
+    for i in 0..type_parameters.count {
+        let mapped = c.map_type_with_composite_mapper(p, type_parameters.at(c, i), c.mapper(t), m)
+        c.scratch.push(mapped.ix)
+    }
+    // The type arguments of the new alias follow. Only a new type needs a list of them.
+    let middle = c.scratch.len()
+    let source_alias = if alias == AliasId.NONE { c.alias(t) } else { alias }
+    let source_arguments = c.alias_type_arguments(source_alias)
+    for i in 0..source_arguments.count {
+        let argument = source_arguments.at(c, i)
+        let mapped = if alias == AliasId.NONE { c.instantiate_type(p, argument, m) } else { argument }
+        c.scratch.push(mapped.ix)
+    }
+    let alias_symbol = c.alias_symbol(source_alias)
+    let is_single_signature = object_flags & ObjectFlags.SingleSignatureType != 0
+    let key = instantiation_key(target.ix, c.scratch[start..middle], alias_symbol, c.scratch[middle..], is_single_signature)
+    let known = c.cached_type(key)
+    if known.is_none() && c.add_identity_instantiation(p, target, declaration, type_parameters) { known = c.cached_type(key) }
+    if known is .Some(result) {
+        c.scratch.truncate(start)
+        return result
+    }
+    let type_arguments = c.new_types_from_scratch(start, middle)
+    let new_alias = alias
+    if alias == AliasId.NONE && source_alias != AliasId.NONE {
+        let arguments = if source_arguments.is_nil() { Types.NONE } else { c.new_types_from_scratch(middle, c.scratch.len()) }
+        new_alias = c.new_type_alias(alias_symbol, arguments)
+    }
+    c.scratch.truncate(start)
+    let new_mapper = c.new_type_mapper(type_parameters, type_arguments)
+    let target_flags = c.object_flags(target)
+    if target_flags & ObjectFlags.SingleSignatureType != 0 && m != MapperId.NONE { new_mapper = c.combine_type_mappers(new_mapper, m) }
+    let result = if target_flags & ObjectFlags.Reference != 0 {
+        c.create_deferred_type_reference(p, c.target(t), declaration, new_mapper, new_alias)
+    } else if target_flags & ObjectFlags.Mapped != 0 {
+        c.instantiate_mapped_type(p, target, type_parameters, new_mapper, new_alias)
+    } else { c.instantiate_anonymous_type(p, target, new_mapper, new_alias) }
+    c.cache.set(key, result.ix)
+    c.carry_type_variable_flags(p, result, type_arguments)
+    result
+}
+
+/// Adds the instantiation of `target` with its own type parameters, which is `target`, unless that was done before. Go
+/// does it when it makes the map of the instantiations.
+priv fn Checker.add_identity_instantiation(mut c: Checker, p: Program, target: TypeId, declaration: ast.NodeId, type_parameters: Types) -> bool {
+    let marker = CacheKey.of(.Instantiation, target.ix).with(0, 2)
+    if c.cache.get(marker) != 0 { return false }
+    c.cache.set(marker, 1)
+    // The identity instantiation isn't the declared type itself when the type is declared in a
+    // distributive context, as instantiation maps distributed type parameters back to their
+    // non-distributed form.
+    if c.is_in_distributive_context(p, declaration, ast.SymbolId.NONE) { return false }
+    let alias = c.alias(target)
+    let arguments = c.alias_type_arguments(alias)
+    let parameters = c.run(type_parameters.start, type_parameters.count)
+    let key = instantiation_key(target.ix, parameters, c.alias_symbol(alias), c.run(arguments.start, arguments.count), false)
+    c.cache.set(key, target.ix)
+    true
+}
+
+/// If `result` is one of the object types we tried to make (it may not be, due to how `instantiate_mapped_type` works), we
+/// can carry forward the type variable containment check from the input type arguments
+priv fn Checker.carry_type_variable_flags(mut c: Checker, p: Program, result: TypeId, type_arguments: Types) {
+    if c.flags(result) & TypeFlags.ObjectFlagsType == 0 || c.object_flags(result) & ObjectFlags.CouldContainTypeVariablesComputed != 0 { return }
+    let could_contain = c.any_could_contain_type_variables(p, type_arguments)
+    let object_flags = c.object_flags(result)
+    if object_flags & ObjectFlags.CouldContainTypeVariablesComputed != 0 { return }
+    if object_flags & (ObjectFlags.Mapped | ObjectFlags.Anonymous | ObjectFlags.Reference) != 0 {
+        c.add_object_flags(result, ObjectFlags.CouldContainTypeVariablesComputed | (if could_contain { ObjectFlags.CouldContainTypeVariables } else { 0 }))
+    } else if !could_contain {
+        // If none of the type arguments for the outer type parameters contain type variables, it follows
+        // that the instantiated type doesn't reference type variables.
+        // Intrinsics have `CouldContainTypeVariablesComputed` pre-set, so this should only cover unions and intersections
+        // resulting from `instantiate_mapped_type`
+        c.add_object_flags(result, ObjectFlags.CouldContainTypeVariablesComputed)
+    }
+}
+
+/// The first time an anonymous type is instantiated we compute and store a list of the type
+/// parameters that are in scope (and therefore potentially referenced). For type literals that
+/// aren't the right hand side of a generic type alias declaration we optimize by reducing the
+/// set of type parameters to those that are possibly referenced in the literal.
+priv fn Checker.find_outer_type_parameters(mut c: Checker, p: Program, t: TypeId, target: TypeId, declaration: ast.NodeId) -> Types {
+    let type_parameters = c.get_outer_type_parameters(p, .Some(declaration), true)
+    if c.alias_type_arguments(c.alias(target)).count == 0 {
+        if c.object_flags(t) & (ObjectFlags.Reference | ObjectFlags.InstantiationExpressionType) != 0 {
+            type_parameters = c.filter_possibly_referenced(p, type_parameters, [declaration])
+        } else if c.at(p).symbol_flags(c.type_symbol(target)) & (ast.SymbolFlags.Method | ast.SymbolFlags.TypeLiteral) != 0 {
+            let a = c.at(p)
+            let declarations = [ast.NodeId { ix } for ix in a.view_nodes(a.declarations(c.type_symbol(t)))]
+            type_parameters = c.filter_possibly_referenced(p, type_parameters, declarations)
+        }
+    }
+    if type_parameters.is_nil() { Types.EMPTY } else { type_parameters }
+}
+
+/// The type parameters that one of the nodes possibly references.
+pub fn Checker.filter_possibly_referenced(mut c: Checker, p: Program, type_parameters: Types, nodes: [ast.NodeId]) -> Types {
+    if type_parameters.count == 0 { return type_parameters }
+    let sites: Vec<Vec<ast.NodeId>> = []
+    for node in nodes { sites.push(reference_sites(c.at(p), node)) }
+    let kept: Vec<TypeId> = []
+    for i in 0..type_parameters.count {
+        let parameter = type_parameters.at(c, i)
+        for j in 0..nodes.len() {
+            if c.is_type_parameter_possibly_referenced_at(p, parameter, nodes[j], sites[j]) {
+                kept.push(parameter)
+                break
+            }
+        }
+    }
+    if kept.len() == type_parameters.count.to_u64() { type_parameters } else { c.new_types(kept) }
+}
+
+pub fn Checker.is_type_parameter_possibly_referenced(mut c: Checker, p: Program, parameter: TypeId, node: ast.NodeId) -> bool {
+    let sites = reference_sites(c.at(p), node)
+    c.is_type_parameter_possibly_referenced_at(p, parameter, node, sites)
+}
+
+/// If the type parameter doesn't have exactly one declaration, if there are intervening statement blocks
+/// between the node and the type parameter declaration, if the node contains actual references to the
+/// type parameter, or if the node contains type queries that we can't prove couldn't contain references to the type parameter,
+/// we consider the type parameter possibly referenced.
+priv fn Checker.is_type_parameter_possibly_referenced_at(mut c: Checker, p: Program, parameter: TypeId, node: ast.NodeId, sites: [ast.NodeId]) -> bool {
+    let a = c.at(p)
+    let declarations = a.declarations(c.type_symbol(parameter))
+    if declarations.count != 1 { return true }
+    let container = a.up(a.at(declarations, 0))
+    let n = node
+    while n != container {
+        let here = c.at(p)
+        if n == ast.NodeId.NONE || here.is_block(n) { return true }
+        if here.is_conditional_type_node(n) {
+            let extends_sites = reference_sites(here, here.conditional_type_node_extends_type(n))
+            if c.any_site_references(p, parameter, extends_sites) { return true }
+        }
+        n = c.at(p).up(n)
+    }
+    c.any_site_references(p, parameter, sites)
+}
+
+/// The nodes in `node` that decide whether it contains a reference to a type parameter, in the order in which Go's
+/// `containsReference` comes to them. They are the same for each type parameter.
+priv fn reference_sites<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> Vec<ast.NodeId> {
+    let sites: Vec<ast.NodeId> = []
+    add_reference_sites(a, node, mut sites)
+    sites
+}
+
+priv fn add_reference_sites<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId, mut sites: Vec<ast.NodeId>) {
+    match a.kind(node) {
+        .ThisType => sites.push(node)
+        .TypeQuery => {
+            sites.push(node)
+            for ix in a.view_nodes(a.type_arguments(node)) { add_reference_sites(a, ast.NodeId { ix }, mut sites) }
+        }
+        .MethodDeclaration | .MethodSignature => {
+            let return_type = a.type_node(node)
+            if return_type.is_none() && a.body(node).is_some() { sites.push(node) }
+            for ix in a.view_nodes(a.type_parameters(node)) { add_reference_sites(a, ast.NodeId { ix }, mut sites) }
+            for ix in a.view_nodes(a.parameters(node)) { add_reference_sites(a, ast.NodeId { ix }, mut sites) }
+            if return_type is .Some(t) { add_reference_sites(a, t, mut sites) }
+        }
+        _ => {
+            if a.kind(node) == .TypeReference { sites.push(node) }
+            let _ = a.for_each_child(node) { child =>
+                add_reference_sites(a, child, mut sites)
+                false
+            }
+        }
+    }
+}
+
+priv fn Checker.any_site_references(mut c: Checker, p: Program, parameter: TypeId, sites: [ast.NodeId]) -> bool {
+    for site in sites {
+        if c.is_reference_to(p, parameter, site) { return true }
+    }
+    false
+}
+
+priv fn Checker.is_reference_to(mut c: Checker, p: Program, parameter: TypeId, site: ast.NodeId) -> bool {
+    let a = c.at(p)
+    match a.kind(site) {
+        .ThisType => c.is_this_type(parameter)
+        .TypeReference => {
+            // use worker because we're looking for === equality
+            if c.is_this_type(parameter) || !a.type_arguments(site).is_empty() { return false }
+            c.get_symbol_from_type_reference(p, site) == c.type_symbol(parameter)
+        }
+        .TypeQuery => {
+            let first_identifier = a.get_first_identifier(a.type_query_node_expr_name(site))
+            if a.is_this_identifier(first_identifier) { return true }
+            let symbol = c.get_resolved_symbol(p, first_identifier)
+            let here = c.at(p)
+            // There is exactly one declaration, otherwise nobody asks
+            let declaration = here.at(here.declarations(c.type_symbol(parameter)), 0)
+            let scope = if here.is_type_parameter_declaration(declaration) {
+                here.up(declaration) // Type parameter is a regular type parameter, e.g. foo<T>
+            } else if c.is_this_type(parameter) {
+                declaration // Type parameter is the this type, and its declaration is the class declaration.
+            } else { return true }
+            for ix in here.view_nodes(here.declarations(symbol)) {
+                if c.is_node_descendant_of(p, .Some(ast.NodeId { ix }), scope) { return true }
+            }
+            false
+        }
+        _ => true // a method with a body whose return type isn't written down
+    }
+}
+
+pub fn Checker.instantiate_anonymous_type(mut c: Checker, p: Program, t: TypeId, m: MapperId, alias: AliasId) -> TypeId {
+    let object_flags = c.object_flags(t)
+    let result = c.new_object_type(object_flags | ObjectFlags.Instantiated, c.type_symbol(t))
+    let mapper = m
+    if object_flags & ObjectFlags.Mapped != 0 {
+        c.set_type_node(result, c.mapped_declaration(t))
+        // C.f. `instantiate_signature`
+        let type_parameter = c.get_type_parameter_from_mapped_type(p, t)
+        let fresh_type_parameter = c.clone_type_parameter(type_parameter)
+        c.set_mapped_type_parameter(result, fresh_type_parameter)
+        mapper = c.combine_type_mappers(c.new_simple_type_mapper(type_parameter, fresh_type_parameter), m)
+        c.set_mapper(fresh_type_parameter, mapper)
+    } else if object_flags & ObjectFlags.InstantiationExpressionType != 0 {
+        c.set_type_node(result, core.unwrap(c.type_node(t)))
+    }
+    let new_alias = if alias == AliasId.NONE { c.instantiate_type_alias(p, c.alias(t), mapper) } else { alias }
+    c.set_alias(result, new_alias)
+    let arguments = c.alias_type_arguments(new_alias)
+    let propagated = 0u32
+    for ix in c.run(arguments.start, arguments.count) { propagated |= c.object_flags(TypeId { ix }) }
+    c.add_object_flags(result, propagated & ObjectFlags.PropagatingFlags)
+    c.set_target(result, t)
+    c.set_mapper(result, mapper)
+    result
+}
+
+pub fn Checker.clone_type_parameter(mut c: Checker, parameter: TypeId) -> TypeId {
+    let result = c.new_type_parameter(c.type_symbol(parameter))
+    c.set_target(result, parameter)
+    result
+}
+
+pub fn Checker.instantiate_type_alias(mut c: Checker, p: Program, alias: AliasId, m: MapperId) -> AliasId {
+    if alias == AliasId.NONE { return AliasId.NONE }
+    let arguments = c.instantiate_types(p, c.alias_type_arguments(alias), m)
+    c.new_type_alias(c.alias_symbol(alias), arguments)
+}
+
+/// Returns the same list if no type changed.
+pub fn Checker.instantiate_types(mut c: Checker, p: Program, types: Types, m: MapperId) -> Types {
+    for i in 0..types.count {
+        let t = types.at(c, i)
+        let mapped = c.instantiate_type(p, t, m)
+        if mapped != t { return c.instantiate_types_from(p, types, m, i, mapped) }
+    }
+    types
+}
+
+/// The rest of `instantiate_types` when the first type that changes is number `i`.
+priv fn Checker.instantiate_types_from(mut c: Checker, p: Program, types: Types, m: MapperId, i: u32, mapped: TypeId) -> Types {
+    let start = c.scratch.len()
+    for j in 0..i { c.scratch.push(types.at(c, j).ix) }
+    c.scratch.push(mapped.ix)
+    for j in i + 1..types.count {
+        let next = c.instantiate_type(p, types.at(c, j), m)
+        c.scratch.push(next.ix)
+    }
+    let result = c.new_types_from_scratch(start, c.scratch.len())
+    c.scratch.truncate(start)
+    result
+}
+
+/// Go `instantiateList`. Returns nothing if no item changed.
+priv fn Checker.instantiate_list<T: std.Copy + std.Eq>(mut c: Checker, items: [T], instantiator: (mut Checker, T) -> T) -> Option<Vec<T>> {
+    for i in 0..items.len() {
+        let mapped = instantiator(mut c, items[i])
+        if mapped == items[i] { continue }
+        let result = items[0..i].to_vec()
+        result.push(mapped)
+        for j in i + 1..items.len() { result.push(instantiator(mut c, items[j])) }
+        return .Some(result)
+    }
+    .None
+}
+
+pub fn Checker.instantiate_symbols(mut c: Checker, p: Program, symbols: Symbols, m: MapperId) -> Symbols {
+    let changed = c.instantiate_list(symbols.to_vec(c)) { mut c, s => c.instantiate_symbol(p, s, m) }
+    if changed is .Some(list) { c.new_symbols(list) } else { symbols }
+}
+
+pub fn Checker.instantiate_signatures(mut c: Checker, p: Program, signatures: Signatures, m: MapperId) -> Signatures {
+    let changed = c.instantiate_list(signatures.to_vec(c)) { mut c, s => c.instantiate_signature(p, s, m) }
+    if changed is .Some(list) { c.new_signatures(list) } else { signatures }
+}
+
+pub fn Checker.instantiate_index_infos(mut c: Checker, p: Program, index_infos: IndexInfos, m: MapperId) -> IndexInfos {
+    let changed = c.instantiate_list(index_infos.to_vec(c)) { mut c, i => c.instantiate_index_info(p, i, m) }
+    if changed is .Some(list) { c.new_index_infos(list) } else { index_infos }
+}

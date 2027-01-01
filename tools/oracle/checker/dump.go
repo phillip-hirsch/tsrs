@@ -196,10 +196,33 @@ func (o *oracle) ss(list []*ast.Symbol, limit int) string {
 // oracleName leaves out the ids that Go puts into the names of some symbols. Their numbers are counted across all checkers.
 func oracleName(name string) string {
 	if !strings.HasPrefix(name, ast.InternalSymbolNamePrefix) {
-		return strconv.Quote(name)
+		return oracleQuote(name)
 	}
 	name = oracleIds.ReplaceAllString(name[len(ast.InternalSymbolNamePrefix):], "$1@")
-	return strconv.Quote("\\" + name)
+	return "internal " + oracleQuote(name)
+}
+
+// oracleQuote writes what isn't a printable ASCII character as the numbers of its bytes.
+func oracleQuote(text string) string {
+	quoted := []byte{'"'}
+	for i := range len(text) {
+		if b := text[i]; b < ' ' || b > '~' || b == '"' || b == '\\' {
+			quoted = fmt.Appendf(quoted, "\\x%02x", b)
+		} else {
+			quoted = append(quoted, b)
+		}
+	}
+	return string(append(quoted, '"'))
+}
+
+func oracleValue(value any) string {
+	switch value := value.(type) {
+	case nil:
+		return "computed"
+	case string:
+		return oracleQuote(value)
+	}
+	return ValueToString(value)
 }
 
 func (o *oracle) n(node *ast.Node) string {
@@ -225,11 +248,7 @@ func (o *oracle) sig(s *Signature) string {
 }
 
 func (o *oracle) sigs(list []*Signature) string {
-	text := strconv.Itoa(len(list)) + "["
-	for _, s := range list[:min(len(list), oracleSignatures)] {
-		text += o.sig(s) + " "
-	}
-	return text + "]"
+	return strconv.Itoa(len(list)) + "[" + strings.Join(core.Map(list[:min(len(list), oracleSignatures)], o.sig), " ") + "]"
 }
 
 func (o *oracle) infos(list []*IndexInfo) string {
@@ -295,7 +314,7 @@ func (o *oracle) predicate(p *TypePredicate) string {
 	if p == nil {
 		return "nil"
 	}
-	return fmt.Sprintf("%d %d %q %s", p.kind, p.parameterIndex, p.parameterName, o.t(p.t))
+	return fmt.Sprintf("%d %d %s %s", p.kind, p.parameterIndex, oracleQuote(p.parameterName), o.t(p.t))
 }
 
 func (o *oracle) symbol(key string, symbol *ast.Symbol) {
@@ -339,18 +358,14 @@ func (o *oracle) table(table ast.SymbolTable) string {
 func (o *oracle) head(t *Type) string {
 	text := fmt.Sprintf("%d %d %d %s", t.kind, t.flags, t.objectFlags, o.s(t.symbol))
 	if t.alias != nil {
-		text += " alias " + o.s(t.alias.symbol) + o.ts(t.alias.typeArguments)
+		text += " alias " + o.s(t.alias.symbol) + " " + o.ts(t.alias.typeArguments)
 	}
 	switch t.kind {
 	case typeKindIntrinsic:
 		text += " " + t.AsIntrinsicType().intrinsicName
 	case typeKindLiteral:
 		literal := t.AsLiteralType()
-		value := "computed"
-		if literal.value != nil {
-			value = strconv.Quote(ValueToString(literal.value))
-		}
-		text += fmt.Sprintf(" %s %s %s", value, o.t(literal.freshType), o.t(literal.regularType))
+		text += fmt.Sprintf(" %s %s %s", oracleValue(literal.value), o.t(literal.freshType), o.t(literal.regularType))
 	case typeKindUniqueESSymbol:
 		text += " " + oracleName(t.AsUniqueESSymbolType().name)
 	case typeKindTypeParameter:
@@ -362,7 +377,7 @@ func (o *oracle) head(t *Type) string {
 		i := t.AsIndexedAccessType()
 		text += fmt.Sprintf(" %s %s %d", o.t(i.objectType), o.t(i.indexType), i.accessFlags)
 	case typeKindTemplateLiteral:
-		text += fmt.Sprintf(" %q %s", t.AsTemplateLiteralType().texts, o.ts(t.AsTemplateLiteralType().types))
+		text += fmt.Sprintf(" %s %s", core.Map(t.AsTemplateLiteralType().texts, oracleQuote), o.ts(t.AsTemplateLiteralType().types))
 	case typeKindStringMapping:
 		text += " " + o.t(t.AsStringMappingType().target)
 	case typeKindSubstitution:
@@ -458,11 +473,24 @@ func (o *oracle) describe(entry oracleType) {
 
 func (o *oracle) diagnostics() {
 	for _, d := range o.c.diagnostics.GetDiagnostics() {
-		file := -1
-		if d.File() != nil {
-			file = o.c.fileIndexMap[d.File()]
-		}
-		o.lines = append(o.lines, fmt.Sprintf("diagnostic %d:%d:%d %d %q", file, d.Pos(), d.End(), d.Code(), d.String()))
+		o.diagnostic("diagnostic", d)
+	}
+	for _, d := range o.c.suggestionDiagnostics.GetDiagnostics() {
+		o.diagnostic("suggestion", d)
 	}
 	o.lines = append(o.lines, fmt.Sprint("types ", o.c.TypeCount, " signatures ", o.c.SignatureCount, " instantiations ", o.c.TotalInstantiationCount))
+}
+
+func (o *oracle) diagnostic(name string, d *ast.Diagnostic) {
+	file := ""
+	if d.File() != nil {
+		file = d.File().FileName().AsString()
+	}
+	o.lines = append(o.lines, fmt.Sprintf("%s %s %d %d %d %s", name, oracleQuote(file), d.Pos(), d.End(), d.Code(), oracleQuote(d.String())))
+	for _, chain := range d.MessageChain() {
+		o.diagnostic(name+" chain", chain)
+	}
+	for _, related := range d.RelatedInformation() {
+		o.diagnostic(name+" related", related)
+	}
 }

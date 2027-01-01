@@ -1,0 +1,126 @@
+/// Compares the checker with Go:
+///
+///     tsrs-blood-checker FILE [full]    print the answers about the programs of the scenarios in FILE, in the format of
+///                                       tools/oracle/checker/main.go. A scenario names an order and has the numbers of
+///                                       the questions to leave out.
+namespace oracle.checker
+
+pub fn main() needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads, std.sys.Clock } {
+    let args = std.os.args()
+    if args.is_empty() { return std.sys.Stdio.eprintln("usage: tsrs-blood-checker FILE [full]") }
+    match std.sys.Thread.spawn(args, .{ stack_bytes: .Some(program.STACK_BYTES) }, run) {
+        .Ok(t) => std.sys.Thread.join(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg: _, error: _ } = move e
+            assert(false) // cannot start a thread
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Output {
+    priv name: str
+    priv order: str
+    priv hash: str
+    priv count: u64
+    priv lines: Vec<str>
+}
+
+priv const READER: oracle.tsoptions.Reader = oracle.tsoptions.Reader { latin1: false }
+
+priv fn run(move args: Vec<str>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads } {
+    try { provide { std.tasks.PoolTasks } { run_file(args[0], args.len() > 1)? } } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("cannot read or write $path")
+            assert(false)
+        }
+        std.json.Bad { .. } => assert(false)
+    }
+}
+
+priv fn run_file(file: str, full: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let input = std.sys.Fs.read(file)?
+    let at: u64 = 0
+    while at < input.len() {
+        let end = input.view_of().find_byte(at, input.len(), '\n')
+        let doc = std.json.Doc.parse_bytes(input[at..end])?
+        at = end + 1
+        let n = doc.root()
+        let .Some(p) = load(n)? else { return std.sys.Stdio.eprintln("a config can't be read") } // Go reads it
+        let printed = ""
+        for run in runs_of(n) {
+            let (text, count) = p.open { o => ask_program(o, p, n, run) }
+            let output = Output {
+                name: core.display(READER.text(n, "name")),
+                order: run.name.clone(),
+                hash: std.text.fmt_hex_u64(std.hash.fnv1a(text), 16),
+                count,
+                lines: if full { [line.clone() for line in std.text.split(core.display(text), "\n")] } else { [] },
+            }
+            let line = std.json.encode(output)
+            printed.push(line)
+            printed.push("\n")
+        }
+        p.release()
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(printed)?
+    }
+}
+
+/// One order, with the numbers of the questions that are left out.
+priv struct Run {
+    priv name: str
+    priv skip: Vec<u64>
+}
+
+priv fn runs_of(n: std.json.DocNode) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let .Some(list) = n.get("runs") else { return runs }
+    let at = list.elems()
+    while at.next(list) is .Some(run) {
+        let skip: Vec<u64> = []
+        if run.get("skip") is .Some(numbers) { for i in 0..numbers.len() { skip.push((core.unwrap(numbers.at(i)).as_i64() ?? 0).to_u64()) } }
+        runs.push(Run { name: core.display(READER.text(run, "order")), skip })
+    }
+    runs
+}
+
+priv fn ask_program(o: program.OpenProgram, p: program.Program, n: std.json.DocNode, run: Run) -> (Vec<u8>, u64) {
+    let order: Order = match run.name {
+        "backwards" => .Backwards
+        "types" => .TypesFirst
+        _ => .Source
+    }
+    let with_libs = oracle.tsoptions.flag(n, "libs")
+    let files = [file.root for file in o.program.files if with_libs || !file.is_default_library()]
+    let trees = ast.ForestReader.of(p.trees)
+    ask_all(checker.Program { files: trees, open: o }, files, order, run.skip.clone(), core.unwrap(p.ids.take(1 << 24)))
+}
+
+/// The program that `tsc` makes of a scenario.
+priv fn load(n: std.json.DocNode) -> Option<program.Program> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads, std.tasks.Tasks } fails { std.sys.IoError } {
+    let cwd = READER.text(n, "cwd")
+    if cwd.is_empty() { cwd.push('/') }
+    let case_sensitivity: tspath.CaseSensitivity = if oracle.tsoptions.flag(n, "caseSensitive") { .CaseSensitive } else { .CaseInsensitive }
+    let files: Vec<vfs.MapFile> = []
+    READER.files(n, "files", mut files)
+    let fs = vfs.FS.with_bundled(if oracle.tsoptions.flag(n, "disk") { vfs.FS.os()? } else { vfs.FS.from_map(files, case_sensitivity) })
+    let parsed = tsoptions.parse_command_line(READER.list(n, "args") ?? [], fs, cwd)
+    let config = READER.text(n, "config")
+    if config.len() > 0 {
+        let raw: core.ByteMap<tsoptions.Value> = core.ByteMap.new()
+        raw.insert("compilerOptions", parsed.raw.clone())
+        match tsoptions.get_parsed_command_line_of_config_file(tspath.to_rooted_path(config, cwd), parsed.compiler_options, .Object(raw), tsoptions.ParseConfigHost { fs }, .None) {
+            .Err(_) => {
+                fs.release()
+                return .None
+            }
+            .Ok(p) => parsed = p
+        }
+    }
+    .Some(program.Program.new(program.Options {
+        host: program.CompilerHost.new(move fs, vfs.BUNDLED_LIB_PATH, .None),
+        config: std.sync.Shared.new(parsed),
+        single_threaded: .True,
+        threads: 1,
+    }))
+}
