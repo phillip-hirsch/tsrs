@@ -5,7 +5,7 @@
 ///     tsrs-blood-astnav hash < list                  print "hash path" for every "path\tFLAGS\tPANICS" line of stdin
 ///     tsrs-blood-astnav bench THREADS ROUNDS < list      measure the time
 ///
-/// `PANICS` are the numbers of the questions at which Go stops, with commas between them.
+/// With the flag `n` some nodes have no position. `PANICS` are the numbers of the questions at which Go stops, with commas between them.
 namespace oracle.astnav
 
 priv const POSITIONS: u32 = 6000
@@ -31,6 +31,7 @@ priv struct Dumper {
     priv question: u32 = 0
     pub panics: Vec<u32> = []
     priv next_panic: u64 = 0
+    pub has_lost_positions: bool = false
 }
 
 priv fn Dumper.int(mut d: Dumper, n: u32) {
@@ -84,15 +85,20 @@ priv fn Dumper.answer(mut d: Dumper, f: ast.ForestReader, n: Option<ast.NodeId>)
 priv fn Dumper.positions(mut d: Dumper, f: ast.ForestReader) {
     let a = f.as_ast()
     let length = a.source(a.file(d.file)).len().to_u32()
+    if d.has_lost_positions { d.position(f, core.NO_POS) }
     let p: u32 = 0
     while p <= length + 1 {
-        if d.ask('n') { d.answer(f, .Some(d.n.get_touching_property_name(mut d.own, f, d.file, p))) }
-        if d.ask('t') { d.answer(f, .Some(d.n.get_touching_token(mut d.own, f, d.file, p))) }
-        if d.ask('a') { d.answer(f, .Some(d.n.get_token_at_position(mut d.own, f, d.file, p))) }
-        if d.ask('p') { d.answer(f, d.n.find_preceding_token(mut d.own, f, d.file, p)) }
-        if d.ask('x') { d.answer(f, d.n.find_preceding_token_ex(mut d.own, f, d.file, p, d.file, .{ exclude_jsdoc: true })) }
+        d.position(f, p)
         p += length / POSITIONS + 1
     }
+}
+
+priv fn Dumper.position(mut d: Dumper, f: ast.ForestReader, p: u32) {
+    if d.ask('n') { d.answer(f, .Some(d.n.get_touching_property_name(mut d.own, f, d.file, p))) }
+    if d.ask('t') { d.answer(f, .Some(d.n.get_touching_token(mut d.own, f, d.file, p))) }
+    if d.ask('a') { d.answer(f, .Some(d.n.get_token_at_position(mut d.own, f, d.file, p))) }
+    if d.ask('p') { d.answer(f, d.n.find_preceding_token(mut d.own, f, d.file, p)) }
+    if d.ask('x') { d.answer(f, d.n.find_preceding_token_ex(mut d.own, f, d.file, p, d.file, .{ exclude_jsdoc: true })) }
 }
 
 priv fn Dumper.children(mut d: Dumper, f: ast.ForestReader, node: ast.NodeId) {
@@ -113,6 +119,9 @@ priv fn Dumper.children(mut d: Dumper, f: ast.ForestReader, node: ast.NodeId) {
     d.out.push_str("\n")
 }
 
+@overflow(wrap)
+priv fn signed(pos: u32) -> i64 { (pos + 1).to_i64() - 1 }
+
 priv fn Dumper.about_node(mut d: Dumper, f: ast.ForestReader, i: u32, node: ast.NodeId) {
     if d.ask('s') {
         d.node(f, .Some(node))
@@ -126,8 +135,12 @@ priv fn Dumper.about_node(mut d: Dumper, f: ast.ForestReader, i: u32, node: ast.
     }
     let loc = d.own.with_forest(f).loc(node)
     if d.ask('e') { d.answer(f, d.n.find_preceding_token_ex(mut d.own, f, d.file, loc.end, node, .{ exclude_jsdoc: i % 2 == 0 })) }
-    let middle = loc.pos + i * 7919 % (loc.end - loc.pos + 1)
-    if d.ask('m') { d.answer(f, d.n.find_preceding_token_ex(mut d.own, f, d.file, middle, node, .{ exclude_jsdoc: i % 4 < 2 })) }
+    if d.ask('m') {
+        // The positions are signed, as in Go.
+        let (pos, end) = (signed(loc.pos), signed(loc.end))
+        let middle = pos + i.to_i64() * 7919 % (end - pos + 1)
+        d.answer(f, d.n.find_preceding_token_ex(mut d.own, f, d.file, if middle < 0 { core.NO_POS } else { middle.to_u32() }, node, .{ exclude_jsdoc: i % 4 < 2 }))
+    }
     d.next_tokens(f, node)
 }
 
@@ -209,17 +222,41 @@ priv fn Job.push(mut job: Job, path: str, flags: str, panics: str) fails { std.M
     job.panics.push(numbers)
 }
 
+priv fn loses_positions(flags: [u8]) -> bool { flags.find_byte(0, flags.len(), 'n') < flags.len() }
+
+priv fn lose_positions(mut a: ast.Ast, file: ast.NodeId) {
+    let length = a.source(a.file(file)).len()
+    let nodes: Vec<ast.NodeId> = [file]
+    let i: u64 = 0
+    while i < nodes.len() {
+        let node = nodes[i]
+        for c in a.children_of(node) { nodes.push(c) }
+        if i > 0 && a.flags(node) & ast.NodeFlags.HasJSDoc == 0 {
+            let loc = a.loc(node)
+            match (i * 7919 + length) % 41 {
+                0 => a.set_loc(node, core.TextRange { pos: core.NO_POS, end: loc.end })
+                1 => a.set_loc(node, core.TextRange { pos: loc.pos, end: core.NO_POS })
+                2 => a.set_loc(node, core.TextRange.UNDEFINED)
+                _ => ()
+            }
+        }
+        i += 1
+    }
+}
+
 priv fn work(move job: Job) -> Vec<u8> needs { std.sys.Fs } {
     let ids = ast.IdSpace.new()
     let out = std.bytes.Bytes.new()
     let p = parser.Parser.new_in(core.unwrap(ids.take(1 << 29)))
     let roots = oracle.parser.parse_all(mut p, job.paths, job.flags)
+    for i in 0..roots.len() { if loses_positions(job.flags[i]) { lose_positions(mut p.ast, roots[i]) } }
     let forest = ast.Forest.new([std.mem.replace(mut p.ast, ast.Ast.new())])
     let f = forest.open()
     let d = Dumper { n: astnav.Navigator.new(), own: ast.Ast.new_in(core.unwrap(ids.take(1 << 29))) }
     d.own.set_adopts(false)
     for i in 0..roots.len() {
         d.start(roots[i], job.panics[i].clone())
+        d.has_lost_positions = loses_positions(job.flags[i])
         d.dump(f)
         if job.prints { return d.out.into_vec() }
         out.push_hex(std.hash.fnv1a(d.out.view_of()), 16, .Lower)

@@ -20,5 +20,9 @@ main(async () => {
     const blood = isBuilt ? bin("tsrs-blood-astnav") : buildBlood("tsrs-blood-astnav", "oracle.astnav");
     const lists = a.list ? { list: read(a.list) } : listFiles(isBuilt ? bin("tsrs-oracle-ast") : buildGoAst());
     if (!a.list) lists.random = writeTexts(path.join(OUT, "astnav-random"), lists.tests, +a.seed, +a.count);
+    // Once more, with nodes that have no position.
+    for (const [name, text] of Object.entries(lists)) {
+        if (name !== "libs") lists[`${name}, lost positions`] = text.replace(/^([^\t\n]+)(?:\t(.*))?$/gm, (_, file, flags = "") => `${file}\t${flags}n`);
+    }
     await compareQuestions(go, blood, lists, +a.diffs);
 });

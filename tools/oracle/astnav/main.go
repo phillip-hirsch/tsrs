@@ -4,7 +4,8 @@
 //	tsrs-oracle-astnav hash < list          print "hash<TAB>panics<TAB>path" for every "path[\tFLAGS]" line of stdin
 //	tsrs-oracle-astnav bench ROUNDS < list  time the searches of `bench`
 //
-// FLAGS and the lists are those of the AST oracle (tools/oracle/ast/main.go).
+// FLAGS and the lists are those of the AST oracle (tools/oracle/ast/main.go). With the flag `n` some nodes lose their start, their end or
+// both, as nodes that a transformer makes have none.
 //
 // Each question has a number. Go stops at some of them: `panics` has their numbers with commas between them, and the Blood program doesn't
 // ask those. The searches for a position are asked at each byte of a file, or at POSITIONS places spread over a larger one. Then come
@@ -57,6 +58,31 @@ type dumper struct {
 	nodes    []*ast.Node // in order of first use
 	question int
 	panics   []string
+
+	hasLostPositions bool
+}
+
+// Takes the start, the end or both from about one node in 14. Nodes with JSDoc keep theirs, since the parser of JSDoc needs them.
+func (d *dumper) losePositions() {
+	nodes := []*ast.Node{d.file.AsNode()}
+	for i := 0; i < len(nodes); i++ {
+		nodes[i].ForEachChild(func(c *ast.Node) bool {
+			nodes = append(nodes, c)
+			return false
+		})
+		n := nodes[i]
+		if i == 0 || n.Flags&ast.NodeFlagsHasJSDoc != 0 {
+			continue
+		}
+		switch (i*7919 + len(d.file.Text())) % 41 {
+		case 0:
+			n.Loc = core.NewTextRange(-1, n.End())
+		case 1:
+			n.Loc = core.NewTextRange(n.Pos(), -1)
+		case 2:
+			n.Loc = core.NewTextRange(-1, -1)
+		}
+	}
 }
 
 func (d *dumper) int(n int) { d.out = strconv.AppendInt(append(d.out, ' '), int64(n), 10) }
@@ -112,13 +138,20 @@ func (d *dumper) ask(name byte, question func()) {
 func (d *dumper) positions() {
 	length := len(d.file.Text())
 	step := length/POSITIONS + 1
-	for p := 0; p <= length+1; p += step {
-		d.ask('n', func() { d.node(astnav.GetTouchingPropertyName(d.file, p)) })
-		d.ask('t', func() { d.node(astnav.GetTouchingToken(d.file, p)) })
-		d.ask('a', func() { d.node(astnav.GetTokenAtPosition(d.file, p)) })
-		d.ask('p', func() { d.node(astnav.FindPrecedingToken(d.file, p)) })
-		d.ask('x', func() { d.node(astnav.FindPrecedingTokenEx(d.file, p, nil, true /*excludeJSDoc*/)) })
+	if d.hasLostPositions {
+		d.position(-1)
 	}
+	for p := 0; p <= length+1; p += step {
+		d.position(p)
+	}
+}
+
+func (d *dumper) position(p int) {
+	d.ask('n', func() { d.node(astnav.GetTouchingPropertyName(d.file, p)) })
+	d.ask('t', func() { d.node(astnav.GetTouchingToken(d.file, p)) })
+	d.ask('a', func() { d.node(astnav.GetTokenAtPosition(d.file, p)) })
+	d.ask('p', func() { d.node(astnav.FindPrecedingToken(d.file, p)) })
+	d.ask('x', func() { d.node(astnav.FindPrecedingTokenEx(d.file, p, nil, true /*excludeJSDoc*/)) })
 }
 
 func (d *dumper) children(n *ast.Node) {
@@ -214,7 +247,10 @@ func parse(path string, flags string) *ast.SourceFile {
 }
 
 func dump(path string, flags string) *dumper {
-	d := &dumper{file: parse(path, flags), numbers: map[*ast.Node]int{}}
+	d := &dumper{file: parse(path, flags), numbers: map[*ast.Node]int{}, hasLostPositions: strings.Contains(flags, "n")}
+	if d.hasLostPositions {
+		d.losePositions()
+	}
 	d.positions()
 	made := d.nodes
 	nodes := d.all()
