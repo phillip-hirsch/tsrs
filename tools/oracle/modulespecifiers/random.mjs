@@ -9,7 +9,7 @@ const some = (r, chance) => r() < chance;
 const NAMES = ["a", "b", "index", "util", "Main", "types", "x.y", "ü"];
 const FOLDERS = ["", "", "sub/", "lib/", "dist/", "sub/deep/", "internal/", "a/", ".hidden/", "node_modules_x/"];
 const EXTENSIONS = [".ts", ".ts", ".ts", ".tsx", ".d.ts", ".d.ts", ".js", ".jsx", ".mts", ".cts", ".d.mts", ".d.cts", ".mjs", ".cjs", ".json", ".d.json.ts", ".module.d.css.ts"];
-const PACKAGES = ["dep", "lib-a", "@s/pkg", "@s/other", "@types/dep", "@types/s__pkg", "deep.js", ".store"];
+const PACKAGES = ["p*", "dep", "lib-a", "@s/pkg", "@s/other", "@types/dep", "@types/s__pkg", "deep.js", ".store"];
 const CONDITIONS = ["types", "import", "require", "default", "node", "custom", "types@>=4", "types@<3", "browser", "module-sync"];
 
 /// Now and then another casing, which is the same file on a host that ignores case.
@@ -162,7 +162,7 @@ function request(r, sources, targets, name) {
 }
 
 function project(r, index) {
-    const root = r.choice(["/w/app", "/w/app", "/app", "/w/node_modules/app"]);
+    const root = r.choice(["/w/app", "/w/app", "/w/app", "/app", "/w/node_modules/app", "/w/a*"]);
     const files = {};
     const symlinks = {};
     const caseSensitive = some(r, 0.7);
