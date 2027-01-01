@@ -46,6 +46,9 @@ type scenario struct {
 	Args          []string                   `json:"args"`
 	Config        string                     `json:"config"`
 	Libs          bool                       `json:"libs"` // ask about the library files too
+	// Only the files whose number leaves Part when it is divided by Parts, or all if that is 0. For measurements.
+	Part  int `json:"part"`
+	Parts int `json:"parts"`
 }
 
 type output struct {
@@ -226,6 +229,13 @@ func main() {
 					files = append(files, file)
 				}
 			}
+			if s.Parts != 0 {
+				all := files
+				files = nil
+				for i := s.Part; i < len(all); i += s.Parts {
+					files = append(files, all[i])
+				}
+			}
 			for _, order := range strings.Split(*orders, ",") {
 				results = append(results, ask(program, files, order, *full))
 			}
@@ -237,5 +247,6 @@ func main() {
 				panic(err)
 			}
 		}
+		out.Flush() // the next program may be one that Go crashes on
 	}
 }

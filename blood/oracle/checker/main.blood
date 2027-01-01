@@ -3,11 +3,12 @@
 ///     tsrs-blood-checker FILE [full|counts]    print the answers about the programs of the scenarios in FILE, in the format of
 ///                                       tools/oracle/checker/main.go. A scenario names an order and has the numbers of
 ///                                       the questions to leave out.
+///     tsrs-blood-checker bench FILE THREADS ROUNDS [new]    measure the time of the questions, or of new checkers alone
 namespace oracle.checker
 
 pub fn main() needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads, std.sys.Clock } {
     let args = std.os.args()
-    if args.is_empty() { return std.sys.Stdio.eprintln("usage: tsrs-blood-checker FILE [full|counts]") }
+    if args.is_empty() || args[0] == "bench" && args.len() < 4 { return std.sys.Stdio.eprintln("usage: tsrs-blood-checker FILE [full|counts] | bench FILE THREADS ROUNDS [new]") }
     match std.sys.Thread.spawn(args, .{ stack_bytes: .Some(program.STACK_BYTES) }, run) {
         .Ok(t) => std.sys.Thread.join(move t)
         .Err(e) => {
@@ -29,12 +30,18 @@ priv struct Output {
 priv const READER: oracle.tsoptions.Reader = oracle.tsoptions.Reader { latin1: false }
 
 priv fn run(move args: Vec<str>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads } {
-    try { provide { std.tasks.PoolTasks } { run_file(args[0], if args.len() > 1 { args[1] } else { "" })? } } catch {
+    try { provide { std.tasks.PoolTasks } {
+        if args[0] == "bench" {
+            bench(args[1], std.text.parse_u64(args[2])?, std.text.parse_u64(args[3])?, args.len() > 4)?
+        } else { run_file(args[0], if args.len() > 1 { args[1] } else { "" })? }
+    } } catch {
         std.sys.IoError { path, .. } => {
             std.sys.Stdio.eprintln("cannot read or write $path")
             assert(false)
         }
         std.json.Bad { .. } => assert(false)
+        std.Malformed { .. } => assert(false)
+        std.Overflow { .. } => assert(false)
     }
 }
 
@@ -70,6 +77,9 @@ priv fn run_file(file: str, mode: str) needs { std.os.Libc, std.sys.Fs, std.sys.
 priv struct Run {
     priv name: str
     priv skip: Vec<u64>
+    // Only the files whose number leaves `part` when it is divided by `parts`, or all if that is 0. For measurements.
+    priv part: u64
+    priv parts: u64
 }
 
 priv fn runs_of(n: std.json.DocNode) -> Vec<Run> {
@@ -79,10 +89,12 @@ priv fn runs_of(n: std.json.DocNode) -> Vec<Run> {
     while at.next(list) is .Some(run) {
         let skip: Vec<u64> = []
         if run.get("skip") is .Some(numbers) { for i in 0..numbers.len() { skip.push((core.unwrap(numbers.at(i)).as_i64() ?? 0).to_u64()) } }
-        runs.push(Run { name: core.display(READER.text(run, "order")), skip })
+        runs.push(Run { name: core.display(READER.text(run, "order")), skip, part: number(run, "part"), parts: number(run, "parts") })
     }
     runs
 }
+
+priv fn number(n: std.json.DocNode, key: str) -> u64 { if n.get(key) is .Some(found) { (found.as_i64() ?? 0).to_u64() } else { 0 } }
 
 priv fn ask_program(o: program.OpenProgram, p: program.Program, n: std.json.DocNode, run: Run, counts: bool) -> (Vec<u8>, u64) needs { std.os.Libc } {
     let order: Order = match run.name {

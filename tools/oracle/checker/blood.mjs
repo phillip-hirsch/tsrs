@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Checks that the checker of the Blood version (blood/) gives the same symbols and types as the pinned Go one. dump.go says what is asked about a
 // program. Each program gets three fresh checkers, which are asked in different orders. The questions that need a function that Blood doesn't have yet
-// are left out, and counted for each such function. Needs `blood`, `go` and `ts-ref`; writes only to target/blood-oracle.
+// are left out, and counted for each such function. The programs are the compiler and conformance tests, several of them put together, random ones, and
+// the library files. Needs `blood`, `go` and `ts-ref`; writes only to target/blood-oracle.
 //
-//   node tools/oracle/checker/blood.mjs [--group tests] [--every 1] [--count 2000] [--seed 1] [--files FILE.jsonl] [--build true]
+//   node tools/oracle/checker/blood.mjs [--group tests] [--every 1] [--count 1500] [--seed 1] [--files FILE.jsonl] [--build true]
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -11,10 +12,12 @@ import { args, isMain, main, mapLimit, read, requireValue, ROOT, runAsync, walk,
 import { buildBlood } from "../blood.mjs";
 import { testdataScenarios } from "../program/testdata.mjs";
 import { buildGoChecker, functions } from "./overlay.mjs";
+import { mixedScenarios, randomScenarios } from "./random.mjs";
 
 const OUT = path.join(ROOT, "target/blood-oracle/checker");
 const PROCESSES = 4;
 const PART = 64; // scenarios for one process
+const LIBS = ["es5", "es2015", "es2022,dom,dom.iterable", "esnext,webworker", "esnext,dom", "es5,scripthost"];
 const ORDERS = ["source", "backwards", "types"];
 const parse = (text) => text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const lines = (list) => list.map((entry) => JSON.stringify(entry) + "\n").join("");
@@ -35,9 +38,22 @@ async function answersOfGo(go, name, part, full) {
     const key = createHash("sha256").update(go.hash).update(text).digest("hex").slice(0, 32);
     const known = path.join(OUT, `go/${key}.jsonl`);
     if (!full && fs.existsSync(known)) return parse(read(known));
-    const { stdout } = await runAsync([go.binary, "-orders", ORDERS.join(","), ...(full ? ["-full"] : [])], { stdio: [fs.openSync(file), "pipe", "inherit"], timeout: 900, env: { ...process.env, GOMEMLIMIT: "1GiB", GOMAXPROCS: "2" } });
-    if (!full) write(known, stdout);
-    return parse(stdout);
+    const answers = [];
+    for (let rest = part; rest.length; ) {
+        write(file, lines(rest));
+        const { code, stdout, stderr } = await runAsync([go.binary, "-orders", ORDERS.join(","), ...(full ? ["-full"] : [])], { check: false, stdio: [fs.openSync(file), "pipe", "pipe"], timeout: 900, env: { ...process.env, GOMEMLIMIT: "1GiB", GOMAXPROCS: "2" } });
+        answers.push(...parse(stdout));
+        if (code === 0) break;
+        // A few random programs make Go call itself without an end, or take too much memory. A new process goes on after such a program.
+        requireValue(/stack overflow|stopped at 2 GB/.test(stderr), `${name}: Go ended with ${code}: ${stderr.slice(0, 2000)}`);
+        const last = answers.at(-1)?.name;
+        const crashed = rest.findIndex((scenario) => scenario.name === last) + 1;
+        answers.push({ name: rest[crashed].name, error: stderr.match(/stack overflow|stopped at 2 GB/)[0] });
+        rest = rest.slice(crashed + 1);
+    }
+    write(file, text);
+    if (!full) write(known, lines(answers));
+    return answers;
 }
 
 /// Runs Blood with the questions that Go answers. Where it stops, that run gets no answer, and a new process goes on after it.
@@ -121,7 +137,7 @@ async function show(go, blood, name, run) {
 
 if (isMain(import.meta.url))
     main(async () => {
-        const options = args("Compare the checker of Blood with Go", { group: [], every: 1, from: 0, count: 2000, seed: 1, files: [], shown: 5, build: "true" });
+        const options = args("Compare the checker of Blood with Go", { group: [], every: 1, from: 0, count: 1500, seed: 1, files: [], shown: 5, build: "true" });
         const missing = unported();
         const known = new Set(functions().map((f) => f.name));
         const stops = new Set([...missing.values()].filter((name) => known.has(name)));
@@ -137,6 +153,9 @@ if (isMain(import.meta.url))
             const some = (list, every) => list.filter((_, i) => i % every === +options.from % every);
             const tests = testdataScenarios().caseScenarios.map((scenario) => ({ ...scenario, smallLibs: false }));
             groups.tests = some(tests, +options.every);
+            groups.mixed = mixedScenarios(tests, +options.seed, +options.count);
+            groups.random = randomScenarios(+options.seed, +options.count);
+            groups.libs = LIBS.map((lib) => ({ name: `library ${lib}`, cwd: "/.src", caseSensitive: true, smallLibs: false, libs: true, files: { "/.src/a.ts": "" }, args: ["--lib", lib, "--strict", "true", "/.src/a.ts"] }));
         }
         let different = 0;
         for (const [name, scenarios] of Object.entries(groups)) if (!options.group.length || options.group.includes(name)) different += await compare(go, blood, name, scenarios, +options.shown);
