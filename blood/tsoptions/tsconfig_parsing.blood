@@ -235,36 +235,35 @@ priv fn rebase_mapper(mapper: Value, relative_difference: [u8]) -> Value {
 
 priv const DEFAULT_INCLUDE_SPEC: str = "**/*"
 
-priv fn specs_text(specs: PropOfRaw) -> str { core.display(Value.Array(if specs.slice_value is .Some(list) { list.to_vec() } else { [] }).to_json() ?? []) }
+priv fn specs_text(specs: PropOfRaw) -> str { core.display(Value.Array(if specs is .List(list) { list.to_vec() } else { [] }).to_json() ?? []) }
 
 /// Go `propOfRaw`: a list in the config, or why there is none.
 @derive(Copy)
-priv struct PropOfRaw {
-    priv slice_value: Option<[Value]> = .None
-    priv wrong_value: WrongValue = .Right
+priv enum PropOfRaw {
+    List([Value])
+    NilList // Go's nil slice
+    NotArray
+    NoProp
 }
 
-@derive(Copy, Eq)
-priv enum WrongValue { Right, NotArray, NoProp }
-
-priv fn PropOfRaw.is_empty_list(p: PropOfRaw) -> bool { p.slice_value is .Some(list) && list.is_empty() }
+priv fn PropOfRaw.is_empty_list(p: PropOfRaw) -> bool { p is .List(list) && list.is_empty() }
 
 priv fn is_null_or_missing(value: Option<view Value>) -> bool { if value is .Some(v) { v.is_null() } else { true } }
 
 /// Go `getPropFromRaw`. Only a config without a file has errors here, because those of a file came before.
 priv fn get_prop_from_raw(raw: Value, name: str, is_json: bool, element_type_name: str, mut errors: Vec<ast.FileDiagnostic>) -> PropOfRaw {
-    let .Some(value) = raw.get(name) else { return PropOfRaw { wrong_value: .NoProp } }
+    let .Some(value) = raw.get(name) else { return .NoProp }
     match value {
-        .NilArray => PropOfRaw {}
+        .NilArray => .NilList
         .Array(list) => {
             let is_right = if element_type_name == "object" { list.all { v => v is .Object(_) } } else { list.all { v => v is .String(_) } }
             if is_json && !is_right { errors.push(compiler_diagnostic(diagnostics.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, [name.clone(), element_type_name.clone()])) }
-            PropOfRaw { slice_value: .Some(list.view_of()) }
+            .List(list)
         }
         _ => {
-            if value.is_null() || !is_json { return PropOfRaw { wrong_value: .NoProp } }
+            if value.is_null() || !is_json { return .NoProp }
             errors.push(compiler_diagnostic(diagnostics.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, [name.clone(), "Array"]))
-            PropOfRaw { wrong_value: .NotArray }
+            .NotArray
         }
     }
 }
@@ -337,7 +336,7 @@ priv fn parse_json_config_file_content_worker(
     let raw: view Value = parsed_config.raw
     let references_of_raw = get_prop_from_raw(raw, "references", is_json, "object", mut errors)
     let file_specs = get_prop_from_raw(raw, "files", is_json, "string", mut errors)
-    if file_specs.is_empty_list() && (references_of_raw.slice_value.is_none() || references_of_raw.is_empty_list()) && is_null_or_missing(raw.get("extends")) {
+    if file_specs.is_empty_list() && (!(references_of_raw is .List(_)) || references_of_raw.is_empty_list()) && is_null_or_missing(raw.get("extends")) {
         // The place is that of "files".
         let place = Place { source, node: if source is .Some(s) { s.config_value("files") } else { .None } }
         errors.push(place.diagnostic(diagnostics.THE_FILES_LIST_IN_CONFIG_FILE_0_IS_EMPTY, [if config_file_name.is_empty() && !is_json { "tsconfig.json" } else { core.display(config_file_name) }]))
@@ -345,26 +344,26 @@ priv fn parse_json_config_file_content_worker(
     let include_specs = get_prop_from_raw(raw, "include", is_json, "string", mut errors)
     let exclude_specs = get_prop_from_raw(raw, "exclude", is_json, "string", mut errors)
     let output_directories: Vec<Value> = []
-    if exclude_specs.wrong_value == .NoProp && (options.out_dir.len() > 0 || options.declaration_dir.len() > 0) {
+    if exclude_specs is .NoProp && (options.out_dir.len() > 0 || options.declaration_dir.len() > 0) {
         let directories = [options.out_dir.view_of(), options.declaration_dir.view_of()]
         output_directories = [.String(directory.to_vec()) for directory in directories if directory.len() > 0]
-        exclude_specs = PropOfRaw { slice_value: .Some(output_directories.view_of()) }
+        exclude_specs = .List(output_directories)
     }
     let specs = ConfigFileSpecs {}
     let default_include: Vec<Value> = []
-    if file_specs.slice_value.is_none() && include_specs.slice_value.is_none() {
+    if !(file_specs is .List(_)) && !(include_specs is .List(_)) {
         default_include.push(.String(std.bytes.of_str(DEFAULT_INCLUDE_SPEC)))
-        include_specs = PropOfRaw { slice_value: .Some(default_include.view_of()) }
+        include_specs = .List(default_include)
         specs.is_default_include_spec = true
     }
-    if include_specs.slice_value is .Some(list) {
+    if include_specs is .List(list) {
         specs.validated_include_specs_before_substitution = validate_specs(list, true, base_path_for_file_names, source, "include", mut errors)
         specs.validated_include_specs = substitute_config_dir_in_list(specs.validated_include_specs_before_substitution, base_path_for_file_names)
     }
-    if exclude_specs.slice_value is .Some(list) {
+    if exclude_specs is .List(list) {
         specs.validated_exclude_specs = substitute_config_dir_in_list(validate_specs(list, false, base_path_for_file_names, source, "exclude", mut errors), base_path_for_file_names)
     }
-    if file_specs.slice_value is .Some(list) {
+    if file_specs is .List(list) {
         for value in list {
             let .String(spec) = value else { continue }
             if is_network_path_value(spec, base_path_for_file_names) {
@@ -392,7 +391,7 @@ priv fn parse_json_config_file_content_worker(
         let before = errors.len()
         let containing_file: Vec<u8> = if parsed_config.content_mappers_config_file.len() > 0 { parsed_config.content_mappers_config_file.clone() }
             else if config_file_name.len() > 0 { config_file_name.to_vec() } else { tspath.resolve(base_path_for_file_names, "tsconfig.json") }
-        if get_prop_from_raw(raw, "contentMappers", is_json, "object", mut errors).slice_value is .Some(list) {
+        if get_prop_from_raw(raw, "contentMappers", is_json, "object", mut errors) is .List(list) {
             content_mappers = parse_content_mappers(list, host, mapper_source, containing_file, base_path_for_file_names, options, mut errors)
         }
         if errors.len() > before && parsed_config.content_mapper_source is .Some(s) { add_text(mut parsed_config.texts, s.clone()) }
@@ -427,7 +426,7 @@ priv fn parse_json_config_file_content_worker(
 
 /// Go `getProjectReferences` in `parseJsonConfigFileContentWorker`.
 priv fn get_project_references(references: PropOfRaw, source: Option<view ConfigSource>, base_path: [u8], mut errors: Vec<ast.FileDiagnostic>) -> Option<Vec<core.ProjectReference>> {
-    let list = references.slice_value?
+    let .List(list) = references else { return .None }
     let result: Vec<core.ProjectReference> = []
     for i in 0..list.len() {
         let .Some(reference) = parse_project_reference(list[i]) else { continue }

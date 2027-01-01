@@ -301,7 +301,7 @@ function genFunctions() {
         for (const o of model.compilerOptions.filter((o) => o.declaration?.[flag])) {
             const at = (r) => (o.declaration.strictFlag ? `${r}.get_strict_option_value(${r}.${field(o)})` : `${r}.${field(o)}`);
             out.push(`    if ${differ(o, at("old"), at("new"))} { return true }`);
-            if (o.name === "paths") out.push('    if !old.get_paths_base_path("").eq(new.get_paths_base_path("")) { return true; }');
+            if (o.name === "paths") out.push('    if !old.get_paths_base_path("").eq(new.get_paths_base_path("")) { return true }');
         }
         out.push("    false", "}", "");
     }

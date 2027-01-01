@@ -284,7 +284,7 @@ function genProtocol() {
     }
     for (const name of Object.keys(definitions)) if (seen.has(name)) out.push(...genResult(name));
     for (const name of results) {
-        out.push(`/// Reads the whole \`text\`, which is one valid value in which no object has a name twice.`, `pub fn decode_${snake(name)}(text: [u8]) -> ${name} fails { ResultError } {`,
+        out.push(`/// Reads the whole \`text\`. The caller must have checked that it is one valid value and that no object in it has a`, "/// name twice.", `pub fn decode_${snake(name)}(text: [u8]) -> ${name} fails { ResultError } {`,
             "    let at: u64 = json.skip_space(text, 0)",
             `    read_${snake(name)}(text, mut at) catch { json.SyntaxError {} => fail ResultError.new(text, ${numbers.get(`contentmapper.${name}`)}) }`,
             "}", "");

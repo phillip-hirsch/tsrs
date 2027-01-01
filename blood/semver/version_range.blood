@@ -37,8 +37,14 @@ priv enum ComparatorOperator {
     Equal
     GreaterThanEqual
     GreaterThan
-    Tilde // only in the text of a range
-    Caret // too
+}
+
+/// What the text of a range has before a version.
+@derive(Copy)
+priv enum RangeOperator {
+    Compare(ComparatorOperator)
+    Tilde
+    Caret
 }
 
 pub fn VersionRange.to_bytes(v: VersionRange) -> Vec<u8> {
@@ -53,7 +59,6 @@ pub fn VersionRange.to_bytes(v: VersionRange) -> Vec<u8> {
                 .Equal => "="
                 .GreaterThanEqual => ">="
                 .GreaterThan => ">"
-                .Tilde | .Caret => core.unreachable()
             })
             out.push_bytes(v.alternatives[i][j].operand.to_bytes())
         }
@@ -76,7 +81,6 @@ priv fn test_comparator(comparator: VersionComparator, version: Version) -> bool
         .Equal => cmp == .Equal
         .GreaterThanEqual => cmp != .Less
         .GreaterThan => cmp == .Greater
-        .Tilde | .Caret => core.unreachable()
     }
 }
 
@@ -110,14 +114,14 @@ priv fn parse_range(mut comparators: Vec<VersionComparator>, r: [u8]) -> bool {
     while at < r.len() {
         let end = word_end(r, at)
         let simple = stringutil.trim_space(r[at..end])
-        let (operator, length): (ComparatorOperator, u64) = if simple.starts_with("<=") { (.LessThanEqual, 2) }
-            else if simple.starts_with(">=") { (.GreaterThanEqual, 2) }
-            else if simple.starts_with("<") { (.LessThan, 1) }
-            else if simple.starts_with(">") { (.GreaterThan, 1) }
-            else if simple.starts_with("=") { (.Equal, 1) }
+        let (operator, length): (RangeOperator, u64) = if simple.starts_with("<=") { (.Compare(.LessThanEqual), 2) }
+            else if simple.starts_with(">=") { (.Compare(.GreaterThanEqual), 2) }
+            else if simple.starts_with("<") { (.Compare(.LessThan), 1) }
+            else if simple.starts_with(">") { (.Compare(.GreaterThan), 1) }
+            else if simple.starts_with("=") { (.Compare(.Equal), 1) }
             else if simple.starts_with("~") { (.Tilde, 1) }
             else if simple.starts_with("^") { (.Caret, 1) }
-            else { (.Equal, 0) }
+            else { (.Compare(.Equal), 0) }
         if !is_range_text(simple[length..]) || !parse_comparator(mut comparators, operator, simple[length..]) { return false }
         at = next_word(r, end)
     }
@@ -151,16 +155,16 @@ priv fn is_range_text(text: [u8]) -> bool {
 priv fn parse_hyphen(mut comparators: Vec<VersionComparator>, left: [u8], right: [u8]) -> bool {
     let .Some(first) = parse_partial(left) else { return false }
     let .Some(last) = parse_partial(right) else { return false }
-    if first.wildcard > 0 {
+    if first.wildcard != .Major {
         // `MAJOR.*.*-...` gives us `>=MAJOR.0.0 ...`
         comparators.push(VersionComparator { operator: .GreaterThanEqual, operand: first.version })
     }
-    if last.wildcard > 0 {
+    if last.wildcard != .Major {
         comparators.push(match last.wildcard {
             // `...-MAJOR.*.*` gives us `... <(MAJOR+1).0.0`
-            1 => VersionComparator { operator: .LessThan, operand: last.version.increment_major() }
+            .Minor => VersionComparator { operator: .LessThan, operand: last.version.increment_major() }
             // `...-MAJOR.MINOR.*` gives us `... <MAJOR.(MINOR+1).0`
-            2 => VersionComparator { operator: .LessThan, operand: last.version.increment_minor() }
+            .Patch => VersionComparator { operator: .LessThan, operand: last.version.increment_minor() }
             // `...-MAJOR.MINOR.PATCH` gives us `... <=MAJOR.MINOR.PATCH`
             _ => VersionComparator { operator: .LessThanEqual, operand: last.version }
         })
@@ -170,8 +174,12 @@ priv fn parse_hyphen(mut comparators: Vec<VersionComparator>, left: [u8], right:
 
 priv struct PartialVersion {
     pub version: Version
-    pub wildcard: u64 // the first of major (0), minor and patch that is one or is missing, or 3
+    pub wildcard: Wildcard
 }
+
+/// The first part that is a wildcard or is missing.
+@derive(Copy, Eq)
+priv enum Wildcard { Major, Minor, Patch, Absent }
 
 priv fn parse_partial(text: [u8]) -> Option<PartialVersion> {
     let .Some(parts) = split_version(text, true) else { return .None }
@@ -180,40 +188,40 @@ priv fn parse_partial(text: [u8]) -> Option<PartialVersion> {
     let patch = text[parts.patch..parts.patch_end]
     let version = Version { prerelease: text[parts.prerelease..parts.prerelease_end].to_vec(), build: text[parts.build..].to_vec() }
     // The numbers after a wildcard do not count, so they may be too large.
-    if is_wildcard(major) { return .Some(PartialVersion { version, wildcard: 0 }) }
+    if is_wildcard(major) { return .Some(PartialVersion { version, wildcard: .Major }) }
     let .Some(number) = get_uint_component(major) else { return .None }
     version.major = number
-    if is_wildcard(minor) { return .Some(PartialVersion { version, wildcard: 1 }) }
+    if is_wildcard(minor) { return .Some(PartialVersion { version, wildcard: .Minor }) }
     let .Some(number) = get_uint_component(minor) else { return .None }
     version.minor = number
-    if is_wildcard(patch) { return .Some(PartialVersion { version, wildcard: 2 }) }
+    if is_wildcard(patch) { return .Some(PartialVersion { version, wildcard: .Patch }) }
     let .Some(number) = get_uint_component(patch) else { return .None }
     version.patch = number
-    .Some(PartialVersion { version, wildcard: 3 })
+    .Some(PartialVersion { version, wildcard: .Absent })
 }
 
 priv fn is_wildcard(text: [u8]) -> bool { text.len() == 0 || text[0] == '*' || text[0] | 0x20 == 'x' }
 
-priv fn parse_comparator(mut comparators: Vec<VersionComparator>, operator: ComparatorOperator, text: [u8]) -> bool {
+priv fn parse_comparator(mut comparators: Vec<VersionComparator>, operator: RangeOperator, text: [u8]) -> bool {
     let .Some(result) = parse_partial(text) else { return false }
     let PartialVersion { version, wildcard } = move result
-    if wildcard == 0 {
+    if wildcard == .Major {
         // `<*` and `>*` match nothing: < 0.0.0-0
-        if operator == .LessThan || operator == .GreaterThan {
+        if operator is .Compare(.LessThan | .GreaterThan) {
             comparators.push(VersionComparator { operator: .LessThan, operand: Version { prerelease: std.bytes.of_str("0") } })
         }
         return true
     }
-    let after = if wildcard == 1 { version.increment_major() } else { version.increment_minor() }
+    let after = if wildcard == .Minor { version.increment_major() } else { version.increment_minor() }
     match operator {
         .Tilde => {
             comparators.push(VersionComparator { operator: .GreaterThanEqual, operand: version })
             comparators.push(VersionComparator { operator: .LessThan, operand: after })
         }
         .Caret => {
-            let second = if version.major > 0 || wildcard == 1 {
+            let second = if version.major > 0 || wildcard == .Minor {
                 version.increment_major()
-            } else if version.minor > 0 || wildcard == 2 {
+            } else if version.minor > 0 || wildcard == .Patch {
                 version.increment_minor()
             } else {
                 version.increment_patch()
@@ -221,26 +229,28 @@ priv fn parse_comparator(mut comparators: Vec<VersionComparator>, operator: Comp
             comparators.push(VersionComparator { operator: .GreaterThanEqual, operand: version })
             comparators.push(VersionComparator { operator: .LessThan, operand: second })
         }
-        .LessThan | .GreaterThanEqual => {
-            if wildcard < 3 { version.prerelease = std.bytes.of_str("0") }
-            comparators.push(VersionComparator { operator, operand: version })
-        }
-        .LessThanEqual | .GreaterThan => {
-            if wildcard == 3 {
-                comparators.push(VersionComparator { operator, operand: version })
-            } else {
-                after.prerelease = std.bytes.of_str("0")
-                comparators.push(VersionComparator { operator: if operator == .LessThanEqual { .LessThan } else { .GreaterThanEqual }, operand: after })
+        .Compare(compare) => match compare {
+            .LessThan | .GreaterThanEqual => {
+                if wildcard != .Absent { version.prerelease = std.bytes.of_str("0") }
+                comparators.push(VersionComparator { operator: compare, operand: version })
             }
-        }
-        .Equal => {
-            if wildcard == 3 {
-                comparators.push(VersionComparator { operator, operand: version })
-            } else {
-                version.prerelease = std.bytes.of_str("0")
-                after.prerelease = std.bytes.of_str("0")
-                comparators.push(VersionComparator { operator: .GreaterThanEqual, operand: version })
-                comparators.push(VersionComparator { operator: .LessThan, operand: after })
+            .LessThanEqual | .GreaterThan => {
+                if wildcard == .Absent {
+                    comparators.push(VersionComparator { operator: compare, operand: version })
+                } else {
+                    after.prerelease = std.bytes.of_str("0")
+                    comparators.push(VersionComparator { operator: if compare == .LessThanEqual { .LessThan } else { .GreaterThanEqual }, operand: after })
+                }
+            }
+            .Equal => {
+                if wildcard == .Absent {
+                    comparators.push(VersionComparator { operator: compare, operand: version })
+                } else {
+                    version.prerelease = std.bytes.of_str("0")
+                    after.prerelease = std.bytes.of_str("0")
+                    comparators.push(VersionComparator { operator: .GreaterThanEqual, operand: version })
+                    comparators.push(VersionComparator { operator: .LessThan, operand: after })
+                }
             }
         }
     }

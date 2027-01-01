@@ -47,9 +47,14 @@ priv struct Tables {
 /// Go `mapperConn`.
 priv struct ConnEntry {
     pub identity: Vec<u8>
-    priv connection: Option<Connection>
-    pub error: Option<Error> // A mapper that could not start is not started again.
+    priv state: ConnState
     priv refs: u64
+}
+
+priv enum ConnState {
+    Idle
+    Connected(Connection)
+    Failed(Error) // It is not started again.
 }
 
 priv struct Connection {
@@ -296,7 +301,7 @@ priv fn Tables.find_lease(t: Tables, number: u64) -> Option<u64> { t.leases.find
 /// The place of the entry of a mapper, which is made if it isn't there.
 priv fn conn_entry(mut conns: Vec<ConnEntry>, identity: [u8]) -> u64 {
     if conns.find_index({ c => c.identity.view_of().eq(identity) }) is .Some(i) { return i }
-    conns.push_linear(ConnEntry { identity: identity.to_vec(), connection: .None, error: .None, refs: 0 })
+    conns.push_linear(ConnEntry { identity: identity.to_vec(), state: .Idle, refs: 0 })
     conns.len() - 1
 }
 
@@ -308,13 +313,16 @@ priv fn HostCore.connect(
     locale: [u8],
 ) -> u64 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
     let i = conn_entry(mut conns, mapper.identity())
-    if conns[i].connection.is_some() { return i }
-    if conns[i].error is .Some(error) { fail error.clone() }
+    match conns[i].state {
+        .Connected(_) => return i
+        .Failed(error) => fail error.clone()
+        .Idle => {}
+    }
     let connection = h.dial(mapper, locale) catch { error => {
-        conns[i].error = .Some(error.clone())
+        conns[i].set_state(.Failed(error.clone()))
         fail error
     } }
-    forget(std.mem.replace(mut conns[i].connection, .Some(move connection))) // there was none
+    conns[i].set_state(.Connected(move connection))
     i
 }
 
@@ -338,7 +346,7 @@ priv fn HostCore.ask_to_open(
     lease: Lease,
     place: u64,
 ) -> OpenedProject needs { std.os.Libc, std.sys.Clock, std.sys.Process } fails { Error } {
-    let .Some(connection) = conn.connection else { fail .Message("content mapper host is closed") }
+    let .Connected(connection) = conn.state else { fail .Message("content mapper host is closed") }
     let mapper = lease.spec.mappers[place]
     let compiler_options: Vec<u8> = []
     push_compiler_options(mut compiler_options, lease.spec.compiler_options)
@@ -397,7 +405,7 @@ priv fn HostCore.close_projects(
         t.leases[lease].entries[i].is_opened = false
         let identity = t.leases[lease].spec.mappers[i].identity()
         let .Some(conn) = t.conns.find_index({ c => c.identity == identity }) else { continue }
-        let .Some(connection) = t.conns[conn].connection else { continue }
+        let .Connected(connection) = t.conns[conn].state else { continue }
         let params = CloseProjectParams { project_handle: t.leases[lease].entries[i].project_handle }
         let limit = h.options.close_project_limit
         try {
@@ -418,8 +426,8 @@ priv fn Tables.release(mut t: Tables, identities: [Vec<u8>]) -> Vec<Connection> 
         t.conns[i].refs -= 1
         if t.conns[i].refs > 0 { continue }
         if move t.conns.try_remove(i) is .Some(entry) {
-            let ConnEntry { connection, .. } = move entry
-            if move connection is .Some(connection) { unused.push_linear(move connection) }
+            let ConnEntry { state, .. } = move entry
+            if state.into_connection() is .Some(connection) { unused.push_linear(move connection) }
         }
     }
     unused
@@ -474,11 +482,15 @@ priv fn release_core(move core: std.sync.Shared<HostCore>) {
         })
         let Tables { conns, .. } = std.sync.Mutex.into_inner(move tables)
         conns.drain_with({ move entry =>
-            let ConnEntry { connection, .. } = move entry
-            forget(move connection)
+            let ConnEntry { state, .. } = move entry
+            forget(state.into_connection())
         })
     })
 }
+
+priv fn ConnEntry.set_state(mut c: ConnEntry, move state: ConnState) { forget(std.mem.replace(mut c.state, move state).into_connection()) }
+
+priv fn ConnState.into_connection(move state: ConnState) -> Option<Connection> { if move state is .Connected(connection) { .Some(move connection) } else { .None } }
 
 priv fn forget(move connection: Option<Connection>) {
     if move connection is .Some(given) {
@@ -507,8 +519,8 @@ pub fn Host.close(h: Host) needs { std.os.Libc } {
 priv fn take_connections(move conns: Vec<ConnEntry>) -> Vec<Connection> {
     let result: Vec<Connection> = Vec.new_linear()
     conns.drain_with({ move entry =>
-        let ConnEntry { connection, .. } = move entry
-        if move connection is .Some(connection) { result.push_linear(move connection) }
+        let ConnEntry { state, .. } = move entry
+        if state.into_connection() is .Some(connection) { result.push_linear(move connection) }
     })
     result
 }
@@ -523,8 +535,8 @@ pub fn Host.set_locale(h: Host, locale: [u8]) needs { std.os.Libc } {
             if t.is_closed || t.locale.view_of().eq(locale) { return move unused }
             t.locale = locale.to_vec()
             for i in 0..t.conns.len() {
-                if move std.Option.take(mut t.conns[i].connection) is .Some(connection) { unused.push_linear(move connection) }
-                t.conns[i].error = .None
+                let before = std.mem.replace(mut t.conns[i].state, .Idle)
+                if before.into_connection() is .Some(connection) { unused.push_linear(move connection) }
             }
             for i in 0..t.leases.len() { for j in 0..t.leases[i].entries.len() { t.leases[i].entries[j].is_opened = false } }
             move unused
@@ -777,11 +789,11 @@ priv fn HostCore.target(
     let .Some(mapper) = place else { fail .Message("content mapper project is closed") }
     if mapper >= t.leases[lease].entries.len() { fail .Message("content mapper project is closed") }
     h.open_project(mut t, lease, mapper) catch { error => {
-        let kind: TransformErrorKind = if error.as_initialize().is_some() { .Initialize } else { .Project }
+        let kind: TransformErrorKind = if error.to_initialize().is_some() { .Initialize } else { .Project }
         fail error.in_transform(kind)
     } }
     let conn = h.connect(mut t.conns, t.leases[lease].spec.mappers[mapper], t.locale) catch { error => fail error.in_transform(.Initialize) }
-    let .Some(connection) = t.conns[conn].connection else { fail .Message("content mapper host is closed") }
+    let .Connected(connection) = t.conns[conn].state else { fail .Message("content mapper host is closed") }
     Target {
         process: std.sync.Shared.share(connection.process),
         identity: t.conns[conn].identity.clone(),

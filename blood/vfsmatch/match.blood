@@ -11,7 +11,7 @@ pub enum Usage {
     ContentMapperInclude
 }
 
-/// Go `UnlimitedDepth`.
+/// Go `UnlimitedDepth`: counting down from here never gets to the end.
 priv const UNLIMITED_DEPTH: u64 = 0x7fff_ffff_ffff_ffff
 
 /// Whether `last_component`, the last part of an "include" path, stands for all files in a directory.
@@ -380,11 +380,11 @@ pub struct Search {
     pub extensions: Vec<str> = []
     pub excludes: Vec<Vec<u8>> = []
     pub includes: Vec<Vec<u8>> = []
-    pub depth: u64 = UNLIMITED_DEPTH
+    pub depth: u64 = UNLIMITED_DEPTH // Zero is no limit either: see `below`.
 }
 
-/// Zero is no limit in Go either: it counts down before it compares.
-priv fn Search.known_depth(s: Search) -> u64 { if s.depth == 0 { UNLIMITED_DEPTH } else { s.depth } }
+/// The depth that is left one folder down. Go counts below zero.
+priv fn below(depth: u64) -> u64 { depth.wrapping_sub(1) }
 
 /// What a search asks of each directory. Several threads share it.
 priv struct Matchers {
@@ -411,7 +411,7 @@ priv struct GlobVisitor {
 /// Go `ReadDirectorySingleThreaded`: the files under `path` that match, those of the first pattern first.
 pub fn read_directory_single_threaded(fs: vfs.FS, path: [u8], move search: Search) -> Vec<Vec<u8>> needs { std.os.Libc } {
     let base_paths = get_base_paths(path, search.includes, fs.case_sensitivity())
-    let depth = search.known_depth()
+    let depth = search.depth
     GlobVisitor.new(fs, path, move search).walk(fs, base_paths, depth)
 }
 
@@ -419,7 +419,7 @@ pub fn read_directory_single_threaded(fs: vfs.FS, path: [u8], move search: Searc
 /// order.
 pub fn read_directory(fs: vfs.FS, path: [u8], move search: Search) -> Vec<Vec<u8>> needs { std.os.Libc, std.tasks.Tasks } {
     let base_paths = get_base_paths(path, search.includes, fs.case_sensitivity())
-    let depth = search.known_depth()
+    let depth = search.depth
     let v = GlobVisitor.new(fs, path, move search)
     v.prefetch_directories(fs, base_paths, depth)
     v.walk(fs, base_paths, depth)
@@ -453,7 +453,7 @@ priv fn GlobVisitor.visit(mut v: GlobVisitor, fs: vfs.FS, path: [u8], depth: u64
     for i in 0..children.len() {
         let child = tspath.resolve(path, children.at(i))
         let real = if children.is_link(i) { fs.realpath(child) } else { tspath.resolve(real_path, children.at(i)) }
-        v.visit(fs, child, if depth == UNLIMITED_DEPTH { depth } else { depth - 1 }, real)
+        v.visit(fs, child, below(depth), real)
     }
 }
 
@@ -543,7 +543,7 @@ priv fn push_directories_below(mut queue: Vec<Pending>, path: [u8], depth: u64, 
         if directories.is_link(i) || tspath.get_root_length(name) > 0 || name.count_byte('\\') > 0 { continue }
         let child = tspath.resolve(path, name)
         if base_paths.any({ base => base == child }) { continue }
-        queue.push(Pending { path: child, depth: if depth == UNLIMITED_DEPTH { depth } else { depth - 1 } })
+        queue.push(Pending { path: child, depth: below(depth) })
     }
 }
 
@@ -554,8 +554,7 @@ pub fn SpecMatcher.match_string(m: SpecMatcher, path: [u8]) -> bool { m.match_in
 
 /// The number of the first pattern that matches. Patterns that can't match anything don't count.
 pub fn SpecMatcher.match_index(m: SpecMatcher, path: [u8]) -> Option<u64> {
-    for i in 0..m.patterns.len() { if m.patterns[i].matches(path) { return .Some(i) } }
-    .None
+    m.patterns.find_index({ p => p.matches(path) })
 }
 
 /// Go `NewSpecMatcher`. `.None` if nothing can match.
