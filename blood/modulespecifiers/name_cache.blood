@@ -1,0 +1,63 @@
+namespace modulespecifiers
+
+/// Answers that the importing file only affects through its mode and the endings that it allows. The declaration emitter
+/// asks for the name of the same module from every file that shows a type from it, and the answer goes through all of
+/// the `exports` of a package or all `paths`. Good for as long as the files and the options stay the same.
+pub struct NameCache {
+    priv answers: core.ByteMap<Vec<(Question, Option<Vec<u8>>)>> = core.ByteMap.new() // by the name of the file
+}
+
+/// What was asked about a file, with all that the answer depends on.
+@derive(Copy, Eq)
+priv struct Question { priv code: u32 }
+
+priv enum QuestionKind { NodeModule, RedirectedNodeModule, Paths, IndexNeeded }
+
+pub fn Question.new(kind: QuestionKind, mode: core.ModuleKind, allowed_endings: [ModuleSpecifierEnding]) -> Question {
+    let code: u32 = match kind {
+        .NodeModule => 0
+        .RedirectedNodeModule => 1
+        .Paths => 2
+        .IndexNeeded => 3
+    }
+    for ending in allowed_endings {
+        let digit: u32 = match ending {
+            .Minimal => 1
+            .Index => 2
+            .JsExtension => 3
+            .TsExtension => 4
+        }
+        code = code << 3 | digit
+    }
+    Question { code: code << 8 | mode.value.to_u32() & 0xff }
+}
+
+pub fn NameCache.new() -> NameCache { NameCache {} }
+
+/// For a program that changed.
+pub fn NameCache.clear(mut c: NameCache) { c.answers.clear() }
+
+/// The answer that is known, or else the one of `find`, which may ask other questions.
+pub fn Host.remember(h: Host, file_name: [u8], question: Question, find: () -> Option<Vec<u8>>) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let known: Option<Option<Vec<u8>>> = std.sync.Mutex.with(h.names) { mut cache =>
+        let i = cache.answers.find(file_name) ?? return .None
+        for (asked, answer) in cache.answers.value_at(i) { if asked == question { return .Some(answer.clone()) } }
+        .None
+    }
+    if known is .Some(answer) { return answer }
+    let answer = find()
+    let copy = answer.clone()
+    std.sync.Mutex.with(h.names) { mut cache =>
+        let i = cache.answers.find(file_name)
+        let answers = if i is .Some(i) { cache.answers.take_value_at(i, []) } else { [] }
+        answers.push((question, copy))
+        if i is .Some(i) { cache.answers.set_value_at(i, answers) } else { cache.answers.insert(file_name, answers) }
+    }
+    answer
+}
+
+/// Can't remove index if there's a file by the same name as the directory. That takes up to 13 questions to the file
+/// system.
+pub fn Host.is_index_needed(h: Host, source_file_name: [u8]) -> bool needs { std.os.Libc } {
+    h.remember(source_file_name, Question.new(.IndexNeeded, core.ModuleKind.NONE, [])) { => if try_get_any_file_from_path(h.fs, tspath.directory(source_file_name)) { .Some([]) } else { .None } }.is_some()
+}

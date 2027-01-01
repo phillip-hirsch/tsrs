@@ -12,7 +12,7 @@ pub fn LateData.new() -> std.sync.Mutex<LateData> { std.sync.Mutex.new(LateData 
 
 pub fn LateData.release(move d: LateData) {
     let LateData { module_specifiers, package_names } = move d
-    if move module_specifiers is .Some(data) { std.sync.Shared.release(move data) }
+    if move module_specifiers is .Some(data) { release_module_specifier_data(move data) }
     if move package_names is .Some(names) { std.sync.Shared.release(move names) }
 }
 
@@ -21,9 +21,25 @@ pub struct ModuleSpecifierData {
     pub symlinks: symlinks.KnownSymlinks // Go `GetSymlinkCache`
     priv common_source_directory: Vec<u8>
     priv paths: modulespecifiers.PathPatterns
+    priv names: std.sync.Mutex<modulespecifiers.NameCache>
 }
 
-/// A caller that asks often keeps the result. Release it after use.
+/// Releases what `module_specifier_data` gave.
+pub fn release_module_specifier_data(move data: std.sync.Shared<ModuleSpecifierData>) {
+    std.sync.Shared.release_with(move data) { move d =>
+        let ModuleSpecifierData { names, .. } = move d
+        let _ = std.sync.Mutex.into_inner(move names)
+    }
+}
+
+/// Forgets the names after an update: another file on the disk can change them.
+pub fn Program.clear_module_specifiers(p: Program) {
+    std.sync.Mutex.with(p.late) { mut late =>
+        if late.module_specifiers is .Some(data) { std.sync.Shared.with(data) { d => std.sync.Mutex.with(d.names) { mut names => names.clear() } } }
+    }
+}
+
+/// A caller that asks often keeps the result. Give it to `release_module_specifier_data` after use.
 pub fn OpenProgram.module_specifier_data(o: OpenProgram) -> std.sync.Shared<ModuleSpecifierData> needs { std.os.Libc } {
     std.sync.Mutex.with(o.program.late, { mut late =>
         let data = if move late.module_specifiers is .Some(found) { move found } else {
@@ -31,6 +47,7 @@ pub fn OpenProgram.module_specifier_data(o: OpenProgram) -> std.sync.Shared<Modu
                 symlinks: o.find_symlinks(),
                 common_source_directory: o.common_source_directory(),
                 paths: modulespecifiers.PathPatterns.from_options(o.config.compiler_options, o.config.base_directory(), o.program.case_sensitivity),
+                names: std.sync.Mutex.new(modulespecifiers.NameCache.new()),
             })
         }
         let result = std.sync.Shared.share(data)
@@ -51,14 +68,20 @@ pub fn OpenProgram.with_module_specifier_host<R: std.Storable>(o: OpenProgram, d
             symlinks: data.symlinks,
             paths: data.paths,
             output: o.config.output_paths_host(data.common_source_directory),
+            names: data.names,
         })
     }) }) })
 }
 
 /// The file as one that gets an import. Keep it for the other imports of the file.
-pub fn OpenProgram.importing_file(o: OpenProgram, file: File) -> modulespecifiers.ImportingFile {
+pub fn OpenProgram.importing_file(o: OpenProgram, file: File) -> modulespecifiers.ImportingFile needs { std.os.Libc } {
     let p = o.program
     let result = modulespecifiers.ImportingFile.new(p.name_of(file.file), p.source_file_name_of(file), o.get_default_resolution_mode_for_file(file))
+    if o.config.compiler_options.get_resolve_package_json_imports() {
+        let (info, _) = p.package_scope(tspath.directory(p.name_of(file.file)))
+        result.package_imports = modulespecifiers.PackageImports.from_info(info)
+        info.release()
+    }
     let a = p.tree_of(file)
     p.for_each_import(file, { import, entry =>
         let resolved_path = if entry is .Some(e) && e.result is .Some(number) { p.resolver.with_result(number, { r => p.case_sensitivity.path_key(r.resolved_file_name()) }) } else { [] }

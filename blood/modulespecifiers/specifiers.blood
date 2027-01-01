@@ -13,6 +13,9 @@ priv struct Request {
 
 pub fn Request.source_directory(r: Request) -> [u8] { tspath.directory(r.source_file_name) }
 
+/// Whether what the file knows of its own directory holds here, too.
+pub fn Request.is_in_directory_of_file(r: Request) -> bool { r.source_directory().eq(tspath.directory(r.file.file_name)) }
+
 pub fn Request.import_mode(r: Request) -> core.ModuleKind { if r.override_import_mode != core.ModuleKind.NONE { r.override_import_mode } else { r.file.default_resolution_mode } }
 
 priv fn Request.allowed_endings(r: Request, mode: core.ModuleKind) -> Vec<ModuleSpecifierEnding> {
@@ -104,21 +107,10 @@ priv fn get_all_module_paths(importing_file_name: [u8], imported: ImportedFile, 
     for path in move paths {
         // Of two paths with the same name, Go keeps the last one.
         if ranked.find_index({ r => r.1.file_name == path.file_name }) is .Some(i) { let _ = ranked.remove(i) ?? core.unreachable() }
-        ranked.push((steps_to_common_directory(source_directory, path.file_name, case_sensitivity), path))
+        ranked.push((case_sensitivity.steps_up_to_directory_of(source_directory, path.file_name), path))
     }
     ranked.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { compare_paths_by_redirect(a.1, b.1, case_sensitivity) } }
     [path for (_, path) in move ranked]
-}
-
-/// How many directories to walk up from `from` to come to one that has the file.
-priv fn steps_to_common_directory(from: [u8], file_name: [u8], case_sensitivity: tspath.CaseSensitivity) -> u64 {
-    let directory = from
-    let steps: u64 = 0
-    while !case_sensitivity.starts_with_directory(file_name, directory) {
-        steps += 1
-        directory = tspath.next_ancestor(directory, "") ?? return steps
-    }
-    steps
 }
 
 /// Returns all possible file paths for a module, including symlink alternatives.
@@ -194,8 +186,10 @@ priv fn Request.compute_module_specifiers(r: Request, module_paths: [ModulePath]
     let paths_specifiers: Vec<Vec<u8>> = []
     let redirect_paths_specifiers: Vec<Vec<u8>> = []
     let node_modules_specifiers: Vec<Vec<u8>> = []
-    let relative_specifiers: Vec<Vec<u8>> = []
-    for module_path in module_paths {
+    let relative_specifiers: Vec<(u64, Vec<u8>)> = [] // with the index of the path; empty if nobody needed the text yet
+    let allowed_endings = r.allowed_endings(r.import_mode())
+    for i in 0..module_paths.len() {
+        let module_path = module_paths[i]
         let specifier: Option<Vec<u8>> = if module_path.is_in_node_modules { r.try_get_module_name_as_node_module(module_path, false) } else { .None }
         let has_specifier = specifier.is_some()
         if specifier is .Some(found) && !(for_auto_import && r.is_excluded(found)) {
@@ -204,16 +198,17 @@ priv fn Request.compute_module_specifiers(r: Request, module_paths: [ModulePath]
             // not "@foo/bar/path/to/file"). No other specifier will be this good, so stop looking.
             if module_path.is_redirect { return ModuleSpecifiersResult { specifiers: node_modules_specifiers, kind: .NodeModules } }
         }
-        let local = r.get_local_module_specifier(module_path.file_name, r.import_mode(), module_path.is_redirect || has_specifier)
-        if local.is_empty() || for_auto_import && r.is_excluded(local) { continue }
+        let paths_only = module_path.is_redirect || has_specifier
+        let local = r.get_local_module_specifier(module_path.file_name, allowed_endings, paths_only)
+        if !local.is_relative && (local.text.is_empty() || for_auto_import && r.is_excluded(local.text)) { continue }
         if module_path.is_redirect {
-            redirect_paths_specifiers.push(local)
-        } else if path_is_bare_specifier(local) {
+            redirect_paths_specifiers.push(local.text)
+        } else if !local.is_relative && path_is_bare_specifier(local.text) {
             // We could be in this branch due to inappropriate use of `baseUrl`, not intentional `paths`
             // usage. It's impossible to reason about where to prioritize baseUrl-generated module
             // specifiers, but if they contain `/node_modules/`, they're going to trigger a portability
             // error, so *at least* don't prioritize those.
-            if tspath.is_in_node_modules(local) { relative_specifiers.push(local) } else { paths_specifiers.push(local) }
+            if tspath.is_in_node_modules(local.text) { relative_specifiers.push((i, local.text)) } else { paths_specifiers.push(local.text) }
         } else if for_auto_import || !imported_file_is_in_node_modules || module_path.is_in_node_modules {
             // Why this extra conditional, not just an `else`? If some path to the file contained
             // 'node_modules', but we can't create a non-relative specifier (e.g. "@foo/bar/path/to/file"),
@@ -224,13 +219,18 @@ priv fn Request.compute_module_specifiers(r: Request, module_paths: [ModulePath]
             // in a monorepo is probably not portable. So, the module specifier we actually go with will be
             // the relative path through node_modules, so that the declaration emitter can produce a
             // portability error. (See declarationEmitReexportedSymlinkReference3)
-            relative_specifiers.push(local)
+            relative_specifiers.push((i, local.text))
         }
     }
     if paths_specifiers.len() > 0 { return ModuleSpecifiersResult { specifiers: paths_specifiers, kind: .Paths } }
     if redirect_paths_specifiers.len() > 0 { return ModuleSpecifiersResult { specifiers: redirect_paths_specifiers, kind: .Redirect } }
     if node_modules_specifiers.len() > 0 { return ModuleSpecifiersResult { specifiers: node_modules_specifiers, kind: .NodeModules } }
-    ModuleSpecifiersResult { specifiers: relative_specifiers, kind: .Relative }
+    let specifiers: Vec<Vec<u8>> = []
+    for (i, text) in move relative_specifiers {
+        let specifier = if text.is_empty() { r.get_relative_specifier(module_paths[i].file_name, allowed_endings) } else { text }
+        if !(for_auto_import && r.is_excluded(specifier)) { specifiers.push(specifier) }
+    }
+    ModuleSpecifiersResult { specifiers, kind: .Relative }
 }
 
 /// A specifier with or without `/index`, whichever can be used. Only the files on the disk tell.
@@ -241,13 +241,10 @@ priv struct Ended {
     pub may_drop_index: bool = false // from the end of `stem`; the extension is empty then
 }
 
-pub fn Ended.to_bytes(e: Ended, source_file_name: [u8], fs: vfs.FS) -> Vec<u8> needs { std.os.Libc } {
-    if e.may_drop_index && !is_index_needed(source_file_name, fs) { return without_index(e.stem).to_vec() }
+pub fn Ended.to_bytes(e: Ended, source_file_name: [u8], host: Host) -> Vec<u8> needs { std.os.Libc } {
+    if e.may_drop_index && !host.is_index_needed(source_file_name) { return without_index(e.stem).to_vec() }
     concat(e.stem, e.extension)
 }
-
-/// Can't remove index if there's a file by the same name as the directory.
-pub fn is_index_needed(source_file_name: [u8], fs: vfs.FS) -> bool needs { std.os.Libc } { try_get_any_file_from_path(fs, tspath.directory(source_file_name)) }
 
 pub fn without_index(specifier: [u8]) -> [u8] { specifier[..specifier.len() - "/index".len()] }
 
@@ -289,22 +286,23 @@ priv fn concat(a: [u8], b: [u8]) -> Vec<u8> {
     result
 }
 
-/// A specifier that doesn't go through a package: a relative path, or one from `paths` or `imports`. Empty if
-/// `paths_only` and no pattern of `paths` leads to the file.
-priv fn Request.get_local_module_specifier(r: Request, module_file_name: [u8], import_mode: core.ModuleKind, paths_only: bool) -> Vec<u8> needs { std.os.Libc } {
-    let host = r.host
-    let options = host.options()
-    if paths_only && options.paths.is_none() { return [] }
+/// A specifier that doesn't go through a package. `text` is empty if there is none, and also for a relative path that
+/// nothing had to be compared with. Most of these are never used, because another path of the file has a better name.
+priv struct LocalSpecifier {
+    priv text: Vec<u8> = []
+    priv is_relative: bool = false // or it is from `paths` or `imports`
+}
+
+priv fn Request.get_local_module_specifier(r: Request, module_file_name: [u8], allowed_endings: [ModuleSpecifierEnding], paths_only: bool) -> LocalSpecifier needs { std.os.Libc } {
+    let options = r.host.options()
+    if paths_only && options.paths.is_none() { return LocalSpecifier {} }
     let preference = r.preferences.relative_preference()
-    let allowed_endings = r.allowed_endings(import_mode)
-    let non_relative = if options.paths.is_none() && !options.get_resolve_package_json_imports() || preference == .Relative {
-        []
-    } else {
-        r.get_non_relative_specifier(module_file_name, import_mode, allowed_endings, paths_only)
-    }
-    if paths_only { return non_relative }
+    if options.paths.is_none() && !options.get_resolve_package_json_imports() || preference == .Relative { return LocalSpecifier { is_relative: !paths_only } }
+    let non_relative = r.get_non_relative_specifier(module_file_name, allowed_endings, paths_only)
+    if paths_only { return LocalSpecifier { text: non_relative } }
+    if non_relative.is_empty() { return LocalSpecifier { is_relative: true } }
     let relative = r.get_relative_specifier(module_file_name, allowed_endings)
-    if non_relative.is_empty() || !r.is_non_relative_better(module_file_name, relative, non_relative, preference) { relative } else { non_relative }
+    if r.is_non_relative_better(module_file_name, relative, non_relative, preference) { LocalSpecifier { text: non_relative } } else { LocalSpecifier { text: relative, is_relative: true } }
 }
 
 priv fn Request.get_relative_specifier(r: Request, module_file_name: [u8], allowed_endings: [ModuleSpecifierEnding]) -> Vec<u8> needs { std.os.Libc } {
@@ -318,19 +316,20 @@ priv fn Request.get_relative_specifier(r: Request, module_file_name: [u8], allow
     } else {
         module_file_name.to_vec()
     }
-    process_ending(path, allowed_endings, options).to_bytes(module_file_name, r.host.fs)
+    process_ending(path, allowed_endings, options).to_bytes(module_file_name, r.host)
 }
 
 /// A specifier from `imports` of the own package, or else from `paths`. Empty if there is none.
-priv fn Request.get_non_relative_specifier(r: Request, module_file_name: [u8], import_mode: core.ModuleKind, allowed_endings: [ModuleSpecifierEnding], paths_only: bool) -> Vec<u8> needs { std.os.Libc } {
+priv fn Request.get_non_relative_specifier(r: Request, module_file_name: [u8], allowed_endings: [ModuleSpecifierEnding], paths_only: bool) -> Vec<u8> needs { std.os.Libc } {
     let host = r.host
+    if host.options().paths.is_none() && r.file.package_imports == .Absent && r.is_in_directory_of_file() { return [] }
     let relative_to_base = host.case_sensitivity().relative_path_from_directory(host.paths.base_directory, module_file_name) ?? return [] // another volume
     if !paths_only {
-        let from_imports = host.try_get_module_name_from_package_json_imports(module_file_name, r.source_directory(), import_mode, prefers_ts_extension(allowed_endings))
+        let from_imports = r.try_get_module_name_from_package_json_imports(module_file_name, prefers_ts_extension(allowed_endings))
         if from_imports.len() > 0 { return from_imports }
     }
     if host.options().paths.is_none() { return [] }
-    host.try_get_module_name_from_paths(relative_to_base, module_file_name, host.paths, allowed_endings)
+    host.remember(module_file_name, Question.new(.Paths, core.ModuleKind.NONE, allowed_endings)) { => .Some(host.try_get_module_name_from_paths(relative_to_base, module_file_name, host.paths, allowed_endings)) } ?? []
 }
 
 priv fn Request.is_non_relative_better(r: Request, module_file_name: [u8], relative: [u8], non_relative: [u8], preference: RelativePreference) -> bool needs { std.os.Libc } {
@@ -393,7 +392,7 @@ priv fn Request.try_get_module_name_from_root_dirs(r: Request, root_dirs: [Vec<u
         }
     }
     if shortest.is_empty() { return [] }
-    process_ending(shortest, allowed_endings, r.host.options()).to_bytes(module_file_name, r.host.fs)
+    process_ending(shortest, allowed_endings, r.host.options()).to_bytes(module_file_name, r.host)
 }
 
 /// Go `GetModuleSpecifier` and `UpdateModuleSpecifier`: the best specifier for `imported` in the file
@@ -413,7 +412,9 @@ pub fn update_module_specifier(
     for module_path in get_all_module_paths(importing_file_name, imported, host) {
         if r.try_get_module_name_as_node_module(module_path, false) is .Some(found) { return found }
     }
-    r.get_local_module_specifier(imported.file_name, r.import_mode(), false)
+    let allowed_endings = r.allowed_endings(r.import_mode())
+    let local = r.get_local_module_specifier(imported.file_name, allowed_endings, false)
+    if local.text.is_empty() { r.get_relative_specifier(imported.file_name, allowed_endings) } else { local.text }
 }
 
 /// Go `GetNodeModulesPackageName`. Empty if the file is in no package that the importing file can reach.
