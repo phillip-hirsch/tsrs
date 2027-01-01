@@ -1,0 +1,188 @@
+namespace tsoptions
+
+/// Files by their path keys, in order. Go has an `OrderedMap`, from which files can be removed.
+priv struct FileMap {
+    priv numbers: core.ByteMap<Option<std.NonMaxU32>> // in `files`. `.None` after a removal
+    priv files: Vec<Vec<u8>> // empty after a removal
+}
+
+priv fn FileMap.new() -> FileMap { FileMap { numbers: core.ByteMap.new<Option<std.NonMaxU32>>(), files: [] } }
+
+priv fn FileMap.has(m: FileMap, key: [u8]) -> bool { m.has_hashed(core.hash_bytes(key), key) }
+
+priv fn FileMap.has_hashed(m: FileMap, hash: u64, key: [u8]) -> bool {
+    m.numbers.len() > 0 && m.numbers.find_hashed(hash, key) is .Some(i) && m.numbers.value_at(i).is_some()
+}
+
+/// Go's `Set`: a file that is there keeps its place.
+priv fn FileMap.set(mut m: FileMap, key: [u8], move file: Vec<u8>) {
+    let hash = core.hash_bytes(key)
+    let next = std.NonMaxU32.new(m.files.len().to_u32())
+    if m.numbers.find_hashed(hash, key) is .Some(i) {
+        if m.numbers.value_at(i) is .Some(number) {
+            m.files[number.to_u64()] = file
+            return
+        }
+        m.numbers.set_value_at(i, next)
+    } else {
+        let _ = m.numbers.insert_new_hashed(hash, key, next)
+    }
+    m.files.push(file)
+}
+
+priv fn FileMap.remove(mut m: FileMap, key: [u8]) {
+    let .Some(i) = m.numbers.find(key) else { return }
+    let .Some(number) = m.numbers.value_at(i) else { return }
+    m.files[number.to_u64()] = []
+    m.numbers.set_value_at(i, .None)
+}
+
+/// Go `extensionSiblings`: the keys of the files that differ from this one only in the extension.
+@derive(Copy)
+priv struct ExtensionSiblings {
+    priv file: [u8]
+    priv key: [u8]
+    priv extension: [u8] // empty if the keys of the others don't follow from the key
+    priv case_sensitivity: tspath.CaseSensitivity
+}
+
+priv fn ExtensionSiblings.new(file: [u8], key: [u8], case_sensitivity: tspath.CaseSensitivity) -> ExtensionSiblings {
+    let extension = tspath.try_get_extension_from_path(file)
+    if tspath.is_encoded_dynamic_file_name(file) || !key.ends_with(extension) { extension = b"" }
+    ExtensionSiblings { file, key, extension, case_sensitivity }
+}
+
+priv fn ExtensionSiblings.sibling_key(s: ExtensionSiblings, extension: str) -> Vec<u8> {
+    if s.extension.is_empty() { return s.case_sensitivity.path_key(tspath.change_extension(s.file, extension)) }
+    let key = Vec.with_capacity(s.key.len() + 2)
+    key.push_bytes(s.key[..s.key.len() - s.extension.len()])
+    key.push_bytes(extension)
+    key
+}
+
+/// Go `hasFileWithHigherPriorityExtension`: whether a file is in the list already that goes before this one.
+priv fn has_file_with_higher_priority_extension(siblings: ExtensionSiblings, extensions: [Vec<str>], literal_files: FileMap, wildcard_files: FileMap) -> bool {
+    let file = siblings.file
+    for group in extensions {
+        if !tspath.file_extension_is_one_of(file, group) { continue }
+        for ext in group {
+            // d.ts files match with .ts extension and with case sensitive sorting the file order for same files with ts
+            // tsx and dts extension is d.ts, .ts, .tsx in that order so we need to handle tsx and dts of same same name
+            // case here and in remove files with same extensions So dont match .d.ts files with .ts extension
+            if tspath.file_extension_is(file, ext) && (ext != ".ts" || !tspath.file_extension_is(file, ".d.ts")) { return false }
+            let key = siblings.sibling_key(ext)
+            let hash = core.hash_bytes(key)
+            if literal_files.has_hashed(hash, key) || wildcard_files.has_hashed(hash, key) {
+                // LEGACY BEHAVIOR: An off-by-one bug somewhere in the extension priority system for wildcard module
+                // loading allowed declaration files to be loaded alongside their js(x) counterparts. We regard this as
+                // generally undesirable, but retain the behavior to prevent breakage.
+                if ext == ".d.ts" && (tspath.file_extension_is(file, ".js") || tspath.file_extension_is(file, ".jsx")) { continue }
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Go `removeWildcardFilesWithLowerPriorityExtension`.
+priv fn remove_wildcard_files_with_lower_priority_extension(siblings: ExtensionSiblings, mut wildcard_files: FileMap, extensions: [Vec<str>]) {
+    let g = extensions.len()
+    while g > 0 {
+        g -= 1
+        if !tspath.file_extension_is_one_of(siblings.file, extensions[g]) { continue }
+        let e = extensions[g].len()
+        while e > 0 {
+            e -= 1
+            if tspath.file_extension_is(siblings.file, extensions[g][e]) { return }
+            wildcard_files.remove(siblings.sibling_key(extensions[g][e]))
+        }
+    }
+}
+
+/// Go `getFileNamesFromConfigSpecs`: the files of "files" and "include", and how many of them are from "files".
+priv fn get_file_names_from_config_specs(
+    specs: ConfigFileSpecs,
+    base_path: [u8],
+    options: core.CompilerOptions,
+    fs: vfs.FS,
+    extra_extensions: [Vec<u8>],
+    mapper_matcher: contentmapper.FileMatcher,
+) -> (Vec<Vec<u8>>, u64) needs { std.os.Libc, std.tasks.Tasks } {
+    let case_sensitivity = fs.case_sensitivity()
+    let supported_extensions = get_supported_extensions(options, extra_extensions)
+    // Literal files are always included verbatim. An "include" or "exclude" specification cannot
+    // remove a literal file.
+    let literal_files = FileMap.new()
+    if mapper_matcher.mappers.is_empty() && specs.file_spec_by_path.len() == specs.validated_file_names.len() {
+        // No two names are the same file, so the numbers are those that the specs have.
+        if specs.validated_include_specs.is_empty() { return (specs.validated_file_names.clone(), specs.validated_file_names.len()) }
+        literal_files = FileMap { numbers: specs.file_spec_by_path.clone(), files: specs.validated_file_names.clone() }
+    } else {
+        for file in specs.validated_file_names { if !mapper_matcher.is_unclaimed(file) { literal_files.set(case_sensitivity.path_key(file), file.clone()) } }
+    }
+    let literal_count = literal_files.files.len()
+    let result = std.mem.take(mut literal_files.files)
+    if specs.validated_include_specs.is_empty() { return (result, literal_count) }
+
+    let wildcard_files = FileMap.new()
+    let json_files = FileMap.new()
+    let json_matcher: Option<vfsmatch.SpecMatcher> = .None
+    let has_json_matcher = false
+    let extensions: Vec<str> = []
+    for group in get_supported_extensions_with_json_if_resolve_json_module(options, supported_extensions.clone()) { extensions.append_cloned(group) }
+    let search = vfsmatch.Search {
+        extensions,
+        excludes: specs.validated_exclude_specs.clone(),
+        includes: specs.validated_include_specs.clone(),
+    }
+    let files = if options.single_threaded == .True { vfsmatch.read_directory_single_threaded(fs, base_path, search) } else { vfsmatch.read_directory(fs, base_path, search) }
+    let has_mappers = mapper_matcher.mappers.len() > 0
+    for file in move files {
+        if has_mappers && mapper_matcher.is_unclaimed(file) { continue }
+        let key = case_sensitivity.path_key(file)
+        if tspath.file_extension_is(file, ".json") {
+            if !has_json_matcher {
+                let includes: Vec<Vec<u8>> = [spec.clone() for spec in specs.validated_include_specs if spec.view_of().ends_with(".json")]
+                json_matcher = vfsmatch.new_spec_matcher(includes, base_path, .Files, case_sensitivity)
+                has_json_matcher = true
+            }
+            if json_matcher is .Some(matcher) && matcher.match_string(file) && !literal_files.has(key) && !json_files.has(key) { json_files.set(key, file) }
+            continue
+        }
+        // If we have already included a literal or wildcard path with a
+        // higher priority extension, we should skip this file.
+        //
+        // This handles cases where we may encounter both <file>.ts and
+        // <file>.d.ts (or <file>.js if "allowJs" is enabled) in the same
+        // directory when they are compilation outputs.
+        let siblings = ExtensionSiblings.new(file, key, case_sensitivity)
+        if has_file_with_higher_priority_extension(siblings, supported_extensions, literal_files, wildcard_files) { continue }
+        // We may have included a wildcard path with a lower priority
+        // extension due to the user-defined order of entries in the
+        // "include" array. If there is a lower priority extension in the
+        // same directory, we should remove it.
+        remove_wildcard_files_with_lower_priority_extension(siblings, mut wildcard_files, supported_extensions)
+        if !literal_files.has(key) && !wildcard_files.has(key) { wildcard_files.set(key, file) }
+    }
+    for file in move wildcard_files.files { if file.len() > 0 { result.push(file) } }
+    result.append_move(move json_files.files)
+    (result, literal_count)
+}
+
+/// Go `GetSupportedExtensions`: groups of extensions with the preferred one first. `extra_extensions` are those of
+/// content mappers.
+pub fn get_supported_extensions(options: core.CompilerOptions, extra_extensions: [Vec<u8>]) -> Vec<Vec<str>> {
+    let result = if options.get_allow_js() { tspath.all_supported_extensions() } else { tspath.supported_ts_extensions() }
+    let count = result.len()
+    for ext in extra_extensions {
+        let text = core.display(ext)
+        if !ext.view_of().eq(text) { continue } // It isn't UTF-8, so no file has it here.
+        if !result.view_of()[..count].any({ group => group.contains(text) }) { result.push([text]) }
+    }
+    result
+}
+
+/// Go `GetSupportedExtensionsWithJsonIfResolveJsonModule`.
+pub fn get_supported_extensions_with_json_if_resolve_json_module(options: core.CompilerOptions, move supported_extensions: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    if options.get_resolve_json_module() { tspath.with_json(supported_extensions) } else { supported_extensions }
+}

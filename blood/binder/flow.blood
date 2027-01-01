@@ -1,0 +1,925 @@
+namespace binder
+
+/// A Go `*FlowLabel` that is still being filled: an index into `Binder.labels`. `NO_LABEL` is Go's nil.
+@derive(Copy, Eq)
+priv struct LabelId { priv ix: u32 }
+
+priv const NO_LABEL: LabelId = LabelId { ix: 0 }
+
+/// A label and its antecedents. Only a loop label is a flow node from the start. Most branch labels end with one
+/// antecedent or none, and those never become one.
+@derive(Copy)
+priv struct Label {
+    priv flow: ast.FlowId // of a loop label
+    priv single: ast.FlowId // the only antecedent, while there is no list
+    priv first: ast.FlowListId
+    priv last: ast.FlowListId
+    priv newest: u32 // the highest id of an antecedent
+}
+
+priv const EMPTY_LABEL: Label = Label {
+    flow: ast.FlowId.NONE,
+    single: ast.FlowId.NONE,
+    first: ast.FlowListId.NONE,
+    last: ast.FlowListId.NONE,
+    newest: 0,
+}
+
+@derive(Copy)
+priv struct ActiveLabel {
+    priv break_target: LabelId
+    priv continue_target: LabelId
+    priv name: ast.NameId
+    priv referenced: bool
+}
+
+priv fn Binder.create_loop_label(mut b: Binder) -> LabelId {
+    let flow = b.ast.new_flow_node(ast.FlowFlags.LoopLabel, 0, ast.FlowId.NONE)
+    b.push_label(Label { flow, ..EMPTY_LABEL })
+}
+
+pub fn Binder.create_branch_label(mut b: Binder) -> LabelId { b.push_label(EMPTY_LABEL) }
+
+/// The labels of a statement or expression are dead at its end, so whoever makes labels ends with `drop_labels`.
+priv fn Binder.push_label(mut b: Binder, label: Label) -> LabelId {
+    b.labels.push(label)
+    LabelId { ix: b.labels.len().to_u32() - 1 }
+}
+
+/// Drops `label` and the later ones.
+pub fn Binder.drop_labels(mut b: Binder, label: LabelId) { b.labels.truncate(label.ix.to_u64()) }
+
+/// The flow node of a loop label.
+priv fn Binder.loop_flow(b: Binder, label: LabelId) -> ast.FlowId { b.labels[label.ix].flow }
+
+/// The antecedents as Go's list.
+pub fn Binder.antecedents(mut b: Binder, label: LabelId) -> ast.FlowListId {
+    let l = b.labels[label.ix]
+    if l.first != ast.FlowListId.NONE || l.single == ast.FlowId.NONE { return l.first }
+    let list = b.ast.new_flow_list(l.single, ast.FlowListId.NONE)
+    b.labels[label.ix].first = list
+    b.labels[label.ix].last = list
+    list
+}
+
+priv fn Binder.create_reduce_label(mut b: Binder, target: ast.FlowId, antecedents: ast.FlowListId, antecedent: ast.FlowId) -> ast.FlowId {
+    b.ast.new_flow_reduce_label(ast.FlowReduceLabelData { target, antecedents }, antecedent)
+}
+
+priv fn Binder.create_flow_mutation(mut b: Binder, flags: u32, antecedent: ast.FlowId, node: ast.NodeId) -> ast.FlowId {
+    b.ast.set_flow_node_referenced(antecedent)
+    b.has_flow_effects = true
+    let result = b.ast.new_flow_node(flags, node.ix, antecedent)
+    if b.current_exception_target != NO_LABEL { b.add_antecedent(b.current_exception_target, result) }
+    result
+}
+
+priv fn Binder.create_flow_switch_clause(mut b: Binder, antecedent: ast.FlowId, data: ast.FlowSwitchClauseData) -> ast.FlowId {
+    b.ast.set_flow_node_referenced(antecedent)
+    b.ast.new_flow_switch_clause(data, antecedent)
+}
+
+priv fn Binder.create_flow_call(mut b: Binder, antecedent: ast.FlowId, node: ast.NodeId) -> ast.FlowId {
+    b.ast.set_flow_node_referenced(antecedent)
+    b.has_flow_effects = true
+    b.ast.new_flow_node(ast.FlowFlags.Call, node.ix, antecedent)
+}
+
+/// Go's `combineFlowLists` without its recursion: a list with the flow nodes of `head` before those of `tail`.
+priv fn Binder.combine_flow_lists(mut b: Binder, head: ast.FlowListId, tail: ast.FlowListId) -> ast.FlowListId {
+    if head == ast.FlowListId.NONE { return tail }
+    let first = b.ast.new_flow_list(b.ast.flow_list_flow(head), tail)
+    let last = first
+    let next = b.ast.flow_list_next(head)
+    while next != ast.FlowListId.NONE {
+        let list = b.ast.new_flow_list(b.ast.flow_list_flow(next), tail)
+        b.ast.set_flow_list_next(last, list)
+        last = list
+        next = b.ast.flow_list_next(next)
+    }
+    first
+}
+
+pub fn Binder.add_antecedent(mut b: Binder, label: LabelId, antecedent: ast.FlowId) {
+    if b.ast.flow_flags(antecedent) & ast.FlowFlags.Unreachable != 0 { return }
+    // If antecedent isn't already on the Antecedents list, add it to the end of the list
+    let l = b.labels[label.ix]
+    if antecedent.ix <= l.newest {
+        // Only here can the list have it. Most antecedents are newer than those before, and a label can have thousands.
+        if antecedent.ix == l.newest { return }
+        let list = l.first
+        while list != ast.FlowListId.NONE {
+            if b.ast.flow_list_flow(list) == antecedent { return }
+            list = b.ast.flow_list_next(list)
+        }
+    } else {
+        l.newest = antecedent.ix
+    }
+    b.ast.set_flow_node_referenced(antecedent)
+    let is_loop = l.flow != ast.FlowId.NONE
+    if !is_loop && l.single == ast.FlowId.NONE {
+        l.single = antecedent
+        b.labels[label.ix] = l
+        return
+    }
+    if !is_loop && l.first == ast.FlowListId.NONE {
+        l.first = b.ast.new_flow_list(l.single, ast.FlowListId.NONE)
+        l.last = l.first
+    }
+    let list = b.ast.new_flow_list(antecedent, ast.FlowListId.NONE)
+    if l.first == ast.FlowListId.NONE {
+        l.first = list
+        b.ast.set_flow_antecedents(l.flow, list)
+    } else {
+        b.ast.set_flow_list_next(l.last, list)
+    }
+    l.last = list
+    b.labels[label.ix] = l
+}
+
+/// Only for a branch label, and once per label.
+pub fn Binder.finish_flow_label(mut b: Binder, label: LabelId) -> ast.FlowId {
+    let l = b.labels[label.ix]
+    if l.single == ast.FlowId.NONE { return b.unreachable_flow }
+    if l.first == ast.FlowListId.NONE || b.ast.flow_list_next(l.first) == ast.FlowListId.NONE { return l.single }
+    b.new_branch_flow(l.first)
+}
+
+priv fn Binder.new_branch_flow(mut b: Binder, antecedents: ast.FlowListId) -> ast.FlowId {
+    let flow = b.ast.new_flow_node(ast.FlowFlags.BranchLabel, 0, ast.FlowId.NONE)
+    b.ast.set_flow_antecedents(flow, antecedents)
+    flow
+}
+
+priv fn Binder.set_continue_target(mut b: Binder, start: ast.NodeId, target: LabelId) -> LabelId {
+    let node = start
+    let i = b.active_labels.len()
+    while i > b.first_active_label && b.ast.kind(b.ast.up(node)) == .LabeledStatement {
+        i -= 1
+        b.active_labels[i].continue_target = target
+        node = b.ast.up(node)
+    }
+    target
+}
+
+/// Go `doWithConditionalBranches` for `bind`.
+priv fn Binder.bind_with_conditional_branches(mut b: Binder, value: Option<ast.NodeId>, true_target: LabelId, false_target: LabelId) {
+    let saved_true_target = b.current_true_target
+    let saved_false_target = b.current_false_target
+    b.current_true_target = true_target
+    b.current_false_target = false_target
+    b.bind_if_some(value)
+    b.current_true_target = saved_true_target
+    b.current_false_target = saved_false_target
+}
+
+priv fn Binder.bind_condition(mut b: Binder, node: Option<ast.NodeId>, true_target: LabelId, false_target: LabelId) {
+    b.bind_with_conditional_branches(node, true_target, false_target)
+    if node is .Some(given)
+        && (is_logical_assignment_expression(b.ast, given)
+            || b.ast.is_logical_expression(given)
+            || b.ast.is_optional_chain(given) && b.ast.is_outermost_optional_chain(given))
+    {
+        return
+    }
+    b.add_conditions(node, true_target, false_target)
+}
+
+/// Adds `node` as a true and a false condition to the two labels. These are Go's two calls of `createFlowCondition`
+/// with `addAntecedent`, which ask the same about the node.
+priv fn Binder.add_conditions(mut b: Binder, node: Option<ast.NodeId>, true_target: LabelId, false_target: LabelId) {
+    let antecedent = b.current_flow
+    if b.ast.flow_flags(antecedent) & ast.FlowFlags.Unreachable != 0 { return }
+    let .Some(expression) = node else { return b.add_antecedent(true_target, antecedent) }
+    let kind = b.ast.kind(expression)
+    if b.is_narrowing_expression(expression) {
+        b.add_condition(ast.FlowFlags.TrueCondition, antecedent, expression, true_target)
+        b.add_condition(ast.FlowFlags.FalseCondition, antecedent, expression, false_target)
+        return
+    }
+    let is_decided = kind is .TrueKeyword | .FalseKeyword
+        && !b.ast.is_expression_of_optional_chain_root(expression)
+        && !b.ast.is_nullish_coalesce(b.ast.up(expression))
+    if !is_decided || kind == .TrueKeyword { b.add_antecedent(true_target, antecedent) }
+    if !is_decided || kind == .FalseKeyword { b.add_antecedent(false_target, antecedent) }
+}
+
+priv fn Binder.add_condition(mut b: Binder, flags: u32, antecedent: ast.FlowId, expression: ast.NodeId, target: LabelId) {
+    b.ast.set_flow_node_referenced(antecedent)
+    b.add_antecedent(target, b.ast.new_flow_node(flags, expression.ix, antecedent))
+}
+
+priv fn Binder.bind_iterative_statement(mut b: Binder, node: ast.NodeId, break_target: LabelId, continue_target: LabelId) {
+    let save_break_target = b.current_break_target
+    let save_continue_target = b.current_continue_target
+    b.current_break_target = break_target
+    b.current_continue_target = continue_target
+    b.bind(node)
+    b.current_break_target = save_break_target
+    b.current_continue_target = save_continue_target
+}
+
+priv fn is_logical_assignment_expression<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> bool {
+    a.is_logical_or_coalescing_assignment_expression(a.skip_parentheses(node))
+}
+
+priv fn Binder.bind_assignment_target_flow(mut b: Binder, node: ast.NodeId) {
+    match b.ast.kind(node) {
+        .ArrayLiteralExpression => {
+            let elements = b.ast.elements(node)
+            for i in 0..elements.count {
+                let e = b.ast.at(elements, i)
+                if b.ast.is_spread_element(e) {
+                    b.bind_assignment_target_flow(core.unwrap(b.ast.expression(e)))
+                } else {
+                    b.bind_destructuring_target_flow(e)
+                }
+            }
+        }
+        .ObjectLiteralExpression => {
+            let properties = b.ast.properties(node)
+            for i in 0..properties.count {
+                let p = b.ast.at(properties, i)
+                match b.ast.kind(p) {
+                    .PropertyAssignment => b.bind_destructuring_target_flow(core.unwrap(b.ast.initializer(p))),
+                    .ShorthandPropertyAssignment => b.bind_assignment_target_flow(core.unwrap(b.ast.name(p))),
+                    .SpreadAssignment => b.bind_assignment_target_flow(core.unwrap(b.ast.expression(p))),
+                    _ => ()
+                }
+            }
+        }
+        _ => {
+            // `bind_worker` has asked the same about an access, and gave it a flow node if so.
+            if b.ast.is_access_expression(node) && b.ast.node_flow(node) != ast.FlowId.NONE || b.is_narrowable_reference(node) {
+                b.current_flow = b.create_flow_mutation(ast.FlowFlags.Assignment, b.current_flow, node)
+            }
+        }
+    }
+}
+
+priv fn Binder.bind_destructuring_target_flow(mut b: Binder, node: ast.NodeId) {
+    if b.ast.is_binary_expression(node) && b.ast.kind(b.ast.binary_expression_operator_token(node)) == .EqualsToken {
+        b.bind_assignment_target_flow(b.ast.binary_expression_left(node))
+    } else {
+        b.bind_assignment_target_flow(node)
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_while_statement(mut b: Binder, node: ast.NodeId) {
+    let pre_while_label = b.set_continue_target(node, b.create_loop_label())
+    let pre_body_label = b.create_branch_label()
+    let post_while_label = b.create_branch_label()
+    b.add_antecedent(pre_while_label, b.current_flow)
+    b.current_flow = b.loop_flow(pre_while_label)
+    b.bind_condition(.Some(b.ast.while_statement_expression(node)), pre_body_label, post_while_label)
+    b.current_flow = b.finish_flow_label(pre_body_label)
+    b.bind_iterative_statement(b.ast.while_statement_statement(node), post_while_label, pre_while_label)
+    b.add_antecedent(pre_while_label, b.current_flow)
+    b.current_flow = b.finish_flow_label(post_while_label)
+    b.drop_labels(pre_while_label)
+}
+
+@inline(never)
+pub fn Binder.bind_do_statement(mut b: Binder, node: ast.NodeId) {
+    let pre_do_label = b.create_loop_label()
+    let pre_condition_label = b.set_continue_target(node, b.create_branch_label())
+    let post_do_label = b.create_branch_label()
+    b.add_antecedent(pre_do_label, b.current_flow)
+    b.current_flow = b.loop_flow(pre_do_label)
+    b.bind_iterative_statement(b.ast.do_statement_statement(node), post_do_label, pre_condition_label)
+    b.add_antecedent(pre_condition_label, b.current_flow)
+    b.current_flow = b.finish_flow_label(pre_condition_label)
+    b.bind_condition(.Some(b.ast.do_statement_expression(node)), pre_do_label, post_do_label)
+    b.current_flow = b.finish_flow_label(post_do_label)
+    b.drop_labels(pre_do_label)
+}
+
+@inline(never)
+pub fn Binder.bind_for_statement(mut b: Binder, node: ast.NodeId) {
+    b.bind_if_some(b.ast.for_statement_initializer(node))
+    if b.current_flow == b.unreachable_flow {
+        // Unlike while/do, the for-loop initializer is bound inside this function before the loop's
+        // flow graph is constructed. If it makes flow unreachable (e.g. a throwing IIFE), addAntecedent
+        // will filter out the unreachable entry to preLoopLabel, leaving only the back-edge from the
+        // incrementor. This creates a cycle with no exit that crashes isReachableFlowNodeWorker.
+        // Bail out early and just bind the remaining children with unreachable flow.
+        b.bind_if_some(b.ast.for_statement_condition(node))
+        b.bind(b.ast.for_statement_statement(node))
+        b.bind_if_some(b.ast.for_statement_incrementor(node))
+        return
+    }
+    let pre_loop_label = b.set_continue_target(node, b.create_loop_label())
+    let pre_body_label = b.create_branch_label()
+    let pre_incrementor_label = b.create_branch_label()
+    let post_loop_label = b.create_branch_label()
+    b.add_antecedent(pre_loop_label, b.current_flow)
+    b.current_flow = b.loop_flow(pre_loop_label)
+    b.bind_condition(b.ast.for_statement_condition(node), pre_body_label, post_loop_label)
+    b.current_flow = b.finish_flow_label(pre_body_label)
+    b.bind_iterative_statement(b.ast.for_statement_statement(node), post_loop_label, pre_incrementor_label)
+    b.add_antecedent(pre_incrementor_label, b.current_flow)
+    b.current_flow = b.finish_flow_label(pre_incrementor_label)
+    b.bind_if_some(b.ast.for_statement_incrementor(node))
+    b.add_antecedent(pre_loop_label, b.current_flow)
+    b.current_flow = b.finish_flow_label(post_loop_label)
+    b.drop_labels(pre_loop_label)
+}
+
+@inline(never)
+pub fn Binder.bind_for_in_or_for_of_statement(mut b: Binder, node: ast.NodeId) {
+    b.bind(b.ast.for_in_or_of_statement_expression(node))
+    let initializer = b.ast.for_in_or_of_statement_initializer(node)
+    if b.current_flow == b.unreachable_flow {
+        // Like the for-loop initializer, the for-in/for-of expression is bound before the loop's
+        // flow graph is constructed. If it makes flow unreachable (e.g. a throwing IIFE), addAntecedent
+        // will filter out the unreachable entry to preLoopLabel, leaving only the back-edge from the
+        // loop body. This creates a cycle with no exit that crashes isReachableFlowNodeWorker.
+        // Bail out early and just bind the remaining children with unreachable flow.
+        b.bind(initializer)
+        b.bind(b.ast.for_in_or_of_statement_statement(node))
+        return
+    }
+    let pre_loop_label = b.set_continue_target(node, b.create_loop_label())
+    let post_loop_label = b.create_branch_label()
+    b.add_antecedent(pre_loop_label, b.current_flow)
+    b.current_flow = b.loop_flow(pre_loop_label)
+    if b.ast.is_for_of_statement(node) { b.bind_if_some(b.ast.for_in_or_of_statement_await_modifier(node)) }
+    b.add_antecedent(post_loop_label, b.current_flow)
+    b.bind(initializer)
+    if !b.ast.is_variable_declaration_list(initializer) { b.bind_assignment_target_flow(initializer) }
+    b.bind_iterative_statement(b.ast.for_in_or_of_statement_statement(node), post_loop_label, pre_loop_label)
+    b.add_antecedent(pre_loop_label, b.current_flow)
+    b.current_flow = b.finish_flow_label(post_loop_label)
+    b.drop_labels(pre_loop_label)
+}
+
+@inline(never)
+pub fn Binder.bind_if_statement(mut b: Binder, node: ast.NodeId) {
+    let then_label = b.create_branch_label()
+    let else_label = b.create_branch_label()
+    let post_if_label = b.create_branch_label()
+    b.bind_condition(.Some(b.ast.if_statement_expression(node)), then_label, else_label)
+    b.current_flow = b.finish_flow_label(then_label)
+    b.bind(b.ast.if_statement_then_statement(node))
+    b.add_antecedent(post_if_label, b.current_flow)
+    b.current_flow = b.finish_flow_label(else_label)
+    b.bind_if_some(b.ast.if_statement_else_statement(node))
+    b.add_antecedent(post_if_label, b.current_flow)
+    b.current_flow = b.finish_flow_label(post_if_label)
+    b.drop_labels(then_label)
+}
+
+@inline(never)
+pub fn Binder.bind_return_statement(mut b: Binder, node: ast.NodeId) {
+    b.bind_if_some(b.ast.return_statement_expression(node))
+    if b.current_return_target != NO_LABEL { b.add_antecedent(b.current_return_target, b.current_flow) }
+    b.current_flow = b.unreachable_flow
+    b.has_explicit_return = true
+    b.has_flow_effects = true
+}
+
+@inline(never)
+pub fn Binder.bind_throw_statement(mut b: Binder, node: ast.NodeId) {
+    b.bind(b.ast.throw_statement_expression(node))
+    b.current_flow = b.unreachable_flow
+    b.has_flow_effects = true
+}
+
+@inline(never)
+pub fn Binder.bind_break_statement(mut b: Binder, node: ast.NodeId) {
+    let .Some(label) = b.ast.break_statement_label(node) else { return b.bind_break_or_continue_flow(b.current_break_target) }
+    b.bind(label)
+    if b.find_active_label(label) is .Some(i) { b.bind_break_or_continue_flow(b.active_labels[i].break_target) }
+}
+
+@inline(never)
+pub fn Binder.bind_continue_statement(mut b: Binder, node: ast.NodeId) {
+    let .Some(label) = b.ast.continue_statement_label(node) else { return b.bind_break_or_continue_flow(b.current_continue_target) }
+    b.bind(label)
+    if b.find_active_label(label) is .Some(i) { b.bind_break_or_continue_flow(b.active_labels[i].continue_target) }
+}
+
+/// The index of the active label that `label` names. It also counts as referenced from now on.
+priv fn Binder.find_active_label(mut b: Binder, label: ast.NodeId) -> Option<u64> {
+    let name = b.ast.text(label)
+    let i = b.active_labels.len()
+    while i > b.first_active_label {
+        i -= 1
+        if b.ast.same_text(b.active_labels[i].name, name) {
+            b.active_labels[i].referenced = true
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn Binder.bind_break_or_continue_flow(mut b: Binder, flow_label: LabelId) {
+    if flow_label == NO_LABEL { return }
+    b.add_antecedent(flow_label, b.current_flow)
+    b.current_flow = b.unreachable_flow
+    b.has_flow_effects = true
+}
+
+@inline(never)
+pub fn Binder.bind_try_statement(mut b: Binder, node: ast.NodeId) {
+    // We conservatively assume that *any* code in the try block can cause an exception, but we only need
+    // to track code that causes mutations (because only mutations widen the possible control flow type of
+    // a variable). The exceptionLabel is the target label for control flows that result from exceptions.
+    // We add all mutation flow nodes as antecedents of this label such that we can analyze them as possible
+    // antecedents of the start of catch or finally blocks. Furthermore, we add the current control flow to
+    // represent exceptions that occur before any mutations.
+    let save_return_target = b.current_return_target
+    let save_exception_target = b.current_exception_target
+    let normal_exit_label = b.create_branch_label()
+    let return_label = b.create_branch_label()
+    let exception_label = b.create_branch_label()
+    let finally_block = b.ast.try_statement_finally_block(node)
+    if finally_block.is_some() { b.current_return_target = return_label }
+    b.add_antecedent(exception_label, b.current_flow)
+    b.current_exception_target = exception_label
+    b.bind(b.ast.try_statement_try_block(node))
+    b.add_antecedent(normal_exit_label, b.current_flow)
+    if b.ast.try_statement_catch_clause(node) is .Some(catch_clause) {
+        // Start of catch clause is the target of exceptions from try block.
+        b.current_flow = b.finish_flow_label(exception_label)
+        // The currentExceptionTarget now represents control flows from exceptions in the catch clause.
+        // Effectively, in a try-catch-finally, if an exception occurs in the try block, the catch block
+        // acts like a second try block.
+        exception_label = b.create_branch_label()
+        b.add_antecedent(exception_label, b.current_flow)
+        b.current_exception_target = exception_label
+        b.bind(catch_clause)
+        b.add_antecedent(normal_exit_label, b.current_flow)
+    }
+    b.current_return_target = save_return_target
+    b.current_exception_target = save_exception_target
+    if finally_block is .Some(finally_block) {
+        // Possible ways control can reach the finally block:
+        // 1) Normal completion of try block of a try-finally or try-catch-finally
+        // 2) Normal completion of catch block (following exception in try block) of a try-catch-finally
+        // 3) Return in try or catch block of a try-finally or try-catch-finally
+        // 4) Exception in try block of a try-finally
+        // 5) Exception in catch block of a try-catch-finally
+        // When analyzing a control flow graph that starts inside a finally block we want to consider all
+        // five possibilities above. However, when analyzing a control flow graph that starts outside (past)
+        // the finally block, we only want to consider the first two (if we're past a finally block then it
+        // must have completed normally). Likewise, when analyzing a control flow graph from return statements
+        // in try or catch blocks in an IIFE, we only want to consider the third. To make this possible, we
+        // inject a ReduceLabel node into the control flow graph. This node contains an alternate reduced
+        // set of antecedents for the pre-finally label. As control flow analysis passes by a ReduceLabel
+        // node, the pre-finally label is temporarily switched to the reduced antecedent set.
+        let (normal_exits, exceptions, returns) = (b.antecedents(normal_exit_label), b.antecedents(exception_label), b.antecedents(return_label))
+        let rest = b.combine_flow_lists(exceptions, returns)
+        let finally_flow = b.new_branch_flow(b.combine_flow_lists(normal_exits, rest))
+        b.current_flow = finally_flow
+        b.bind(finally_block)
+        if b.ast.flow_flags(b.current_flow) & ast.FlowFlags.Unreachable != 0 {
+            // If the end of the finally block is unreachable, the end of the entire try statement is unreachable.
+            b.current_flow = b.unreachable_flow
+        } else {
+            // If we have an IIFE return target and return statements in the try or catch blocks, add a control
+            // flow that goes back through the finally block and back through only the return statements.
+            if b.current_return_target != NO_LABEL && returns != ast.FlowListId.NONE {
+                let flow = b.create_reduce_label(finally_flow, returns, b.current_flow)
+                b.add_antecedent(b.current_return_target, flow)
+            }
+            // If we have an outer exception target (i.e. a containing try-finally or try-catch-finally), add a
+            // control flow that goes back through the finally block and back through each possible exception source.
+            if b.current_exception_target != NO_LABEL && exceptions != ast.FlowListId.NONE {
+                let flow = b.create_reduce_label(finally_flow, exceptions, b.current_flow)
+                b.add_antecedent(b.current_exception_target, flow)
+            }
+            // If the end of the finally block is reachable, but the end of the try and catch blocks are not,
+            // convert the current flow to unreachable. For example, 'try { return 1; } finally { ... }' should
+            // result in an unreachable current control flow.
+            b.current_flow = if normal_exits != ast.FlowListId.NONE {
+                b.create_reduce_label(finally_flow, normal_exits, b.current_flow)
+            } else {
+                b.unreachable_flow
+            }
+        }
+    } else {
+        b.current_flow = b.finish_flow_label(normal_exit_label)
+    }
+    b.drop_labels(normal_exit_label)
+}
+
+@inline(never)
+pub fn Binder.bind_switch_statement(mut b: Binder, node: ast.NodeId) {
+    let post_switch_label = b.create_branch_label()
+    b.bind(b.ast.switch_statement_expression(node))
+    let save_break_target = b.current_break_target
+    let save_pre_switch_case_flow = b.pre_switch_case_flow
+    b.current_break_target = post_switch_label
+    b.pre_switch_case_flow = b.current_flow
+    let case_block = b.ast.switch_statement_case_block(node)
+    b.bind(case_block)
+    b.add_antecedent(post_switch_label, b.current_flow)
+    let clauses = b.ast.nodes_of(b.ast.case_block_clauses(case_block))
+    let has_default = b.ast.view_nodes(clauses).any { ix => b.ast.is_default_clause(ast.NodeId { ix }) }
+    if !has_default {
+        let data = ast.FlowSwitchClauseData { switch_statement: node, clause_start: 0, clause_end: 0 }
+        let flow = b.create_flow_switch_clause(b.pre_switch_case_flow, data)
+        b.add_antecedent(post_switch_label, flow)
+    }
+    b.current_break_target = save_break_target
+    b.pre_switch_case_flow = save_pre_switch_case_flow
+    b.current_flow = b.finish_flow_label(post_switch_label)
+    b.drop_labels(post_switch_label)
+}
+
+@inline(never)
+pub fn Binder.bind_case_block(mut b: Binder, node: ast.NodeId) {
+    let switch_statement = b.ast.up(node)
+    let clauses = b.ast.nodes_of(b.ast.case_block_clauses(node))
+    let expression = b.ast.switch_statement_expression(switch_statement)
+    let is_narrowing_switch = b.ast.kind(expression) == .TrueKeyword || b.is_narrowing_expression(expression)
+    let fallthrough_flow = b.unreachable_flow
+    let i: u32 = 0
+    while i < clauses.count {
+        let clause_start = i
+        let clause = b.ast.at(clauses, i)
+        while i + 1 < clauses.count && b.ast.nodes_of(b.ast.any_case_or_default_clause_statements(clause)).is_empty() {
+            if fallthrough_flow == b.unreachable_flow { b.current_flow = b.pre_switch_case_flow }
+            b.bind(clause)
+            i += 1
+            clause = b.ast.at(clauses, i)
+        }
+        let pre_case_label = b.create_branch_label()
+        let pre_case_flow = b.pre_switch_case_flow
+        if is_narrowing_switch {
+            pre_case_flow = b.create_flow_switch_clause(pre_case_flow, ast.FlowSwitchClauseData { switch_statement, clause_start, clause_end: i + 1 })
+        }
+        b.add_antecedent(pre_case_label, pre_case_flow)
+        b.add_antecedent(pre_case_label, fallthrough_flow)
+        b.current_flow = b.finish_flow_label(pre_case_label)
+        b.drop_labels(pre_case_label)
+        b.bind(clause)
+        fallthrough_flow = b.current_flow
+        i += 1
+        if b.ast.flow_flags(b.current_flow) & ast.FlowFlags.Unreachable == 0 && i != clauses.count {
+            b.ast.set_fallthrough_flow_node(clause, b.current_flow)
+        }
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_case_or_default_clause(mut b: Binder, node: ast.NodeId) {
+    if b.ast.is_case_clause(node) {
+        let save_current_flow = b.current_flow
+        b.current_flow = b.pre_switch_case_flow
+        b.bind_if_some(b.ast.expression(node))
+        b.current_flow = save_current_flow
+    }
+    b.bind_each(b.ast.nodes_of(b.ast.any_case_or_default_clause_statements(node)))
+}
+
+@inline(never)
+pub fn Binder.bind_expression_statement(mut b: Binder, node: ast.NodeId) {
+    let expression = b.ast.expression_statement_expression(node)
+    let number = b.ast.kind_number(expression)
+    b.bind_of_kind(expression, number)
+    if number == ast.Kind.CallExpression.to_u32() { b.maybe_bind_expression_flow_if_call(expression) }
+}
+
+priv fn Binder.maybe_bind_expression_flow_if_call(mut b: Binder, node: ast.NodeId) {
+    // A top level or comma expression call expression with a dotted function name and at least one argument
+    // is potentially an assertion and is therefore included in the control flow.
+    if !b.ast.is_call_expression(node) { return }
+    let expression = b.ast.call_expression_expression(node)
+    if b.ast.kind(expression) != .SuperKeyword && b.ast.is_dotted_name(expression) {
+        b.current_flow = b.create_flow_call(b.current_flow, node)
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_labeled_statement(mut b: Binder, node: ast.NodeId) {
+    let post_statement_label = b.create_branch_label()
+    let label = b.ast.labeled_statement_label(node)
+    let index = b.active_labels.len()
+    b.active_labels.push(ActiveLabel {
+        break_target: post_statement_label,
+        continue_target: NO_LABEL,
+        name: b.ast.text(label),
+        referenced: false,
+    })
+    b.bind(label)
+    b.bind(b.ast.labeled_statement_statement(node))
+    // Mark the label as unused; the checker will decide whether to report it
+    if !b.active_labels[index].referenced { b.ast.add_flags(label, ast.NodeFlags.Unreachable) }
+    b.active_labels.truncate(index)
+    b.add_antecedent(post_statement_label, b.current_flow)
+    b.current_flow = b.finish_flow_label(post_statement_label)
+    b.drop_labels(post_statement_label)
+}
+
+@inline(never)
+pub fn Binder.bind_prefix_unary_expression_flow(mut b: Binder, node: ast.NodeId) {
+    let operator = b.ast.prefix_unary_expression_operator(node)
+    if operator == .ExclamationToken {
+        let save_true_target = b.current_true_target
+        b.current_true_target = b.current_false_target
+        b.current_false_target = save_true_target
+        b.bind_each_child(node)
+        b.current_false_target = b.current_true_target
+        b.current_true_target = save_true_target
+    } else {
+        b.bind_each_child(node)
+        if operator is .PlusPlusToken | .MinusMinusToken { b.bind_assignment_target_flow(b.ast.prefix_unary_expression_operand(node)) }
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_postfix_unary_expression_flow(mut b: Binder, node: ast.NodeId) {
+    b.bind_each_child(node)
+    if b.ast.postfix_unary_expression_operator(node) is .PlusPlusToken | .MinusMinusToken {
+        b.bind_assignment_target_flow(b.ast.postfix_unary_expression_operand(node))
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_destructuring_assignment_flow(mut b: Binder, node: ast.NodeId) {
+    let left = b.ast.binary_expression_left(node)
+    if b.in_assignment_pattern {
+        b.in_assignment_pattern = false
+        b.bind(b.ast.binary_expression_operator_token(node))
+        b.bind(b.ast.binary_expression_right(node))
+        b.in_assignment_pattern = true
+        b.bind(left)
+        b.bind_if_some(b.ast.binary_expression_type(node))
+    } else {
+        b.in_assignment_pattern = true
+        b.bind(left)
+        b.bind_if_some(b.ast.binary_expression_type(node))
+        b.in_assignment_pattern = false
+        b.bind(b.ast.binary_expression_operator_token(node))
+        b.bind(b.ast.binary_expression_right(node))
+    }
+    b.bind_assignment_target_flow(left)
+}
+
+@inline(never)
+pub fn Binder.bind_binary_expression_flow(mut b: Binder, node: ast.NodeId) {
+    let operator_token = b.ast.binary_expression_operator_token(node)
+    let operator = b.ast.kind(operator_token)
+    if ast.is_logical_or_coalescing_binary_operator(operator) || ast.is_logical_or_coalescing_assignment_operator(operator) {
+        if !is_top_level_logical_expression(b.ast, node) {
+            let (true_target, false_target) = (b.current_true_target, b.current_false_target)
+            return b.bind_logical_like_expression(node, true_target, false_target)
+        }
+        let post_expression_label = b.create_branch_label()
+        let save_current_flow = b.current_flow
+        let save_has_flow_effects = b.has_flow_effects
+        b.has_flow_effects = false
+        b.bind_logical_like_expression(node, post_expression_label, post_expression_label)
+        b.current_flow = if b.has_flow_effects { b.finish_flow_label(post_expression_label) } else { save_current_flow }
+        b.has_flow_effects = b.has_flow_effects || save_has_flow_effects
+        b.drop_labels(post_expression_label)
+        return
+    }
+    let left = b.ast.binary_expression_left(node)
+    let right = b.ast.binary_expression_right(node)
+    b.bind(left)
+    b.bind_if_some(b.ast.binary_expression_type(node))
+    if operator == .CommaToken { b.maybe_bind_expression_flow_if_call(left) }
+    b.bind(operator_token)
+    b.bind(right)
+    if operator == .CommaToken { b.maybe_bind_expression_flow_if_call(right) }
+    if !ast.is_assignment_operator(operator) || b.ast.is_assignment_target(node) { return }
+    b.bind_assignment_target_flow(left)
+    if operator == .EqualsToken
+        && b.ast.is_element_access_expression(left)
+        && b.is_narrowable_operand(b.ast.element_access_expression_expression(left))
+    {
+        b.current_flow = b.create_flow_mutation(ast.FlowFlags.ArrayMutation, b.current_flow, node)
+    }
+}
+
+priv fn Binder.bind_logical_like_expression(mut b: Binder, node: ast.NodeId, true_target: LabelId, false_target: LabelId) {
+    let left = b.ast.binary_expression_left(node)
+    let right = b.ast.binary_expression_right(node)
+    let operator_token = b.ast.binary_expression_operator_token(node)
+    let operator = b.ast.kind(operator_token)
+    let pre_right_label = b.create_branch_label()
+    if operator is .AmpersandAmpersandToken | .AmpersandAmpersandEqualsToken {
+        b.bind_condition(.Some(left), pre_right_label, false_target)
+    } else {
+        b.bind_condition(.Some(left), true_target, pre_right_label)
+    }
+    b.current_flow = b.finish_flow_label(pre_right_label)
+    b.drop_labels(pre_right_label)
+    b.bind(operator_token)
+    if ast.is_logical_or_coalescing_assignment_operator(operator) {
+        b.bind_with_conditional_branches(.Some(right), true_target, false_target)
+        b.bind_assignment_target_flow(left)
+        b.add_conditions(.Some(node), true_target, false_target)
+    } else {
+        b.bind_condition(.Some(right), true_target, false_target)
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_delete_expression_flow(mut b: Binder, node: ast.NodeId) {
+    b.bind_each_child(node)
+    let expression = b.ast.delete_expression_expression(node)
+    if b.ast.is_property_access_expression(expression) { b.bind_assignment_target_flow(expression) }
+}
+
+@inline(never)
+pub fn Binder.bind_conditional_expression_flow(mut b: Binder, node: ast.NodeId) {
+    let true_label = b.create_branch_label()
+    let false_label = b.create_branch_label()
+    let post_expression_label = b.create_branch_label()
+    let save_current_flow = b.current_flow
+    let save_has_flow_effects = b.has_flow_effects
+    b.has_flow_effects = false
+    b.bind_condition(.Some(b.ast.conditional_expression_condition(node)), true_label, false_label)
+    b.current_flow = b.finish_flow_label(true_label)
+    b.bind(b.ast.conditional_expression_question_token(node))
+    b.bind(b.ast.conditional_expression_when_true(node))
+    b.add_antecedent(post_expression_label, b.current_flow)
+    b.current_flow = b.finish_flow_label(false_label)
+    b.bind(b.ast.conditional_expression_colon_token(node))
+    b.bind(b.ast.conditional_expression_when_false(node))
+    b.add_antecedent(post_expression_label, b.current_flow)
+    b.current_flow = if b.has_flow_effects { b.finish_flow_label(post_expression_label) } else { save_current_flow }
+    b.has_flow_effects = b.has_flow_effects || save_has_flow_effects
+    b.drop_labels(true_label)
+}
+
+@inline(never)
+pub fn Binder.bind_variable_declaration_flow(mut b: Binder, node: ast.NodeId) {
+    b.bind_each_child(node)
+    if b.ast.variable_declaration_initializer(node).is_some() || b.ast.is_for_in_or_of_statement(b.ast.up(b.ast.up(node))) {
+        b.bind_initialized_variable_flow(node)
+    }
+}
+
+priv fn Binder.bind_initialized_variable_flow(mut b: Binder, node: ast.NodeId) {
+    if b.ast.name(node) is .Some(name) && b.ast.is_binding_pattern(name) {
+        let elements = b.ast.elements(name)
+        for i in 0..elements.count { b.bind_initialized_variable_flow(b.ast.at(elements, i)) }
+    } else {
+        b.current_flow = b.create_flow_mutation(ast.FlowFlags.Assignment, b.current_flow, node)
+    }
+}
+
+// The part of Go's `bindAccessExpressionFlow`, `bindNonNullExpressionFlow` and `bindCallExpressionFlow` for an optional
+// chain.
+pub fn Binder.bind_optional_chain_flow(mut b: Binder, node: ast.NodeId) {
+    if !is_top_level_logical_expression(b.ast, node) {
+        let (true_target, false_target) = (b.current_true_target, b.current_false_target)
+        return b.bind_optional_chain(node, true_target, false_target)
+    }
+    let post_expression_label = b.create_branch_label()
+    let save_current_flow = b.current_flow
+    let save_has_flow_effects = b.has_flow_effects
+    b.bind_optional_chain(node, post_expression_label, post_expression_label)
+    b.current_flow = if b.has_flow_effects { b.finish_flow_label(post_expression_label) } else { save_current_flow }
+    b.has_flow_effects = b.has_flow_effects || save_has_flow_effects
+    b.drop_labels(post_expression_label)
+}
+
+priv fn Binder.bind_optional_chain(mut b: Binder, node: ast.NodeId, true_target: LabelId, false_target: LabelId) {
+    // For an optional chain, we emulate the behavior of a logical expression:
+    //
+    // a?.b         -> a && a.b
+    // a?.b.c       -> a && a.b.c
+    // a?.b?.c      -> a && a.b && a.b.c
+    // a?.[x = 1]   -> a && a[x = 1]
+    //
+    // To do this we descend through the chain until we reach the root of a chain (the expression with a `?.`)
+    // and build it's CFA graph as if it were the first condition (`a && ...`). Then we bind the rest
+    // of the node as part of the "true" branch, and continue to do so as we ascend back up to the outermost
+    // chain node. We then treat the entire node as the right side of the expression.
+    let expression = core.unwrap(b.ast.expression(node))
+    if b.ast.is_optional_chain_root(node) {
+        let pre_chain_label = b.create_branch_label()
+        b.bind_optional_expression(expression, pre_chain_label, false_target)
+        b.current_flow = b.finish_flow_label(pre_chain_label)
+        b.drop_labels(pre_chain_label)
+    } else {
+        b.bind_optional_expression(expression, true_target, false_target)
+    }
+    let saved_true_target = b.current_true_target
+    let saved_false_target = b.current_false_target
+    b.current_true_target = true_target
+    b.current_false_target = false_target
+    b.bind_optional_chain_rest(node)
+    b.current_true_target = saved_true_target
+    b.current_false_target = saved_false_target
+    if b.ast.is_outermost_optional_chain(node) { b.add_conditions(.Some(node), true_target, false_target) }
+}
+
+priv fn Binder.bind_optional_expression(mut b: Binder, node: ast.NodeId, true_target: LabelId, false_target: LabelId) {
+    b.bind_with_conditional_branches(.Some(node), true_target, false_target)
+    if !b.ast.is_optional_chain(node) || b.ast.is_outermost_optional_chain(node) {
+        b.add_conditions(.Some(node), true_target, false_target)
+    }
+}
+
+priv fn Binder.bind_optional_chain_rest(mut b: Binder, node: ast.NodeId) {
+    match b.ast.kind(node) {
+        .PropertyAccessExpression => {
+            b.bind_if_some(b.ast.property_access_expression_question_dot_token(node))
+            b.bind(b.ast.property_access_expression_name(node))
+        }
+        .ElementAccessExpression => {
+            b.bind_if_some(b.ast.element_access_expression_question_dot_token(node))
+            b.bind(b.ast.element_access_expression_argument_expression(node))
+        }
+        .CallExpression => {
+            b.bind_if_some(b.ast.call_expression_question_dot_token(node))
+            b.bind_node_list(b.ast.call_expression_type_arguments(node))
+            b.bind_each(b.ast.arguments(node))
+        }
+        _ => ()
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_call_expression_flow(mut b: Binder, node: ast.NodeId) {
+    let expression = b.ast.call_expression_expression(node)
+    if b.ast.is_optional_chain(node) {
+        b.bind_optional_chain_flow(node)
+    } else if b.ast.kind(b.ast.skip_parentheses(expression)) is .FunctionExpression | .ArrowFunction {
+        // If the target of the call expression is a function expression or arrow function we have
+        // an immediately invoked function expression (IIFE). Initialize the flowNode property to
+        // the current control flow (which includes evaluation of the IIFE arguments).
+        b.bind_node_list(b.ast.call_expression_type_arguments(node))
+        b.bind_each(b.ast.arguments(node))
+        b.bind(expression)
+    } else {
+        b.bind_each_child(node)
+        if b.ast.kind(expression) == .SuperKeyword { b.current_flow = b.create_flow_call(b.current_flow, node) }
+    }
+    if !b.ast.is_property_access_expression(expression) { return }
+    let name = b.ast.property_access_expression_name(expression)
+    if b.ast.is_identifier(name)
+        && b.ast.is_push_or_unshift_identifier(name)
+        && b.is_narrowable_operand(b.ast.property_access_expression_expression(expression))
+    {
+        b.current_flow = b.create_flow_mutation(ast.FlowFlags.ArrayMutation, b.current_flow, node)
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_binding_element_flow(mut b: Binder, node: ast.NodeId) {
+    // When evaluating a binding pattern, the initializer is evaluated before the binding pattern, per:
+    // - https://tc39.es/ecma262/#sec-destructuring-binding-patterns-runtime-semantics-iteratorbindinginitialization
+    //   - `BindingElement: BindingPattern Initializer?`
+    // - https://tc39.es/ecma262/#sec-runtime-semantics-keyedbindinginitialization
+    //   - `BindingElement: BindingPattern Initializer?`
+    b.bind_if_some(b.ast.binding_element_dot_dot_dot_token(node))
+    b.bind_if_some(b.ast.binding_element_property_name(node))
+    b.bind_initializer(b.ast.binding_element_initializer(node))
+    b.bind_if_some(b.ast.binding_element_name(node))
+}
+
+@inline(never)
+pub fn Binder.bind_parameter_flow(mut b: Binder, node: ast.NodeId) {
+    b.bind_node_list(b.ast.parameter_declaration_modifiers(node))
+    b.bind_if_some(b.ast.parameter_declaration_dot_dot_dot_token(node))
+    b.bind_if_some(b.ast.parameter_declaration_question_token(node))
+    b.bind_if_some(b.ast.parameter_declaration_type(node))
+    b.bind_initializer(b.ast.parameter_declaration_initializer(node))
+    b.bind(b.ast.parameter_declaration_name(node))
+}
+
+// a BindingElement/Parameter does not have side effects if initializers are not evaluated and used. (see GH#49759)
+priv fn Binder.bind_initializer(mut b: Binder, node: Option<ast.NodeId>) {
+    let .Some(given) = node else { return }
+    let entry_flow = b.current_flow
+    b.bind(given)
+    if entry_flow == b.unreachable_flow || entry_flow == b.current_flow { return }
+    let exit_flow = b.create_branch_label()
+    b.add_antecedent(exit_flow, entry_flow)
+    b.add_antecedent(exit_flow, b.current_flow)
+    b.current_flow = b.finish_flow_label(exit_flow)
+    b.drop_labels(exit_flow)
+}
+
+priv fn is_statement_condition<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> bool {
+    let parent = a.up(node)
+    match a.kind(parent) {
+        .IfStatement | .WhileStatement | .DoStatement => a.expression(parent) == .Some(node),
+        .ForStatement => a.for_statement_condition(parent) == .Some(node),
+        .ConditionalExpression => a.conditional_expression_condition(parent) == node,
+        _ => false,
+    }
+}
+
+priv fn is_top_level_logical_expression<S: ast.TreeStore>(a: ast.Ast<S>, start: ast.NodeId) -> bool {
+    let node = start
+    let parent = a.up(node)
+    while a.is_parenthesized_expression(parent)
+        || a.is_prefix_unary_expression(parent) && a.prefix_unary_expression_operator(parent) == .ExclamationToken
+    {
+        node = parent
+        parent = a.up(node)
+    }
+    !is_statement_condition(a, node)
+        && !a.is_logical_expression(parent)
+        && !(a.is_optional_chain(parent) && a.expression(parent) == .Some(node))
+}

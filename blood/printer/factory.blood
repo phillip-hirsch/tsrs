@@ -1,0 +1,799 @@
+/// Go `factory.go`. Go's `NodeFactory` has a pointer to the emit context. Here the emit context has the functions
+/// itself.
+namespace printer
+
+/// Go `f.NewNodeList`.
+pub fn EmitContext.new_node_list(mut e: EmitContext, nodes: [ast.NodeId]) -> ast.ListId { e.own.new_list(core.TextRange.UNDEFINED, nodes) }
+
+/// Go `f.NewBlock(f.NewNodeList(statements), multiLine)`.
+pub fn EmitContext.new_block_of(mut e: EmitContext, statements: [ast.NodeId], multi_line: bool) -> ast.NodeId {
+    let list = e.new_node_list(statements)
+    e.own.new_block(list, multi_line)
+}
+
+// Nodes with a text that is not in `own` yet.
+
+pub fn EmitContext.new_identifier(mut e: EmitContext, text: [u8]) -> ast.NodeId {
+    let interned = e.own.intern(text)
+    e.own.new_identifier(interned)
+}
+
+/// Go's `NewIdentifier(node.Text())`. The text need not be read, and is not copied if `node` is of `own`.
+pub fn EmitContext.new_identifier_from(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
+    if e.at(f).is_identifier(node) { return e.own.new_same_identifier(f, node) }
+    let text = e.own.text_from(f, e.at(f).text(node))
+    e.own.new_identifier(text)
+}
+
+pub fn EmitContext.new_string_literal(mut e: EmitContext, text: [u8]) -> ast.NodeId {
+    let interned = e.own.intern(text)
+    e.own.new_string_literal(interned, ast.TokenFlags.None)
+}
+
+pub fn EmitContext.new_numeric_literal(mut e: EmitContext, value: u64) -> ast.NodeId {
+    let text = e.own.intern("$value")
+    e.own.new_numeric_literal(text, ast.TokenFlags.None)
+}
+
+/// `private_name` is for `newGeneratedPrivateIdentifier`.
+priv fn EmitContext.new_generated(mut e: EmitContext, f: Option<view ast.ForestReader>, private_name: bool, kind: u32, move text: core.Text, node: Option<ast.NodeId>, options: AutoGenerateOptions) -> ast.NodeId {
+    e.next_auto_generate_id += 1
+    let id = e.next_auto_generate_id
+    if text.is_empty() {
+        let base: Vec<u8> = []
+        if node is .Some(n) && f is .Some(forest) {
+            let a = e.at(forest)
+            if a.is_member_name(n) { base.push_bytes(a.bytes(a.text(n))) } else {
+                let id = e.get_node_for_generated_name_worker(forest, n, id).ix
+                base.push_str("(generated@$id)")
+            }
+        } else {
+            base.push_str("(auto@$id)")
+        }
+        text = e.own.intern(format_generated_name(private_name, e.own.raw_bytes(options.prefix), base, e.own.raw_bytes(options.suffix)))
+    } else {
+        assert(!private_name || e.own.raw_bytes(text)[0] == '#') // First character of private identifier must be #
+    }
+    let name = if private_name { e.own.new_private_identifier(text) } else { e.own.new_identifier(text) }
+    e.set_auto_generate(name, AutoGenerateInfo {
+        id,
+        flags: kind | (options.flags & ~GeneratedIdentifierFlags.KindMask),
+        prefix: options.prefix,
+        suffix: options.suffix,
+        node,
+    })
+    name
+}
+
+/// Allocates a new temp variable name, but does not record it in the environment. It is recommended to pass this to
+/// either `add_variable_declaration` or `add_lexical_declaration` to ensure it is properly tracked, if you are not
+/// otherwise handling it yourself.
+pub fn EmitContext.new_temp_variable(mut e: EmitContext) -> ast.NodeId { e.new_temp_variable_ex(AutoGenerateOptions {}) }
+
+pub fn EmitContext.new_temp_variable_ex(mut e: EmitContext, options: AutoGenerateOptions) -> ast.NodeId {
+    e.new_generated(.None, false, GeneratedIdentifierFlags.Auto, core.Text.EMPTY, .None, options)
+}
+
+/// Allocates a new loop variable name.
+pub fn EmitContext.new_loop_variable(mut e: EmitContext) -> ast.NodeId { e.new_loop_variable_ex(AutoGenerateOptions {}) }
+
+pub fn EmitContext.new_loop_variable_ex(mut e: EmitContext, options: AutoGenerateOptions) -> ast.NodeId {
+    e.new_generated(.None, false, GeneratedIdentifierFlags.Loop, core.Text.EMPTY, .None, options)
+}
+
+/// Allocates a new unique name based on the provided text.
+pub fn EmitContext.new_unique_name(mut e: EmitContext, text: [u8]) -> ast.NodeId { e.new_unique_name_ex(text, AutoGenerateOptions {}) }
+
+pub fn EmitContext.new_unique_name_ex(mut e: EmitContext, text: [u8], options: AutoGenerateOptions) -> ast.NodeId {
+    let interned = e.own.intern(text)
+    e.new_generated(.None, false, GeneratedIdentifierFlags.Unique, interned, .None, options)
+}
+
+/// Allocates a new unique name based on the provided node.
+pub fn EmitContext.new_generated_name_for_node(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
+    e.new_generated_name_for_node_ex(f, node, AutoGenerateOptions {})
+}
+
+pub fn EmitContext.new_generated_name_for_node_ex(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, options: AutoGenerateOptions) -> ast.NodeId {
+    e.new_generated(.Some(f), false, GeneratedIdentifierFlags.Node, core.Text.EMPTY, .Some(node), options.for_node())
+}
+
+priv fn AutoGenerateOptions.for_node(options: AutoGenerateOptions) -> AutoGenerateOptions {
+    if options.prefix.is_empty() && options.suffix.is_empty() { return options }
+    AutoGenerateOptions { flags: options.flags | GeneratedIdentifierFlags.Optimistic, ..options }
+}
+
+/// Allocates a new unique private name based on the provided text.
+pub fn EmitContext.new_unique_private_name(mut e: EmitContext, text: [u8]) -> ast.NodeId { e.new_unique_private_name_ex(text, AutoGenerateOptions {}) }
+
+pub fn EmitContext.new_unique_private_name_ex(mut e: EmitContext, text: [u8], options: AutoGenerateOptions) -> ast.NodeId {
+    let interned = e.own.intern(text)
+    e.new_generated(.None, true, GeneratedIdentifierFlags.Unique, interned, .None, options)
+}
+
+/// Allocates a new unique private name based on the provided node.
+pub fn EmitContext.new_generated_private_name_for_node(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
+    e.new_generated_private_name_for_node_ex(f, node, AutoGenerateOptions {})
+}
+
+pub fn EmitContext.new_generated_private_name_for_node_ex(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, options: AutoGenerateOptions) -> ast.NodeId {
+    e.new_generated(.Some(f), true, GeneratedIdentifierFlags.Node, core.Text.EMPTY, .Some(node), options.for_node())
+}
+
+/// Allocates a new StringLiteral whose source text is derived from the provided node. This is often used to create a
+/// string representation of an Identifier or NumericLiteral.
+pub fn EmitContext.new_string_literal_from_node(mut e: EmitContext, f: ast.ForestReader, text_source_node: ast.NodeId) -> ast.NodeId {
+    let a = e.at(f)
+    let text: Vec<u8> = []
+    match a.kind(text_source_node) {
+        .Identifier | .PrivateIdentifier | .StringLiteral | .NumericLiteral | .BigIntLiteral | .NoSubstitutionTemplateLiteral | .TemplateHead | .TemplateMiddle
+            | .TemplateTail | .RegularExpressionLiteral => text.push_bytes(a.bytes(a.text(text_source_node)))
+        .JsxNamespacedName => a.push_jsx_namespaced_name(text_source_node, mut text)
+        _ => ()
+    }
+    let node = e.new_string_literal(text)
+    e.set_text_source(node, text_source_node)
+    node
+}
+
+pub fn EmitContext.new_this_expression(mut e: EmitContext) -> ast.NodeId { e.own.new_keyword_expression(.ThisKeyword) }
+priv fn EmitContext.new_true_expression(mut e: EmitContext) -> ast.NodeId { e.own.new_keyword_expression(.TrueKeyword) }
+priv fn EmitContext.new_false_expression(mut e: EmitContext) -> ast.NodeId { e.own.new_keyword_expression(.FalseKeyword) }
+
+priv fn EmitContext.new_operation(mut e: EmitContext, left: ast.NodeId, operator: ast.Kind, right: ast.NodeId) -> ast.NodeId {
+    let token = e.own.new_token(operator)
+    e.own.new_binary_expression(.None, left, .None, token, right)
+}
+
+pub fn EmitContext.new_comma_expression(mut e: EmitContext, left: ast.NodeId, right: ast.NodeId) -> ast.NodeId { e.new_operation(left, .CommaToken, right) }
+pub fn EmitContext.new_assignment_expression(mut e: EmitContext, left: ast.NodeId, right: ast.NodeId) -> ast.NodeId { e.new_operation(left, .EqualsToken, right) }
+pub fn EmitContext.new_logical_or_expression(mut e: EmitContext, left: ast.NodeId, right: ast.NodeId) -> ast.NodeId { e.new_operation(left, .BarBarToken, right) }
+pub fn EmitContext.new_logical_and_expression(mut e: EmitContext, left: ast.NodeId, right: ast.NodeId) -> ast.NodeId { e.new_operation(left, .AmpersandAmpersandToken, right) }
+pub fn EmitContext.new_strict_equality_expression(mut e: EmitContext, left: ast.NodeId, right: ast.NodeId) -> ast.NodeId { e.new_operation(left, .EqualsEqualsEqualsToken, right) }
+pub fn EmitContext.new_strict_inequality_expression(mut e: EmitContext, left: ast.NodeId, right: ast.NodeId) -> ast.NodeId { e.new_operation(left, .ExclamationEqualsEqualsToken, right) }
+
+pub fn EmitContext.new_void_zero_expression(mut e: EmitContext) -> ast.NodeId {
+    let zero = e.new_numeric_literal(0)
+    e.own.new_void_expression(zero)
+}
+
+priv fn flatten_comma_element<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId, mut expressions: Vec<ast.NodeId>) {
+    if a.is_binary_expression(node) && a.node_is_synthesized(node) && a.kind(a.binary_expression_operator_token(node)) == .CommaToken {
+        flatten_comma_element(a, a.binary_expression_left(node), mut expressions)
+        flatten_comma_element(a, a.binary_expression_right(node), mut expressions)
+    } else {
+        expressions.push(node)
+    }
+}
+
+/// Converts a slice of expressions into a single comma-delimited expression, or `.None` if there are none.
+pub fn EmitContext.inline_expressions(mut e: EmitContext, f: ast.ForestReader, expressions: [ast.NodeId]) -> Option<ast.NodeId> {
+    if expressions.is_empty() { return .None }
+    if expressions.len() == 1 { return .Some(expressions[0]) }
+    let flat: Vec<ast.NodeId> = []
+    for expression in expressions { flatten_comma_element(e.at(f), expression, mut flat) }
+    let expression = flat[0]
+    for i in 1..flat.len() { expression = e.new_comma_expression(expression, flat[i]) }
+    .Some(expression)
+}
+
+priv fn EmitContext.create_entity_name_from_expression(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
+    let a = e.at(f)
+    if a.is_identifier(node) { return e.deep_clone_node(f, node) }
+    let (expression, name) = (a.property_access_expression_expression(node), a.property_access_expression_name(node))
+    assert(a.is_identifier(name))
+    let left = e.create_entity_name_from_expression(f, expression)
+    let right = e.deep_clone_node(f, name)
+    e.own.new_qualified_name(left, right)
+}
+
+priv fn EmitContext.create_expression_from_entity_name(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
+    let a = e.at(f)
+    if !a.is_qualified_name(node) { return e.clone_with_parent(f, node) }
+    let (left, right, loc) = (a.qualified_name_left(node), a.qualified_name_right(node), a.loc(node))
+    let expression = e.create_expression_from_entity_name(f, left)
+    let name = e.clone_with_parent(f, right)
+    let access = e.own.new_property_access_expression(expression, .None, name, ast.NodeFlags.None)
+    e.own.set_loc(access, loc)
+    access
+}
+
+priv fn EmitContext.clone_with_parent(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
+    let clone = e.clone_node(f, node)
+    let parent = e.at(f).parent(node)
+    // TODO(rbuckton): Does this need to be parented?
+    e.own.set_parent(clone, parent)
+    clone
+}
+
+priv fn EmitContext.restore_enclosing_label(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, outermost_labeled_statement: Option<ast.NodeId>) -> ast.NodeId {
+    let .Some(outermost) = outermost_labeled_statement else { return node }
+    let a = e.at(f)
+    let (label, statement) = (a.labeled_statement_label(outermost), a.labeled_statement_statement(outermost))
+    let inner_label = if a.is_labeled_statement(statement) { e.restore_enclosing_label(f, node, .Some(statement)) } else { node }
+    e.update_labeled_statement(f, outermost, label, inner_label)
+}
+
+/// Creates a statement to bind the iteration value.
+priv fn EmitContext.create_for_of_binding_statement(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, bound_value: ast.NodeId) -> ast.NodeId {
+    let a = e.at(f)
+    let (loc, flags) = (a.loc(node), a.flags(node))
+    if a.is_variable_declaration_list(node) {
+        let first_declaration = a.at(a.nodes_of(a.variable_declaration_list_declarations(node)), 0)
+        let name = a.variable_declaration_name(first_declaration)
+        let updated_declaration = e.update_variable_declaration(f, first_declaration, name, .None, .None, .Some(bound_value))
+        let declarations = e.new_node_list([updated_declaration])
+        let list = e.update_variable_declaration_list(f, node, declarations, flags)
+        let statement = e.own.new_variable_statement(.None, list)
+        e.own.set_loc(statement, loc)
+        return statement
+    }
+    let updated_expression = e.new_assignment_expression(node, bound_value)
+    e.own.set_loc(updated_expression, loc)
+    let statement = e.own.new_expression_statement(updated_expression)
+    e.own.set_loc(statement, loc)
+    statement
+}
+
+pub fn EmitContext.new_type_check(mut e: EmitContext, value: ast.NodeId, tag: str) -> ast.NodeId {
+    if tag == "null" {
+        let null_keyword = e.own.new_keyword_expression(.NullKeyword)
+        return e.new_strict_equality_expression(value, null_keyword)
+    }
+    if tag == "undefined" {
+        let zero = e.new_void_zero_expression()
+        return e.new_strict_equality_expression(value, zero)
+    }
+    let kind = e.own.new_type_of_expression(value)
+    let text = e.new_string_literal(tag)
+    e.new_strict_equality_expression(kind, text)
+}
+
+/// A call without `?.` and type arguments.
+priv fn EmitContext.new_call(mut e: EmitContext, callee: ast.NodeId, arguments: [ast.NodeId], flags: u32) -> ast.NodeId {
+    let list = e.new_node_list(arguments)
+    e.own.new_call_expression(callee, .None, .None, list, flags)
+}
+
+priv fn EmitContext.new_property_access(mut e: EmitContext, object: ast.NodeId, name: ast.NodeId) -> ast.NodeId {
+    e.own.new_property_access_expression(object, .None, name, ast.NodeFlags.None)
+}
+
+pub fn EmitContext.new_method_call(mut e: EmitContext, f: ast.ForestReader, object: ast.NodeId, method_name: ast.NodeId, arguments_list: [ast.NodeId]) -> ast.NodeId {
+    // Preserve the optionality of `object`.
+    let a = e.at(f)
+    let flags = if a.is_call_expression(object) { a.flags(object) & ast.NodeFlags.OptionalChain } else { ast.NodeFlags.None }
+    let method = e.new_property_access(object, method_name)
+    e.new_call(method, arguments_list, flags)
+}
+
+pub fn EmitContext.new_global_method_call(mut e: EmitContext, global_object_name: str, method_name: str, arguments_list: [ast.NodeId]) -> ast.NodeId {
+    let object = e.new_identifier(global_object_name)
+    let name = e.new_identifier(method_name)
+    let method = e.new_property_access(object, name)
+    e.new_call(method, arguments_list, ast.NodeFlags.None)
+}
+
+/// A call of the method `name` whose first argument is `first`.
+priv fn EmitContext.new_method_call_with(mut e: EmitContext, f: ast.ForestReader, target: ast.NodeId, name: str, first: ast.NodeId, arguments_list: [ast.NodeId]) -> ast.NodeId {
+    let args: Vec<ast.NodeId> = [first]
+    for argument in arguments_list { args.push(argument) }
+    let name_node = e.new_identifier(name)
+    e.new_method_call(f, target, name_node, args)
+}
+
+pub fn EmitContext.new_function_call_call(mut e: EmitContext, f: ast.ForestReader, target: ast.NodeId, this_arg: ast.NodeId, arguments_list: [ast.NodeId]) -> ast.NodeId {
+    e.new_method_call_with(f, target, "call", this_arg, arguments_list)
+}
+
+pub fn EmitContext.new_array_slice_call(mut e: EmitContext, f: ast.ForestReader, array: ast.NodeId, start: u64) -> ast.NodeId {
+    let args: Vec<ast.NodeId> = []
+    if start != 0 { args.push(e.new_numeric_literal(start)) }
+    let name = e.new_identifier("slice")
+    e.new_method_call(f, array, name, args)
+}
+
+/// Determines whether a node is a parenthesized expression that can be ignored when recreating outer expressions.
+///
+/// A parenthesized expression can be ignored when all of the following are true:
+///
+/// - Its `pos` and `end` are `core.NO_POS`
+/// - It does not have a custom source map range
+/// - It does not have a custom comment range
+/// - It does not have synthetic leading or trailing comments
+///
+/// If an outermost parenthesized expression is ignored, but the containing expression requires parentheses around
+/// the expression to maintain precedence, a new parenthesized expression should be created automatically when
+/// the containing expression is created/updated.
+priv fn EmitContext.is_ignorable_paren(e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> bool {
+    let a = e.at(f)
+    a.is_parenthesized_expression(node) && a.node_is_synthesized(node) && ast.range_is_synthesized(e.source_map_range(f, node)) && ast.range_is_synthesized(e.comment_range(f, node))
+}
+
+priv fn EmitContext.update_outer_expression(mut e: EmitContext, f: ast.ForestReader, outer: ast.NodeId, expression: ast.NodeId) -> ast.NodeId {
+    let a = e.at(f)
+    match a.kind(outer) {
+        .ParenthesizedExpression => e.update_parenthesized_expression(f, outer, expression)
+        .TypeAssertionExpression => e.update_type_assertion(f, outer, a.type_assertion_type(outer), expression)
+        .AsExpression => e.update_as_expression(f, outer, expression, a.as_expression_type(outer))
+        .SatisfiesExpression => e.update_satisfies_expression(f, outer, expression, a.satisfies_expression_type(outer))
+        .NonNullExpression => e.update_non_null_expression(f, outer, expression, a.flags(outer))
+        .ExpressionWithTypeArguments => e.update_expression_with_type_arguments(f, outer, expression, a.expression_with_type_arguments_type_arguments(outer))
+        .PartiallyEmittedExpression => e.update_partially_emitted_expression(f, outer, expression)
+        _ => core.unreachable() // Unexpected outer expression kind
+    }
+}
+
+pub fn EmitContext.restore_outer_expressions(mut e: EmitContext, f: ast.ForestReader, outer_expression: Option<ast.NodeId>, inner_expression: ast.NodeId, kinds: u32) -> ast.NodeId {
+    let .Some(outer) = outer_expression else { return inner_expression }
+    if !e.at(f).is_outer_expression(outer, kinds) || e.is_ignorable_paren(f, outer) { return inner_expression }
+    let restored = e.restore_outer_expressions(f, e.at(f).expression(outer), inner_expression, ast.OuterExpressionKinds.All)
+    e.update_outer_expression(f, outer, restored)
+}
+
+/// Ensures `"use strict"` is the first statement of a slice of statements.
+pub fn EmitContext.ensure_use_strict(mut e: EmitContext, f: ast.ForestReader, statements: [ast.NodeId]) -> Vec<ast.NodeId> {
+    let a = e.at(f)
+    if !statements.is_empty() && a.is_prologue_directive(statements[0]) && a.text_is(a.text(core.unwrap(a.expression(statements[0]))), "use strict") { return statements.to_vec() }
+    let text = e.new_string_literal("use strict")
+    let result: Vec<ast.NodeId> = [e.own.new_expression_statement(text)]
+    for statement in statements { result.push(statement) }
+    result
+}
+
+/// Splits a slice of statements into two parts: standard prologue statements and the rest of the statements. Returns
+/// where the second one starts.
+pub fn EmitContext.split_standard_prologue(e: EmitContext, f: ast.ForestReader, source: [ast.NodeId]) -> u64 {
+    source.find_index({ n => !e.at(f).is_prologue_directive(n) }) ?? source.len()
+}
+
+/// Splits a slice of statements into two parts: custom prologue statements (e.g., with `EmitFlags.CustomPrologue` set)
+/// and the rest of the statements. Returns where the second one starts.
+/// NOTE: That is 0 if all are custom prologue statements, as in Go.
+pub fn EmitContext.split_custom_prologue(e: EmitContext, f: ast.ForestReader, source: [ast.NodeId]) -> u64 {
+    source.find_index({ n => e.at(f).is_prologue_directive(n) || !e.is_custom_prologue(n) }) ?? 0
+}
+
+@derive(Copy)
+pub struct NameOptions {
+    pub allow_comments: bool = false // indicates whether comments may be emitted for the name.
+    pub allow_source_maps: bool = false // indicates whether source maps may be emitted for the name.
+}
+
+@derive(Copy)
+pub struct AssignedNameOptions {
+    pub allow_comments: bool = false // indicates whether comments may be emitted for the name.
+    pub allow_source_maps: bool = false // indicates whether source maps may be emitted for the name.
+    /// indicates whether the assigned name of a declaration shouldn't be considered.
+    pub ignore_assigned_name: bool = false
+}
+
+priv fn EmitContext.get_name(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, emit_flags: u32, options: AssignedNameOptions) -> ast.NodeId {
+    let a = e.at(f)
+    let node_name = if options.ignore_assigned_name { a.get_non_assigned_name_of_declaration(node) } else { a.get_name_of_declaration(node) }
+    let .Some(node_name) = node_name else { return e.new_generated_name_for_node(f, node) }
+    let name = e.clone_node(f, node_name)
+    let flags = emit_flags
+    if !options.allow_comments { flags |= EmitFlags.NoComments }
+    if !options.allow_source_maps { flags |= EmitFlags.NoSourceMap }
+    e.add_emit_flags(name, flags)
+    name
+}
+
+/// Gets the local name of a declaration. This is primarily used for declarations that can be referred to by name in the
+/// declaration's immediate scope (classes, enums, namespaces). A local name will *never* be prefixed with a module or
+/// namespace export modifier like "exports." when emitted as an expression.
+pub fn EmitContext.get_local_name(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId { e.get_local_name_ex(f, node, AssignedNameOptions {}) }
+
+pub fn EmitContext.get_local_name_ex(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, options: AssignedNameOptions) -> ast.NodeId { e.get_name(f, node, EmitFlags.LocalName, options) }
+
+/// Gets the export name of a declaration. This is primarily used for declarations that can be
+/// referred to by name in the declaration's immediate scope (classes, enums, namespaces). An
+/// export name will *always* be prefixed with a module or namespace export modifier like
+/// `"exports."` when emitted as an expression if the name points to an exported symbol.
+pub fn EmitContext.get_export_name(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId { e.get_export_name_ex(f, node, AssignedNameOptions {}) }
+
+pub fn EmitContext.get_export_name_ex(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, options: AssignedNameOptions) -> ast.NodeId { e.get_name(f, node, EmitFlags.ExportName, options) }
+
+/// Gets the name of a declaration to use during emit.
+pub fn EmitContext.get_declaration_name(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId { e.get_declaration_name_ex(f, node, NameOptions {}) }
+
+priv fn EmitContext.get_declaration_name_ex(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, options: NameOptions) -> ast.NodeId {
+    e.get_name(f, node, EmitFlags.None, AssignedNameOptions { allow_comments: options.allow_comments, allow_source_maps: options.allow_source_maps })
+}
+
+pub fn EmitContext.get_namespace_member_name(mut e: EmitContext, f: ast.ForestReader, ns: ast.NodeId, member: ast.NodeId, options: NameOptions) -> ast.NodeId {
+    let name = if e.has_auto_generate_info(member) { member } else { e.clone_node(f, member) }
+    let qualified_name = e.new_property_access(ns, name)
+    e.assign_comment_and_source_map_ranges(f, qualified_name, name)
+    if !options.allow_comments { e.add_emit_flags(qualified_name, EmitFlags.NoComments) }
+    if !options.allow_source_maps { e.add_emit_flags(qualified_name, EmitFlags.NoSourceMap) }
+    qualified_name
+}
+
+/// Gets the export name of a declaration for use in expressions.
+///
+/// An export name will *always* be prefixed with a module or namespace export modifier like
+/// `"exports."` when emitted as an expression if the name points to an exported symbol.
+pub fn EmitContext.get_external_module_or_namespace_export_name(mut e: EmitContext, f: ast.ForestReader, ns: Option<ast.NodeId>, node: ast.NodeId, options: NameOptions) -> ast.NodeId {
+    if ns is .Some(given) && e.at(f).has_syntactic_modifier(node, ast.ModifierFlags.Export) {
+        let name = e.get_declaration_name_ex(f, node, options)
+        return e.get_namespace_member_name(f, given, name, options)
+    }
+    e.get_export_name_ex(f, node, AssignedNameOptions { allow_comments: options.allow_comments, allow_source_maps: options.allow_source_maps })
+}
+
+/// Allocates a new Identifier representing a reference to a helper function.
+priv fn EmitContext.new_unscoped_helper_name(mut e: EmitContext, name: str) -> ast.NodeId {
+    let node = e.new_identifier(name)
+    e.set_emit_flags(node, EmitFlags.HelperName)
+    node
+}
+
+/// Requests `helper` and calls it.
+priv fn EmitContext.new_helper_call(mut e: EmitContext, helper: EmitHelper, arguments: [ast.NodeId]) -> ast.NodeId {
+    e.request_emit_helper(helper)
+    let name = e.new_unscoped_helper_name(helper.import_name())
+    e.new_call(name, arguments, ast.NodeFlags.None)
+}
+
+// TypeScript Helpers
+
+pub fn EmitContext.new_decorate_helper(mut e: EmitContext, decorator_expressions: [ast.NodeId], target: ast.NodeId, member_name: Option<ast.NodeId>, descriptor: Option<ast.NodeId>) -> ast.NodeId {
+    let list = e.new_node_list(decorator_expressions)
+    let arguments: Vec<ast.NodeId> = [e.own.new_array_literal_expression(list, true), target]
+    if member_name is .Some(name) {
+        arguments.push(name)
+        if descriptor is .Some(given) { arguments.push(given) }
+    }
+    e.new_helper_call(.Decorate, arguments)
+}
+
+pub fn EmitContext.new_metadata_helper(mut e: EmitContext, metadata_key: [u8], metadata_value: ast.NodeId) -> ast.NodeId {
+    let key = e.new_string_literal(metadata_key)
+    e.new_helper_call(.Metadata, [key, metadata_value])
+}
+
+pub fn EmitContext.new_param_helper(mut e: EmitContext, expression: ast.NodeId, parameter_offset: u64, location: core.TextRange) -> ast.NodeId {
+    let offset = e.new_numeric_literal(parameter_offset)
+    let helper = e.new_helper_call(.Param, [offset, expression])
+    e.own.set_loc(helper, location)
+    helper
+}
+
+// ESNext Helpers
+
+pub fn EmitContext.new_add_disposable_resource_helper(mut e: EmitContext, env_binding: ast.NodeId, value: ast.NodeId, is_async: bool) -> ast.NodeId {
+    let flag = e.own.new_keyword_expression(if is_async { .TrueKeyword } else { .FalseKeyword })
+    e.new_helper_call(.AddDisposableResource, [env_binding, value, flag])
+}
+
+pub fn EmitContext.new_dispose_resources_helper(mut e: EmitContext, env_binding: ast.NodeId) -> ast.NodeId { e.new_helper_call(.DisposeResources, [env_binding]) }
+
+// Class Fields Helpers
+
+@derive(Copy, Eq)
+priv enum PrivateIdentifierKind {
+    Field
+    Method
+    Accessor
+    Untransformed
+}
+
+priv fn PrivateIdentifierKind.text(k: PrivateIdentifierKind) -> str {
+    match k {
+        .Field => "f"
+        .Method => "m"
+        .Accessor => "a"
+        .Untransformed => "untransformed"
+    }
+}
+
+pub fn EmitContext.new_class_private_field_get_helper(mut e: EmitContext, receiver: ast.NodeId, state: ast.NodeId, kind: PrivateIdentifierKind, function: Option<ast.NodeId>) -> ast.NodeId {
+    let args: Vec<ast.NodeId> = [receiver, state, e.new_string_literal(kind.text())]
+    if function is .Some(given) { args.push(given) }
+    e.new_helper_call(.ClassPrivateFieldGet, args)
+}
+
+pub fn EmitContext.new_class_private_field_set_helper(mut e: EmitContext, receiver: ast.NodeId, state: ast.NodeId, value: ast.NodeId, kind: PrivateIdentifierKind, function: Option<ast.NodeId>) -> ast.NodeId {
+    let args: Vec<ast.NodeId> = [receiver, state, value, e.new_string_literal(kind.text())]
+    if function is .Some(given) { args.push(given) }
+    e.new_helper_call(.ClassPrivateFieldSet, args)
+}
+
+pub fn EmitContext.new_class_private_field_in_helper(mut e: EmitContext, state: ast.NodeId, receiver: ast.NodeId) -> ast.NodeId { e.new_helper_call(.ClassPrivateFieldIn, [state, receiver]) }
+
+/// Creates `Object.defineProperty(target, name, descriptor)`.
+pub fn EmitContext.new_object_define_property_call(mut e: EmitContext, target: ast.NodeId, name: ast.NodeId, descriptor: ast.NodeId) -> ast.NodeId {
+    e.new_global_method_call("Object", "defineProperty", [target, name, descriptor])
+}
+
+/// Creates `Reflect.get(target, propertyKey, receiver)`.
+pub fn EmitContext.new_reflect_get_call(mut e: EmitContext, target: ast.NodeId, property_key: ast.NodeId, receiver: ast.NodeId) -> ast.NodeId {
+    e.new_global_method_call("Reflect", "get", [target, property_key, receiver])
+}
+
+/// Creates `Reflect.set(target, propertyKey, value, receiver)`.
+pub fn EmitContext.new_reflect_set_call(mut e: EmitContext, target: ast.NodeId, property_key: ast.NodeId, value: ast.NodeId, receiver: ast.NodeId) -> ast.NodeId {
+    e.new_global_method_call("Reflect", "set", [target, property_key, value, receiver])
+}
+
+/// Creates `target.bind(thisArg, ...args)`.
+pub fn EmitContext.new_function_bind_call(mut e: EmitContext, f: ast.ForestReader, target: ast.NodeId, this_arg: ast.NodeId, arguments_list: [ast.NodeId]) -> ast.NodeId {
+    e.new_method_call_with(f, target, "bind", this_arg, arguments_list)
+}
+
+priv fn EmitContext.new_plain_arrow_function(mut e: EmitContext, parameters: [ast.NodeId], body: ast.NodeId) -> ast.NodeId {
+    let list = e.new_node_list(parameters)
+    e.own.new_arrow_function(.None, .None, .Some(list), .None, .None, .None, .Some(body))
+}
+
+/// Creates `(() => { ...statements })()`, an immediately invoked arrow function.
+pub fn EmitContext.new_immediately_invoked_arrow_function(mut e: EmitContext, statements: [ast.NodeId]) -> ast.NodeId {
+    let body = e.new_block_of(statements, true)
+    let arrow = e.new_plain_arrow_function([], body)
+    let callee = e.own.new_parenthesized_expression(arrow)
+    e.new_call(callee, [], ast.NodeFlags.None)
+}
+
+/// Creates `export default <expression>;`.
+pub fn EmitContext.new_export_default(mut e: EmitContext, expression: ast.NodeId) -> ast.NodeId { e.own.new_export_assignment(.None, false, .None, expression) }
+
+/// Creates `export { <name> };`.
+pub fn EmitContext.new_external_module_export(mut e: EmitContext, name: ast.NodeId) -> ast.NodeId {
+    let specifier = e.own.new_export_specifier(false, .None, name)
+    let list = e.new_node_list([specifier])
+    let named_exports = e.own.new_named_exports(list)
+    e.own.new_export_declaration(.None, false, .Some(named_exports), .None, .None)
+}
+
+// ES2018 Helpers
+
+/// Chains a sequence of expressions using the __assign helper or Object.assign if available in the target
+pub fn EmitContext.new_assign_helper(mut e: EmitContext, attributes_segments: [ast.NodeId]) -> ast.NodeId { e.new_global_method_call("Object", "assign", attributes_segments) }
+
+// ES2018 Destructuring Helpers
+
+pub fn EmitContext.new_rest_helper(mut e: EmitContext, f: ast.ForestReader, value: ast.NodeId, elements: [ast.NodeId], computed_temp_variables: [ast.NodeId], location: core.TextRange) -> ast.NodeId {
+    let property_names: Vec<ast.NodeId> = []
+    let computed_temp_variable_offset: u64 = 0
+    for i in 1..elements.len() {
+        let .Some(property_name) = e.at(f).try_get_property_name_of_binding_or_assignment_element(elements[i - 1]) else { continue }
+        if e.at(f).is_computed_property_name(property_name) {
+            let temp = computed_temp_variables[computed_temp_variable_offset]
+            computed_temp_variable_offset += 1
+            // typeof _tmp === "symbol" ? _tmp : _tmp + ""
+            let check = e.new_type_check(temp, "symbol")
+            let question = e.own.new_token(.QuestionToken)
+            let colon = e.own.new_token(.ColonToken)
+            let empty = e.new_string_literal("")
+            let sum = e.new_operation(temp, .PlusToken, empty)
+            property_names.push(e.own.new_conditional_expression(check, question, temp, colon, sum))
+        } else {
+            property_names.push(e.new_string_literal_from_node(f, property_name))
+        }
+    }
+    let list = e.new_node_list(property_names)
+    let prop_names = e.own.new_array_literal_expression(list, false)
+    e.own.set_loc(prop_names, location)
+    e.new_helper_call(.Rest, [value, prop_names])
+}
+
+// ES2018 Helpers
+
+/// Allocates a new Call expression to the `__await` helper.
+pub fn EmitContext.new_await_helper(mut e: EmitContext, expression: ast.NodeId) -> ast.NodeId { e.new_helper_call(.Await, [expression]) }
+
+priv fn EmitContext.new_this_argument(mut e: EmitContext, has_lexical_this: bool) -> ast.NodeId { if has_lexical_this { e.new_this_expression() } else { e.new_void_zero_expression() } }
+
+/// Allocates a new Call expression to the `__asyncGenerator` helper.
+pub fn EmitContext.new_async_generator_helper(mut e: EmitContext, generator_func: ast.NodeId, has_lexical_this: bool) -> ast.NodeId {
+    // Mark this node as originally an async function body
+    e.add_emit_flags(generator_func, EmitFlags.AsyncFunctionBody | EmitFlags.ReuseTempVariableScope)
+    let this_arg = e.new_this_argument(has_lexical_this)
+    let arguments = e.new_identifier("arguments")
+    e.new_helper_call(.AsyncGenerator, [this_arg, arguments, generator_func])
+}
+
+/// Allocates a new Call expression to the `__asyncDelegator` helper.
+pub fn EmitContext.new_async_delegator_helper(mut e: EmitContext, expression: ast.NodeId) -> ast.NodeId { e.new_helper_call(.AsyncDelegator, [expression]) }
+
+/// Allocates a new Call expression to the `__asyncValues` helper.
+pub fn EmitContext.new_async_values_helper(mut e: EmitContext, expression: ast.NodeId) -> ast.NodeId { e.new_helper_call(.AsyncValues, [expression]) }
+
+// !!! ES2017 Helpers
+
+/// Allocates a new Call expression to the `__awaiter` helper.
+pub fn EmitContext.new_awaiter_helper(mut e: EmitContext, has_lexical_this: bool, arguments_expression: Option<ast.NodeId>, parameters: Option<ast.ListId>, body: ast.NodeId) -> ast.NodeId {
+    let params = parameters ?? e.new_node_list([])
+    let asterisk = e.own.new_token(.AsteriskToken)
+    let generator_func = e.own.new_function_expression(.None, .Some(asterisk), .None, .None, .Some(params), .None, .None, .Some(body))
+
+    // Mark this node as originally an async function body
+    e.add_emit_flags(generator_func, EmitFlags.AsyncFunctionBody | EmitFlags.ReuseTempVariableScope)
+
+    let this_arg = e.new_this_argument(has_lexical_this)
+    let args_arg = arguments_expression ?? e.new_void_zero_expression()
+    let promise = e.new_void_zero_expression()
+    e.new_helper_call(.Awaiter, [this_arg, args_arg, promise, generator_func])
+}
+
+// ES Decorator Helpers
+
+/// `name: value`.
+priv fn EmitContext.new_property(mut e: EmitContext, name: str, value: ast.NodeId) -> ast.NodeId {
+    let name_node = e.new_identifier(name)
+    e.own.new_property_assignment(.None, name_node, .None, .None, value)
+}
+
+priv fn EmitContext.new_object(mut e: EmitContext, properties: [ast.NodeId]) -> ast.NodeId {
+    let list = e.new_node_list(properties)
+    e.own.new_object_literal_expression(list, false)
+}
+
+pub fn EmitContext.new_es_decorate_class_context_object(mut e: EmitContext, name_expr: ast.NodeId, metadata: ast.NodeId) -> ast.NodeId {
+    let kind = e.new_string_literal("class")
+    let kind = e.new_property("kind", kind)
+    let name = e.new_property("name", name_expr)
+    let metadata_property = e.new_property("metadata", metadata)
+    e.new_object([kind, name, metadata_property])
+}
+
+/// `obj.name` or `obj[name]`.
+priv fn EmitContext.new_element_accessor(mut e: EmitContext, name_computed: bool, name_expr: ast.NodeId) -> ast.NodeId {
+    let object = e.new_identifier("obj")
+    if name_computed { e.own.new_element_access_expression(object, .None, name_expr, ast.NodeFlags.None) } else { e.new_property_access(object, name_expr) }
+}
+
+priv fn EmitContext.new_plain_parameter(mut e: EmitContext, name: str) -> ast.NodeId {
+    let name_node = e.new_identifier(name)
+    e.own.new_parameter_declaration(.None, .None, name_node, .None, .None, .None)
+}
+
+priv fn EmitContext.new_es_decorate_class_element_access_get_method(mut e: EmitContext, name_computed: bool, name_expr: ast.NodeId) -> ast.NodeId {
+    let accessor = e.new_element_accessor(name_computed, name_expr)
+    let object = e.new_plain_parameter("obj")
+    let arrow = e.new_plain_arrow_function([object], accessor)
+    e.new_property("get", arrow)
+}
+
+priv fn EmitContext.new_es_decorate_class_element_access_set_method(mut e: EmitContext, name_computed: bool, name_expr: ast.NodeId) -> ast.NodeId {
+    let accessor = e.new_element_accessor(name_computed, name_expr)
+    let value = e.new_identifier("value")
+    let assignment = e.new_assignment_expression(accessor, value)
+    let statement = e.own.new_expression_statement(assignment)
+    let body = e.new_block_of([statement], false)
+    let object = e.new_plain_parameter("obj")
+    let value = e.new_plain_parameter("value")
+    let arrow = e.new_plain_arrow_function([object, value], body)
+    e.new_property("set", arrow)
+}
+
+priv fn EmitContext.new_es_decorate_class_element_access_has_method(mut e: EmitContext, f: ast.ForestReader, name_computed: bool, name_expr: ast.NodeId) -> ast.NodeId {
+    // The property name for the "in" expression
+    let property_name = if !name_computed && e.at(f).is_identifier(name_expr) { e.new_string_literal_from_node(f, name_expr) } else { name_expr }
+    let object = e.new_plain_parameter("obj")
+    let right = e.new_identifier("obj")
+    let in_expr = e.new_operation(property_name, .InKeyword, right)
+    let arrow = e.new_plain_arrow_function([object], in_expr)
+    e.new_property("has", arrow)
+}
+
+/// Creates the "access" object for a class element decorator context.
+///
+/// 15.7.3 CreateDecoratorAccessObject (kind, name)
+///
+///  2. If _kind_ is ~field~, ~method~, ~accessor~, or ~getter~, then
+///     a. Let _getAccess_ be a new Abstract Closure with parameters (_object_) that captures _kind_ and _name_ ...
+///     b. Perform ! CreateDataPropertyOrThrow(_access_, "get", _getAccess_).
+///  3. If _kind_ is ~field~, ~accessor~, or ~setter~, then
+///     a. Let _setAccess_ be a new Abstract Closure with parameters (_object_, _value_) that captures _kind_ and _name_
+///     ...
+///     b. Perform ! CreateDataPropertyOrThrow(_access_, "set", _setAccess_).
+priv fn EmitContext.new_es_decorate_class_element_access_object(mut e: EmitContext, f: ast.ForestReader, name_computed: bool, name_expr: ast.NodeId, has_get: bool, has_set: bool) -> ast.NodeId {
+    // "has" method: obj => name in obj
+    let access_props: Vec<ast.NodeId> = [e.new_es_decorate_class_element_access_has_method(f, name_computed, name_expr)]
+    // "get" method: obj => obj.name or obj => obj[name]
+    if has_get { access_props.push(e.new_es_decorate_class_element_access_get_method(name_computed, name_expr)) }
+    // "set" method: (obj, value) => { obj.name = value; } or (obj, value) => { obj[name] = value; }
+    if has_set { access_props.push(e.new_es_decorate_class_element_access_set_method(name_computed, name_expr)) }
+    e.new_object(access_props)
+}
+
+pub struct ClassElementContext {
+    pub kind: str
+    pub name_computed: bool
+    pub name_expr: ast.NodeId
+    pub is_static: bool
+    pub is_private: bool
+    pub has_get: bool
+    pub has_set: bool
+    pub metadata: ast.NodeId
+}
+
+pub fn EmitContext.new_es_decorate_class_element_context_object(mut e: EmitContext, f: ast.ForestReader, c: ClassElementContext) -> ast.NodeId {
+    // Build the name value for the context's "name" property
+    let name_value = if !c.name_computed && e.at(f).is_member_name(c.name_expr) { e.new_string_literal_from_node(f, c.name_expr) } else { c.name_expr }
+    // Build the access object with has/get/set arrow functions
+    let access = e.new_es_decorate_class_element_access_object(f, c.name_computed, c.name_expr, c.has_get, c.has_set)
+    let is_static = if c.is_static { e.new_true_expression() } else { e.new_false_expression() }
+    let is_private = if c.is_private { e.new_true_expression() } else { e.new_false_expression() }
+    let kind = e.new_string_literal(c.kind)
+    let props = [
+        e.new_property("kind", kind),
+        e.new_property("name", name_value),
+        e.new_property("static", is_static),
+        e.new_property("private", is_private),
+        e.new_property("access", access),
+        e.new_property("metadata", c.metadata),
+    ]
+    e.new_object(props)
+}
+
+/// The arguments are `ctor, descriptorIn, decorators, contextIn, initializers, extraInitializers`.
+pub fn EmitContext.new_es_decorate_helper(mut e: EmitContext, arguments: [ast.NodeId; 6]) -> ast.NodeId { e.new_helper_call(.EsDecorate, arguments) }
+
+pub fn EmitContext.new_run_initializers_helper(mut e: EmitContext, this_arg: ast.NodeId, initializers: ast.NodeId, value: Option<ast.NodeId>) -> ast.NodeId {
+    let arguments: Vec<ast.NodeId> = [this_arg, initializers]
+    if value is .Some(given) { arguments.push(given) }
+    e.new_helper_call(.RunInitializers, arguments)
+}
+
+// ES2015 Helpers
+
+pub fn EmitContext.new_template_object_helper(mut e: EmitContext, cooked_array: ast.NodeId, raw_array: ast.NodeId) -> ast.NodeId { e.new_helper_call(.MakeTemplateObject, [cooked_array, raw_array]) }
+
+pub fn EmitContext.new_prop_key_helper(mut e: EmitContext, expression: ast.NodeId) -> ast.NodeId { e.new_helper_call(.PropKey, [expression]) }
+
+pub fn EmitContext.new_set_function_name_helper(mut e: EmitContext, function: ast.NodeId, name: ast.NodeId, prefix: str) -> ast.NodeId {
+    let arguments: Vec<ast.NodeId> = [function, name]
+    if !prefix.is_empty() { arguments.push(e.new_string_literal(prefix)) }
+    e.new_helper_call(.SetFunctionName, arguments)
+}
+
+// ES Module Helpers
+
+/// Allocates a new Call expression to the `__importDefault` helper.
+pub fn EmitContext.new_import_default_helper(mut e: EmitContext, expression: ast.NodeId) -> ast.NodeId { e.new_helper_call(.ImportDefault, [expression]) }
+
+/// Allocates a new Call expression to the `__importStar` helper.
+pub fn EmitContext.new_import_star_helper(mut e: EmitContext, expression: ast.NodeId) -> ast.NodeId { e.new_helper_call(.ImportStar, [expression]) }
+
+/// Allocates a new Call expression to the `__exportStar` helper.
+pub fn EmitContext.new_export_star_helper(mut e: EmitContext, module_expression: ast.NodeId, exports_expression: ast.NodeId) -> ast.NodeId {
+    e.new_helper_call(.ExportStar, [module_expression, exports_expression])
+}
+
+pub fn EmitContext.new_assignment_target_wrapper(mut e: EmitContext, param_name: ast.NodeId, expression: ast.NodeId) -> ast.NodeId {
+    let name = e.new_identifier("value")
+    let parameter = e.own.new_parameter_declaration(.None, .None, param_name, .None, .None, .None)
+    let parameters = e.new_node_list([parameter])
+    let statement = e.own.new_expression_statement(expression)
+    let body = e.new_block_of([statement], false)
+    let set_accessor = e.own.new_set_accessor_declaration(.None, name, .None, .Some(parameters), .None, .None, .Some(body))
+    let object = e.new_object([set_accessor])
+    // Explicit parens required because of v8 regression (https://bugs.chromium.org/p/v8/issues/detail?id=9560)
+    let parens = e.own.new_parenthesized_expression(object)
+    let name = e.new_identifier("value")
+    e.new_property_access(parens, name)
+}
+
+/// Allocates a new Call expression to the `__rewriteRelativeImportExtension` helper.
+pub fn EmitContext.new_rewrite_relative_import_extensions_helper(mut e: EmitContext, first_argument: ast.NodeId, preserve_jsx: bool, extra_extensions: [tspath.ExtensionRewrite], case_sensitivity: tspath.CaseSensitivity) -> ast.NodeId {
+    let arguments: Vec<ast.NodeId> = [first_argument]
+    if !tspath.has_runtime_extension_rewrites(extra_extensions) {
+        if preserve_jsx { arguments.push(e.own.new_token(.TrueKeyword)) }
+        return e.new_helper_call(.RewriteRelativeImportExtensions, arguments)
+    }
+    arguments.push(e.own.new_token(if preserve_jsx { .TrueKeyword } else { .FalseKeyword }))
+    let properties: Vec<ast.NodeId> = []
+    for extension in extra_extensions {
+        if !extension.runtime { continue }
+        let source = e.new_string_literal(extension.source)
+        let target = e.new_string_literal(extension.target)
+        properties.push(e.own.new_property_assignment(.None, source, .None, .None, target))
+    }
+    arguments.push(e.new_object(properties))
+    if case_sensitivity is .CaseInsensitive { arguments.push(e.own.new_token(.TrueKeyword)) }
+    e.new_helper_call(.RewriteRelativeImportExtensions, arguments)
+}

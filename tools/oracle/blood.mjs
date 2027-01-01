@@ -11,6 +11,12 @@ const driver = (go, blood, ...argv) =>
         env: { ...process.env, ORACLE_GO: go, ORACLE_RS: blood },
     });
 
+/// Gives some texts a byte order mark, and takes the line breaks out of some of these. `next` gives numbers from 0 to 1.
+export function withMarks(files, next, mark = "\ufeff") {
+    const marked = (text) => (next() < 0.08 ? mark + (next() < 0.4 ? text.replace(/[\r\n]+/g, " ") : text) : text);
+    return Object.fromEntries(Object.entries(files).map(([file, text]) => [file, typeof text === "string" ? marked(text) : text]));
+}
+
 /// Builds the Go oracle in `tools/oracle/NAME`. The files can also be in another folder.
 export function buildGo(name, files) {
     const git = (...argv) => run(["git", "-C", path.join(ROOT, "ts-ref"), ...argv]).stdout.trim();

@@ -1,0 +1,169 @@
+/// Measures module resolution on a real project.
+namespace oracle.module
+
+priv struct BenchFile {
+    priv name: Vec<u8>
+    priv requests: Vec<BenchRequest>
+}
+
+priv struct BenchRequest {
+    priv is_module: bool
+    priv name: Vec<u8>
+    priv mode: core.ModuleKind
+}
+
+/// What the threads share.
+priv struct Bench {
+    priv fs: std.sync.Shared<vfs.FS>
+    priv packages: std.sync.Shared<packagejson.InfoCache>
+    priv resolver: std.sync.Shared<module.Resolver>
+    priv files: std.sync.Shared<Vec<Vec<BenchFile>>> // for each thread its own
+}
+
+priv struct BenchJob {
+    priv bench: Bench
+    priv thread: u64
+    priv rounds: u64
+}
+
+priv fn Bench.share(b: Bench) -> Bench {
+    Bench { fs: b.fs.share(), packages: b.packages.share(), resolver: b.resolver.share(), files: b.files.share() }
+}
+
+priv fn Bench.release(move b: Bench) {
+    let Bench { fs, packages, resolver, files } = move b
+    std.sync.Shared.release_with(move resolver) { move r => r.release() }
+    std.sync.Shared.release_with(move packages) { move p => p.release() }
+    std.sync.Shared.release_with(move fs) { move f => f.release() }
+    std.sync.Shared.release(move files)
+}
+
+priv fn BenchJob.release(move job: BenchJob) {
+    let BenchJob { bench, .. } = move job
+    bench.release()
+}
+
+/// Resolves the requests of one thread, and returns how many led to a file and the length of all their names.
+priv fn BenchJob.run(move job: BenchJob) -> (u64, u64) needs { std.os.Libc } {
+    let (thread, rounds) = (job.thread, job.rounds)
+    let answer = job.bench.fs.with { fs => job.bench.packages.with { packages => job.bench.resolver.with { resolver => job.bench.files.with { files =>
+        let host = module.ResolutionHost { fs, package_json_info_cache: packages }
+        let (found, bytes): (u64, u64) = (0, 0)
+        let reader = module.ResultReader.new()
+        let traces: Vec<diagnostics.Trace> = []
+        for _ in 0..rounds {
+            for file in files[thread] {
+                let importer = module.Importer.new(file.name, .None)
+                for r in file.requests {
+                    let number = if r.is_module { resolver.resolve_module_name(host, importer, r.name, r.mode, mut traces) } else { resolver.resolve_type_reference_directive(host, importer, r.name, r.mode, mut traces) }
+                    let length = reader.with(resolver, number) { m => m.resolved_file_name().len() }
+                    if length > 0 { found += 1 }
+                    bytes += length
+                }
+            }
+        }
+        reader.release()
+        (found, bytes)
+    } } } }
+    job.release()
+    answer
+}
+
+priv fn Bench.run(b: Bench, threads: u64, rounds: u64) -> (u64, u64) needs { std.sys.Threads, std.os.Libc } {
+    let results = oracle.parser.on_threads(
+        threads, { i => BenchJob { bench: b.share(), thread: i, rounds } }, { move job => job.run() },
+    ) { move job => job.release() }
+    let (found, bytes): (u64, u64) = (0, 0)
+    for (a, second) in results {
+        found += a
+        bytes += second
+    }
+    (found / rounds, bytes / rounds)
+}
+
+priv fn new_packages() -> std.sync.Shared<packagejson.InfoCache> { std.sync.Shared.new(packagejson.InfoCache.new(.CaseInsensitive)) }
+
+priv fn new_resolver(directory: [u8], threads: u32) -> std.sync.Shared<module.Resolver> {
+    let options = module.ResolutionOptions.new(core.CompilerOptions { module: core.ModuleKind.ES_NEXT, module_resolution: .Bundler })
+    std.sync.Shared.new(module.Resolver.new(module.ResolverOptions { options, base_directory: directory.to_vec(), threads }))
+}
+
+priv fn new_fs(computer: vfs.OsFS) -> std.sync.Shared<vfs.FS> { std.sync.Shared.new(vfs.FS.cached(.Os(computer))) }
+
+/// The requests in `file` are the directory of the project, and then on each line "module" or "type", the name, the
+/// file and the mode. `kind` tells what is full before the clock starts: nothing ("cold"), the cache of the file system
+/// ("fs"), also the one for `package.json` ("packages"), or everything ("all").
+priv fn bench(file: str, threads: u64, rounds: u64, kind: str) needs { std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read(file)?
+    let directory: Vec<u8> = []
+    let lists: Vec<Vec<BenchFile>> = [[] for _ in 0..threads]
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.view_of().find_byte(at, text.len(), '\n')
+        let words: Vec<Vec<u8>> = []
+        while at <= end {
+            let next = text.view_of().find_byte(at, end, '\t')
+            words.push(text[at..next].to_vec())
+            at = next + 1
+        }
+        if directory.is_empty() {
+            directory = words[0].clone()
+            continue
+        }
+        // Runs of 16 requests, so that each thread gets the same number.
+        let thread = (count >> 4) % threads
+        let last = lists[thread].len()
+        if last == 0 || lists[thread][last - 1].name != words[2] { lists[thread].push(BenchFile { name: words[2].clone(), requests: [] }) } else { last -= 1 }
+        lists[thread][last].requests.push(BenchRequest { is_module: words[0].view_of().eq("module"), name: words[1].clone(), mode: if words[3].view_of().eq("99") { core.ModuleKind.ES_NEXT } else { core.ModuleKind.COMMON_JS } })
+        count += 1
+    }
+    let system = vfs.FS.os()?
+    let computer = vfs.OsFS { case_sensitivity: system.case_sensitivity() }
+    system.release()
+    let bench = Bench { fs: new_fs(computer), packages: new_packages(), resolver: new_resolver(directory, threads.to_u32()), files: std.sync.Shared.new(move lists) }
+    if kind != "cold" { let _ = bench.run(threads, 1) }
+    let result: (u64, u64) = (0, 0)
+    let started = std.sys.Clock.now()
+    if kind == "all" {
+        // With full caches a round is so short that starting the threads would take most of it.
+        result = bench.run(threads, rounds)
+    } else {
+        for _ in 0..rounds {
+            let Bench { fs, packages, resolver, files } = move bench
+            std.sync.Shared.release_with(move resolver) { move r => r.release() }
+            if kind != "packages" {
+                std.sync.Shared.release_with(move packages) { move p => p.release() }
+                packages = new_packages()
+            }
+            if kind == "cold" {
+                std.sync.Shared.release_with(move fs) { move f => f.release() }
+                fs = new_fs(computer)
+            }
+            bench = Bench { fs, packages, resolver: new_resolver(directory, threads.to_u32()), files }
+            result = bench.run(threads, 1)
+        }
+    }
+    let ns = (std.sys.Clock.now() - started) / rounds
+    bench.release()
+    std.sys.Stdio.eprintln("${ns / 1_000_000}.${ns / 100_000 % 10} ms, ${ns / count} ns per request, found ${result.0} bytes ${result.1}")
+}
+
+/// Finds the TypeScript files under `directory`: those of the project itself ("sources"), or also those of the packages
+/// that pnpm installed ("all").
+priv fn measure_list(directory: str, rounds: u64, kind: str) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let includes: Vec<Vec<u8>> = if kind == "all" { [b"**/*".to_vec(), b"node_modules/.pnpm/*/node_modules/**/*".to_vec()] } else { [b"**/*".to_vec()] }
+    let search = vfsmatch.Search { extensions: [".ts", ".tsx", ".d.ts"], includes }
+    let fs = vfs.FS.os()?
+    for threads in [false, true] {
+        let count: u64 = 0
+        let started = std.sys.Clock.now()
+        for _ in 0..rounds {
+            let files = if threads { vfsmatch.read_directory(fs, directory, search.clone()) } else { vfsmatch.read_directory_single_threaded(fs, directory, search.clone()) }
+            count = files.len()
+        }
+        let us = (std.sys.Clock.now() - started) / rounds / 1000
+        std.sys.Stdio.eprintln("${if threads { "threads" } else { "single" }} ${us} us, ${count} files")
+    }
+    fs.release()
+}

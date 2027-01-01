@@ -1,0 +1,453 @@
+namespace binder
+
+/// Go `newSymbol` followed by `addDeclarationToSymbol`.
+pub fn Binder.new_declared_symbol(mut b: Binder, flags: u32, name: ast.NameId, node: ast.NodeId, parent: ast.SymbolId) -> ast.SymbolId {
+    b.symbol_count += 1
+    b.ast.new_declared_symbol(flags, name, node, parent)
+}
+
+pub fn Binder.new_symbol(mut b: Binder, flags: u32, name: ast.NameId) -> ast.SymbolId {
+    b.symbol_count += 1
+    b.ast.new_symbol(flags, name)
+}
+
+/// Declares a Symbol for the node and adds it to symbols. Reports errors for conflicting identifier names.
+///
+/// `symbol_table` is the table that the node is added to, `parent` the parent of the symbol, `includes` the flags that
+/// the node has in addition to its declaration type (eg: export, ambient, etc.), and `excludes` the flags which the
+/// node cannot be declared alongside in a symbol table, used to report forbidden declarations.
+pub fn Binder.declare_symbol(mut b: Binder, symbol_table: ast.TableId, parent: ast.SymbolId, node: ast.NodeId, includes: u32, excludes: u32) -> ast.SymbolId {
+    b.declare_symbol_ex(symbol_table, parent, node, includes, excludes, .{})
+}
+
+@derive(Copy)
+priv struct DeclareOptions {
+    pub is_replaceable_by_method: bool = false
+    pub is_computed_name: bool = false
+}
+
+pub fn Binder.declare_symbol_ex(
+    mut b: Binder,
+    symbol_table: ast.TableId,
+    parent: ast.SymbolId,
+    node: ast.NodeId,
+    includes: u32,
+    excludes: u32,
+    options: DeclareOptions,
+) -> ast.SymbolId {
+    // The exported symbol for an export default function/class node is always named "default"
+    let name = if options.is_computed_name {
+        b.ast.name_at(ast.NameId.COMPUTED)
+    } else if parent != ast.SymbolId.NONE && b.is_default_export(node) {
+        b.ast.name_at(ast.NameId.DEFAULT)
+    } else {
+        b.get_declaration_name(node)
+    }
+    let initial_flags = if options.is_replaceable_by_method { ast.SymbolFlags.ReplaceableByMethod } else { ast.SymbolFlags.None }
+    if name.id == ast.NameId.MISSING { return b.new_declared_symbol(includes, name.id, node, parent) }
+    // Check and see if the symbol table already has a symbol with this name.  If not,
+    // create a new symbol with this name and add it to the table.  Note that we don't
+    // give the new symbol any flags *yet*.  This ensures that it will not conflict
+    // with the 'excludes' flags we pass in.
+    //
+    // If we do get an existing symbol, see if it conflicts with the new symbol we're
+    // creating.  For example, a 'var' symbol and a 'class' symbol will conflict within
+    // the same symbol table.  If we have a conflict, report the issue on each
+    // declaration we have for this symbol, and then create a new symbol for this
+    // declaration.
+    //
+    // Note that when properties declared in Javascript constructors
+    // (marked by isReplaceableByMethod) conflict with another symbol, the property loses.
+    // Always. This allows the common Javascript pattern of overwriting a prototype method
+    // with an bound instance method of the same type: `this.method = this.method.bind(this)`
+    //
+    // If we created a new symbol, either because we didn't have a symbol with this name
+    // in the symbol table, or we conflicted with an existing symbol, then just add this
+    // node as the sole declaration of the new symbol.
+    //
+    // Otherwise, we'll be merging into a compatible existing symbol (for example when
+    // you have multiple 'vars' with the same name in the same container).  In this case
+    // just add this node into the declarations list of the symbol.
+    let symbol = b.ast.table_get_or_reserve(symbol_table, name)
+    if symbol == ast.SymbolId.NONE {
+        symbol = b.new_declared_symbol(initial_flags | includes, name.id, node, parent)
+        b.ast.fill_entry(symbol_table, symbol)
+        return symbol
+    }
+    let flags = b.ast.symbol_flags(symbol)
+    if options.is_replaceable_by_method && flags & ast.SymbolFlags.ReplaceableByMethod == 0 {
+        // A symbol already exists, so don't add this as a declaration.
+        return symbol
+    } else if flags & excludes != 0 {
+        if flags & ast.SymbolFlags.ReplaceableByMethod != 0 {
+            // Javascript constructor-declared symbols can be discarded in favor of
+            // prototype symbols like methods.
+            symbol = b.new_symbol(ast.SymbolFlags.None, name.id)
+            b.ast.table_set(symbol_table, name, symbol)
+        } else if !(includes & ast.SymbolFlags.Variable != 0 && flags & ast.SymbolFlags.Assignment != 0
+            || includes & ast.SymbolFlags.Assignment != 0 && flags & ast.SymbolFlags.Variable != 0)
+        {
+            // Assignment declarations are allowed to merge with variables, no matter what other flags they have.
+            b.report_conflict(symbol, node, includes)
+            // When get or set accessor conflicts with a non-accessor or an accessor of a different kind, we mark
+            // the symbol as a full accessor such that all subsequent declarations are considered conflicting. This
+            // for example ensures that a get accessor followed by a non-accessor followed by a set accessor with the
+            // same name are all marked as duplicates.
+            if flags & ast.SymbolFlags.Accessor != 0 && flags & ast.SymbolFlags.Accessor != includes & ast.SymbolFlags.Accessor {
+                b.ast.add_symbol_flags(symbol, ast.SymbolFlags.Accessor)
+            }
+            symbol = b.new_symbol(ast.SymbolFlags.None, name.id)
+        }
+    }
+    b.add_declaration_to_symbol(symbol, node, includes)
+    let old_parent = b.ast.symbol_parent(symbol)
+    if old_parent == ast.SymbolId.NONE { b.ast.set_symbol_parent(symbol, parent) }
+    assert(old_parent == ast.SymbolId.NONE || old_parent == parent) // Existing symbol parent should match new one
+    symbol
+}
+
+priv fn Binder.is_default_export(b: Binder, node: ast.NodeId) -> bool {
+    b.ast.has_syntactic_modifier(node, ast.ModifierFlags.Default)
+        || b.ast.is_export_specifier(node) && b.ast.module_export_name_is_default(b.ast.export_specifier_name(node))
+}
+
+// The part of Go's `declareSymbolEx` that reports an error at each declaration of the name.
+@cold
+priv fn Binder.report_conflict(mut b: Binder, symbol: ast.SymbolId, node: ast.NodeId, includes: u32) {
+    // Report errors on previous encountered declarations
+    let flags = b.ast.symbol_flags(symbol)
+    let message = if flags & ast.SymbolFlags.BlockScopedVariable != 0 {
+        diagnostics.CANNOT_REDECLARE_BLOCK_SCOPED_VARIABLE_0
+    } else {
+        diagnostics.DUPLICATE_IDENTIFIER_0
+    }
+    let message_needs_name = true
+    if (flags | includes) & ast.SymbolFlags.Enum != 0 {
+        message = diagnostics.ENUM_DECLARATIONS_CAN_ONLY_MERGE_WITH_NAMESPACE_OR_OTHER_ENUM_DECLARATIONS
+        message_needs_name = false
+    }
+    let multiple_default_exports = false
+    let declarations = b.ast.copy_nodes(b.ast.declarations(symbol))
+    // If the current node is a default export of some sort, then check if
+    // there are any other default exports that we need to error on.
+    // We'll know whether we have other default exports depending on if `symbol` already has a declaration list set.
+    //
+    // This is to properly report an error in the case "export default { }" is after export default of class declaration
+    // or function declaration. Error on multiple export default in the following case:
+    // 1. multiple export default of class declaration or function declaration by checking NodeFlags.Default
+    // 2. multiple export default of export assignment. This one doesn't have NodeFlags.Default on (as export default
+    //    doesn't considered as modifiers)
+    if !declarations.is_empty()
+        && (b.is_default_export(node) || b.ast.is_export_assignment(node) && !b.ast.export_assignment_is_export_equals(node))
+    {
+        message = diagnostics.A_MODULE_CANNOT_HAVE_MULTIPLE_DEFAULT_EXPORTS
+        message_needs_name = false
+        multiple_default_exports = true
+    }
+    let declaration_name = b.ast.get_name_of_declaration(node) ?? node
+    let args: Vec<str> = []
+    if message_needs_name { args.push(b.get_display_name(node)) }
+    let diag = b.create_diagnostic_for_node(declaration_name, message, move args)
+    if b.ast.is_type_alias_declaration(node)
+        && b.ast.node_is_missing(core.unwrap(b.ast.type_node(node)))
+        && b.ast.has_syntactic_modifier(node, ast.ModifierFlags.Export)
+        && flags & (ast.SymbolFlags.Alias | ast.SymbolFlags.Type | ast.SymbolFlags.Namespace) != 0
+    {
+        // export type T; - may have meant export type { T }?
+        let name = core.display(b.ast.bytes(b.ast.text(core.unwrap(b.ast.name(node)))))
+        diag.related_information.push(b.create_diagnostic_for_node(node, diagnostics.DID_YOU_MEAN_0, ["export type { $name }"]))
+    }
+    for i in 0..declarations.len() {
+        let decl = b.ast.get_name_of_declaration(declarations[i]) ?? declarations[i]
+        let args: Vec<str> = []
+        if message_needs_name { args.push(b.get_display_name(declarations[i])) }
+        let d = b.create_diagnostic_for_node(decl, message, move args)
+        if multiple_default_exports {
+            let here = if i == 0 { diagnostics.ANOTHER_EXPORT_DEFAULT_IS_HERE } else { diagnostics.X_AND_HERE }
+            d.related_information.push(b.create_diagnostic_for_node(declaration_name, here, []))
+        }
+        b.add_diagnostic(d)
+        if multiple_default_exports {
+            diag.related_information.push(b.create_diagnostic_for_node(decl, diagnostics.THE_FIRST_EXPORT_DEFAULT_IS_HERE, []))
+        }
+    }
+    b.add_diagnostic(diag)
+}
+
+/// Should not be called on a declaration with a computed property name,
+/// unless it is a well known Symbol.
+pub fn Binder.get_declaration_name(mut b: Binder, node: ast.NodeId) -> ast.Name {
+    // The name of most declarations.
+    if b.ast.name(node) is .Some(name) && b.ast.is_identifier(name) && !b.ast.is_module_declaration(node) { return b.ast.identifier_name(name) }
+    if b.ast.is_export_assignment(node) {
+        return b.ast.name_at(if b.ast.export_assignment_is_export_equals(node) { ast.NameId.EXPORT_EQUALS } else { ast.NameId.DEFAULT })
+    }
+    if b.ast.get_name_of_declaration(node) is .Some(name) {
+        if b.ast.is_ambient_module(node) { return b.get_ambient_module_name(node, name) }
+        if b.ast.is_private_identifier(name) {
+            // containingClass exists because private names only allowed inside classes
+            // we can get here in cases where there is already a parse error.
+            let .Some(containing_class) = b.ast.get_containing_class(node) else { return b.ast.name_at(ast.NameId.MISSING) }
+            return get_symbol_name_for_private_identifier(mut b.ast, b.ast.symbol(containing_class), name)
+        }
+        if b.ast.is_property_name_literal(name) { return b.ast.name_at(b.ast.text(name)) }
+        if b.ast.is_jsx_namespaced_name(name) {
+            let text: Vec<u8> = b.ast.bytes(b.ast.text(b.ast.jsx_namespaced_name_namespace(name))).to_vec()
+            text.push(':')
+            text.push_bytes(b.ast.bytes(b.ast.text(b.ast.jsx_namespaced_name_name(name))))
+            return b.ast.new_name(text)
+        }
+        if b.ast.is_computed_property_name(name) {
+            let name_expression = b.ast.computed_property_name_expression(name)
+            // treat computed property names where expression is string/numeric literal as just string/numeric literal
+            if b.ast.is_string_or_numeric_literal_like(name_expression) { return b.ast.name_at(b.ast.text(name_expression)) }
+            // Only computed properties with literal names have declaration names
+            assert(b.ast.is_signed_numeric_literal(name_expression))
+            let text: Vec<u8> = [if b.ast.prefix_unary_expression_operator(name_expression) == .PlusToken { '+' } else { '-' }]
+            text.push_bytes(b.ast.bytes(b.ast.text(b.ast.prefix_unary_expression_operand(name_expression))))
+            return b.ast.new_name(text)
+        }
+        return b.ast.name_at(ast.NameId.MISSING)
+    }
+    b.ast.name_at(match b.ast.kind(node) {
+        .Constructor => ast.NameId.CONSTRUCTOR,
+        .FunctionType | .CallSignature => ast.NameId.CALL,
+        .ConstructorType | .ConstructSignature => ast.NameId.NEW,
+        .IndexSignature => ast.NameId.INDEX,
+        .ExportDeclaration => ast.NameId.EXPORT_STAR,
+        .SourceFile | .BinaryExpression => ast.NameId.EXPORT_EQUALS,
+        _ => ast.NameId.MISSING,
+    })
+}
+
+@inline(never)
+priv fn Binder.get_ambient_module_name(mut b: Binder, node: ast.NodeId, name: ast.NodeId) -> ast.Name {
+    if b.ast.is_global_scope_augmentation(node) { return b.ast.name_at(ast.NameId.GLOBAL) }
+    let module_name = b.ast.bytes(b.ast.text(name)).to_vec()
+    let text: Vec<u8> = []
+    let suffix = ""
+    if core.try_parse_pattern(module_name) is .Some(pattern)
+        && pattern.star_index.is_some()
+        && b.ast.module_declaration_attributes(node) is .Some(attributes)
+    {
+        text.push(ast.INTERNAL_SYMBOL_NAME_PREFIX)
+        suffix = "pattern@${attributes.ix}"
+    }
+    text.push('"')
+    text.push_bytes(module_name)
+    text.push('"')
+    text.push_bytes(suffix)
+    b.ast.new_name(text)
+}
+
+priv fn Binder.get_display_name(mut b: Binder, node: ast.NodeId) -> str {
+    if b.ast.name(node) is .Some(name_node) {
+        let from_jsdoc = ast.NodeFlags.JSDoc | ast.NodeFlags.Reparsed | ast.NodeFlags.ReparserTransformedLiteral
+        // The reparser makes the name of a `this` parameter without a position.
+        if b.ast.pos(name_node) == b.ast.end(name_node) || b.ast.node_is_missing(name_node) || b.ast.flags(name_node) & from_jsdoc != 0 {
+            return core.display(scanner.declaration_name_to_string(b.ast, name_node))
+        }
+        // The same without a copy of the text.
+        let text = b.ast.source(b.ast.file(b.root))
+        return core.display(text[scanner.skip_trivia(text, b.ast.pos(name_node)).to_u64()..b.ast.end(name_node).to_u64()])
+    }
+    let name = b.get_declaration_name(node)
+    if name.id != ast.NameId.MISSING { return core.display(b.ast.bytes(name.id)) }
+    "(Missing)"
+}
+
+/// Go numbers the symbols that need it in the order it meets them. Here the id of the class symbol is a number already.
+priv fn get_symbol_name_for_private_identifier(mut a: ast.Ast, containing_class_symbol: ast.SymbolId, name: ast.NodeId) -> ast.Name {
+    let text: Vec<u8> = [ast.INTERNAL_SYMBOL_NAME_PREFIX, '#']
+    text.push_bytes("${containing_class_symbol.ix}@")
+    text.push_bytes(a.bytes(a.text(name)))
+    a.new_name(text)
+}
+
+priv fn Binder.declare_module_member(mut b: Binder, node: ast.NodeId, symbol_flags: u32, symbol_excludes: u32) -> ast.SymbolId {
+    let container = b.container
+    let has_export_modifier = b.ast.get_combined_modifier_flags(node) & ast.ModifierFlags.Export != 0
+        || b.ast.is_implicitly_exported_jsdoc_declaration(node)
+    if symbol_flags & ast.SymbolFlags.Alias != 0 {
+        if b.ast.kind(node) == .ExportSpecifier || b.ast.kind(node) == .ImportEqualsDeclaration && has_export_modifier {
+            return b.declare_export(container, node, symbol_flags, symbol_excludes)
+        }
+        return b.declare_local(container, node, symbol_flags, symbol_excludes)
+    }
+    // Exported module members are given 2 symbols: A local symbol that is classified with an ExportValue flag,
+    // and an associated export symbol with all the correct flags set on it. There are 2 main reasons:
+    //
+    //   1. We treat locals and exports of the same name as mutually exclusive within a container.
+    //      That means the binder will issue a Duplicate Identifier error if you mix locals and exports
+    //      with the same name in the same container.
+    //      TODO: Make this a more specific error and decouple it from the exclusion logic.
+    //   2. When we checkIdentifier in the checker, we set its resolved symbol to the local symbol,
+    //      but return the export symbol (by calling getExportSymbolOfValueSymbolIfExported). That way
+    //      when the emitter comes back to it, it knows not to qualify the name if it was found in a containing scope.
+    //
+    // NOTE: Nested ambient modules always should go to to 'locals' table to prevent their automatic merge
+    //       during global merging in the checker. Why? The only case when ambient module is permitted inside another
+    //       module is module augmentation and this case is specially handled. Module augmentations should only be
+    //       merged with original module definition and should never be merged directly with other augmentation, and the
+    //       latter case would be possible if automatic merge is allowed.
+    if !b.ast.is_ambient_module(node) && (has_export_modifier || b.ast.flags(container) & ast.NodeFlags.ExportContext != 0) {
+        if !b.ast.is_locals_container(container)
+            || b.ast.has_syntactic_modifier(node, ast.ModifierFlags.Default) && b.get_declaration_name(node).id == ast.NameId.MISSING
+        {
+            return b.declare_export(container, node, symbol_flags, symbol_excludes)
+            // No local symbol for an unnamed default!
+        }
+        let export_kind = if symbol_flags & ast.SymbolFlags.Value != 0 { ast.SymbolFlags.ExportValue } else { ast.SymbolFlags.None }
+        let local = b.declare_local(container, node, export_kind, symbol_excludes)
+        let export = b.declare_export(container, node, symbol_flags, symbol_excludes)
+        b.ast.set_export_symbol(local, export)
+        b.ast.set_local_symbol(node, local)
+        return local
+    }
+    b.declare_local(container, node, symbol_flags, symbol_excludes)
+}
+
+/// Go `b.declareSymbol(ast.GetExports(container.Symbol()), container.Symbol(), node, ...)`.
+pub fn Binder.declare_export(mut b: Binder, container: ast.NodeId, node: ast.NodeId, symbol_flags: u32, symbol_excludes: u32) -> ast.SymbolId {
+    let symbol = b.ast.symbol(container)
+    let exports = b.ast.get_exports(symbol)
+    b.declare_symbol(exports, symbol, node, symbol_flags, symbol_excludes)
+}
+
+/// Go `b.declareSymbol(ast.GetMembers(container.Symbol()), container.Symbol(), node, ...)`.
+pub fn Binder.declare_member(mut b: Binder, container: ast.NodeId, node: ast.NodeId, symbol_flags: u32, symbol_excludes: u32) -> ast.SymbolId {
+    let symbol = b.ast.symbol(container)
+    let members = b.ast.get_members(symbol)
+    b.declare_symbol(members, symbol, node, symbol_flags, symbol_excludes)
+}
+
+/// Go `b.declareSymbol(ast.GetLocals(container), nil, node, ...)`.
+priv fn Binder.declare_local(mut b: Binder, container: ast.NodeId, node: ast.NodeId, symbol_flags: u32, symbol_excludes: u32) -> ast.SymbolId {
+    let locals = b.ast.get_locals(container)
+    b.declare_symbol(locals, ast.SymbolId.NONE, node, symbol_flags, symbol_excludes)
+}
+
+priv fn Binder.declare_class_member(mut b: Binder, node: ast.NodeId, symbol_flags: u32, symbol_excludes: u32) -> ast.SymbolId {
+    if b.ast.is_static(node) { return b.declare_export(b.container, node, symbol_flags, symbol_excludes) }
+    b.declare_member(b.container, node, symbol_flags, symbol_excludes)
+}
+
+priv fn Binder.declare_source_file_member(mut b: Binder, node: ast.NodeId, symbol_flags: u32, symbol_excludes: u32) -> ast.SymbolId {
+    if b.external_module_indicator.is_some() { return b.declare_module_member(node, symbol_flags, symbol_excludes) }
+    b.declare_local(b.root, node, symbol_flags, symbol_excludes)
+}
+
+@inline(never)
+pub fn Binder.declare_symbol_and_add_to_symbol_table(mut b: Binder, node: ast.NodeId, symbol_flags: u32, symbol_excludes: u32) -> ast.SymbolId {
+    match b.ast.kind(b.container) {
+        .ModuleDeclaration => b.declare_module_member(node, symbol_flags, symbol_excludes),
+        .SourceFile => b.declare_source_file_member(node, symbol_flags, symbol_excludes),
+        .ClassExpression | .ClassDeclaration => b.declare_class_member(node, symbol_flags, symbol_excludes),
+        .EnumDeclaration => b.declare_export(b.container, node, symbol_flags, symbol_excludes),
+        .TypeLiteral | .ObjectLiteralExpression | .InterfaceDeclaration | .JsxAttributes => {
+            b.declare_member(b.container, node, symbol_flags, symbol_excludes)
+        }
+        .FunctionType
+        | .ConstructorType
+        | .CallSignature
+        | .ConstructSignature
+        | .IndexSignature
+        | .MethodDeclaration
+        | .MethodSignature
+        | .Constructor
+        | .GetAccessor
+        | .SetAccessor
+        | .FunctionDeclaration
+        | .FunctionExpression
+        | .ArrowFunction
+        | .ClassStaticBlockDeclaration
+        | .TypeAliasDeclaration
+        | .JSTypeAliasDeclaration
+        | .MappedType => b.declare_local(b.container, node, symbol_flags, symbol_excludes),
+        _ => core.unreachable(),
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_anonymous_declaration(mut b: Binder, node: ast.NodeId, symbol_flags: u32, name: ast.NameId) {
+    let has_parent = symbol_flags & (ast.SymbolFlags.EnumMember | ast.SymbolFlags.ClassMember) != 0
+    let parent = if has_parent { b.ast.symbol(b.container) } else { ast.SymbolId.NONE }
+    let _ = b.new_declared_symbol(symbol_flags, name, node, parent)
+}
+
+@inline(never)
+pub fn Binder.bind_block_scoped_declaration(mut b: Binder, node: ast.NodeId, symbol_flags: u32, symbol_excludes: u32) {
+    let container = b.block_scope_container
+    let _ = if b.ast.kind(container) == .ModuleDeclaration || b.ast.kind(container) == .SourceFile && b.is_external_or_common_js_module() {
+        b.declare_module_member(node, symbol_flags, symbol_excludes)
+    } else {
+        b.declare_local(container, node, symbol_flags, symbol_excludes)
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_type_parameter(mut b: Binder, node: ast.NodeId) {
+    let parent = b.ast.up(node)
+    if b.ast.kind(parent) != .InferType {
+        let _ = b.declare_symbol_and_add_to_symbol_table(node, ast.SymbolFlags.TypeParameter, ast.SymbolFlags.TypeParameterExcludes)
+    } else if get_infer_type_container(b.ast, parent) is .Some(container) {
+        let _ = b.declare_local(container, node, ast.SymbolFlags.TypeParameter, ast.SymbolFlags.TypeParameterExcludes)
+    } else {
+        let name = b.get_declaration_name(node)
+        b.bind_anonymous_declaration(node, ast.SymbolFlags.TypeParameter, name.id)
+    }
+}
+
+pub fn Binder.lookup_entity(mut b: Binder, node: ast.NodeId, container: ast.NodeId) -> ast.SymbolId {
+    if b.ast.is_identifier(node) { return b.lookup_name(b.ast.identifier_name(node), container) }
+    let expression = core.unwrap(b.ast.expression(node))
+    let table = if b.ast.kind(expression) == .ThisKeyword {
+        b.get_this_class_and_symbol_table().1
+    } else {
+        let entity = b.lookup_entity(expression, container)
+        b.ast.symbol_exports(get_initializer_symbol(b.ast, entity))
+    }
+    if table == ast.TableId.NONE { return ast.SymbolId.NONE }
+    let .Some(name) = b.ast.get_element_or_property_access_name(node) else { return ast.SymbolId.NONE }
+    b.ast.table_get(table, b.ast.name_at(b.ast.text(name)))
+}
+
+priv fn Binder.lookup_name(b: Binder, name: ast.Name, container: ast.NodeId) -> ast.SymbolId {
+    let local = b.ast.table_get(b.ast.locals(container), name)
+    if local != ast.SymbolId.NONE {
+        let export = b.ast.export_symbol(local)
+        return if export != ast.SymbolId.NONE { export } else { local }
+    }
+    b.ast.table_get(b.ast.symbol_exports(b.ast.symbol(container)), name)
+}
+
+pub fn Binder.add_declaration_to_symbol(mut b: Binder, symbol: ast.SymbolId, node: ast.NodeId, symbol_flags: u32) {
+    let flags = b.ast.symbol_flags(symbol) | symbol_flags
+    b.ast.set_symbol(node, symbol)
+    // Go looks through all declarations for the node. Each node is bound once, so only a symbol that got the node a
+    // moment ago can have it, as its last declaration.
+    if b.ast.last(b.ast.declarations(symbol)) != .Some(node) { b.ast.add_declaration(symbol, node) }
+    // On merge of const enum module with class or function, reset const enum only flag (namespaces will already
+    // recalculate)
+    if flags & ast.SymbolFlags.ConstEnumOnlyModule != 0 && flags & (ast.SymbolFlags.Function | ast.SymbolFlags.Class | ast.SymbolFlags.RegularEnum) != 0 {
+        flags &= ~ast.SymbolFlags.ConstEnumOnlyModule
+        let _ = b.not_const_enum_only_modules.insert(symbol.ix)
+    }
+    b.ast.set_symbol_flags(symbol, flags)
+    if symbol_flags & ast.SymbolFlags.Value != 0 { set_value_declaration(mut b.ast, symbol, node) }
+}
+
+priv fn set_value_declaration(mut a: ast.Ast, symbol: ast.SymbolId, node: ast.NodeId) {
+    let .Some(value_declaration) = a.value_declaration(symbol) else { return a.set_value_declaration(symbol, node) }
+    if is_assignment_declaration(a, value_declaration) && !is_assignment_declaration(a, node)
+        || a.kind(value_declaration) != a.kind(node) && is_effective_module_declaration(a, value_declaration)
+    {
+        // Non-assignment declarations take precedence over assignment declarations and
+        // non-namespace declarations take precedence over namespace declarations.
+        a.set_value_declaration(symbol, node)
+    }
+}
+
+priv fn get_optional_symbol_flag_for_node<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> u32 {
+    if a.postfix_token(node) is .Some(token) && a.kind(token) == .QuestionToken { ast.SymbolFlags.Optional } else { ast.SymbolFlags.None }
+}

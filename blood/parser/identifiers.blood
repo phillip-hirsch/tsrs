@@ -1,0 +1,141 @@
+namespace parser
+
+pub fn Parser.parse_identifier_name_error_on_unicode_escape_sequence(mut p: Parser) -> ast.NodeId {
+    if p.scanner.has_unicode_escape() || p.scanner.has_extended_unicode_escape() {
+        p.parse_error_at_current_token(diagnostics.UNICODE_ESCAPE_SEQUENCE_CANNOT_APPEAR_HERE, [])
+    }
+    p.create_identifier(token_is_identifier_or_keyword(p.token))
+}
+
+pub fn Parser.parse_binding_identifier(mut p: Parser) -> ast.NodeId {
+    p.parse_binding_identifier_with_diagnostic(.None)
+}
+
+pub fn Parser.parse_binding_identifier_with_diagnostic(
+    mut p: Parser,
+    private_identifier_diagnostic_message: Option<diagnostics.Message>
+) -> ast.NodeId {
+    let save_has_await_identifier = p.statement_has_await_identifier
+    let id = p.create_identifier_with_diagnostic(
+        p.is_binding_identifier(),
+        .None,
+        private_identifier_diagnostic_message,
+    )
+    p.statement_has_await_identifier = save_has_await_identifier
+    id
+}
+
+pub fn Parser.parse_identifier_name(mut p: Parser) -> ast.NodeId { p.parse_identifier_name_with_diagnostic(.None) }
+
+pub fn Parser.parse_identifier_name_with_diagnostic(
+    mut p: Parser,
+    diagnostic_message: Option<diagnostics.Message>
+) -> ast.NodeId {
+    p.create_identifier_with_diagnostic(token_is_identifier_or_keyword(p.token), diagnostic_message, .None)
+}
+
+pub fn Parser.parse_identifier(mut p: Parser) -> ast.NodeId { p.parse_identifier_with_diagnostic(.None, .None) }
+
+pub fn Parser.parse_identifier_with_diagnostic(
+    mut p: Parser,
+    diagnostic_message: Option<diagnostics.Message>,
+    private_identifier_diagnostic_message: Option<diagnostics.Message>
+) -> ast.NodeId {
+    p.create_identifier_with_diagnostic(p.is_identifier(), diagnostic_message, private_identifier_diagnostic_message)
+}
+
+pub fn Parser.create_identifier(mut p: Parser, is_identifier: bool) -> ast.NodeId {
+    p.create_identifier_with_diagnostic(is_identifier, .None, .None)
+}
+
+@inline(always)
+priv fn Parser.create_identifier_with_diagnostic(
+    mut p: Parser,
+    is_identifier: bool,
+    diagnostic_message: Option<diagnostics.Message>,
+    private_identifier_diagnostic_message: Option<diagnostics.Message>
+) -> ast.NodeId {
+    if is_identifier { return p.parse_identifier_token() }
+    p.create_missing_identifier_with_diagnostic(diagnostic_message, private_identifier_diagnostic_message)
+}
+
+/// Makes an identifier of the current token.
+@inline(never)
+pub fn Parser.parse_identifier_token(mut p: Parser) -> ast.NodeId {
+    let pos = if p.scanner.has_preceding_jsdoc_leading_asterisks() {
+        p.scanner.token_start()
+    } else {
+        p.node_pos()
+    }
+    let text = p.token_value()
+    // The scanner gives this kind to every identifier that spells `await`, also with escapes, so this needs no look at
+    // the text.
+    if p.token == .AwaitKeyword { p.statement_has_await_identifier = true }
+    // The binder never comes to a JSDoc type.
+    let may_be_reserved = p.token != .Identifier && p.context_flags & ast.NodeFlags.JSDoc == 0
+    p.identifier_count += 1
+    p.token = p.scanner.scan(p.ast.padded_source(p.file_text)) // Go `nextTokenWithoutCheck`
+    p.report_scan_errors()
+    p.ast.new_finished_identifier(text, p.range_from(pos), p.take_node_flags(), may_be_reserved)
+}
+
+@cold
+priv fn Parser.create_missing_identifier_with_diagnostic(
+    mut p: Parser,
+    diagnostic_message: Option<diagnostics.Message>,
+    private_identifier_diagnostic_message: Option<diagnostics.Message>
+) -> ast.NodeId {
+    if p.token == .PrivateIdentifier {
+        p.parse_error_at_current_token(
+            private_identifier_diagnostic_message ?? diagnostics.PRIVATE_IDENTIFIERS_ARE_NOT_ALLOWED_OUTSIDE_CLASS_BODIES,
+            [],
+        )
+        return p.create_identifier(true)
+    }
+    // Only for end of file because the error gets reported incorrectly on embedded script tags.
+    let loc = if p.token == .EndOfFile {
+        core.new_text_range(p.node_pos(), p.node_pos())
+    } else {
+        p.scanner.token_range()
+    }
+    if diagnostic_message is .Some(given) {
+        p.parse_error_at_range(loc, given, [])
+    } else if is_reserved_word(p.token) {
+        p.parse_error_at_range(
+            loc,
+            diagnostics.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_THAT_CANNOT_BE_USED_HERE,
+            [p.display(p.scanner.token_text())],
+        )
+    } else {
+        p.parse_error_at_range(loc, diagnostics.IDENTIFIER_EXPECTED, [])
+    }
+    p.create_missing_identifier()
+}
+
+// Ignore strict mode flag because we will report an error in type checker instead.
+pub fn Parser.is_identifier(p: Parser) -> bool { p.is_identifier_kind(p.token) }
+
+pub fn Parser.is_identifier_kind(p: Parser, token: ast.Kind) -> bool {
+    if token == .Identifier { return true }
+    // If we have a 'yield' keyword, and we're in the [yield] context, then 'yield' is
+    // considered a keyword and is not an identifier.
+    // If we have a 'await' keyword, and we're in the [Await] context, then 'await' is
+    // considered a keyword and is not an identifier.
+    if token == .YieldKeyword && p.in_yield_context() || token == .AwaitKeyword && p.in_await_context() { return false }
+    token > ast.Kind.LAST_RESERVED_WORD
+}
+
+pub fn Parser.is_binding_identifier(p: Parser) -> bool { is_binding_identifier_kind(p.token) }
+
+priv fn is_binding_identifier_kind(token: ast.Kind) -> bool {
+    // `let await`/`let yield` in [Yield] or [Await] are allowed here and disallowed in the binder.
+    token == .Identifier || token > ast.Kind.LAST_RESERVED_WORD
+}
+
+pub fn Parser.is_import_attribute_name(p: Parser) -> bool {
+    token_is_identifier_or_keyword(p.token) || p.token == .StringLiteral
+}
+
+priv fn is_reserved_word(token: ast.Kind) -> bool {
+    ast.Kind.FIRST_RESERVED_WORD <= token && token <= ast.Kind.LAST_RESERVED_WORD
+}

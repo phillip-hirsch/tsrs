@@ -1,0 +1,421 @@
+namespace scanner
+
+@derive(Copy, Eq)
+priv enum IdentifierVariant {
+    Standard
+    JSX
+    RegExpGroupName
+}
+
+@derive(Copy, Eq)
+priv enum JsxWhitespaceState {
+    Leading
+    AllWhitespace
+    SeenNonWhitespace
+}
+
+@derive(Copy)
+pub struct EscapeFlags {}
+
+pub const EscapeFlags.String: u32 = 1 << 0
+pub const EscapeFlags.ReportErrors: u32 = 1 << 1
+pub const EscapeFlags.RegularExpression: u32 = 1 << 2
+pub const EscapeFlags.AnnexB: u32 = 1 << 3
+pub const EscapeFlags.AnyUnicodeMode: u32 = 1 << 4
+pub const EscapeFlags.AtomEscape: u32 = 1 << 5
+pub const EscapeFlags.ReportInvalidEscapeErrors: u32 = EscapeFlags.RegularExpression | EscapeFlags.ReportErrors
+pub const EscapeFlags.AllowExtendedUnicodeEscape: u32 = EscapeFlags.String | EscapeFlags.AnyUnicodeMode
+
+@derive(Eq)
+priv struct Error {
+    pub message: diagnostics.Message
+    pub start: u32
+    pub length: u32
+    pub args: Vec<str>
+}
+
+@derive(Copy)
+pub struct State {
+    pub pos: u32 = 0 // Current position in text (and ending position of current token)
+    pub full_start_pos: u32 = 0 // Starting position of current token including preceding whitespace
+    pub token_start: u32 = 0 // Starting position of non-whitespace part of current token
+    pub token: ast.Kind = .Unknown // Kind of current token
+    pub token_value: core.Text = core.Text.EMPTY // Parsed value of current token
+    pub token_flags: u32 = 0 // Flags for current token
+    pub comment_directives_len: u64 = 0 // How many comment directives were collected so far
+    /// Leading asterisks to skip when scanning types inside JSDoc. Should be 0 outside JSDoc
+    pub skip_jsdoc_leading_asterisks: u32 = 0
+}
+
+priv struct Scanner.Saved {
+    priv state: State
+    priv comment_directives: Vec<ast.CommentDirective>
+}
+
+pub struct Scanner {
+    pub base: u32 = 0 // where the text starts in `Ast.source`, for the values this scanner makes
+    pub text_end: u32 = 0 // Go `len(s.text)`: the end of the bytes to scan, which may be inside a character
+    pub end: u32 = 0
+    pub language_variant: core.LanguageVariant = .Standard
+    pub script_target: core.ScriptTarget = core.ScriptTarget.NONE
+    pub on_error: bool = false
+    pub errors: Vec<Error> = []
+    pub skip_trivia: bool = true
+    pub state: State = State {}
+    pub comment_directives: Vec<ast.CommentDirective> = []
+    pub pool: Vec<u8> = [] // the token values that are not slices of the source
+}
+
+pub fn Scanner.new() -> Scanner { Scanner {} }
+
+/// Makes this a new scanner of the file with the text `text`, in the memory of the last one.
+pub fn Scanner.reset(mut s: Scanner, text: core.Text) {
+    s.base = text.at
+    s.text_end = text.count
+    s.end = s.text_end
+    s.language_variant = .Standard
+    s.script_target = core.ScriptTarget.NONE
+    s.on_error = false
+    s.errors.clear()
+    s.skip_trivia = true
+    s.state = State {}
+    s.comment_directives.clear()
+    s.pool.clear()
+}
+
+/// The byte after the current token and one space, if there is one. The next token starts with it, unless it is white
+/// space, `/`, `\` or not ASCII. Looking at it can save a look-ahead.
+@inline(always)
+pub fn Scanner.next_byte(s: Scanner, src: [u8]) -> u8 {
+    let pos = s.state.pos.to_u64()
+    if src[pos] == ' ' { src[pos + 1] } else { src[pos] }
+}
+
+/// A token that `glance` found and where it ends.
+@derive(Copy)
+pub struct Glance {
+    pub kind: ast.Kind
+    pub end: u32
+}
+
+/// No answer. A glance from its end gives none either.
+priv const Glance.UNKNOWN: Glance = Glance { kind: .Unknown, end: std.u32.MAX }
+
+/// The token at `pos`, or after one space there, if its bytes alone tell which one it is: an ASCII identifier, a
+/// keyword, `=>` or a token of one byte. Otherwise the kind is `.Unknown`, and so is that of a glance after it. The
+/// scanner does not move, so a look ahead that this answers has no state to save.
+@inline
+@overflow(wrap)
+pub fn Scanner.glance(s: Scanner, src: [u8], pos: u32) -> Glance {
+    let end = s.end.to_u64()
+    let start = pos.to_u64()
+    if start >= end || !s.skip_trivia { return Glance.UNKNOWN }
+    let bytes = src[..end + core.PADDING.len()]
+    if bytes[start] == ' ' { start += 1 }
+    let kind = START_KINDS[bytes[start]]
+    if start >= end { return Glance.UNKNOWN }
+    if kind == .Unknown {
+        let is_asterisk = bytes[start] == '*' && !(bytes[start + 1] is '*' | '=')
+        return if is_asterisk { Glance { kind: .AsteriskToken, end: start.to_u32() + 1 } } else { Glance.UNKNOWN }
+    }
+    if kind != .Identifier {
+        if CONTINUED_BY[bytes[start]] & CONTINUES[bytes[start + 1]] != 0 {
+            let is_arrow = bytes[start] == '=' && bytes[start + 1] == '>' && start + 1 < end
+            if !is_arrow { return Glance.UNKNOWN }
+            return Glance { kind: .EqualsGreaterThanToken, end: start.to_u32() + 2 }
+        }
+        return Glance { kind, end: start.to_u32() + 1 }
+    }
+    let low = std.bytes.load_u64_le(bytes, start)
+    let ends = identifier_ends(low)
+    let at = start + ends.trailing_zeros() / 8
+    if ends != 0 {
+        kind = short_identifier_kind(low & bytes_before(ends))
+    } else {
+        let high = std.bytes.load_u64_le(bytes, start + 8)
+        ends = identifier_ends(high)
+        at = start + 8 + ends.trailing_zeros() / 8
+        if ends != 0 { kind = keyword_or_identifier(low, high & bytes_before(ends)) }
+        while ends == 0 && at < end {
+            ends = identifier_ends(std.bytes.load_u64_le(bytes, at))
+            at += ends.trailing_zeros() / 8
+        }
+    }
+    if at > end || bytes[at] >= 0x80 || bytes[at] == '\\' || bytes[at] == '$' { return Glance.UNKNOWN }
+    Glance { kind, end: at.to_u32() }
+}
+
+/// The byte after the current token and the spaces, tabs and line breaks there. 0 at the end of the text, and for a
+/// byte that may start a merge conflict marker, because the scanner skips the line of a marker.
+@inline(never)
+@overflow(wrap)
+pub fn Scanner.next_visible_byte(s: Scanner, src: [u8]) -> u8 {
+    let bytes = src[..s.end.to_u64() + core.PADDING.len()]
+    let pos = s.state.pos.to_u64()
+    let starts_line = false
+    while pos < s.end.to_u64() {
+        let byte = bytes[pos]
+        if !(byte is ' ' | '\t' | '\n' | '\r') { return if starts_line && byte is '<' | '=' | '>' | '|' { 0 } else { byte } }
+        starts_line = byte is '\n' | '\r'
+        pos += 1
+    }
+    0
+}
+
+/// The bytes of a value that this scanner made.
+pub fn Scanner.value(s: Scanner, src: [u8], t: core.Text) -> [u8] {
+    if t.count == 0 { return [] }
+    if t.is_pooled() { return t.bytes_in([], s.pool) }
+    core.Text { at: t.at - s.base, count: t.count }.bytes_in(src, [])
+}
+
+/// The size in bytes of all values that this scanner made and still holds.
+@inline(always)
+pub fn Scanner.pool_size(s: Scanner) -> u64 { s.pool.len() }
+
+/// Drops all values it made but that of the current token. No state from before may be used any more. It copies that
+/// one, so it waits until there is as much to drop: a long value can stay the current one over many statements without
+/// values.
+@cold
+pub fn Scanner.drop_values(mut s: Scanner, src: [u8]) {
+    if s.state.token_value.is_pooled() && s.pool_size() <= s.state.token_value.count.to_u64() * 2 { return }
+    let value = s.value(src, s.state.token_value).to_vec()
+    s.pool.clear()
+    if s.state.token_value.is_pooled() { s.state.token_value = s.keep(value) }
+}
+
+/// Keeps computed bytes as a value.
+pub fn Scanner.keep(mut s: Scanner, bytes: [u8]) -> core.Text { core.intern(mut s.pool, bytes) }
+
+/// Appends a source slice, or what was kept just now, to the bytes that will be one value. So a value with escapes
+/// needs no buffer, and the parts leave nothing in the pool.
+pub fn Scanner.append(mut s: Scanner, src: [u8], part: core.Text) {
+    if part.count == 0 || part.is_pooled() { return }
+    let start = (part.at - s.base).to_u64()
+    s.pool.push_bytes(src[start..start + part.count.to_u64()])
+}
+
+/// The value that `append` and `keep` made after the pool had `start` bytes.
+pub fn Scanner.kept_since(s: Scanner, start: u64) -> core.Text {
+    if s.pool.len() == start { return core.Text.EMPTY }
+    assert(s.pool.len() <= core.Text.POOLED.to_u64())
+    core.Text { at: start.to_u32() | core.Text.POOLED, count: (s.pool.len() - start).to_u32() }
+}
+
+pub fn Scanner.token(s: Scanner) -> ast.Kind { s.state.token }
+
+pub fn Scanner.token_flags(s: Scanner) -> u32 { s.state.token_flags }
+
+@inline
+pub fn Scanner.token_full_start(s: Scanner) -> u32 { s.state.full_start_pos }
+
+pub fn Scanner.token_start(s: Scanner) -> u32 { s.state.token_start }
+
+pub fn Scanner.token_end(s: Scanner) -> u32 { s.state.pos }
+
+/// The source of the current token.
+pub fn Scanner.token_text(s: Scanner) -> core.Text { s.slice(s.state.token_start, s.state.pos) }
+
+/// The token's value; read it with `Scanner.value`.
+pub fn Scanner.token_value(s: Scanner) -> core.Text { s.state.token_value }
+
+pub fn Scanner.token_range(s: Scanner) -> core.TextRange { core.new_text_range(s.state.token_start, s.state.pos) }
+
+pub fn Scanner.comment_directives(s: Scanner) -> [ast.CommentDirective] {
+    s.comment_directives[..s.state.comment_directives_len]
+}
+
+/// Saves a snapshot for speculation within the current text.
+pub fn Scanner.mark(s: Scanner) -> State { s.state }
+
+/// Restores a snapshot without changing text. Use `restore_state` after `set_text_end`.
+pub fn Scanner.rewind(mut s: Scanner, state: State) {
+    s.state = state
+    core.truncate(mut s.comment_directives, state.comment_directives_len)
+}
+
+/// Moves the token state and directive buffer out before a temporary text change.
+pub fn Scanner.take_state(mut s: Scanner) -> Scanner.Saved {
+    Scanner.Saved { state: s.state, comment_directives: std.mem.take(mut s.comment_directives) }
+}
+
+/// Restores the owned snapshot after the caller has restored the scanner's text.
+pub fn Scanner.restore_state(mut s: Scanner, move saved: Scanner.Saved) {
+    s.state = saved.state
+    s.comment_directives = saved.comment_directives
+}
+
+/// Go `onError != nil`: whether errors are kept for `take_errors`.
+pub fn Scanner.set_on_error(mut s: Scanner, enabled: bool) { s.on_error = enabled }
+
+pub fn Scanner.has_errors(s: Scanner) -> bool { !s.errors.is_empty() }
+
+/// Drains the buffered scanner diagnostics in report order.
+pub fn Scanner.take_errors(mut s: Scanner) -> Vec<Error> { std.mem.take(mut s.errors) }
+
+pub fn Scanner.reset_pos(mut s: Scanner, pos: u32) {
+    s.state.pos = pos
+    s.state.full_start_pos = pos
+    s.state.token_start = pos
+}
+
+pub fn Scanner.set_skip_jsdoc_leading_asterisks(mut s: Scanner, skip: bool) {
+    if skip {
+        s.state.skip_jsdoc_leading_asterisks += 1
+    } else {
+        s.state.skip_jsdoc_leading_asterisks -= 1
+    }
+}
+
+priv fn Scanner.set_skip_trivia(mut s: Scanner, skip: bool) { s.skip_trivia = skip }
+
+pub fn Scanner.has_unicode_escape(s: Scanner) -> bool { s.state.token_flags & ast.TokenFlags.UnicodeEscape != 0 }
+
+pub fn Scanner.has_extended_unicode_escape(s: Scanner) -> bool {
+    s.state.token_flags & ast.TokenFlags.ExtendedUnicodeEscape != 0
+}
+
+pub fn Scanner.has_preceding_line_break(s: Scanner) -> bool {
+    s.state.token_flags & ast.TokenFlags.PrecedingLineBreak != 0
+}
+
+pub fn Scanner.has_preceding_jsdoc_leading_asterisks(s: Scanner) -> bool {
+    s.state.token_flags & ast.TokenFlags.PrecedingJSDocLeadingAsterisks != 0
+}
+
+/// Sets the token flags for the tags `@deprecated`, `@see` and `@link` of the JSDoc comment from `start` to `end`.
+pub fn Scanner.scan_jsdoc_comment_for_tags(mut s: Scanner, src: [u8], start: u32, end: u32) {
+    let both = ast.TokenFlags.PrecedingJSDocWithDeprecated | ast.TokenFlags.PrecedingJSDocWithSeeOrLink
+    let (pos, to) = (start.to_u64(), end.to_u64())
+    while s.state.token_flags & both != both {
+        pos = src.find_byte(pos, to, '@') + 1
+        if pos > to { return }
+        let rest = src[pos..to]
+        if has_jsdoc_tag(rest, "deprecated") { s.state.token_flags |= ast.TokenFlags.PrecedingJSDocWithDeprecated }
+        if has_jsdoc_tag(rest, "see") || has_jsdoc_tag(rest, "link") || has_jsdoc_tag(rest, "linkcode") || has_jsdoc_tag(rest, "linkplain") {
+            s.state.token_flags |= ast.TokenFlags.PrecedingJSDocWithSeeOrLink
+        }
+    }
+}
+
+/// Go `s.text`: the bytes to scan.
+pub fn Scanner.text(s: Scanner, src: [u8]) -> [u8] { src[..s.text_end.to_u64()] }
+
+/// Go `s.SetText(text[:end])`. Positions stay offsets in the file.
+pub fn Scanner.set_text_end(mut s: Scanner, end: u32) {
+    s.text_end = end
+    s.end = end
+    s.state = State {}
+    s.comment_directives.clear()
+}
+
+/// Scans the whole file again after `set_text_end`.
+pub fn Scanner.restore_text(mut s: Scanner, src: [u8]) { s.set_text_end((src.len() - core.PADDING.len()).to_u32()) }
+
+pub fn Scanner.set_language_variant(mut s: Scanner, language_variant: core.LanguageVariant) {
+    s.language_variant = language_variant
+}
+
+priv fn Scanner.set_script_target(mut s: Scanner, script_target: core.ScriptTarget) { s.script_target = script_target }
+
+pub fn Scanner.language_version(s: Scanner) -> core.ScriptTarget {
+    if s.script_target == core.ScriptTarget.NONE { return core.ScriptTarget.LATEST }
+    s.script_target
+}
+
+@cold
+pub fn Scanner.error(mut s: Scanner, diagnostic: diagnostics.Message) { s.error_at(diagnostic, s.state.pos, 0, []) }
+
+@cold
+pub fn Scanner.error_at(mut s: Scanner, diagnostic: diagnostics.Message, pos: u32, length: u32, args: [str]) {
+    if s.on_error { s.errors.push(Error { message: diagnostic, start: pos, length, args: args.to_vec() }) }
+}
+
+/// The current byte. From 0x80 on it is only the first byte of a character: `char_and_size` reads that.
+@inline
+pub fn Scanner.char(s: Scanner, src: [u8]) -> Option<u8> {
+    let pos = s.state.pos.to_u64()
+    if pos >= s.text_end.to_u64() { return .None }
+    .Some(src[pos])
+}
+
+/// The byte at `offset` from the current one.
+@inline
+pub fn Scanner.char_at(s: Scanner, src: [u8], offset: u32) -> Option<u8> {
+    let pos = s.state.pos.to_u64() + offset.to_u64()
+    if pos >= s.text_end.to_u64() { return .None }
+    .Some(src[pos])
+}
+
+@inline
+pub fn Scanner.char_and_size(s: Scanner, src: [u8]) -> (u32, u32) {
+    // Fast path: a single ASCII byte.
+    if s.state.pos < s.end {
+        let b = src[s.state.pos.to_u64()]
+        if b < 0x80 { return (b.to_u32(), 1) }
+    }
+    s.decode_char(src)
+}
+
+@inline(never)
+priv fn Scanner.decode_char(s: Scanner, src: [u8]) -> (u32, u32) {
+    let (r, size) = stringutil.decode_rune(s.text(src)[std.num.min(s.state.pos.to_u64(), s.text_end.to_u64())..])
+    (r, size.to_u32())
+}
+
+/// Goes over the ASCII bytes for which `pred` holds. It stops at the first other byte, at one that is not ASCII, and at
+/// the end of the text.
+@inline
+pub fn Scanner.scan_ascii_while(mut s: Scanner, src: [u8], pred: u8 -> bool) {
+    let pos = s.state.pos.to_u64()
+    let end = s.end.to_u64()
+    let text = s.text(src)
+    while pos < end && text[pos] < 0x80 && pred(text[pos]) { pos += 1 }
+    s.state.pos = pos.to_u32()
+}
+
+/// Skips the ASCII bytes of a comment up to a line break or `stop`.
+@inline
+pub fn Scanner.scan_comment_text(mut s: Scanner, src: [u8], stop: u8) {
+    let pos = s.state.pos.to_u64()
+    let end = s.end.to_u64()
+    while pos < end {
+        let run = comment_run(std.simd.u8x16.load(src, pos), stop).to_u64()
+        pos += run
+        if run < 16 { break }
+    }
+    if pos > s.state.pos.to_u64() { s.state.pos = std.num.min(pos, end).to_u32() }
+}
+
+/// Go `s.scanASCIIWhile` with a table for the predicate, false from 0x80.
+@inline
+pub fn Scanner.scan_table_while(mut s: Scanner, src: [u8], table: [bool; 256]) {
+    let pos = s.state.pos.to_u64()
+    let end = s.end.to_u64()
+    let text = s.text(src)
+    while pos < end && table[text[pos]] { pos += 1 }
+    s.state.pos = pos.to_u32()
+}
+
+/// Skips the bytes that cannot end a stretch of JSDoc comment text.
+pub fn Scanner.scan_jsdoc_text(mut s: Scanner, src: [u8], in_backticks: bool) {
+    if in_backticks { return s.scan_table_while(src, IS_JSDOC_BACKTICK_TEXT) }
+    s.scan_table_while(src, IS_JSDOC_TEXT)
+}
+
+pub fn Scanner.slice(s: Scanner, start: u32, end: u32) -> core.Text { core.Text { at: s.base + start, count: end - start } }
+
+/// Go `a + b` for two parts of a token value: still a source slice when `b` directly follows `a` there.
+pub fn Scanner.concat_value(mut s: Scanner, src: [u8], a: core.Text, b: core.Text) -> core.Text {
+    if b.is_empty() { return a }
+    if a.is_empty() { return b }
+    if !a.is_pooled() && !b.is_pooled() && a.at + a.count == b.at { return core.Text { at: a.at, count: a.count + b.count } }
+    if a.is_pooled() && !b.is_pooled() && (a.at & ~core.Text.POOLED).to_u64() + a.count.to_u64() == s.pool.len() {
+        s.append(src, b)
+        return core.Text { at: a.at, count: a.count + b.count }
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(s.value(src, a))
+    out.push_bytes(s.value(src, b))
+    s.keep(out)
+}

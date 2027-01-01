@@ -1,0 +1,280 @@
+namespace parser
+
+pub fn Parser.skip_range_trivia(p: Parser, text_range: core.TextRange) -> core.TextRange {
+    core.new_text_range(scanner.skip_trivia(p.source_text(), text_range.pos), text_range.end)
+}
+
+priv fn Parser.js_error_at_range(mut p: Parser, loc: core.TextRange, message: diagnostics.Message, args: [str]) {
+    p.js_diagnostics.push(ast.new_diagnostic(p.skip_range_trivia(loc), message, args))
+}
+
+priv fn Parser.check_js_decorator_syntax(mut p: Parser, node: ast.NodeId) {
+    let modifiers = p.ast.modifier_nodes(node)
+    if modifiers.is_empty() { return }
+
+    if p.ast.can_have_illegal_decorators(node) {
+        if p.find_index(modifiers, { m => p.ast.is_decorator(m) }) is .Some(i) {
+            p.js_error_at_range(p.ast.loc(p.ast.at(modifiers, i)), diagnostics.DECORATORS_ARE_NOT_VALID_HERE, [])
+        }
+    } else if p.ast.can_have_decorators(node)
+        && p.find_index(modifiers, { m => p.ast.is_decorator(m) }) is .Some(decorator_index)
+        && p.ast.is_class_declaration(node)
+        && p.find_index(modifiers, { m => is_export_modifier(p.ast, m) }) is .Some(export_index)
+    {
+        let default_index = p.find_index(modifiers, { m => p.ast.kind(m) == .DefaultKeyword })
+        if decorator_index > export_index && default_index is .Some(default_index) && decorator_index < default_index {
+            // Decorator between `export` and `default`
+            p.js_error_at_range(
+                p.ast.loc(p.ast.at(modifiers, decorator_index)),
+                diagnostics.DECORATORS_ARE_NOT_VALID_HERE,
+                [],
+            )
+        } else if decorator_index < export_index {
+            // Find a trailing decorator after the export keyword
+            let trailing: Option<ast.NodeId> = .None
+            for i in export_index..modifiers.count {
+                if p.ast.is_decorator(p.ast.at(modifiers, i)) {
+                    trailing = .Some(p.ast.at(modifiers, i))
+                    break
+                }
+            }
+            if trailing is .Some(trailing) {
+                let diag = ast.new_diagnostic(
+                    p.skip_range_trivia(p.ast.loc(trailing)),
+                    diagnostics.DECORATORS_MAY_NOT_APPEAR_AFTER_EXPORT_OR_EXPORT_DEFAULT_IF_THEY_ALSO_APPEAR_BEFORE_EXPORT,
+                    [],
+                )
+                diag.related_information.push(ast.new_diagnostic(
+                    p.skip_range_trivia(p.ast.loc(p.ast.at(modifiers, decorator_index))),
+                    diagnostics.DECORATOR_USED_BEFORE_EXPORT_HERE,
+                    [],
+                ))
+                p.js_diagnostics.push(diag)
+            }
+        }
+    }
+}
+
+// Every node of a JavaScript file has `JavaScriptFile`, because the parser's context has it for the whole file.
+@inline
+pub fn Parser.check_js_syntax(mut p: Parser, node: ast.NodeId) -> ast.NodeId {
+    if p.context_flags & ast.NodeFlags.JavaScriptFile == 0
+        || p.ast.flags(node) & (ast.NodeFlags.JSDoc | ast.NodeFlags.Reparsed) != 0
+    {
+        return node
+    }
+    p.check_js_syntax_worker(node)
+}
+
+priv fn Parser.check_js_syntax_worker(mut p: Parser, node: ast.NodeId) -> ast.NodeId {
+    match p.ast.kind(node) {
+        .Parameter
+        | .PropertyDeclaration
+        | .MethodDeclaration
+        | .MethodSignature
+        | .Constructor
+        | .GetAccessor
+        | .SetAccessor
+        | .FunctionExpression
+        | .FunctionDeclaration
+        | .ArrowFunction
+        | .VariableDeclaration
+        | .IndexSignature => {
+            if (p.ast.kind(node) is .Parameter | .PropertyDeclaration | .MethodDeclaration)
+                && p.ast.question_token(node) is .Some(token)
+                && p.ast.flags(token) & ast.NodeFlags.Reparsed == 0
+                && p.ast.kind(token) == .QuestionToken
+            {
+                p.js_error_at_range(
+                    p.ast.loc(token),
+                    diagnostics.THE_0_MODIFIER_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                    ["?"],
+                )
+            }
+            // For all kinds of this arm.
+            if p.ast.is_function_like(node) && p.ast.body(node).is_none() {
+                p.js_error_at_range(
+                    p.ast.loc(node),
+                    diagnostics.SIGNATURE_DECLARATIONS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                    [],
+                )
+            } else if p.ast.type_node(node) is .Some(t) && p.ast.flags(t) & ast.NodeFlags.Reparsed == 0 {
+                p.js_error_at_range(
+                    p.ast.loc(t),
+                    diagnostics.TYPE_ANNOTATIONS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                    [],
+                )
+            }
+        }
+        .ImportDeclaration => {
+            if p.ast.import_clause(node) is .Some(clause) && p.ast.is_type_only(clause) {
+                p.js_error_at_range(
+                    p.ast.loc(node),
+                    diagnostics.X_0_DECLARATIONS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                    ["import type"],
+                )
+            }
+        }
+        .ExportDeclaration => {
+            if p.ast.is_type_only(node) {
+                p.js_error_at_range(
+                    p.ast.loc(node),
+                    diagnostics.X_0_DECLARATIONS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                    ["export type"],
+                )
+            }
+        }
+        .ImportSpecifier => {
+            if p.ast.is_type_only(node) {
+                p.js_error_at_range(
+                    p.ast.loc(node),
+                    diagnostics.X_0_DECLARATIONS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                    ["import...type"],
+                )
+            }
+        }
+        .ExportSpecifier => {
+            if p.ast.is_type_only(node) {
+                p.js_error_at_range(
+                    p.ast.loc(node),
+                    diagnostics.X_0_DECLARATIONS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                    ["export...type"],
+                )
+            }
+        }
+        .ImportEqualsDeclaration => {
+            p.js_error_at_range(p.ast.loc(node), diagnostics.X_IMPORT_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES, [])
+        }
+        .ExportAssignment => {
+            if p.ast.export_assignment_is_export_equals(node) {
+                p.js_error_at_range(p.ast.loc(node), diagnostics.X_EXPORT_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES, [])
+            }
+        }
+        .HeritageClause => {
+            if p.ast.heritage_clause_token(node) == .ImplementsKeyword {
+                p.js_error_at_range(
+                    p.ast.loc(node),
+                    diagnostics.X_IMPLEMENTS_CLAUSES_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                    [],
+                )
+            }
+        }
+        .InterfaceDeclaration => {
+            p.js_error_at_range(
+                p.ast.loc(core.unwrap(p.ast.name(node))),
+                diagnostics.X_0_DECLARATIONS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                ["interface"],
+            )
+        }
+        .ModuleDeclaration => {
+            let keyword = scanner.token_to_string(p.ast.module_declaration_keyword(node))
+            p.js_error_at_range(
+                p.ast.loc(core.unwrap(p.ast.name(node))),
+                diagnostics.X_0_DECLARATIONS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                [keyword],
+            )
+        }
+        .TypeAliasDeclaration => {
+            p.js_error_at_range(
+                p.ast.loc(core.unwrap(p.ast.name(node))),
+                diagnostics.TYPE_ALIASES_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                [],
+            )
+        }
+        .EnumDeclaration => {
+            p.js_error_at_range(
+                p.ast.loc(core.unwrap(p.ast.name(node))),
+                diagnostics.X_0_DECLARATIONS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                ["enum"],
+            )
+        }
+        .NonNullExpression => {
+            p.js_error_at_range(
+                p.ast.loc(node),
+                diagnostics.NON_NULL_ASSERTIONS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                [],
+            )
+        }
+        .AsExpression => {
+            p.js_error_at_range(
+                p.ast.loc(core.unwrap(p.ast.type_node(node))),
+                diagnostics.TYPE_ASSERTION_EXPRESSIONS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                [],
+            )
+        }
+        .SatisfiesExpression => {
+            p.js_error_at_range(p.ast.loc(core.unwrap(p.ast.type_node(node))), diagnostics.TYPE_SATISFACTION_EXPRESSIONS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES, [])
+        }
+        _ => ()
+    }
+    // Check decorator placement in JS files
+    p.check_js_decorator_syntax(node)
+    // Check absence of type parameters, type arguments and non-JavaScript modifiers
+    match p.ast.kind(node) {
+        .ClassDeclaration
+        | .ClassExpression
+        | .MethodDeclaration
+        | .Constructor
+        | .GetAccessor
+        | .SetAccessor
+        | .FunctionExpression
+        | .FunctionDeclaration
+        | .ArrowFunction
+        | .VariableStatement
+        | .PropertyDeclaration => {
+            if !(p.ast.kind(node) is .VariableStatement | .PropertyDeclaration)
+                && p.ast.type_parameter_list(node) is .Some(list)
+                && p.ast.view_nodes(p.ast.nodes_of(list)).any({ ix =>
+                    p.ast.flags(ast.NodeId { ix }) & ast.NodeFlags.Reparsed == 0
+                })
+            {
+                p.js_error_at_range(p.ast.list_loc(list), diagnostics.TYPE_PARAMETER_DECLARATIONS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES, [])
+            }
+            // For all kinds of this arm.
+            let modifier_nodes = p.ast.modifier_nodes(node)
+            for modifier_ix in 0..modifier_nodes.count {
+                let modifier = p.ast.at(modifier_nodes, modifier_ix)
+                if p.ast.flags(modifier) & ast.NodeFlags.Reparsed == 0
+                    && p.ast.kind(modifier) != .Decorator
+                    && ast.modifier_to_flag(p.ast.kind(modifier)) & ast.ModifierFlags.JavaScript == 0
+                {
+                    let text = scanner.token_to_string(p.ast.kind(modifier))
+                    p.js_error_at_range(
+                        p.ast.loc(modifier),
+                        diagnostics.THE_0_MODIFIER_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                        [text],
+                    )
+                }
+            }
+        }
+        .Parameter => {
+            if p.ast.view_nodes(p.ast.modifier_nodes(node)).any({ ix => p.ast.is_modifier(ast.NodeId { ix }) }) {
+                p.js_error_at_range(
+                    p.ast.list_loc(core.unwrap(p.ast.modifiers(node))),
+                    diagnostics.PARAMETER_MODIFIERS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                    [],
+                )
+            }
+        }
+        .CallExpression
+        | .NewExpression
+        | .ExpressionWithTypeArguments
+        | .JsxSelfClosingElement
+        | .JsxOpeningElement
+        | .TaggedTemplateExpression => {
+            if p.ast.type_argument_list(node) is .Some(list)
+                && p.ast.view_nodes(p.ast.nodes_of(list)).any({ ix =>
+                    p.ast.flags(ast.NodeId { ix }) & ast.NodeFlags.Reparsed == 0
+                })
+            {
+                p.js_error_at_range(
+                    p.ast.list_loc(list),
+                    diagnostics.TYPE_ARGUMENTS_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES,
+                    [],
+                )
+            }
+        }
+        _ => ()
+    }
+    node
+}

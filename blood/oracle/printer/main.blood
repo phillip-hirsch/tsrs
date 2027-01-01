@@ -1,0 +1,542 @@
+/// The printer oracle: prints files in the modes of `tools/oracle/printer/main.go` and `cases.go`, which describe them.
+///
+///     tsrs-blood-printer print MODE FILE [FLAGS]   print FILE with the printer
+///     tsrs-blood-printer hash MODE < list          print "hash path" for every "path[\tFLAGS]" line of stdin
+///     tsrs-blood-printer last MODE < list          print all of these files, and show the last one
+///     tsrs-blood-printer bench KIND THREADS ROUNDS < list    see `bench.blood`
+namespace oracle.printer
+
+/// What prints the files, one after the other.
+pub struct Session {
+    pub e: printer.EmitContext
+    priv p: printer.Printer
+}
+
+priv struct Job {
+    pub mode: str
+    pub paths: Vec<str>
+    priv flags: Vec<str>
+    priv prints: bool // the text of the last file, not the hashes
+}
+
+priv fn options(mode: str) -> printer.Options {
+    let o = printer.Options {}
+    match mode {
+        "default" => ()
+        "nocomments" => o.remove_comments = true
+        "omitsemi" => {
+            o.remove_comments = true
+            o.omit_trailing_semicolon = true
+            o.never_ascii_escape = true
+        }
+        "preserve" => {
+            o.new_line = .CRLF
+            o.never_ascii_escape = true
+            o.preserve_source_newlines = true
+            o.terminate_unterminated_literals = true
+            o.target = core.ScriptTarget.ES2021
+        }
+        "maps" => {
+            o.source_map = true
+            o.new_line = .LF
+        }
+        "maps-plain" => {
+            o.source_map = true
+            o.inline_sources = true
+            o.remove_comments = true
+            o.omit_trailing_semicolon = true
+        }
+        "maps-preserve" => {
+            o = options("preserve")
+            o.source_map = true
+            o.omit_brace_source_map_positions = true
+        }
+        "jsdocstyle" => {
+            o.source_map = true
+            o.only_print_jsdoc_style = true
+            o.omit_brace_source_map_positions = true
+        }
+        _ => assert(false)
+    }
+    o
+}
+
+priv const MODES: [str; 13] = ["default", "nocomments", "omitsemi", "preserve", "synth", "synthflags", "synthmulti", "maps", "maps-plain", "maps-preserve", "jsdocstyle", "parts", "position"]
+priv const MORE_MODES: [str; 14] = ["position-clone", "change:1:1", "change:2:1", "change:4:1", "change:7:2", "change:0:1", "factory:1", "mapped:1", "nodes", "change:8:1", "change:8:2", "writer:1", "kept:1", "source:1"]
+
+priv fn is_case(mode: str) -> bool { !(mode is "default" | "nocomments" | "omitsemi" | "preserve" | "synth" | "synthflags" | "synthmulti") }
+
+/// Puts what `mode` prints of the file `root` at the end of `out`.
+priv fn Session.print_file(mut s: Session, f: ast.ForestReader, root: ast.NodeId, mode: str, mut out: Vec<u8>) {
+    if mode == "all" {
+        for m in MODES { s.print_titled(f, root, m, mut out) }
+        for m in MORE_MODES { s.print_titled(f, root, m, mut out) }
+        return
+    }
+    s.e.reset()
+    // Only the modes with a number have a colon.
+    let end = std.num.min(std.bytes.find_byte(mode, 0, mode.len(), ':') + 1, mode.len())
+    let rest = mode[end..]
+    match mode[..end] {
+        "default" | "nocomments" | "omitsemi" | "preserve" => {
+            s.p.reset(options(mode))
+            out.append_copy(s.p.emit_source_file_text(mut s.e, f, root))
+        }
+        "synth" | "synthflags" | "synthmulti" => s.print_synthesized(f, root, mode, mut out)
+        "maps" | "maps-plain" | "maps-preserve" | "jsdocstyle" => s.print_with_map(f, root, root, options(mode), mut out)
+        "parts" => s.print_parts(f, root, mut out)
+        "nodes" => s.print_nodes(f, root, mut out)
+        "position" | "position-clone" => s.print_positions(f, root, mode, mut out)
+        "mapped:" => s.print_mapped(f, root, number(rest), mut out)
+        "source:" => s.print_with_source(f, root, number(rest), mut out)
+        "factory:" => s.print_factory(f, root, number(rest), mut out)
+        "kept:" => s.print_kept(f, root, number(rest), mut out)
+        "writer:" => print_writer(f, root, number(rest), mut out)
+        // The mask has one digit.
+        "change:" => s.print_changed(f, root, number(rest[..1]), number(rest[2..]), mut out)
+        _ => assert(false)
+    }
+}
+
+priv fn number(s: str) -> u32 { (std.text.parse_u64(s) ?? core.unreachable()).to_u32() }
+
+priv fn Session.print_mapped(mut s: Session, f: ast.ForestReader, root: ast.NodeId, seed: u32, mut out: Vec<u8>) {
+    let o = printer.Options {}
+    o.source_map = true
+    o.inline_sources = true
+    o.omit_brace_source_map_positions = true
+    s.p.reset(o)
+    s.p.map_positions_of(root)
+    // Some nodes get another range, which may start or end inside a character.
+    let c = Choices.of(f, root, seed + 1)
+    let nodes: Vec<ast.NodeId> = [root]
+    push_nodes(s.e.at(f), root, mut nodes)
+    let len = f.as_ast().end(root)
+    for node in nodes {
+        if c.below(12) != 0 { continue }
+        let pos = c.below(len + 1)
+        let end = std.num.min(pos + c.below(5), len)
+        s.e.set_source_map_range(node, core.TextRange { pos, end })
+    }
+    let node = root
+    if seed % 8 >= 4 {
+        // Another tree of the same name than the source of the map.
+        let statements = s.e.own.copy_list(f, f.as_ast().source_file_statements(root))
+        node = s.e.update_source_file(f, root, statements, f.as_ast().source_file_end_of_file_token(root))
+    }
+    s.write_with_map(f, root, node, root, o, mut out)
+}
+
+priv fn Session.print_titled(mut s: Session, f: ast.ForestReader, root: ast.NodeId, mode: str, mut out: Vec<u8>) {
+    out.push_bytes("\n=== $mode\n")
+    s.print_file(f, root, mode, mut out)
+}
+
+pub fn Session.print_parts(mut s: Session, f: ast.ForestReader, root: ast.NodeId, mut out: Vec<u8>) {
+    s.p.reset(printer.Options {})
+    let w = printer.new_text_writer(.LF, 2)
+    w.record_parts()
+    s.p.write(mut s.e, f, root, .Some(root), mut w)
+    push_parts(s.e.at(f), w, mut out)
+}
+
+priv fn push_parts(a: ast.Ast<ast.Both>, w: printer.TextWriter, mut out: Vec<u8>) {
+    let last = printer.WriteKind.Line
+    for part in w.parts {
+        if part.kind != .Raw || last != .Raw { out.push_bytes("\n${kind_name(part.kind)} ") }
+        out.push_bytes(if part.kind == .Line { "-" } else { w.string()[part.start.to_u64()..part.end.to_u64()] })
+        if part.kind == .Symbol {
+            out.push_bytes(" of ")
+            out.push_bytes(a.bytes(a.symbol_name(part.symbol)))
+        }
+        last = part.kind
+    }
+}
+
+/// All nodes under `node`, each one before its children, as `ForEachChild` gives them.
+priv fn push_nodes(a: ast.Ast<ast.Both>, node: ast.NodeId, mut nodes: Vec<ast.NodeId>) {
+    for child in a.children_of(node) {
+        nodes.push(child)
+        push_nodes(a, child, mut nodes)
+    }
+}
+
+priv fn Session.print_nodes(mut s: Session, f: ast.ForestReader, root: ast.NodeId, mut out: Vec<u8>) {
+    let a = f.as_ast()
+    let nodes: Vec<ast.NodeId> = []
+    push_nodes(s.e.at(f), root, mut nodes)
+    let symbols: Vec<(ast.NodeId, ast.SymbolId)> = []
+    let count: u32 = 0
+    for node in nodes {
+        if count == 400 { return }
+        let symbol = a.symbol(node)
+        if symbol != ast.SymbolId.NONE && a.name(node) is .Some(name) && a.is_identifier(name) { symbols.push((name, symbol)) }
+        if a.kind(node) is .EndOfFile | .JSImportDeclaration | .TemplateLiteralTypeSpan || ast.is_jsdoc_node_kind(a.kind(node)) || a.kind(node) == .Block && !a.is_statement(node) { continue }
+        let owner: Option<ast.NodeId> = if count % 2 == 0 { .None } else { .Some(root) }
+        let o = printer.Options {}
+        o.preserve_source_newlines = count % 3 == 0
+        s.p.reset(o)
+        out.push_bytes("\n===")
+        if count % 8 == 1 {
+            let w = printer.new_single_line_string_writer()
+            s.p.write(mut s.e, f, node, owner, mut w)
+            out.push_bytes(w.string())
+        } else {
+            for (name, symbol) in symbols { s.p.set_symbol(name, symbol) }
+            let w = printer.new_text_writer(.LF, 2)
+            w.record_parts()
+            s.p.write(mut s.e, f, node, owner, mut w)
+            push_parts(s.e.at(f), w, mut out)
+        }
+        count += 1
+    }
+}
+
+priv fn kind_name(kind: printer.WriteKind) -> str {
+    match kind {
+        .Unset => "None"
+        .Keyword => "Keyword"
+        .Operator => "Operator"
+        .Punctuation => "Punctuation"
+        .StringLiteral => "StringLiteral"
+        .Parameter => "Parameter"
+        .Property => "Property"
+        .Comment => "Comment"
+        .Literal => "Literal"
+        .Space => "Space"
+        .Symbol => "Symbol"
+        .TrailingSemicolon => "TrailingSemicolon"
+        .Line => "Line"
+        .Raw => "Raw"
+    }
+}
+
+/// `file` is the file to print, made from `original`.
+pub fn Session.print_with_map(mut s: Session, f: ast.ForestReader, original: ast.NodeId, file: ast.NodeId, options: printer.Options, mut out: Vec<u8>) {
+    s.p.reset(options)
+    s.write_with_map(f, original, file, file, options, mut out)
+}
+
+priv fn Session.write_with_map(mut s: Session, f: ast.ForestReader, original: ast.NodeId, file: ast.NodeId, source: ast.NodeId, options: printer.Options, mut out: Vec<u8>) {
+    let a = f.as_ast()
+    let directory = tspath.get_directory_path(a.text_near(original, a.file(original).parse_options.file_name))
+    let generator = sourcemap.Generator.new("out.js", "", directory, .CaseSensitive)
+    let w = printer.new_text_writer(options.new_line, 0)
+    s.p.write_with_source_map(mut s.e, f, file, .Some(source), mut w, mut generator)
+    out.push_bytes(w.string())
+    out.push_bytes("\n//map ")
+    out.append_copy(generator.string())
+    out.push('\n')
+}
+
+/// Prints a file with another one as the source of the map, which has the text of the file in another order.
+priv fn Session.print_with_source(mut s: Session, f: ast.ForestReader, root: ast.NodeId, seed: u32, mut out: Vec<u8>) {
+    let c = Choices.of(f, root, seed)
+    let text = f.as_ast().source(f.as_ast().file(root))
+    let at = c.below(text.len().to_u32() + 1).to_u64()
+    while at < text.len() && text[at] & 0xc0 == 0x80 { at += 1 }
+    let turned = text[at..].to_vec()
+    turned.push_bytes(text[..at])
+    let source = s.e.create_synthetic_source_file(turned, if seed % 4 == 0 { "/w/other.json" } else { "/w/other.ts" }, .{})
+    let o = printer.Options {}
+    o.source_map = true
+    o.inline_sources = true
+    s.p.reset(o)
+    s.write_with_map(f, root, root, source, o, mut out)
+}
+
+priv fn statements_of(f: ast.ForestReader, root: ast.NodeId) -> Vec<ast.NodeId> {
+    let a = f.as_ast()
+    a.copy_nodes(a.nodes_of(a.source_file_statements(root)))
+}
+
+priv fn Session.set_flags_recursive(mut s: Session, f: ast.ForestReader, node: ast.NodeId, flags: u32) {
+    s.e.add_emit_flags(node, flags)
+    for child in s.e.at(f).children_of(node) { s.set_flags_recursive(f, child, flags) }
+}
+
+priv fn Session.print_synthesized(mut s: Session, f: ast.ForestReader, root: ast.NodeId, mode: str, mut out: Vec<u8>) {
+    let options = printer.Options {}
+    options.remove_comments = true
+    s.p.reset(options)
+    let w = if mode == "synthflags" { printer.new_single_line_string_writer() } else { printer.new_text_writer(.LF, 0) }
+    for statement in statements_of(f, root) {
+        let clone = s.e.deep_clone_node(f, statement)
+        match mode {
+            "synthflags" => s.set_flags_recursive(f, clone, printer.EmitFlags.SingleLine | printer.EmitFlags.NoAsciiEscaping)
+            "synthmulti" => s.set_flags_recursive(f, clone, printer.EmitFlags.MultiLine | printer.EmitFlags.StartOnNewLine | printer.EmitFlags.Indented)
+            _ => ()
+        }
+        s.p.write(mut s.e, f, clone, .None, mut w)
+        out.push_bytes(w.string())
+        out.push_bytes("\n---\n")
+    }
+}
+
+/// Writes down all nodes and lists of a tree in the order in which a visitor gets them.
+@derive(Copy)
+priv struct Log {}
+
+/// Go has -1 for no position and -2 for a comma after the last node of a list.
+priv fn push_position(mut out: Vec<u8>, pos: u32) { out.push_bytes(if pos >= 0xFFFF_FFFE { " -${0xFFFF_FFFF - pos + 1}" } else { " $pos" }) }
+
+priv fn push_range(mut out: Vec<u8>, loc: core.TextRange) {
+    for pos in [loc.pos, loc.end] { push_position(mut out, pos) }
+    out.push('\n')
+}
+
+priv fn push_list(mut out: Vec<u8>, a: ast.Ast<ast.Both>, tag: str, nodes: Option<ast.ListId>) {
+    let .Some(list) = nodes else { return }
+    out.push_bytes("$tag${a.nodes_of(list).count}")
+    push_range(mut out, a.list_loc(list))
+}
+
+impl printer.NodeVisitor<Vec<u8>> for Log {
+    fn has_scopes(v: Self) -> bool { false }
+
+    fn visit(v: Self, mut s: Vec<u8>, mut e: printer.EmitContext, f: ast.ForestReader, node: ast.NodeId) -> Option<ast.NodeId> {
+        let a = e.at(f)
+        s.push_bytes("${a.kind(node).to_u32()}")
+        push_range(mut s, a.loc(node))
+        for child in a.children_of(node) { if a.parent(child) != .Some(node) { s.push_bytes("wrong parent\n") } }
+        e.visit_each_child(v, mut s, f, node)
+        .Some(node)
+    }
+
+    fn hook_nodes(v: Self, mut s: Vec<u8>, mut e: printer.EmitContext, f: ast.ForestReader, nodes: Option<ast.ListId>) -> Option<ast.ListId> {
+        push_list(mut s, e.at(f), "L", nodes)
+        e.visit_nodes(v, mut s, f, nodes)
+    }
+
+    fn hook_modifiers(v: Self, mut s: Vec<u8>, mut e: printer.EmitContext, f: ast.ForestReader, nodes: Option<ast.ListId>) -> Option<ast.ListId> {
+        push_list(mut s, e.at(f), "M", nodes)
+        e.visit_nodes(v, mut s, f, nodes)
+    }
+}
+
+priv fn Session.print_positions(mut s: Session, f: ast.ForestReader, root: ast.NodeId, mode: str, mut out: Vec<u8>) {
+    let shared = printer.new_change_tracker_writer(.LF, 0)
+    for statement in statements_of(f, root) {
+        let clones = mode == "position-clone"
+        let node = if clones { s.e.deep_clone_node(f, statement) } else { statement }
+        let source: Option<ast.NodeId> = if clones { .None } else { .Some(root) }
+        let (text, positioned) = printer.print_and_position_node(mut s.e, f, node, source, .LF, 3)
+        out.push_bytes(text)
+        out.push_bytes("\n---\n")
+        s.e.visit_node(Log {}, mut out, f, .Some(positioned))
+        let fragment = s.e.create_synthetic_source_file(text, "/fragment.ts", .{})
+        s.e.visit_node(Log {}, mut out, f, .Some(fragment))
+        let info = s.e.own.file(fragment)
+        out.push_bytes(s.e.own.file_name(info))
+        out.push(' ')
+        out.push_bytes(s.e.own.source(info))
+        out.push_bytes(" ${core.compute_ecma_line_starts(s.e.own.source(info)).len()}\n")
+        if clones {
+            if s.e.at(f).get_source_file_of_node(node).is_some() { out.push_bytes("a file has the clone\n") }
+            s.p.reset(printer.Options {})
+            s.p.write(mut s.e, f, node, .None, mut shared)
+            out.push_bytes(shared.string())
+            let again = shared.assign_positions_to_node(mut s.e, f, node)
+            let _ = s.e.visit_node(Log {}, mut out, f, .Some(again))
+        }
+    }
+}
+
+priv fn Session.print_text(mut s: Session, f: ast.ForestReader, node: ast.NodeId, mut out: Vec<u8>) {
+    let w = printer.new_text_writer(.LF, 0)
+    s.p.write(mut s.e, f, node, .None, mut w)
+    out.push_bytes(w.string())
+    out.push_bytes("\n---\n")
+}
+
+/// Makes texts as the node builder does for diagnostics.
+priv fn Session.print_kept(mut s: Session, f: ast.ForestReader, root: ast.NodeId, seed: u32, mut out: Vec<u8>) {
+    let c = Choices.of(f, root, seed)
+    let cache: Vec<ast.NodeId> = []
+    let kept = s.e.mark()
+    let statements = statements_of(f, root)
+    for i in 0..std.num.min(statements.len(), 60) {
+        s.p.reset(printer.Options {})
+        let node = s.e.deep_clone_node(f, statements[i])
+        if c.coin() {
+            s.e.add_emit_flags(node, printer.EmitFlags.SingleLine)
+            s.e.add_synthetic_leading_comment(node, .MultiLineCommentTrivia, "text $i", true)
+        }
+        let name = s.e.new_unique_name("name")
+        let argument = s.e.own.new_keyword_type_node(.AnyKeyword)
+        let arguments = s.e.own.new_list(core.TextRange.UNDEFINED, [argument])
+        s.e.set_display_type_arguments(name, .Some(arguments))
+        let named = s.e.own.new_expression_statement(name)
+        // The printer remembers this one by the node, and the other one by a number.
+        let number = c.below(9)
+        let identifier = s.e.new_identifier("of$number")
+        let of = s.e.new_generated_name_for_node(f, identifier)
+        let statement = s.e.own.new_expression_statement(of)
+        s.print_text(f, statement, mut out)
+        s.print_text(f, node, mut out)
+        s.print_text(f, named, mut out)
+        for cached in cache {
+            if c.below(4) == 0 {
+                s.print_text(f, cached, mut out)
+                let clone = s.e.deep_clone_node(f, cached)
+                s.print_text(f, clone, mut out)
+            }
+        }
+        s.e.clear_display_type_arguments()
+        if c.below(3) == 0 {
+            cache.push(node)
+            cache.push(named)
+            kept = s.e.mark()
+        } else {
+            s.e.reset_to(kept)
+        }
+    }
+}
+
+/// `printContentMapped` of the Go program: cuts the text into pieces and makes the text that they come from.
+priv fn map_content(mut a: ast.Ast, root: ast.NodeId, seed: u32) {
+    let c = Choices.new(a.end(root), seed)
+    let text = a.source(a.file(root)).to_vec()
+    let original: Vec<u8> = []
+    let segments: Vec<spanmap.Segment> = []
+    let pos = 0
+    while pos < text.len() {
+        let start = pos
+        pos = std.num.min(start + 1 + c.below(60).to_u64(), text.len())
+        while pos < text.len() && text[pos] & 0xc0 == 0x80 { pos += 1 }
+        let choice = c.below(8)
+        if choice == 0 { continue }
+        if choice is 2 | 3 { original.push_bytes("\u{e9}\n") }
+        let original_start = original.len().to_i32()
+        original.push_bytes(text[start..pos])
+        segments.push(spanmap.Segment {
+            virtual_start: start.to_i32(),
+            virtual_end: pos.to_i32(),
+            original_start,
+            original_end: original.len().to_i32(),
+            kind: if choice == 1 { spanmap.Kind.ATOM } else { spanmap.Kind.VERBATIM },
+            features: spanmap.Feature.ALL,
+        })
+    }
+    let original_text = a.add_source(original)
+    let parse_options = a.file(root).parse_options
+    // Go adds no source for a JSON file.
+    let suffix = if seed % 4 == 0 { ".json" } else if seed % 4 == 2 { ".vue" } else { "" }
+    let canonical_source_file: Option<ast.NodeId> = .None
+    if suffix.len() > 0 {
+        let name = a.file_name(a.file(root)).to_vec()
+        name.push_bytes(suffix)
+        let end_of_file = a.new_token(.EndOfFile)
+        let statements = a.new_list(core.new_text_range(0, 0), [])
+        let file = a.new_source_file(statements, end_of_file)
+        parse_options.file_name = a.intern(name)
+        a.add_file(ast.FileInfo.new(a, file, original_text, parse_options))
+        canonical_source_file = .Some(file)
+    }
+    a.set_content_mapper_info(root, ast.ContentMapperSourceFileInfo {
+        content_mapper: ['m'],
+        transform_identity: [],
+        parse_options,
+        virtual_file_name: [],
+        original_text,
+        span_map: .Some(spanmap.SpanMap.new(segments)),
+        canonical_source_file,
+    })
+}
+
+/// Binds the files for the modes with generated names, which look at the symbols.
+priv fn parse(mut p: parser.Parser, job: Job) -> Vec<Option<ast.NodeId>> needs { std.sys.Fs } {
+    let roots: Vec<Option<ast.NodeId>> = []
+    for i in 0..job.paths.len() {
+        let root: Option<ast.NodeId> = try {
+            let text = vfs.decode_bytes(std.sys.Fs.read(job.paths[i])?)
+            .Some(oracle.parser.parse(mut p, job.paths[i], job.flags[i], text))
+        } catch { std.sys.IoError { .. } => .None }
+        roots.push(root)
+    }
+    let cut = std.text.split_once(job.mode, ":") ?? std.text.Pair { before: job.mode.clone(), after: "" }
+    let seed: Option<u32> = match cut.before {
+        "all" => .Some(1)
+        "mapped" => .Some(number(cut.after))
+        _ => .None
+    }
+    if seed is .Some(seed) { for root in roots { if root is .Some(root) { map_content(mut p.ast, root, seed) } } }
+    // As the Go program does it. The binder of Go panics on some broken files.
+    let is_bound = job.mode is "all" | "nodes" || cut.before == "change" && number(cut.after[..1]) & 2 != 0
+    if !is_bound { return roots }
+    let all: Vec<ast.NodeId> = []
+    for root in roots { if root is .Some(root) { all.push(root) } }
+    let b = binder.Binder.new()
+    b.bind_source_files(mut p.ast, all)
+    roots
+}
+
+priv fn work(move job: Job) -> Vec<u8> needs { std.sys.Fs } {
+    let ids = ast.IdSpace.new()
+    let p = parser.Parser.new_in(core.unwrap(ids.take(1 << 28)))
+    let roots = parse(mut p, job)
+    let forest = ast.Forest.new([std.mem.replace(mut p.ast, ast.Ast.new())])
+    let f = forest.open()
+    let s = Session { e: printer.EmitContext.new(core.unwrap(ids.take(1 << 28))), p: printer.Printer.new(printer.Options {}) }
+    let out = std.bytes.Bytes.new()
+    let text: Vec<u8> = []
+    for i in 0..roots.len() {
+        let .Some(root) = roots[i] else { continue }
+        let is_skipped = !is_case(job.mode) && f.as_ast().file(root).diagnostics.count > 0
+        text.clear()
+        if !is_skipped { s.print_file(f, root, job.mode, mut text) }
+        if job.prints && i == roots.len() - 1 { return text }
+        if is_skipped { out.push_str("SKIP") } else { out.push_hex(std.hash.fnv1a(text), 16, .Lower) }
+        out.push_str(" ")
+        out.push_str(job.paths[i])
+        out.push_str("\n")
+    }
+    out.into_vec()
+}
+
+/// The same pseudo-random numbers as on the other side.
+@derive(Copy)
+pub struct Choices { priv state: u32 }
+
+/// Each file gets other numbers.
+@overflow(wrap)
+priv fn Choices.new(end: u32, seed: u32) -> Choices { Choices { state: seed + end * 7919 } }
+
+pub fn Choices.of(f: ast.ForestReader, root: ast.NodeId, seed: u32) -> Choices { Choices.new(f.as_ast().end(root), seed) }
+
+@overflow(wrap)
+pub fn Choices.below(mut c: Choices, n: u32) -> u32 {
+    c.state = c.state * 1664525 + 1013904223
+    (c.state >> 16) % n
+}
+
+pub fn Choices.coin(mut c: Choices) -> bool { c.below(2) == 0 }
+
+pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    let args = std.os.args()
+    let job = Job { mode: args.get(1) ?? "", paths: [], flags: [], prints: false }
+    if args.len() >= 3 && args[0] == "print" {
+        job.prints = true
+        job.paths.push(args[2].clone())
+        job.flags.push(args.get(3) ?? "")
+    } else if args.len() == 2 && args[0] is "hash" | "last" || args.len() == 4 && args[0] == "bench" {
+        job.prints = args[0] == "last"
+        let lines = std.io.StdinLineReader.new(std.io.Options.default())
+        while lines.next_line()? is .Some(line) {
+            let (path, flags) = oracle.parser.split_line(line)
+            job.paths.push(path)
+            job.flags.push(flags)
+        }
+    } else {
+        return std.sys.Stdio.eprintln("usage: tsrs-blood-printer print MODE FILE [FLAGS] | hash MODE | last MODE | bench KIND THREADS ROUNDS")
+    }
+    if args[0] == "bench" { return bench(job, number(args[2]).to_u64(), number(args[3]).to_u64()) }
+    // On a thread, because a tree may be deep.
+    let text = match std.sys.Thread.spawn(job, .{ stack_bytes: .Some(oracle.parser.STACK) }, work) {
+        .Ok(t) => std.sys.Thread.join(t)
+        .Err(_) => core.unreachable()
+    }
+    let w = std.io.StdoutWriter.new()
+    w.write_bytes(text)?
+    w.finish()?
+}

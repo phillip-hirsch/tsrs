@@ -1,0 +1,219 @@
+namespace packagejson
+
+/// What is known about the `package.json` of a directory: Go `InfoCacheEntry`. Go gives each caller its own spelling of
+/// the directory (`WithPackageDirectory`); here each caller keeps it. Release it after use.
+pub struct Info {
+    pub directory_exists: bool
+    pub contents: Option<std.sync.Shared<PackageJson>> // `.None` without a file
+}
+
+pub fn Info.exists(info: Info) -> bool { info.contents.is_some() }
+
+/// Stands for "nobody asked", where Go has nil.
+pub fn Info.new_missing() -> Info { Info { directory_exists: false, contents: .None } }
+
+pub fn Info.new(directory_exists: bool, move contents: Option<PackageJson>) -> Info {
+    Info { directory_exists, contents: contents.map({ move p => std.sync.Shared.new(move p) }) }
+}
+
+/// Whether the file is there and `condition` is true for it.
+pub fn Info.holds(info: Info, condition: PackageJson -> bool from { condition }) -> bool { info.contents is .Some(p) && std.sync.Shared.with(p, condition) }
+
+pub fn Info.release(move info: Info) {
+    let Info { directory_exists: _, contents } = move info
+    if move contents is .Some(p) { std.sync.Shared.release(move p) }
+}
+
+priv fn Info.share(info: Info) -> Info {
+    Info { directory_exists: info.directory_exists, contents: if info.contents is .Some(p) { .Some(std.sync.Shared.share(p)) } else { .None } }
+}
+
+/// Go `InfoCache`: the `package.json` files that several threads and several programs share. The keys are the path keys
+/// of directories.
+pub struct InfoCache {
+    pub case_sensitivity: tspath.CaseSensitivity
+    priv shards: Vec<std.sync.CachePadded<std.sync.Mutex<Shard>>>
+}
+
+priv struct Shard {
+    priv entries: core.ByteMap<Entry>
+    priv spellings: Vec<u8> // for each entry how the first caller wrote the directory: see `push_spelling`
+    priv ends: Vec<u32> // of these
+    priv files: Vec<std.sync.Shared<PackageJson>>
+}
+
+/// What a shard keeps for a directory. The two numbers that no file has make it as small as a u32.
+@derive(Copy)
+priv enum Entry { NoDirectory, NoFile, File { number: FileNumber } }
+
+/// A place in `Shard.files`.
+priv type FileNumber = u32 where self < 0xffff_fffe
+
+priv const SHARD_COUNT: u64 = 64
+
+// `ByteMap` uses the low bits and the high half of the hash, so this takes bits in between.
+@inline(always)
+priv fn shard_of(hash: u64) -> u64 { hash >> 26 & SHARD_COUNT - 1 }
+
+pub fn InfoCache.new(case_sensitivity: tspath.CaseSensitivity) -> InfoCache {
+    let shards: Vec<std.sync.CachePadded<std.sync.Mutex<Shard>>> = Vec.new_linear()
+    for _ in 0..SHARD_COUNT {
+        let shard = Shard { entries: core.ByteMap.new<Entry>(), spellings: [], ends: [], files: Vec.new_linear() }
+        shards.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(move shard)))
+    }
+    InfoCache { case_sensitivity, shards }
+}
+
+pub fn InfoCache.release(move c: InfoCache) {
+    let InfoCache { case_sensitivity: _, shards } = move c
+    shards.drain_with({ move shard =>
+        std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move shard)).release()
+    })
+}
+
+/// Go `Clone`: a cache that starts with all of these entries.
+priv fn InfoCache.share_entries(c: InfoCache) -> InfoCache {
+    let result = InfoCache.new(c.case_sensitivity)
+    let from = c.shards.view_linear()
+    let to = result.shards.view_linear()
+    for i in 0..SHARD_COUNT {
+        let copy = std.sync.Mutex.with(from[i].value, { mut shard => shard.copy_of() })
+        let empty = std.sync.Mutex.with(to[i].value, { mut shard => std.mem.replace(mut shard, move copy) })
+        empty.release()
+    }
+    result
+}
+
+priv fn Shard.copy_of(shard: Shard) -> Shard {
+    let files: Vec<std.sync.Shared<PackageJson>> = Vec.new_linear()
+    for i in 0..shard.files.len() { files.push_linear(std.sync.Shared.share(shard.files.view_linear()[i])) }
+    Shard { entries: shard.entries.clone(), spellings: shard.spellings.clone(), ends: shard.ends.clone(), files }
+}
+
+priv fn Shard.release(move shard: Shard) {
+    let Shard { files, .. } = move shard
+    files.drain_with({ move file => std.sync.Shared.release(move file) })
+}
+
+priv fn Shard.info(shard: Shard, entry: Entry) -> Info {
+    match entry {
+        .NoDirectory => Info { directory_exists: false, contents: .None }
+        .NoFile => Info { directory_exists: true, contents: .None }
+        .File(number) => {
+            let file = std.sync.Shared.share(shard.files.view_linear()[number.to_u64()])
+            Info { directory_exists: true, contents: .Some(move file) }
+        }
+    }
+}
+
+pub fn InfoCache.get(c: InfoCache, key: [u8]) -> Option<Info> {
+    let hash = core.hash_bytes(key)
+    let shards = c.shards.view_linear()
+    std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard =>
+        if shard.entries.get_hashed(hash, key) is .Some(entry) { .Some(shard.info(entry)) } else { .None }
+    })
+}
+
+/// Go's `InfoCacheEntry` as `Range` shows it. `get` has the contents.
+priv struct InfoCacheEntry {
+    pub key: Vec<u8>
+    pub directory: Vec<u8> // as the first caller wrote it
+    pub directory_exists: bool
+    pub has_file: bool
+}
+
+/// Go `Range` and `PackageJsonCacheEntries`, in no order.
+pub fn InfoCache.list_entries(c: InfoCache) -> Vec<InfoCacheEntry> {
+    let result: Vec<InfoCacheEntry> = []
+    let shards = c.shards.view_linear()
+    for i in 0..shards.len() {
+        let entries = std.sync.Mutex.with(shards[i].value, { mut shard => shard.list_entries() })
+        result.append_move(move entries)
+    }
+    result
+}
+
+priv fn Shard.list_entries(shard: Shard) -> Vec<InfoCacheEntry> {
+    let result: Vec<InfoCacheEntry> = []
+    let start: u64 = 0
+    for i in 0..shard.entries.len() {
+        let entry: Entry = shard.entries.value_at(i)
+        let end = shard.ends[i].to_u64()
+        let key = shard.entries.key_at(i)
+        let directory = read_spelling(shard.spellings[start..end], key)
+        result.push(InfoCacheEntry {
+            key: key.to_vec(),
+            directory,
+            directory_exists: !(entry is .NoDirectory),
+            has_file: entry is .File(_),
+        })
+        start = end
+    }
+    result
+}
+
+priv const CAPITALS: u8 = 0
+priv const WHOLE: u8 = 1
+
+/// A directory mostly differs from its key in a few capital letters or not at all, and there are many directories. So
+/// this keeps nothing, or how far each capital is from the one before, or else the whole directory.
+priv fn push_spelling(mut spellings: Vec<u8>, directory: [u8], key: [u8]) {
+    if directory.eq(key) { return }
+    let start = spellings.len()
+    spellings.push(CAPITALS)
+    let last: u64 = 0
+    let is_simple = directory.len() == key.len()
+    if is_simple {
+        for i in 0..key.len() {
+            if directory[i] == key[i] { continue }
+            is_simple = directory[i] ^ 0x20 == key[i] && i - last < 256
+            if !is_simple { break }
+            spellings.push((i - last).to_u8())
+            last = i
+        }
+    }
+    if is_simple { return }
+    spellings.truncate(start)
+    spellings.push(WHOLE)
+    spellings.push_bytes(directory)
+}
+
+priv fn read_spelling(spelling: [u8], key: [u8]) -> Vec<u8> {
+    if spelling.is_empty() { return key.to_vec() }
+    if spelling[0] == WHOLE { return spelling[1..].to_vec() }
+    let directory = key.to_vec()
+    let at: u64 = 0
+    for gap in spelling[1..] {
+        at += gap.to_u64()
+        directory[at] ^= 0x20
+    }
+    directory
+}
+
+/// Go `Set`: keeps an entry that is there already, and returns the one that the cache then has. `key` is the path key
+/// of `directory`.
+pub fn InfoCache.set(c: InfoCache, key: [u8], directory: [u8], move info: Info) -> Info {
+    let hash = core.hash_bytes(key)
+    let shards = c.shards.view_linear()
+    let kept = info.share()
+    let actual = std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard => shard.set(hash, key, directory, move kept) })
+    info.release() // outside of the lock, because this may free a file that another thread read too
+    actual
+}
+
+priv fn Shard.set(mut shard: Shard, hash: u64, key: [u8], directory: [u8], move info: Info) -> Info {
+    if shard.entries.get_hashed(hash, key) is .Some(known) {
+        info.release() // not the last handle: `InfoCache.set` has one
+        return shard.info(known)
+    }
+    let Info { directory_exists, contents } = move info
+    let entry: Entry = if directory_exists { .NoFile } else { .NoDirectory }
+    if move contents is .Some(p) {
+        entry = .File(FileNumber(shard.files.len().to_u32()))
+        shard.files.push_linear(move p)
+    }
+    shard.entries.insert_new_hashed(hash, key, entry)
+    push_spelling(mut shard.spellings, directory, key)
+    shard.ends.push(shard.spellings.len().to_u32())
+    shard.info(entry)
+}

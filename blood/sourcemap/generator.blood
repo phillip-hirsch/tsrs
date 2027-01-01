@@ -1,0 +1,335 @@
+/// Go `sourcemap`: makes source maps, reads them, and maps positions with them. Lines, characters and indexes are `i64`
+/// as in Go, because a map from outside can have any number in it. Characters count UTF-16 units.
+namespace sourcemap
+
+
+pub struct Generator {
+    priv case_sensitivity: tspath.CaseSensitivity
+    priv file: Vec<u8>
+    priv source_root: Vec<u8>
+    priv sources_directory_path: Vec<u8>
+    priv raw_sources: Vec<Vec<u8>>
+    priv sources: core.ByteMap<()> // Go's `sources` and `sourceToSourceIndexMap`: the number of an entry is the index
+    priv sources_content: Vec<Option<Vec<u8>>>
+    priv names: core.ByteMap<()>
+    priv mappings: Vec<u8>
+    priv last: Mapping // Go has six fields for it, and six more for the pending one
+    priv has_last: bool
+    priv pending: Mapping
+    priv has_pending: bool
+    priv has_pending_source: bool
+    priv has_pending_name: bool
+}
+
+priv const START: Mapping = Mapping { generated_line: 0, generated_character: 0, source_index: 0, source_line: 0, source_character: 0, name_index: 0 }
+
+priv struct RawSourceMap {
+    pub version: i64
+    pub file: Vec<u8>
+    pub source_root: Vec<u8> // left out of the JSON if empty
+    pub sources: Vec<Vec<u8>>
+    pub names: Vec<Vec<u8>>
+    pub mappings: Vec<u8>
+    pub sources_content: Vec<Option<Vec<u8>>> // left out of the JSON if empty
+}
+
+/// What Go returns as an error.
+@derive(Copy, Eq, Show)
+pub enum Generator.Error {
+    GeneratedLineBacktracks
+    GeneratedCharacterNegative
+    SourceIndexOutOfRange
+    SourceLineNegative
+    SourceCharacterNegative
+    NameIndexOutOfRange
+}
+
+/// Go `Error`.
+pub fn Generator.Error.message(e: Generator.Error) -> str {
+    match e {
+        .GeneratedLineBacktracks => "generatedLine cannot backtrack"
+        .GeneratedCharacterNegative => "generatedCharacter cannot be negative"
+        .SourceIndexOutOfRange => "sourceIndex is out of range"
+        .SourceLineNegative => "sourceLine cannot be negative"
+        .SourceCharacterNegative => "sourceCharacter cannot be negative"
+        .NameIndexOutOfRange => "nameIndex is out of range"
+    }
+}
+
+/// Go `NewGenerator`.
+pub fn Generator.new(file: [u8], source_root: [u8], sources_directory_path: [u8], case_sensitivity: tspath.CaseSensitivity) -> Generator {
+    Generator {
+        case_sensitivity,
+        file: file.to_vec(),
+        source_root: source_root.to_vec(),
+        sources_directory_path: sources_directory_path.to_vec(),
+        raw_sources: [],
+        sources: core.ByteMap.new(),
+        sources_content: [],
+        names: core.ByteMap.new(),
+        mappings: [],
+        last: START,
+        has_last: false,
+        pending: START,
+        has_pending: false,
+        has_pending_source: false,
+        has_pending_name: false
+    }
+}
+
+/// The file names that `add_source` got, without repetitions.
+pub fn Generator.sources(gen: Generator) -> [Vec<u8>] { gen.raw_sources }
+
+/// Returns the index of the source. A source that is there already keeps its index.
+pub fn Generator.add_source(mut gen: Generator, file_name: [u8]) -> i64 {
+    let source = tspath.get_relative_path_to_directory_or_url(gen.sources_directory_path, file_name, true, gen.case_sensitivity)
+    let hash = core.hash_bytes(source)
+    if gen.sources.find_hashed(hash, source) is .Some(index) { return index.to_i64() }
+    gen.raw_sources.push(file_name.to_vec())
+    gen.sources.insert_new_hashed(hash, source, ()).to_i64()
+}
+
+pub fn Generator.set_source_content(mut gen: Generator, source_index: i64, content: [u8]) fails { Generator.Error } {
+    if source_index < 0 || source_index >= gen.sources.len().to_i64() { fail .SourceIndexOutOfRange }
+    let index = source_index.to_u64()
+    gen.sources_content.reserve(gen.sources.len() - gen.sources_content.len())
+    core.pad_to(mut gen.sources_content, index + 1, .None)
+    gen.sources_content[index] = .Some(content.to_vec())
+}
+
+/// Returns the index of the name. A name that is there already keeps its index.
+pub fn Generator.add_name(mut gen: Generator, name: [u8]) -> i64 {
+    let hash = core.hash_bytes(name)
+    if gen.names.find_hashed(hash, name) is .Some(index) { return index.to_i64() }
+    gen.names.insert_new_hashed(hash, name, ()).to_i64()
+}
+
+@inline(always)
+priv fn Generator.is_new_generated_position(gen: Generator, generated_line: i64, generated_character: i64) -> bool {
+    !gen.has_pending || gen.pending.generated_line != generated_line || gen.pending.generated_character != generated_character
+}
+
+@inline(always)
+priv fn Generator.is_backtracking_source_position(gen: Generator, source_index: i64, source_line: i64, source_character: i64) -> bool {
+    gen.pending.source_index == source_index
+        && (gen.pending.source_line > source_line || gen.pending.source_line == source_line && gen.pending.source_character > source_character)
+}
+
+@inline(always)
+priv fn Generator.should_commit_mapping(gen: Generator) -> bool {
+    gen.has_pending && (!gen.has_last || gen.last != gen.pending)
+}
+
+priv const BASE64: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// Most values are one digit.
+@inline(always)
+priv fn Generator.append_base64_vlq(mut gen: Generator, in_value: i64) {
+    if in_value > -16 && in_value < 16 {
+        gen.mappings.push(BASE64[(if in_value < 0 { ((0 - in_value) << 1) + 1 } else { in_value << 1 }).to_u64()])
+    } else {
+        gen.append_long_base64_vlq(in_value)
+    }
+}
+
+@overflow(wrap)
+priv fn Generator.append_long_base64_vlq(mut gen: Generator, in_value: i64) {
+    // Add a new least significant bit that has the sign of the value.
+    // if negative number the least significant bit that gets added to the number has value 1
+    // else least significant bit value that gets added is 0
+    // eg. -1 changes to binary : 01 [1] => 3
+    //     +1 changes to binary : 01 [0] => 2
+    let value = if in_value < 0 { ((0 - in_value) << 1) + 1 } else { in_value << 1 }
+
+    // Encode 5 bits at a time starting from least significant bits
+    loop {
+        let current_digit = value & 31
+        value = value >> 5
+        // There are still more digits to decode, set the msb (6th bit)
+        if value > 0 { current_digit |= 32 }
+        gen.mappings.push(BASE64[current_digit.to_u64()])
+        if value <= 0 { break }
+    }
+}
+
+priv fn Generator.commit_pending_mapping(mut gen: Generator) {
+    if !gen.should_commit_mapping() { return }
+
+    // Line/Comma delimiters
+    if gen.last.generated_line < gen.pending.generated_line {
+        // Emit line delimiters
+        for _ in gen.last.generated_line..gen.pending.generated_line { gen.mappings.push(';') }
+        gen.last.generated_line = gen.pending.generated_line
+        // Only need to set this once
+        gen.last.generated_character = 0
+    } else {
+        // stop rather than fail as an invariant has been violated
+        assert(gen.last.generated_line == gen.pending.generated_line) // generatedLine cannot backtrack
+        // Emit comma to separate the entry
+        if gen.has_last { gen.mappings.push(',') }
+    }
+
+    // 1. Relative generated character
+    gen.append_base64_vlq(gen.pending.generated_character - gen.last.generated_character)
+    gen.last.generated_character = gen.pending.generated_character
+
+    if gen.has_pending_source {
+        // 2. Relative sourceIndex
+        gen.append_base64_vlq(gen.pending.source_index - gen.last.source_index)
+        gen.last.source_index = gen.pending.source_index
+
+        // 3. Relative source line
+        gen.append_base64_vlq(gen.pending.source_line - gen.last.source_line)
+        gen.last.source_line = gen.pending.source_line
+
+        // 4. Relative source character
+        gen.append_base64_vlq(gen.pending.source_character - gen.last.source_character)
+        gen.last.source_character = gen.pending.source_character
+
+        if gen.has_pending_name {
+            // 5. Relative nameIndex
+            gen.append_base64_vlq(gen.pending.name_index - gen.last.name_index)
+            gen.last.name_index = gen.pending.name_index
+        }
+    }
+
+    gen.has_last = true
+}
+
+/// The first half of Go's `addMapping`: starts a new pending mapping unless this one belongs to it.
+@inline(always)
+priv fn Generator.start_mapping(mut gen: Generator, generated_line: i64, generated_character: i64, is_new: bool) {
+    if !is_new { return }
+    gen.commit_pending_mapping()
+    gen.pending.generated_line = generated_line
+    gen.pending.generated_character = generated_character
+    gen.has_pending_source = false
+    gen.has_pending_name = false
+    gen.has_pending = true
+}
+
+@inline(always)
+priv fn Generator.check_generated(gen: Generator, generated_line: i64, generated_character: i64) fails { Generator.Error } {
+    if generated_line < gen.pending.generated_line { fail .GeneratedLineBacktracks }
+    if generated_character < 0 { fail .GeneratedCharacterNegative }
+}
+
+@inline(always)
+priv fn Generator.check_source(gen: Generator, source_index: i64, source_line: i64, source_character: i64) fails { Generator.Error } {
+    if source_index < 0 || source_index >= gen.sources.len().to_i64() { fail .SourceIndexOutOfRange }
+    if source_line < 0 { fail .SourceLineNegative }
+    if source_character < 0 { fail .SourceCharacterNegative }
+}
+
+/// The part of Go's functions for sources after the checks.
+@inline(always)
+priv fn Generator.add_checked_mapping(mut gen: Generator, generated_line: i64, generated_character: i64, source_index: i64, source_line: i64, source_character: i64, name_index: Option<i64>) {
+    let is_new = gen.is_new_generated_position(generated_line, generated_character)
+    if !is_new && !gen.has_pending_source { return }
+    gen.start_mapping(generated_line, generated_character, is_new || gen.is_backtracking_source_position(source_index, source_line, source_character))
+    gen.pending.source_index = source_index
+    gen.pending.source_line = source_line
+    gen.pending.source_character = source_character
+    gen.has_pending_source = true
+    if name_index is .Some(name) {
+        gen.pending.name_index = name
+        gen.has_pending_name = true
+    }
+}
+
+pub fn Generator.add_generated_mapping(mut gen: Generator, generated_line: i64, generated_character: i64) fails { Generator.Error } {
+    gen.check_generated(generated_line, generated_character)?
+    gen.start_mapping(generated_line, generated_character, gen.is_new_generated_position(generated_line, generated_character))
+    gen.has_pending_source = false
+    gen.has_pending_name = false
+}
+
+pub fn Generator.add_source_mapping(mut gen: Generator, generated_line: i64, generated_character: i64, source_index: i64, source_line: i64, source_character: i64) fails { Generator.Error } {
+    gen.check_generated(generated_line, generated_character)?
+    gen.check_source(source_index, source_line, source_character)?
+    gen.add_checked_mapping(generated_line, generated_character, source_index, source_line, source_character, .None)
+}
+
+pub fn Generator.add_named_source_mapping(
+    mut gen: Generator, generated_line: i64, generated_character: i64, source_index: i64, source_line: i64, source_character: i64, name_index: i64,
+) fails { Generator.Error } {
+    gen.check_generated(generated_line, generated_character)?
+    gen.check_source(source_index, source_line, source_character)?
+    if name_index < 0 || name_index >= gen.names.len().to_i64() { fail .NameIndexOutOfRange }
+    gen.add_checked_mapping(generated_line, generated_character, source_index, source_line, source_character, .Some(name_index))
+}
+
+pub fn Generator.raw_source_map(mut gen: Generator) -> RawSourceMap {
+    gen.commit_pending_mapping()
+    RawSourceMap {
+        version: 3,
+        file: gen.file.clone(),
+        source_root: gen.source_root.clone(),
+        sources: keys_of(gen.sources),
+        names: keys_of(gen.names),
+        mappings: gen.mappings.clone(),
+        sources_content: gen.sources_content.clone()
+    }
+}
+
+priv fn keys_of(map: core.ByteMap<()>) -> Vec<Vec<u8>> { [map.key_at(i).to_vec() for i in 0..map.len()] }
+
+/// The source map as JSON, straight from the fields of the generator.
+pub fn Generator.string(mut gen: Generator) -> Vec<u8> {
+    gen.commit_pending_mapping()
+    let content_size: u64 = 0
+    for content in gen.sources_content { if content is .Some(text) { content_size += text.len() + text.len() / 16 + 8 } }
+    let size = 128 + gen.file.len() + gen.source_root.len() + size_of(gen.sources) + size_of(gen.names) + gen.mappings.len() + content_size
+    let out: Vec<u8> = Vec.with_capacity(size)
+    out.push_bytes("{\"version\":3,\"file\":")
+    json.push_string(mut out, gen.file)
+    if gen.source_root.len() > 0 {
+        out.push_bytes(",\"sourceRoot\":")
+        json.push_string(mut out, gen.source_root)
+    }
+    out.push_bytes(",\"sources\":")
+    push_keys(mut out, gen.sources)
+    out.push_bytes(",\"names\":")
+    push_keys(mut out, gen.names)
+    // Nothing in the mappings needs an escape.
+    out.push_bytes(",\"mappings\":\"")
+    out.push_bytes(gen.mappings)
+    out.push('"')
+    if gen.sources_content.len() > 0 {
+        out.push_bytes(",\"sourcesContent\":[")
+        for i in 0..gen.sources_content.len() {
+            if i > 0 { out.push(',') }
+            if gen.sources_content[i] is .Some(text) { json.push_string(mut out, text) } else { out.push_bytes("null") }
+        }
+        out.push(']')
+    }
+    out.push('}')
+    out
+}
+
+/// What the keys take in the JSON, unless they need escapes.
+priv fn size_of(map: core.ByteMap<()>) -> u64 {
+    let size = 3 * map.len()
+    for i in 0..map.len() { size += map.key_at(i).len() }
+    size
+}
+
+priv fn push_keys(mut out: Vec<u8>, map: core.ByteMap<()>) {
+    out.push('[')
+    for i in 0..map.len() {
+        if i > 0 { out.push(',') }
+        json.push_string(mut out, map.key_at(i))
+    }
+    out.push(']')
+}
+
+priv const PREFIX: str = "data:application/json;base64,"
+
+pub fn Generator.base64_data_url(mut gen: Generator) -> Vec<u8> {
+    let data = gen.string()
+    let length = std.enc.base64_encoded_len(data.len(), .Standard)
+    let out: Vec<u8> = Vec.with_capacity(PREFIX.len() + length)
+    out.push_bytes(PREFIX)
+    out.write_zeroed_u8(length, { mut target => std.enc.base64_encode_into(data, .Standard, mut target) })
+    out
+}

@@ -1,0 +1,254 @@
+/// Go `internal/vfs/osvfs`: the file system of the computer.
+namespace vfs
+
+@derive(Copy)
+pub struct OsFS { pub case_sensitivity: tspath.CaseSensitivity }
+
+/// Go asks for the case sensitivity when the program starts; ask once, too.
+pub fn FS.os() -> FS needs { std.os.Libc, std.sys.Process } fails { std.sys.IoError } {
+    .Os(OsFS { case_sensitivity: file_system_case_sensitivity(std.sys.Process.self_path()?) })
+}
+
+/// Whether the running program is also found with the other case. Directories can differ in this, and TypeScript never
+/// asked for more.
+priv fn file_system_case_sensitivity(executable: [u8]) -> tspath.CaseSensitivity needs { std.os.Libc } {
+    try {
+        std.os.stat_bytes(swap_case(executable))?
+        .CaseInsensitive
+    } catch {
+        std.os.Errno { code } => {
+            assert code == std.os.ENOENT || code == std.os.ENOTDIR // Go: "failed to stat"
+            .CaseSensitive
+        }
+    }
+}
+
+/// Uppercase to lowercase and the other way around. As in Go, a byte that isn't UTF-8 becomes U+FFFD.
+priv fn swap_case(text: [u8]) -> Vec<u8> {
+    let result: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let (r, size) = stringutil.decode_rune(text[i..])
+        let upper = stringutil.unicode_to_upper(r)
+        stringutil.push_rune(mut result, if upper == r { stringutil.unicode_to_lower(r) } else { upper })
+        i += size
+    }
+    result
+}
+
+pub fn OsFS.stat(_: OsFS, path: [u8]) -> Option<FileInfo> needs { std.os.Libc } {
+    if nativepath.is_network_path(path) || !is_valid_path(path) { return .None }
+    try {
+        let st = std.sys.stat_meta(std.os.stat_bytes(path)?)
+        .Some(FileInfo { kind: st.kind, size: st.len, modified: st.modified.ns })
+    } catch { std.os.Errno { .. } => .None }
+}
+
+pub fn OsFS.read_file(f: OsFS, path: [u8]) -> Read needs { std.os.Libc } {
+    let text: Vec<u8> = []
+    match f.read_file_onto(path, mut text, std.u64.MAX) { .Done => .Text(text), .Missing => .Missing, .Failed | .TooLong(_) => .Failed }
+}
+
+pub fn OsFS.read_file_onto(_: OsFS, path: [u8], mut text: Vec<u8>, most: u64) -> ReadOnto needs { std.os.Libc } {
+    if nativepath.is_network_path(path) || !is_valid_path(path) { return .Failed }
+    let fd = try { std.os.open_bytes(path, std.os.O_RDONLY, 0)? } catch { std.os.Errno { code, .. } => return if code == std.os.ENOENT || code == std.os.ENOTDIR { .Missing } else { .Failed } }
+    let start = text.len()
+    let result = read_all(fd, mut text, most)
+    std.os.close_quiet(move fd)
+    if result is .Done { decode_from(mut text, start) } else { text.truncate(start) }
+    result
+}
+
+/// Reads a file onto the end of `text`, with one call where Go needs two: it asks for a byte more than the file has,
+/// and then knows that it was all.
+priv fn read_all(fd: std.os.Fd, mut text: Vec<u8>, most: u64) -> ReadOnto needs { std.os.Libc } {
+    try {
+        let st = std.sys.stat_meta(fd.fstat()?)
+        if st.kind == .Dir { return .Failed }
+        if st.len > most { return .TooLong(st.len) }
+        let start = text.len()
+        // `Bytes` can read into the room behind its end, but takes a vector for as large as it is full.
+        text.resize_u8(start + st.len + 1, 0)
+        let out = std.bytes.Bytes.from_vec(std.mem.take(mut text))
+        out.truncate(start)
+        let is_read = read_onto(fd, mut out, st.len, st.kind == .File)
+        text = out.into_vec() // also after an error, for what was there before
+        if is_read { .Done } else { .Failed }
+    } catch { std.os.Errno { .. } => .Failed }
+}
+
+priv fn read_onto(fd: std.os.Fd, mut out: std.bytes.Bytes, size: u64, is_file: bool) -> bool needs { std.os.Libc } {
+    let start = out.len()
+    try {
+        loop {
+            let read = out.len() - start
+            let want = if read <= size { size + 1 - read } else { 1 << 16 }
+            let count = out.read_from_fd_upto(fd, want)?
+            if count == 0 || count < want && is_file && read + count == size { return true }
+        }
+    } catch { std.os.Errno { .. } => false }
+}
+
+priv const DIRECTORY_CHUNK: u64 = 16 << 10
+
+pub fn OsFS.get_accessible_entries(f: OsFS, path: [u8]) -> Entries needs { std.os.Libc } {
+    if nativepath.is_network_path(path) || !is_valid_path(path) { return Entries.new() }
+    let directory = try { std.os.DirFd.open_dir_bytes(path)? } catch { std.os.Errno { .. } => return Entries.new() }
+    let entries = f.read_entries(directory, path)
+    directory.close_quiet()
+    entries
+}
+
+/// Go returns nothing when it can't read the directory to its end.
+pub fn OsFS.read_entries(f: OsFS, directory: std.os.DirFd, path: [u8]) -> Entries needs { std.os.Libc } {
+    let result = Entries.new()
+    let buffer = std.bytes.Bytes.zeroed(DIRECTORY_CHUNK)
+    let cursor = std.os.DirCursor.new()
+    try {
+        while cursor.next(directory, mut buffer, DIRECTORY_CHUNK)? is .Some(entry) {
+            let name = buffer.view_of()[entry.name_off..entry.name_off + entry.name_len]
+            let kind: std.sys.FileKind = match entry.dtype {
+                4 => .Dir
+                8 => .File
+                10 => .Symlink
+                0 => { // the file system does not say
+                    let child = path.to_vec()
+                    if !path.ends_with("/") { child.push('/') }
+                    child.push_bytes(name) // as it is, even with a `\`
+                    lstat_kind(child)
+                }
+                _ => .Other
+            }
+            let is_link = kind == .Symlink
+            if is_link {
+                // Go makes a path of it, so a name with a `\` can lead elsewhere.
+                kind = if f.stat(tspath.resolve(path, name)) is .Some(info) { info.kind } else { .Other }
+            }
+            if kind == .Dir { result.directories.push(name, is_link) } else if kind == .File { result.files.push(name, is_link) }
+        }
+    } catch { std.os.Errno { .. } => return Entries.new() }
+    Entries { files: result.files.sorted(), directories: result.directories.sorted() }
+}
+
+priv fn lstat_kind(path: [u8]) -> std.sys.FileKind needs { std.os.Libc } {
+    try { std.sys.stat_meta(std.os.lstat_bytes(path)?).kind } catch { std.os.Errno { .. } => .Other }
+}
+
+pub fn OsFS.realpath(_: OsFS, path: [u8]) -> Vec<u8> needs { std.os.Libc } {
+    if nativepath.is_network_path(path) { return path.to_vec() }
+    let .Some(result) = nativepath.realpath(path) else { return path.to_vec() }
+    if nativepath.is_network_path(result) { return path.to_vec() }
+    tspath.rooted_path_from_absolute(result)
+}
+
+pub fn OsFS.write_file(f: OsFS, path: [u8], text: [u8]) needs { std.os.Libc } fails { Error } {
+    f.write_file_ensuring_dir(path, text, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC)?
+}
+
+pub fn OsFS.append_file(f: OsFS, path: [u8], text: [u8]) needs { std.os.Libc } fails { Error } {
+    f.write_file_ensuring_dir(path, text, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND)?
+}
+
+priv fn OsFS.write_file_ensuring_dir(_: OsFS, path: [u8], text: [u8], flags: i32) needs { std.os.Libc } fails { Error } {
+    refuse_network_path(path)?
+    try { write_file_with_flags(path, text, flags)? } catch {
+        Error { .. } => {
+            make_directories(tspath.directory(path))?
+            write_file_with_flags(path, text, flags)?
+        }
+    }
+}
+
+priv fn refuse_network_path(path: [u8]) fails { Error } {
+    if nativepath.is_network_path(path) { fail Error { operation: "network paths are not supported", path: path.to_vec(), code: 0 } }
+}
+
+priv fn write_file_with_flags(path: [u8], text: [u8], flags: i32) needs { std.os.Libc } fails { Error } {
+    let fd = try { std.os.open_bytes(path, flags, 0o666)? } catch { std.os.Errno { code } => fail Error { operation: "open", path: path.to_vec(), code } }
+    let written = try {
+        std.os.write_all(fd, text)?
+        0i32
+    } catch { std.os.Errno { code } => code }
+    std.os.close_quiet(move fd)
+    if written != 0 { fail Error { operation: "write", path: path.to_vec(), code: written } }
+}
+
+/// Go `os.MkdirAll`.
+priv fn make_directories(path: [u8]) needs { std.os.Libc } fails { Error } {
+    let kind: Option<std.sys.FileKind> = try { .Some(std.sys.stat_meta(std.os.stat_bytes(path)?).kind) } catch { std.os.Errno { .. } => .None }
+    if kind is .Some(kind) {
+        if kind == .Dir { return }
+        fail Error { operation: "mkdir", path: path.to_vec(), code: std.os.ENOTDIR }
+    }
+    let parent = tspath.directory(path)
+    if parent.len() < path.len() { make_directories(parent)? }
+    try { std.os.mkdir_bytes(path, 0o777)? } catch {
+        // Another thread may have made it.
+        std.os.Errno { code } => if lstat_kind(path) != .Dir { fail Error { operation: "mkdir", path: path.to_vec(), code } }
+    }
+}
+
+/// Go `os.RemoveAll`: nothing to remove is fine. What can't be removed stays, and the rest goes.
+pub fn OsFS.remove(_: OsFS, path: [u8]) needs { std.os.Libc } fails { Error } {
+    refuse_network_path(path)?
+    try {
+        std.os.unlink_bytes(path)?
+        return
+    } catch { std.os.Errno { code } => if code == std.os.ENOENT { return } }
+    try {
+        std.os.rmdir_bytes(path)?
+        return
+    } catch { std.os.Errno { code } => if code == std.os.ENOENT { return } }
+    try {
+        let parent = std.os.DirFd.open_dir_bytes(tspath.directory(path))?
+        defer parent.close_quiet()
+        remove_from(parent, tspath.base_name(path))?
+    } catch { std.os.Errno { code } => if code != std.os.ENOENT { fail Error { operation: "unlinkat", path: path.to_vec(), code } } }
+}
+
+/// Go `removeAllFrom`.
+priv fn remove_from(parent: std.os.DirFd, name: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let error = try {
+        parent.unlink_at_bytes(name, 0)?
+        return
+    } catch { std.os.Errno { code } => code }
+    if error == std.os.ENOENT { return }
+    // Without write permission for `parent` this may still be a directory with something to remove.
+    if error != std.os.EISDIR && error != std.os.EPERM && error != std.os.EACCES { fail std.os.Errno { code: error } }
+    let first_error: Option<i32> = try { remove_children(parent, name)? } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { return } else if code == std.os.ENOTDIR || code == std.os.ELOOP { .Some(error) } else { .Some(code) }
+    }
+    try { parent.unlink_at_bytes(name, std.os.AT_REMOVEDIR)? } catch {
+        std.os.Errno { code } => if code != std.os.ENOENT { fail std.os.Errno { code: first_error ?? code } }
+    }
+}
+
+/// The first error of a child.
+priv fn remove_children(parent: std.os.DirFd, name: [u8]) -> Option<i32> needs { std.os.Libc } fails { std.os.Errno } {
+    let directory = parent.open_dir_at_nofollow_bytes(name)?
+    defer directory.close_quiet()
+    let names = Names.new()
+    let buffer = std.bytes.Bytes.zeroed(DIRECTORY_CHUNK)
+    let cursor = std.os.DirCursor.new()
+    while cursor.next(directory, mut buffer, DIRECTORY_CHUNK)? is .Some(entry) { names.push(buffer.view_of()[entry.name_off..entry.name_off + entry.name_len], false) }
+    let first_error: Option<i32> = .None
+    for i in 0..names.len() {
+        try { remove_from(directory, names.at(i))? } catch { std.os.Errno { code } => if first_error.is_none() { first_error = .Some(code) } }
+    }
+    first_error
+}
+
+pub fn OsFS.change_times(_: OsFS, path: [u8], accessed: i64, modified: i64) needs { std.os.Libc } fails { Error } {
+    refuse_network_path(path)?
+    let times = std.os.FileTimes { access: timespec(accessed), modified: timespec(modified) }
+    try { std.os.utimens(std.bytes.to_str(path)?, times, 0)? } catch {
+        std.os.Errno { code } => fail Error { operation: "chtimes", path: path.to_vec(), code },
+        std.Malformed { .. } => fail Error { operation: "chtimes", path: path.to_vec(), code: std.os.ENOENT },
+    }
+}
+
+priv const SECOND: i64 = 1_000_000_000
+
+priv fn timespec(ns: i64) -> std.os.Timespec {
+    std.os.Timespec { sec: std.i64.div_floor(ns, SECOND), nsec: std.i64.rem_floor(ns, SECOND) }
+}

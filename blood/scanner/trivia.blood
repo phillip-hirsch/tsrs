@@ -1,0 +1,250 @@
+/// White space and comments between tokens, for code that looks at the source without scanning it.
+namespace scanner
+
+@derive(Copy)
+pub struct SkipTriviaOptions {
+    pub stop_after_line_break: bool = false
+    pub stop_at_comments: bool = false
+    pub in_jsdoc: bool = false
+}
+
+pub fn skip_trivia(text: [u8], pos: u32) -> u32 { skip_trivia_ex(text, pos, SkipTriviaOptions {}) }
+
+pub fn skip_trivia_ex(text: [u8], move pos: u32, options: SkipTriviaOptions) -> u32 {
+    let text_len = text.len().to_u32()
+    let can_consume_star = false
+    loop {
+        if pos >= text_len { return pos }
+        let (ch, size) = rune_at(text, pos)
+        match ch {
+            '\r' | '\n' => {
+                if ch == '\r' && pos + 1 < text_len && text[(pos + 1).to_u64()] == '\n' { pos += 1 }
+                pos += 1
+                if options.stop_after_line_break { return pos }
+                can_consume_star = options.in_jsdoc
+                continue
+            }
+            '\t' | '\u{b}' | '\u{c}' | ' ' => {
+                pos += 1
+                continue
+            }
+            '/' => {
+                if !options.stop_at_comments && pos + 1 < text_len {
+                    if text[(pos + 1).to_u64()] == '/' {
+                        pos = line_end(text, pos + 2)
+                        can_consume_star = false
+                        continue
+                    }
+                    if text[(pos + 1).to_u64()] == '*' {
+                        pos += 2
+                        pos = std.num.min(comment_end(text, pos.to_u64(), text.len()).to_u32() + 2, text_len)
+                        can_consume_star = false
+                        continue
+                    }
+                }
+            }
+            '<' | '|' | '=' | '>' => {
+                if is_conflict_marker_trivia(text, pos) {
+                    pos = scan_conflict_marker_trivia(text, pos)
+                    can_consume_star = false
+                    continue
+                }
+            }
+            '#' => {
+                if pos == 0 && is_shebang_trivia(text, pos) {
+                    pos = scan_shebang_trivia(text, pos)
+                    can_consume_star = false
+                    continue
+                }
+            }
+            '*' => {
+                if can_consume_star {
+                    pos += 1
+                    can_consume_star = false
+                    continue
+                }
+            }
+            _ => {
+                if ch > MAX_ASCII_CHARACTER.to_u32() && stringutil.is_white_space_like(ch) {
+                    pos += size.to_u32()
+                    continue
+                }
+            }
+        }
+        return pos
+    }
+}
+
+/// `decode_rune` at a place inside `text`.
+@inline(always)
+priv fn rune_at(text: [u8], pos: u32) -> (u32, u64) {
+    let b = text[pos.to_u64()]
+    if b < 0x80 { (b.to_u32(), 1) } else { stringutil.decode_rune(text[pos.to_u64()..]) }
+}
+
+// All conflict markers consist of the same character repeated seven times.  If it is
+// a <<<<<<< or >>>>>>> marker then it is also followed by a space.
+priv const MERGE_CONFLICT_MARKER_LENGTH: u32 = 7
+
+priv const MAX_ASCII_CHARACTER: u8 = 127
+
+priv fn is_conflict_marker_trivia(bytes: [u8], pos: u32) -> bool {
+    let len = bytes.len().to_u32()
+
+    // Fast reject: a conflict marker is the same byte repeated seven times. If the
+    // second byte differs (the overwhelmingly common case for `<`, `>`, `=`, `|`
+    // tokens), it cannot be a marker, so skip the line-start check entirely.
+    if pos + 1 >= len || bytes[(pos + 1).to_u64()] != bytes[pos.to_u64()] { return false }
+
+    // Conflict markers must be at the start of a line.
+    let at_line_start = pos == 0 || stringutil.is_line_break(bytes[(pos - 1).to_u64()].to_u32())
+    if !at_line_start && bytes[(pos - 1).to_u64()] > MAX_ASCII_CHARACTER {
+        let (prev, _) = stringutil.decode_last_rune(bytes[..pos.to_u64()])
+        at_line_start = stringutil.is_line_break(prev)
+    }
+    if at_line_start {
+        let ch = bytes[pos.to_u64()]
+
+        if pos + MERGE_CONFLICT_MARKER_LENGTH < len {
+            for i in 0..MERGE_CONFLICT_MARKER_LENGTH { if bytes[(pos + i).to_u64()] != ch { return false } }
+
+            return ch == '=' || bytes[(pos + MERGE_CONFLICT_MARKER_LENGTH).to_u64()] == ' '
+        }
+    }
+
+    false
+}
+
+/// Where the conflict marker at `pos` and what it covers end. The scanner reports the marker.
+priv fn scan_conflict_marker_trivia(bytes: [u8], move pos: u32) -> u32 {
+    let (ch, size) = stringutil.decode_rune(bytes[pos.to_u64()..])
+    let length = bytes.len().to_u32()
+
+    if ch is '<' | '>' {
+        while pos < length && !stringutil.is_line_break(ch) {
+            pos += size.to_u32()
+            let (next_ch, next_size) = stringutil.decode_rune(bytes[pos.to_u64()..])
+            ch = next_ch
+            size = next_size
+        }
+    } else {
+        assert(ch is '|' | '=')
+        // Consume everything from the start of a ||||||| or ======= marker to the start
+        // of the next ======= or >>>>>>> marker.
+        while pos < length {
+            let current_char = bytes[pos.to_u64()]
+            let is_other_marker = current_char is '=' | '>' && current_char.to_u32() != ch
+            if is_other_marker && is_conflict_marker_trivia(bytes, pos) { break }
+
+            pos += 1
+        }
+    }
+
+    pos
+}
+
+priv fn is_shebang_trivia(text: [u8], pos: u32) -> bool {
+    if text.len() < 2 { return false }
+    assert(pos == 0)
+    text[0] == '#' && text[1] == '!'
+}
+
+priv fn scan_shebang_trivia(text: [u8], pos: u32) -> u32 { line_end(text, pos + 2) }
+
+/// The first line break from `pos` on, or the end of `text`.
+priv fn line_end(text: [u8], pos: u32) -> u32 { line_end_before(text, pos.to_u64(), text.len()).to_u32() }
+
+/// The first line break from `pos` on, or `end` if it comes first. There must be no character across `end`.
+pub fn line_end_before(text: [u8], move pos: u64, end: u64) -> u64 {
+    while pos < end {
+        if text.len() - pos >= 16 {
+            let run = comment_run(std.simd.u8x16.load(text, pos), '\n').to_u64()
+            pos += run
+            if run == 16 { continue }
+        }
+        let (ch, size) = stringutil.decode_rune(text[pos..])
+        if stringutil.is_line_break(ch) { break }
+        pos += size
+    }
+    std.num.min(pos, end)
+}
+
+/// Go `GetLeadingCommentRanges`.
+pub fn get_leading_comment_ranges(text: [u8], pos: u32) -> Vec<ast.CommentRange> { get_comment_ranges(text, pos, false) }
+
+/// Go `GetTrailingCommentRanges`.
+pub fn get_trailing_comment_ranges(text: [u8], pos: u32) -> Vec<ast.CommentRange> { get_comment_ranges(text, pos, true) }
+
+priv fn get_comment_ranges(text: [u8], pos: u32, trailing: bool) -> Vec<ast.CommentRange> {
+    let out: Vec<ast.CommentRange> = []
+    for_each_comment_range(text, pos, trailing, { range => out.push(range) })
+    out
+}
+
+/// Go `iterateCommentRanges`: calls `f` on each comment that follows `pos`. A single-line comment includes its slashes
+/// but not the line break, a multi-line comment includes both delimiters.
+pub fn for_each_comment_range(text: [u8], move pos: u32, trailing: bool, f: ast.CommentRange -> ()) {
+    // A comment waits here for what follows it; the kind is `.Unknown` when there is none.
+    let pending = ast.CommentRange { pos, end: pos, kind: .Unknown, has_trailing_new_line: false }
+    let collecting = trailing || pos == 0
+    if pos == 0 && is_shebang_trivia(text, pos) { pos = scan_shebang_trivia(text, pos) }
+    let len = text.len().to_u32()
+    while pos < len {
+        // Most of what is before a comment is indentation.
+        if text[pos.to_u64()] is ' ' | '\t' {
+            pos += 1
+            continue
+        }
+        let (ch, size) = rune_at(text, pos)
+        if ch is '\r' | '\n' {
+            if ch == '\r' && pos + 1 < len && text[(pos + 1).to_u64()] == '\n' { pos += 1 }
+            pos += 1
+            if trailing { break }
+            collecting = true
+            pending.has_trailing_new_line = true
+            continue
+        }
+        if ch == '/' {
+            let next = if pos + 1 < len { text[(pos + 1).to_u64()] } else { 0 }
+            if !(next is '/' | '*') { break }
+            let start = pos
+            let has_trailing_new_line = false
+            pos += 2
+            if next == '/' {
+                pos = line_end(text, pos)
+                has_trailing_new_line = pos < len
+            } else {
+                pos = std.num.min(comment_end(text, pos.to_u64(), text.len()).to_u32() + 2, len)
+            }
+            if collecting {
+                if pending.kind != .Unknown { f(pending) }
+                let kind = if next == '/' { ast.Kind.SingleLineCommentTrivia } else { ast.Kind.MultiLineCommentTrivia }
+                pending = ast.CommentRange { pos: start, end: pos, kind, has_trailing_new_line }
+            }
+            continue
+        }
+        if !stringutil.is_white_space_like(ch) { break }
+        if stringutil.is_line_break(ch) { pending.has_trailing_new_line = true }
+        pos += size.to_u32()
+    }
+    if pending.kind != .Unknown { f(pending) }
+}
+
+/// Go `GetShebang`: the first line of a script that starts with `#!`, or nothing.
+pub fn get_shebang(text: [u8]) -> [u8] {
+    if !is_shebang_trivia(text, 0) { return text[0..0] }
+    text[0..scan_shebang_trivia(text, 0).to_u64()]
+}
+
+/// Whether a comment may follow `pos`. White space and slashes are the only bytes that go on to one, so most calls end
+/// at the first byte.
+@inline(always)
+pub fn may_have_comment(text: [u8], pos: u32) -> bool {
+    let i = pos.to_u64()
+    while i < text.len() {
+        let b = text[i]
+        if b != ' ' { return b == '/' || b >= 0x80 || b <= '\r' && b >= '\t' || b == '#' && i == 0 }
+        i += 1
+    }
+    false
+}

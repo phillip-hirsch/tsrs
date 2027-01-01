@@ -1,0 +1,177 @@
+namespace oracle.contentmapper
+
+priv fn fidelity_number(f: spanmap.Fidelity) -> u32 {
+    match f {
+        .Exact => 0
+        .Atom => 1
+        .Approximate => 2
+        .Synthesized => 3
+    }
+}
+
+priv fn tuples_text(m: spanmap.SpanMap) -> str {
+    let text = ""
+    for t in m.tuples() {
+        text.push("[${std.text.join(["${t.values[i]}" for i in 0..t.count], " ")}]")
+    }
+    text
+}
+
+priv fn span_text(s: (core.TextRange, spanmap.Fidelity)) -> str { "${s.0.pos}-${s.0.end}/${fidelity_number(s.1)} " }
+
+priv fn spans_text(spans: Vec<spanmap.MappedSpan>) -> str {
+    let text = ""
+    for s in spans { text.push("${s.span.pos}-${s.span.end}/${fidelity_number(s.fidelity)},") }
+    text.push(" ")
+    text
+}
+
+priv fn span_map(n: std.json.DocNode, mut out: Lines) {
+    let tuples: Vec<spanmap.SegmentTuple> = []
+    let all = core.unwrap(n.get("tuples"))
+    let items = all.elems()
+    while items.next(all) is .Some(t) {
+        let tuple = spanmap.SegmentTuple {}
+        let values = t.elems()
+        while values.next(t) is .Some(v) { if v.as_f64() is .Some(value) { tuple.push(value.to_i32()) } }
+        tuples.push(tuple)
+    }
+    let m = try { spanmap.SpanMap.from_tuples(tuples)? } catch { error => {
+        out.add("tuples", [error.message()])
+        return
+    } }
+    out.add("tuples", [tuples_text(m)])
+    let virtual_text = text(n, "virtual")
+    let original = text(n, "original")
+    if m.validate(virtual_text, original) is .Some(problem) {
+        out.add("validate", [problem.message()])
+        return
+    }
+    let features = [spanmap.Feature { bits: f.to_i32() } for f in numbers(n, "features")]
+    let positions = ""
+    let exact = ""
+    let spans = ""
+    let aliases = ""
+    let last = virtual_text.len().to_u32() + 2
+    for pos in 0..=last {
+        let (mapped, fidelity) = m.virtual_to_original_position(pos)
+        positions.push("$mapped/${fidelity_number(fidelity)} ")
+        let (mapped, ok) = m.virtual_to_original_position_exact(pos)
+        exact.push("$mapped/${yes(ok)} ")
+        for feature in features {
+            let (mapped, fidelity) = m.virtual_to_original_position_for_feature(pos, feature)
+            positions.push("$mapped/${fidelity_number(fidelity)} ")
+        }
+        for end in pos.saturating_sub(1)..=last {
+            let r = core.new_text_range(pos, end)
+            spans.push(span_text(m.virtual_to_original_span(r)))
+            for feature in features { spans.push(span_text(m.virtual_to_original_span_for_feature(r, feature))) }
+            if m.alias_for_virtual_span(r) is .Some(s) { aliases.push("$pos-$end=${s.original_start}-${s.original_end} ") }
+        }
+    }
+    for (name, line) in [("positions", positions), ("exact", exact), ("spans", spans), ("aliases", aliases)] { out.add(name, [line.clone()]) }
+    let index = m.original_index()
+    let back = ""
+    let back_spans = ""
+    let intersecting = ""
+    last = original.len().to_u32() + 2
+    for pos in 0..=last {
+        for feature in features {
+            for p in index.original_to_virtual_positions(pos, feature) { back.push("${p.position}/${fidelity_number(p.fidelity)},") }
+            back.push(" ")
+            for end in pos.saturating_sub(1)..=last {
+                let r = core.new_text_range(pos, end)
+                back_spans.push(spans_text(index.original_to_virtual_spans(r, feature)))
+                intersecting.push(spans_text(m.original_to_virtual_intersecting_spans(index, r, feature)))
+            }
+        }
+    }
+    for (name, line) in [("back", back), ("back spans", back_spans), ("intersecting", intersecting)] { out.add(name, [line.clone()]) }
+}
+
+priv fn framing(n: std.json.DocNode, mut out: Lines) {
+    let reader = jsonrpc.Reader.new()
+    for piece in texts(n, "pieces") {
+        reader.push(latin1(piece))
+        while true {
+            let next = try { reader.next()? } catch { jsonrpc.ReadError { text } => {
+                out.add("end", [text])
+                return
+            } }
+            let .Some(content) = next else { break }
+            out.add("message", [short(content)])
+        }
+    }
+    out.add("end", [if reader.error_at_end() is .Some(error) { error.text.clone() } else { "EOF" }])
+}
+
+priv fn message(mut out: Lines, move text: Vec<u8>) {
+    let m = try { jsonrpc.Message.decode(move text)? } catch { jsonrpc.DecodeError { text: reason } => {
+        out.add("error", [reason])
+        return
+    } }
+    let again: Vec<u8> = []
+    m.push_to(mut again)
+    out.add("message", [yes(m.is_request()), yes(m.is_notification()), yes(m.is_response()), show(again)])
+}
+
+/// The functions want one valid value, which `jsonrpc.Message.decode` makes sure of. So the text goes through a
+/// message.
+priv fn results(mut out: Lines, text: [u8]) {
+    let whole = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":".to_vec()
+    whole.push_bytes(text)
+    whole.push('}')
+    let m = try { jsonrpc.Message.decode(move whole)? } catch { jsonrpc.DecodeError { .. } => {
+        out.add("invalid", [])
+        return
+    } }
+    try {
+        let r = contentmapper.decode_initialize_result(m.result_text())?
+        out.add("initialize", [show(r.position_encoding), show(r.diagnostic_source)])
+    } catch { error => out.add("initialize error", [error.message()]) }
+    try {
+        let r = contentmapper.decode_open_project_result(m.result_text())?
+        out.add("open", [show(r.config_identity), "${r.watched_files.len()}", "${r.option_diagnostics.len()}"])
+    } catch { error => out.add("open error", [error.message()]) }
+    try {
+        let r = contentmapper.decode_transform_result(m.result_text())?
+        out.add("transform", [show(r.mapped_output.text), show(r.mapped_output.extension), "${r.mapped_output.mappings.len()}", "${r.diagnostics.len()}", "${r.supplemental.len()}", yes(r.mapped_output.diagnostic_directives.is_some())])
+    } catch { error => out.add("transform error", [error.message()]) }
+}
+
+priv fn about_text(mut out: Lines, text: [u8]) {
+    let m = ast.compute_position_map(text)
+    let end = m.utf8_to_utf16(text.len())
+    // Go's Sprint puts spaces between numbers.
+    let utf16 = std.text.join(["${m.utf8_to_utf16(i)}" for i in 0..=text.len()], " ")
+    let utf8 = std.text.join(["${m.utf16_to_utf8(i)}" for i in 0..=end], " ")
+    out.add("map", [yes(m.is_ascii_only()), utf16, utf8])
+    let hash: Vec<u8> = []
+    xxh3.hash128(text).push_hex_to(mut hash)
+    out.add("hash", [show(hash)])
+    out.add("quoted", [json.quoted(text)])
+    let quoted: Vec<u8> = []
+    json.push_string(mut quoted, text)
+    out.add("json", [show(quoted)])
+}
+
+priv fn identity(n: std.json.DocNode, mut out: Lines) needs { std.os.Libc, std.tasks.Tasks } {
+    let mappers = mappers_of(n)
+    let projects = core.unwrap(n.get("projects"))
+    let items = projects.elems()
+    while items.next(projects) is .Some(p) {
+        let options = compiler_options(text(p, "compilerOptions"))
+        let data: Vec<u8> = []
+        contentmapper.push_compiler_options(mut data, options)
+        out.add("options", [show(data), "<nil>"])
+        for i in numbers(p, "mappers") {
+            let m = mappers[i.to_u64()]
+            let hash: Vec<u8> = []
+            m.transform_identity(options).push_hex_to(mut hash)
+            out.add("mapper", [show(m.identity()), show(m.diagnostic_name()), show(hash)])
+            let declared: Vec<u8> = []
+            m.marshal_declared_options(options, mut declared)
+            out.add("declared", [show(declared), "<nil>"])
+        }
+    }
+}

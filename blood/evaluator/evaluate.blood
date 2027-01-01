@@ -1,0 +1,194 @@
+/// Go `evaluator`: the values of constant expressions.
+namespace evaluator
+
+/// Go's `any` in a `Result` and in a literal type.
+pub enum Value {
+    Number(f64)
+    /// The text of a literal in a tree, which costs no copy. It is a string like `String`, so ask `text` for either.
+    Literal(ast.NameId)
+    String(Vec<u8>)
+    Boolean(bool)
+    BigInt(jsnum.PseudoBigInt)
+}
+
+/// The text if the value is a string.
+pub fn Value.text<S: ast.TreeStore>(v: Value, a: ast.Ast<S>) -> Option<[u8]> {
+    match v {
+        .Literal(id) => .Some(a.bytes(id))
+        .String(text) => .Some(text)
+        .Number(_) | .Boolean(_) | .BigInt(_) => .None
+    }
+}
+
+pub struct Result {
+    pub value: Option<Value> = .None
+    pub is_syntactically_string: bool = false
+    pub resolved_other_files: bool = false
+    pub has_external_references: bool = false
+}
+
+/// Go `ast.SkipOuterExpressions(expr, kinds|ast.OEKParentheses)`, with a short way for what is nearly every node here.
+@inline(always)
+priv fn ast.Ast.skip_plain_parentheses<S: ast.TreeStore>(a: ast.Ast<S>, start: ast.NodeId, kinds: u32) -> ast.NodeId {
+    let expr = start
+    if kinds & ast.OuterExpressionKinds.ExcludeJSDocTypeAssertion == 0 { while a.kind(expr) == .ParenthesizedExpression { expr = a.parenthesized_expression_expression(expr) } }
+    match a.kind(expr) {
+        .NumericLiteral | .StringLiteral | .Identifier | .PrefixUnaryExpression => expr
+        .BinaryExpression if kinds & (ast.OuterExpressionKinds.Assignments | ast.OuterExpressionKinds.Comma) == 0 => expr
+        _ => a.skip_outer_expressions(expr, kinds | ast.OuterExpressionKinds.Parentheses)
+    }
+}
+
+/// Go `NewEvaluator(evaluateEntity, outerExpressionsToSkip)(expr, location)`. `evaluate_entity` finds the value of a
+/// name; its last argument is the location, which may be `NodeId.NONE`. `host` is the state of the caller, which
+/// `evaluate_entity` gets back. `a` can't be a view into it.
+pub fn evaluate<S: ast.TreeStore, T>(
+    a: ast.Ast<S>, mut host: T, outer_expressions_to_skip: u32, expr: ast.NodeId, location: ast.NodeId, evaluate_entity: (mut T, ast.NodeId, ast.NodeId) -> Result,
+) -> Result {
+    // It's unclear when/whether we should consider skipping other kinds of outer expressions.
+    // Type assertions intentionally break evaluation when evaluating literal types, such as:
+    //     type T = `one ${"two" as any} three`; // string
+    // But it's less clear whether such an assertion should break enum member evaluation:
+    //     enum E {
+    //       A = "one" as any
+    //     }
+    // SatisfiesExpressions and non-null assertions seem to have even less reason to break
+    // emitting enum members as literals. However, these expressions also break Babel's
+    // evaluation (but not esbuild's), and the isolatedModules errors we give depend on
+    // our evaluation results, so we're currently being conservative so as to issue errors
+    // on code that might break Babel.
+    let inner = a.skip_plain_parentheses(expr, outer_expressions_to_skip)
+    match a.kind(inner) {
+        .PrefixUnaryExpression => evaluate_prefix_unary_expression(a, mut host, outer_expressions_to_skip, inner, location, evaluate_entity)
+        .BinaryExpression => evaluate_binary_expression(a, mut host, outer_expressions_to_skip, inner, location, evaluate_entity)
+        .StringLiteral | .NoSubstitutionTemplateLiteral => Result { value: .Some(.Literal(a.text(inner))), is_syntactically_string: true }
+        .TemplateExpression => evaluate_template_expression(a, mut host, outer_expressions_to_skip, inner, location, evaluate_entity)
+        .NumericLiteral => Result { value: .Some(.Number(jsnum.from_string(a.bytes(a.numeric_literal_text(inner))))) }
+        .Identifier => evaluate_entity(mut host, inner, location)
+        .ElementAccessExpression | .PropertyAccessExpression => {
+            if a.is_entity_name_expression(core.unwrap(a.expression(inner))) { evaluate_entity(mut host, inner, location) } else { Result {} }
+        }
+        _ => Result {}
+    }
+}
+
+// These are not part of `evaluate`, so that its frame stays small for the literals.
+@inline(never)
+priv fn evaluate_prefix_unary_expression<S: ast.TreeStore, T>(
+    a: ast.Ast<S>, mut host: T, outer_expressions_to_skip: u32, expr: ast.NodeId, location: ast.NodeId, evaluate_entity: (mut T, ast.NodeId, ast.NodeId) -> Result,
+) -> Result {
+    let result = evaluate(a, mut host, outer_expressions_to_skip, a.prefix_unary_expression_operand(expr), location, evaluate_entity)
+    let value: Option<Value> = if result.value is .Some(.Number(x)) {
+        match a.prefix_unary_expression_operator(expr) {
+            .PlusToken => .Some(.Number(x))
+            .MinusToken => .Some(.Number(-x))
+            .TildeToken => .Some(.Number(jsnum.bitwise_not(x)))
+            _ => .None
+        }
+    } else { .None }
+    Result { value, resolved_other_files: result.resolved_other_files, has_external_references: result.has_external_references }
+}
+
+@inline(never)
+priv fn evaluate_binary_expression<S: ast.TreeStore, T>(
+    a: ast.Ast<S>, mut host: T, outer_expressions_to_skip: u32, expr: ast.NodeId, location: ast.NodeId, evaluate_entity: (mut T, ast.NodeId, ast.NodeId) -> Result,
+) -> Result {
+    let left = evaluate(a, mut host, outer_expressions_to_skip, a.binary_expression_left(expr), location, evaluate_entity)
+    let right = evaluate(a, mut host, outer_expressions_to_skip, a.binary_expression_right(expr), location, evaluate_entity)
+    let operator = a.kind(a.binary_expression_operator_token(expr))
+    Result {
+        is_syntactically_string: (left.is_syntactically_string || right.is_syntactically_string) && operator == .PlusToken,
+        resolved_other_files: left.resolved_other_files || right.resolved_other_files,
+        has_external_references: left.has_external_references || right.has_external_references,
+        value: if left.value is .Some(.Number(x)) && right.value is .Some(.Number(y)) { evaluate_numbers(x, y, operator) }
+            else if operator == .PlusToken { concatenate(a, move left.value, move right.value) }
+            else { .None }
+    }
+}
+
+priv fn evaluate_numbers(x: f64, y: f64, operator: ast.Kind) -> Option<Value> {
+    .Some(.Number(match operator {
+        .BarToken => jsnum.bitwise_or(x, y)
+        .AmpersandToken => jsnum.bitwise_and(x, y)
+        .GreaterThanGreaterThanToken => jsnum.signed_right_shift(x, y)
+        .GreaterThanGreaterThanGreaterThanToken => jsnum.unsigned_right_shift(x, y)
+        .LessThanLessThanToken => jsnum.left_shift(x, y)
+        .CaretToken => jsnum.bitwise_xor(x, y)
+        .AsteriskToken => x * y
+        .SlashToken => x / y
+        .PlusToken => x + y
+        .MinusToken => x - y
+        .PercentToken => jsnum.remainder(x, y)
+        .AsteriskAsteriskToken => jsnum.exponentiate(x, y)
+        _ => { return .None }
+    }))
+}
+
+/// How many bytes a new text has room for, so that a short one doesn't move.
+priv const ROOM: u64 = 32
+
+/// `left + right`, of which one isn't a number.
+priv fn concatenate<S: ast.TreeStore>(a: ast.Ast<S>, move left: Option<Value>, move right: Option<Value>) -> Option<Value> {
+    let .Some(first) = move left else { return .None }
+    let .Some(second) = right else { return .None }
+    if first is .Boolean(_) | .BigInt(_) || second is .Boolean(_) | .BigInt(_) { return .None }
+    // A chain of `+` goes on in the text of its left side.
+    let text = match move first {
+        .String(text) => text
+        other => {
+            let text: Vec<u8> = Vec.with_capacity(ROOM)
+            push_any(a, other, mut text)
+            text
+        }
+    }
+    push_any(a, second, mut text)
+    .Some(.String(text))
+}
+
+@inline(never)
+priv fn evaluate_template_expression<S: ast.TreeStore, T>(
+    a: ast.Ast<S>, mut host: T, outer_expressions_to_skip: u32, expr: ast.NodeId, location: ast.NodeId, evaluate_entity: (mut T, ast.NodeId, ast.NodeId) -> Result,
+) -> Result {
+    let head = a.bytes(a.text(a.template_expression_head(expr)))
+    let text: Vec<u8> = Vec.with_capacity(head.len() + ROOM)
+    text.push_bytes(head)
+    let resolved_other_files = false
+    let has_external_references = false
+    let spans = a.nodes_of(a.template_expression_template_spans(expr))
+    for i in 0..spans.count {
+        let span = a.at(spans, i)
+        let span_result = evaluate(a, mut host, outer_expressions_to_skip, a.template_span_expression(span), location, evaluate_entity)
+        let .Some(value) = span_result.value else { return Result { is_syntactically_string: true } }
+        push_any(a, value, mut text)
+        text.push_bytes(a.bytes(a.text(a.template_span_literal(span))))
+        resolved_other_files = resolved_other_files || span_result.resolved_other_files
+        has_external_references = has_external_references || span_result.has_external_references
+    }
+    Result { value: .Some(.String(text)), is_syntactically_string: true, resolved_other_files, has_external_references }
+}
+
+/// Appends what `any_to_string` returns.
+priv fn push_any<S: ast.TreeStore>(a: ast.Ast<S>, v: Value, mut out: Vec<u8>) {
+    match v {
+        .Literal(id) => out.push_bytes(a.bytes(id))
+        .String(text) => out.push_bytes(text)
+        .Number(n) => out.push_bytes(jsnum.spell(n).bytes())
+        .Boolean(b) => out.push_bytes(if b { "true" } else { "false" })
+        .BigInt(n) => n.push_to(mut out)
+    }
+}
+
+pub fn any_to_string<S: ast.TreeStore>(a: ast.Ast<S>, v: Value) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_any(a, v, mut out)
+    out
+}
+
+pub fn is_truthy<S: ast.TreeStore>(a: ast.Ast<S>, v: Value) -> bool {
+    match v {
+        .Literal(_) | .String(_) => core.unwrap(v.text(a)).len() != 0
+        .Number(n) => n != 0.0 && !n.is_nan()
+        .Boolean(b) => b
+        .BigInt(n) => n.negative || n.base10_value.len() != 0
+    }
+}

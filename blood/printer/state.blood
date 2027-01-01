@@ -1,0 +1,304 @@
+/// The base of Go `printer.go`: the state of the printer. The functions that write a node are in files by what they
+/// write (`members.blood`, `types.blood`, `expressions.blood`, `statements.blood`, `declarations.blood`,
+/// `modules.blood`, `jsx.blood`), in Go's order.
+///
+/// Each function gets the nodes as `e: EmitContext` and `f: ForestReader`, see PORTING.md, "Nodes made by code". A
+/// position that Go has as -1 is `core.NO_POS`.
+namespace printer
+
+@derive(Copy)
+pub struct Options {
+    pub remove_comments: bool = false
+    pub new_line: core.NewLineKind = .Unset
+    pub omit_trailing_semicolon: bool = false
+    pub no_emit_helpers: bool = false
+    pub target: core.ScriptTarget = core.ScriptTarget.NONE
+    pub source_map: bool = false
+    pub inline_source_map: bool = false
+    pub inline_sources: bool = false
+    pub omit_brace_source_map_positions: bool = false
+    pub only_print_jsdoc_style: bool = false
+    pub never_ascii_escape: bool = false
+    pub preserve_source_newlines: bool = false
+    pub terminate_unterminated_literals: bool = false
+}
+
+/// Go's `PrintHandlers` are not here. No one sets `HasGlobalName`. What the change tracker does before and after each
+/// node, the printer does for a writer with that mode. `MapSourcePosition` is `map_positions_of`.
+pub struct Printer {
+    pub options: Options
+    pub writer: TextWriter
+    pub own_writer: TextWriter
+    pub generator: sourcemap.Generator
+    pub has_generator: bool
+
+    // Go's `currentSourceFile`, and what the printer reads from it again and again.
+    pub current: Option<ast.NodeId>
+    pub source: core.Text // of the `Ast` that holds `text_file`
+    pub text_file: ast.NodeId // The copies of a file that code makes share the text of the first one.
+    pub original_file: ast.NodeId // the parsed file that `current` was made from
+    pub script_kind: core.ScriptKind
+    pub is_declaration_file: bool
+    pub lines: LineCharacterCache
+
+    // Go has a nil map where `has_unique_helper_names` is false.
+    pub has_unique_helper_names: bool
+    pub unique_helper_names: core.ByteMap<ast.NodeId>
+    pub external_helpers_module_name: Option<ast.NodeId>
+
+    pub next_list_element_pos: Option<std.NonZeroU32>
+    pub write_kind: WriteKind
+    pub source_maps_disabled: bool
+    pub resets: Option<u32> // those of the `EmitContext` when this printer first wrote. It knows nodes by their ids.
+    pub source_map_source: Option<ast.NodeId>
+    /// whether `emit_other_pos` has to look for the source of a position, which else is in the current file
+    pub finds_source: bool
+    /// `.None` if no mappings are written: without a source, or for a JSON file
+    pub source_map_source_index: Option<i64>
+    pub source_map_source_is_json: bool
+    pub most_recent_source_map_source: Option<AddedSource>
+    pub mapped_file: Option<ast.NodeId>
+    /// of the source that `emit_other_pos` finds, which stays the same in one `write`
+    pub source_lines: LineCharacterCache
+    pub mapped_source: MappedSource
+
+    pub container_pos: u32
+    pub container_end: u32
+    pub declaration_list_container_end: u32
+    pub detached_comments_info: Vec<DetachedCommentsInfo>
+    pub comments_disabled: bool
+    pub in_extends: bool // whether we are emitting the `extends` clause of a ConditionalTypeNode or InferTypeNode
+    pub names: NameGenerator
+    pub symbols: core.IdMap // Go's `IdToSymbol`
+    pub has_symbols: bool
+    pub comments: Vec<ast.CommentRange> // memory for the functions that collect comments
+    pub scratch: Vec<u8> // memory for a text that is built before it is written
+}
+
+/// A file that the source map has as a source.
+@derive(Copy)
+priv struct AddedSource {
+    pub file: ast.NodeId
+    pub index: i64
+}
+
+/// The source of the file that `map_positions_of` got.
+@derive(Copy)
+priv enum MappedSource {
+    Pending // no position in it was mapped yet
+    Json // Go adds no source for it, and maps to the one that is there
+    Added(i64)
+}
+
+/// Go's `commentState` and `sourceMapState`, which are nil if the flag is not set.
+@derive(Copy)
+pub struct State {
+    pub kind: ast.Kind // of the current node
+    pub has_comments: bool
+    pub has_source_maps: bool
+    pub has_token_source_map_range: bool // captures whether the source map range was set for the current node
+    pub emit_flags: u32 // holds the emit flags for the current node
+    pub extra: Option<std.NonZeroU32> // `NodeLinks.extra`
+    pub type_node: u32 // `NodeLinks.type_node`
+    pub comment_range: core.TextRange // holds the comment range calculated for the current node
+    pub source_map_range: core.TextRange // holds the source map range calculated for the current node
+    pub container_pos: u32 // captures the value of container_pos prior to entering a node
+    pub container_end: u32
+    pub declaration_list_container_end: u32
+}
+
+// `State {}` with defaults on the fields took up to 0.3% more instructions, because each node makes one.
+pub const State.EMPTY: State = State {
+    kind: .Unknown,
+    has_comments: false,
+    has_source_maps: false,
+    has_token_source_map_range: false,
+    emit_flags: 0,
+    extra: .None,
+    type_node: 0,
+    comment_range: core.TextRange.UNDEFINED,
+    source_map_range: core.TextRange.UNDEFINED,
+    container_pos: core.NO_POS,
+    container_end: core.NO_POS,
+    declaration_list_container_end: core.NO_POS,
+}
+
+pub fn Printer.new(options: Options) -> Printer {
+    Printer {
+        options,
+        writer: new_text_writer(options.new_line, 0),
+        own_writer: new_text_writer(options.new_line, 0),
+        generator: sourcemap.Generator.new("", "", "", .CaseSensitive),
+        has_generator: false,
+        current: .None,
+        source: core.Text.EMPTY,
+        text_file: ast.NodeId.NONE,
+        original_file: ast.NodeId.NONE,
+        script_kind: .Unknown,
+        is_declaration_file: false,
+        lines: LineCharacterCache.new(),
+        has_unique_helper_names: false,
+        unique_helper_names: core.ByteMap.new(),
+        external_helpers_module_name: .None,
+        next_list_element_pos: .None,
+        write_kind: .Unset,
+        source_maps_disabled: true,
+        resets: .None,
+        source_map_source: .None,
+        finds_source: false,
+        source_map_source_index: .None,
+        source_map_source_is_json: false,
+        most_recent_source_map_source: .None,
+        mapped_file: .None,
+        source_lines: LineCharacterCache.new(),
+        mapped_source: .Pending,
+        container_pos: core.NO_POS,
+        container_end: core.NO_POS,
+        declaration_list_container_end: core.NO_POS,
+        detached_comments_info: [],
+        comments_disabled: options.remove_comments,
+        in_extends: false,
+        names: NameGenerator.new(),
+        symbols: core.IdMap.new(),
+        has_symbols: false,
+        comments: [],
+        scratch: [],
+    }
+}
+
+/// Makes it as `Printer.new(options)` does, and keeps its memory. Go makes a printer for each file or text. Call it
+/// after each `reset` or `reset_to` of the context, before the printer writes again.
+pub fn Printer.reset(mut p: Printer, options: Options) {
+    p.options = options
+    p.writer.new_line = options.new_line
+    p.own_writer.new_line = options.new_line
+    p.next_list_element_pos = .None
+    p.resets = .None
+    p.source_map_source_is_json = false
+    p.most_recent_source_map_source = .None
+    p.mapped_file = .None
+    p.container_pos = core.NO_POS
+    p.container_end = core.NO_POS
+    p.declaration_list_container_end = core.NO_POS
+    p.detached_comments_info.clear()
+    p.comments_disabled = options.remove_comments
+    p.in_extends = false
+    p.write_kind = .Unset
+    p.names.clear()
+    if p.has_symbols { p.symbols.clear() }
+    p.has_symbols = false
+}
+
+/// Go's `IdToSymbol`: the symbol that an identifier is written with, see `TextWriter.Part`.
+pub fn Printer.set_symbol(mut p: Printer, identifier: ast.NodeId, symbol: ast.SymbolId) {
+    p.symbols.set(identifier.ix, symbol.ix)
+    p.has_symbols = true
+}
+
+/// Go's hook `MapSourcePosition` as the compiler sets it for the declarations of a file that a content mapper made: a
+/// source map leads to the original text of `file`.
+pub fn Printer.map_positions_of(mut p: Printer, file: ast.NodeId) { p.mapped_file = .Some(file) }
+
+/// The text of the current file. It comes from the parameters and not from `p`, so that `p` can change while the text
+/// is in use.
+@inline(always)
+priv fn text_of_file(a: ast.Ast<ast.Both>, text_file: ast.NodeId, source: core.Text) -> [u8] { a.text_near(text_file, source) }
+
+/// The source text of a node without its trivia.
+priv fn source_text_of_node(a: ast.Ast<ast.Both>, text: [u8], node: ast.NodeId) -> [u8] {
+    if a.node_is_missing(node) { return text[0..0] }
+    text[scanner.skip_trivia(text, a.pos(node)).to_u64()..a.end(node).to_u64()]
+}
+
+/// Whether `source_text_of_node` is not all that Go does.
+priv fn has_other_source_text(a: ast.Ast<ast.Both>, node: ast.NodeId) -> bool { a.flags(node) & (ast.NodeFlags.JSDoc | ast.NodeFlags.Reparsed | ast.NodeFlags.ReparserTransformedLiteral) != 0 }
+
+priv fn Printer.push_source_text_of_node(p: Printer, a: ast.Ast<ast.Both>, node: ast.NodeId, mut out: Vec<u8>) {
+    let text = text_of_file(a, p.text_file, p.source)
+    if has_other_source_text(a, node) { out.append_copy(scanner.get_text_of_node_from_source_text(a, text, node, false)) } else { out.push_bytes(source_text_of_node(a, text, node)) }
+}
+
+/// Go `getLiteralTextOfNode`.
+pub fn Printer.push_literal_text_of_node(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, flags: u32, mut out: Vec<u8>) {
+    let links = e.links_of(node)
+    if e.at(f).kind(node) == .StringLiteral && ast.NodeId.from_slot(links.text_source) is .Some(text_source_node) {
+        let text: Vec<u8> = []
+        match e.at(f).kind(text_source_node) {
+            .NumericLiteral => text.push_bytes(e.at(f).bytes(e.at(f).text(text_source_node)))
+            .Identifier | .PrivateIdentifier | .JsxNamespacedName => p.push_text_of_node(mut e, f, text_source_node, mut text)
+            _ => return p.push_literal_text_in(mut e, f, text_source_node, e.at(f).get_source_file_of_node(text_source_node), flags, mut out)
+        }
+        // Go also looks at the flags of the target here, but only for numbers.
+        out.push('"')
+        let escaping = if flags & GetLiteralTextFlags.JsxAttributeEscape != 0 {
+            GetLiteralTextFlags.JsxAttributeEscape | GetLiteralTextFlags.NeverAsciiEscape
+        } else if flags & GetLiteralTextFlags.NeverAsciiEscape != 0 || links.emit_flags & EmitFlags.NoAsciiEscaping != 0 {
+            GetLiteralTextFlags.NeverAsciiEscape
+        } else {
+            GetLiteralTextFlags.None
+        }
+        escape_string_worker(text, .DoubleQuote, escaping, mut out)
+        out.push('"')
+        return
+    }
+    p.push_literal_text_in(mut e, f, node, .None, flags, mut out)
+}
+
+/// `push_literal_text_of_node` for a node whose text may be in another file.
+priv fn Printer.push_literal_text_in(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, source_file: Option<ast.NodeId>, flags: u32, mut out: Vec<u8>) {
+    let links = e.links_of(node)
+    let a = e.at(f)
+    if a.kind(node) == .StringLiteral && links.text_source != 0 { return p.push_literal_text_of_node(mut e, f, node, flags, mut out) }
+    let text_flags = p.literal_text_flags(links.emit_flags, flags)
+    let file = if source_file.is_some() { source_file } else { p.current }
+    if file is .Some(root) && can_use_original_text(a, node, text_flags) {
+        out.append_copy(scanner.get_source_text_of_node_from_source_file(a, root, node, false))
+        return
+    }
+    push_literal_text(a, node, text_flags, mut out)
+}
+
+@inline
+pub fn Printer.literal_text_flags(p: Printer, emit_flags: u32, start: u32) -> u32 {
+    let flags = start
+    // !!! Printer option to control whether to terminate unterminated literals
+    if emit_flags & EmitFlags.NoAsciiEscaping != 0 { flags |= GetLiteralTextFlags.NeverAsciiEscape }
+    if p.options.target >= core.ScriptTarget.ES2021 { flags |= GetLiteralTextFlags.AllowNumericSeparator }
+    flags
+}
+
+/// Go `getTextOfNode`. `node` must be one of Identifier | PrivateIdentifier | LiteralExpression | JsxNamespacedName
+pub fn Printer.push_text_of_node(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, mut out: Vec<u8>) {
+    let links = e.links_of(node)
+    let kind = e.at(f).kind(node)
+    if links.auto_generate.is_some() && kind is .Identifier | .PrivateIdentifier {
+        let name = p.generate_name(mut e, f, node)
+        out.push_bytes(p.names.text(name))
+        return
+    }
+    if kind == .StringLiteral && ast.NodeId.from_slot(links.text_source) is .Some(source) { return p.push_text_of_node(mut e, f, source, mut out) }
+    if kind is .Identifier | .PrivateIdentifier | .JsxNamespacedName {
+        let a = e.at(f)
+        if kind == .JsxNamespacedName {
+            if p.is_node_of_current_file(a, node) { p.push_source_text_of_node(a, node, mut out) } else { a.push_jsx_namespaced_name(node, mut out) }
+            return
+        }
+        let text = a.text(node)
+        if p.prints_own_text(e, a, node, text) { out.push_bytes(a.bytes(text)) } else { p.push_source_text_of_node(a, node, mut out) }
+        return
+    }
+    p.push_literal_text_of_node(mut e, f, node, GetLiteralTextFlags.None, mut out)
+}
+
+/// Whether a name is printed as `text`, which the tree has for it, and not as the text at its range in the current
+/// file. For a node of the parser both are the same if the text is a part of the source. A new node can have the text
+/// of one place and the range of another.
+@inline(always)
+pub fn Printer.prints_own_text(p: Printer, e: EmitContext, a: ast.Ast<ast.Both>, node: ast.NodeId, text: ast.NameId) -> bool {
+    a.is_source_text(text) && !e.own.owns(node.ix) || !p.is_node_of_current_file(a, node)
+}
+
+/// Whether the source text of the current file has the text of `node`.
+priv fn Printer.is_node_of_current_file(p: Printer, a: ast.Ast<ast.Both>, node: ast.NodeId) -> bool {
+    p.current.is_some() && a.parent(node).is_some() && !a.node_is_synthesized(node) && a.get_source_file_of_node(node) == .Some(p.original_file)
+}

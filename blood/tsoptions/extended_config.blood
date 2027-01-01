@@ -1,0 +1,128 @@
+namespace tsoptions
+
+/// The text of a file that a diagnostic names, for the message with its lines.
+@derive(Eq)
+priv struct SourceText {
+    pub file_name: Vec<u8>
+    pub text: Vec<u8>
+}
+
+/// Go `parsedTsconfig`: a config with what it takes from others, but without its files.
+priv struct ParsedTsconfig {
+    pub raw: Value
+    pub options: Option<ParsedCompilerOptions> = .None // `.None` for a config that closes a circle
+    pub type_acquisition: core.TypeAcquisition = core.TypeAcquisition {}
+    pub extended_config_paths: Vec<Vec<u8>> = []
+    pub content_mappers_config_file: Vec<u8> = []
+    pub content_mapper_source: Option<SourceText> = .None // the config with "contentMappers", if it is another one
+    pub extended_source_files: Vec<Vec<u8>> = [] // all configs that this one extends, without itself, sorted
+    pub texts: Vec<SourceText> = [] // of other configs that errors name
+}
+
+/// Go `ExtendedConfigCacheEntry`.
+priv struct ExtendedConfig {
+    pub file_name: Vec<u8>
+    pub config: Option<ParsedTsconfig> // `.None` if the file can't be read or has syntax errors
+    pub errors: Vec<ast.FileDiagnostic>
+    pub texts: Vec<SourceText>
+}
+
+/// The configs that led to this one, and the circles that were found since.
+priv struct ResolutionStack {
+    pub paths: Vec<Vec<u8>>
+    pub lowest_circle: Option<u64> = .None // the lowest place in `paths` to which a circle went back
+}
+
+/// Go `ExtendedConfigCache`: the configs that others extend, for all projects of one program. Threads share it.
+///
+/// The answers are those of Go without a cache. So a config isn't kept if a circle goes through it to one before it,
+/// and what is kept isn't used where it would close a circle, or where the file's name has other capitals than at
+/// first, since errors have that name. No lock is held while a file is parsed: two threads may parse the same one, and
+/// then the first result stays.
+pub struct ExtendedConfigCache {
+    priv entries: std.sync.Mutex<CacheEntries>
+}
+
+priv struct CacheEntries {
+    priv numbers: core.ByteMap<u32>
+    priv configs: Vec<std.sync.Shared<ExtendedConfig>>
+}
+
+pub fn ExtendedConfigCache.new() -> ExtendedConfigCache {
+    ExtendedConfigCache { entries: std.sync.Mutex.new(CacheEntries { numbers: core.ByteMap.new<u32>(), configs: Vec.new_linear() }) }
+}
+
+pub fn ExtendedConfigCache.release(move c: ExtendedConfigCache) {
+    let ExtendedConfigCache { entries } = move c
+    let CacheEntries { numbers: _, configs } = std.sync.Mutex.into_inner(move entries)
+    configs.drain_with({ move config => std.sync.Shared.release(move config) })
+}
+
+pub fn ExtendedConfigCache.get(c: ExtendedConfigCache, key: [u8]) -> Option<std.sync.Shared<ExtendedConfig>> {
+    std.sync.Mutex.with(c.entries, { mut entries =>
+        if entries.numbers.find(key) is .Some(i) {
+            .Some(std.sync.Shared.share(entries.configs.view_linear()[entries.numbers.value_at(i).to_u64()]))
+        } else {
+            .None
+        }
+    })
+}
+
+pub fn ExtendedConfigCache.set(c: ExtendedConfigCache, key: [u8], config: std.sync.Shared<ExtendedConfig>) {
+    let kept = std.sync.Shared.share(config)
+    std.sync.Mutex.with(c.entries, { mut entries =>
+        if entries.numbers.contains(key) {
+            std.sync.Shared.release(move kept)
+        } else {
+            entries.numbers.insert(key, entries.configs.len().to_u32())
+            entries.configs.push_linear(move kept)
+        }
+    })
+}
+
+/// Go `getExtendedConfig` without what it adds to the result.
+priv fn get_extended_config(file_name: [u8], fs: vfs.FS, mut stack: ResolutionStack, cache: Option<view ExtendedConfigCache>) -> std.sync.Shared<ExtendedConfig> needs { std.os.Libc } {
+    let case_sensitivity = fs.case_sensitivity()
+    let path = case_sensitivity.path_key(file_name)
+    let depth = stack.paths.len()
+    if cache is .Some(c) && !stack.paths.contains(path) && c.get(path) is .Some(found) {
+        let fits = std.sync.Shared.with(found, { e => e.file_name.view_of().eq(file_name) && if e.config is .Some(config) { !leads_to_one_of(config.extended_source_files, stack.paths, case_sensitivity) } else { true } })
+        if fits { return found }
+        std.sync.Shared.release(move found)
+    }
+    let before = stack.lowest_circle.take()
+    let entry = std.sync.Shared.new(parse_extended_config(file_name, fs, mut stack, cache))
+    if cache is .Some(c) && (stack.lowest_circle ?? depth) >= depth { c.set(path, entry) }
+    if before is .Some(b) { stack.lowest_circle = .Some(std.num.min(stack.lowest_circle ?? b, b)) }
+    entry
+}
+
+/// Whether `stack` has the path key of one of `files`.
+priv fn leads_to_one_of(files: [Vec<u8>], stack: [Vec<u8>], case_sensitivity: tspath.CaseSensitivity) -> bool {
+    let key: Vec<u8> = []
+    for file in files {
+        key.clear()
+        case_sensitivity.push_path_key(mut key, file)
+        if stack.any({ path => path == key }) { return true }
+    }
+    false
+}
+
+/// Go `ParseExtendedConfig`.
+priv fn parse_extended_config(file_name: [u8], fs: vfs.FS, mut stack: ResolutionStack, cache: Option<view ExtendedConfigCache>) -> ExtendedConfig needs { std.os.Libc } {
+    let .Some(text) = fs.read_file(file_name) else {
+        return ExtendedConfig { file_name: file_name.to_vec(), config: .None, errors: [compiler_diagnostic(diagnostics.CANNOT_READ_FILE_0, [core.display(file_name)])], texts: [] }
+    }
+    let source = ConfigSource.parse(file_name, text)
+    if source.diagnostics.len() > 0 {
+        return ExtendedConfig { file_name: file_name.to_vec(), config: .None, errors: std.mem.take(mut source.diagnostics), texts: [SourceText { file_name: file_name.to_vec(), text }] }
+    }
+    let errors: Vec<ast.FileDiagnostic> = []
+    let config = parse_config(.None, .Some(source), fs, tspath.directory(file_name), file_name, mut stack, cache, mut errors)
+    let texts = std.mem.take(mut config.texts)
+    if errors.any({ e => e.file.view_of().eq(file_name) }) { add_text(mut texts, SourceText { file_name: file_name.to_vec(), text: text.clone() }) }
+    if config.content_mapper_source.is_none() && config.raw.has("contentMappers") { config.content_mapper_source = .Some(SourceText { file_name: file_name.to_vec(), text }) }
+    ExtendedConfig { file_name: file_name.to_vec(), config: .Some(config), errors, texts }
+}
+
+priv fn add_text(mut texts: Vec<SourceText>, move text: SourceText) { if !texts.any({ t => t.file_name == text.file_name }) { texts.push(move text) } }

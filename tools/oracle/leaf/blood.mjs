@@ -179,7 +179,7 @@ main(() => {
     const { count, seed, outcomes } = args("Compares the functions under module resolution in the Blood version with Go.", { count: 40000, seed: 1, outcomes: false });
     const r = random(seed);
     const go = buildGo("leaf", ["main.go"]);
-    const blood = buildBlood("tsrs-blood-module", "module_oracle");
+    const blood = buildBlood("tsrs-blood-module", "oracle.module");
     let different = 0;
     for (const [name, make] of Object.entries({ ...CHECKS, fold: () => [] })) {
         const lines = Array.from({ length: name === "fold" ? 1 : count }, () => [name, ...make(r).map((arg) => Buffer.from(arg).toString("hex"))].join(" "));

@@ -1,0 +1,418 @@
+/// The AST oracle: prints a parsed file in the format of `tools/oracle/ast/main.go` and
+/// `crates/tsrs_parser/examples/ast_oracle`. `tools/oracle/ast/blood.mjs` compares it with Go's.
+///
+///     tsrs-blood dump FILE [FLAGS]   print the tree and the other results of FILE
+///     tsrs-blood hash < list         print "hash path" for every "path[\tFLAGS]" line of stdin
+///     tsrs-blood bench ROUNDS < list parse every listed file ROUNDS times and print the time
+///
+/// FLAGS is "-", or "j" (JSX) and "f" (force) for the external module options.
+namespace oracle.parser
+
+pub struct Dumper {
+    priv out: std.bytes.Bytes
+    pub p: parser.Parser // with the tree
+    priv info: ast.FileInfo
+}
+
+priv fn Dumper.escaped(mut d: Dumper, bytes: [u8]) {
+    d.out.push_byte('"')
+    for b in bytes {
+        if b >= ' ' && b < 0x7F && b != '\\' && b != '"' {
+            d.out.push_byte(b)
+        } else {
+            d.out.push_str("\\x")
+            d.out.push_hex(b.to_u64(), 2, .Lower)
+        }
+    }
+    d.out.push_byte('"')
+}
+
+pub fn Dumper.number(mut d: Dumper, n: u32) { d.out.push_u64(n.to_u64()) }
+
+/// A position; Go prints a missing one as -1.
+pub fn Dumper.pos(mut d: Dumper, pos: u32) { if pos == core.NO_POS { d.out.push_str("-1") } else { d.number(pos) } }
+
+/// Go `TextRange.Len`, which is negative for the range of a missing name.
+priv fn Dumper.length(mut d: Dumper, loc: core.TextRange) {
+    if loc.end < loc.pos {
+        d.out.push_byte('-')
+        d.number(loc.pos - loc.end)
+    } else {
+        d.number(loc.end - loc.pos)
+    }
+}
+
+priv fn Dumper.hex(mut d: Dumper, n: u32) { d.out.push_hex(n.to_u64(), 1, .Lower) }
+
+priv fn Dumper.at(mut d: Dumper, n: ast.NodeId) {
+    d.out.push_str(d.p.ast.kind(n).name())
+    d.out.push_byte('@')
+    d.pos(d.p.ast.pos(n))
+    d.out.push_byte(':')
+    d.pos(d.p.ast.end(n))
+}
+
+pub fn Dumper.node_ref(mut d: Dumper, n: Option<ast.NodeId>) {
+    let .Some(id) = n else { return d.out.push_byte('-') }
+    if id == d.info.root { return d.out.push_str("self") }
+    d.at(id)
+}
+
+pub fn Dumper.name(mut d: Dumper, name: str) {
+    d.out.push_byte(' ')
+    d.out.push_str(name)
+}
+
+priv fn Dumper.list(mut d: Dumper, name: str, list: Option<ast.ListId>, flags: bool) {
+    d.name(name)
+    let .Some(given) = list else { return d.out.push_byte('-') }
+    d.out.push_byte('[')
+    d.pos(d.p.ast.list_pos(given))
+    d.out.push_byte(',')
+    d.pos(d.p.ast.list_end(given))
+    d.out.push_byte(',')
+    d.number(d.p.ast.nodes_of(given).count)
+    if flags {
+        d.out.push_byte(',')
+        d.hex(d.p.ast.list_modifier_flags(given))
+    }
+    d.out.push_byte(']')
+}
+
+pub fn Dumper.field_list(mut d: Dumper, name: str, list: Option<ast.ListId>) { d.list(name, list, false) }
+
+pub fn Dumper.field_modlist(mut d: Dumper, name: str, list: Option<ast.ListId>) { d.list(name, list, true) }
+
+pub fn Dumper.field_nodes(mut d: Dumper, name: str, nodes: ast.Nodes) {
+    d.name(name)
+    d.out.push_byte('{')
+    for i in 0..nodes.count {
+        if i > 0 { d.out.push_byte(',') }
+        d.at(d.p.ast.at(nodes, i))
+    }
+    d.out.push_byte('}')
+}
+
+pub fn Dumper.field_strings(mut d: Dumper, name: str, texts: ast.Texts) {
+    d.name(name)
+    d.out.push_byte('{')
+    for i in 0..texts.count {
+        if i > 0 { d.out.push_byte(',') }
+        d.escaped(d.p.ast.bytes(texts.at(i)).to_vec())
+    }
+    d.out.push_byte('}')
+}
+
+pub fn Dumper.field_bool(mut d: Dumper, name: str, v: bool) {
+    d.name(name)
+    d.out.push_str(if v { "=1" } else { "=0" })
+}
+
+pub fn Dumper.field_string(mut d: Dumper, name: str, v: ast.NameId) {
+    d.name(name)
+    d.out.push_byte('=')
+    d.escaped(d.p.ast.bytes(v).to_vec())
+}
+
+pub fn Dumper.field_tokenflags(mut d: Dumper, name: str, v: u32) {
+    d.name(name)
+    d.out.push_byte('=')
+    d.hex(v)
+}
+
+pub fn Dumper.field_kind(mut d: Dumper, name: str, v: ast.Kind) {
+    d.name(name)
+    d.out.push_byte('=')
+    d.out.push_str(v.name())
+}
+
+/// A node that is still to be printed.
+@derive(Copy)
+priv struct Entry { priv node: ast.NodeId, priv depth: u32, priv parent: Option<ast.NodeId>, priv tag: u8 }
+
+priv fn Dumper.tree(mut d: Dumper, root: ast.NodeId) {
+    let stack: Vec<Entry> = [Entry { node: root, depth: 0, parent: .None, tag: 'N' }]
+    while stack.try_pop() is .Some(e) {
+        let below = d.node(e.node, e.depth, e.parent, e.tag)
+        below.reverse()
+        stack.append_copy(below)
+    }
+}
+
+/// Prints one node and returns the ones below it.
+priv fn Dumper.node(mut d: Dumper, n: ast.NodeId, depth: u32, parent: Option<ast.NodeId>, tag: u8) -> Vec<Entry> {
+    d.out.push_byte(tag)
+    d.number(depth)
+    d.out.push_byte(' ')
+    d.out.push_str(d.p.ast.kind(n).name())
+    d.out.push_byte(' ')
+    d.pos(d.p.ast.pos(n))
+    d.out.push_byte(' ')
+    d.pos(d.p.ast.end(n))
+    d.out.push_byte(' ')
+    d.hex(d.p.ast.flags(n))
+    d.out.push_str(" sf=")
+    d.hex(d.p.ast.subtree_facts(n))
+    d.fields(n)
+    if d.p.ast.parent(n) != parent {
+        d.out.push_str(" P!")
+        d.node_ref(d.p.ast.parent(n))
+    }
+    d.out.push_byte('\n')
+    let jsdoc = d.p.jsdoc_of(d.info.root, n)
+    let below: Vec<Entry> = []
+    for i in 0..jsdoc.count {
+        below.push(Entry { node: d.p.ast.at(jsdoc, i), depth: depth + 1, parent: .Some(n), tag: 'J' })
+    }
+    for child in d.p.ast.children_of(n) {
+        below.push(Entry { node: child, depth: depth + 1, parent: .Some(n), tag: 'N' })
+    }
+    below
+}
+
+priv fn Dumper.diagnostics(mut d: Dumper, tag: str, list: [ast.Diagnostic]) {
+    for diagnostic in list {
+        d.out.push_str(tag)
+        d.out.push_byte(' ')
+        d.number(diagnostic.message.code())
+        d.out.push_byte(' ')
+        d.number(match diagnostic.message.category() {
+            .Warning => 0
+            .Error => 1
+            .Suggestion => 2
+            .Message => 3
+        })
+        d.out.push_byte(' ')
+        d.pos(diagnostic.loc.pos)
+        d.out.push_byte(' ')
+        d.length(diagnostic.loc)
+        d.out.push_byte(' ')
+        d.escaped(diagnostic.text())
+        d.out.push_str(" C0 R")
+        for r in diagnostic.related_information {
+            d.out.push_byte(' ')
+            d.number(r.message.code())
+            d.out.push_byte(':')
+            d.pos(r.loc.pos)
+            d.out.push_byte(':')
+            d.length(r.loc)
+        }
+        d.out.push_byte('\n')
+    }
+}
+
+priv fn Dumper.file_refs(mut d: Dumper, tag: str, refs: [ast.FileReference]) {
+    for r in refs {
+        d.out.push_str("$tag ${r.loc.pos} ${r.loc.end} ")
+        d.escaped(r.file_name)
+        d.out.push_str(" ${r.resolution_mode.value} ${r.preserve}\n")
+    }
+}
+
+/// A line of a tag, a node and the node's text.
+priv fn Dumper.named(mut d: Dumper, tag: str, nodes: [ast.NodeId]) {
+    for n in nodes {
+        d.out.push_str(tag)
+        d.at(n)
+        d.out.push_byte(' ')
+        d.escaped(d.p.ast.bytes(d.p.ast.text(n)).to_vec())
+        d.out.push_byte('\n')
+    }
+}
+
+priv fn Dumper.ref_line(mut d: Dumper, tag: str, n: Option<ast.NodeId>) {
+    d.out.push_str(tag)
+    d.node_ref(n)
+    d.out.push_byte('\n')
+}
+
+priv fn tristate(t: core.Tristate) -> u32 {
+    match t {
+        .Unknown => 0
+        .False => 1
+        .True => 2
+    }
+}
+
+priv fn module_options(flags: [u8]) -> ast.ExternalModuleIndicatorOptions {
+    ast.ExternalModuleIndicatorOptions { jsx: flags.count_byte('j') > 0, force: flags.count_byte('f') > 0 }
+}
+
+pub fn parse_added(mut p: parser.Parser, path: str, flags: [u8], text: core.Text) -> ast.NodeId {
+    p.parse_added_source_file(path, module_options(flags), text, core.ensure_script_kind_from_file_name(path))
+}
+
+pub fn parse(mut p: parser.Parser, path: str, flags: [u8], text: [u8]) -> ast.NodeId {
+    p.parse_source_file(path, module_options(flags), text, core.ensure_script_kind_from_file_name(path))
+}
+
+priv fn dump(mut p: parser.Parser, path: str, flags: [u8], text: [u8]) -> std.bytes.Bytes {
+    let root = parse(mut p, path, flags, text)
+    let info = p.ast.file(root).to_owned()
+    let script_kind: u32 = match info.script_kind {
+        .Unknown => 0
+        .JS => 1
+        .JSX => 2
+        .TS => 3
+        .TSX => 4
+        .JSON => 6
+    }
+    let variant: u32 = if info.language_variant == .JSX { 1 } else { 0 }
+    let head = "FILE sk=$script_kind lv=$variant decl=${info.is_declaration_file} uri=${tristate(info.uses_uri_style_node_core_modules)} ids=${info.identifier_count} nodes=${info.node_count} texts=${info.text_count}\n"
+    let d = Dumper { out: std.bytes.Bytes.new(), p: std.mem.replace(mut p, parser.Parser.new()), info }
+    d.out.push_str(head)
+    d.tree(root)
+    d.diagnostics("D", d.info.diagnostics.of(d.p.ast.store.lists.diagnostics).to_vec())
+    d.diagnostics("DJS", d.info.js_diagnostics.of(d.p.ast.store.lists.js_diagnostics).to_vec())
+    d.diagnostics("DJD", d.info.jsdoc_diagnostics.of(d.p.ast.store.lists.jsdoc_diagnostics).to_vec())
+    d.named("IMP ", d.info.imports.of(d.p.ast.store.lists.imports).to_vec())
+    d.named("AUG ", d.info.module_augmentations.of(d.p.ast.store.lists.module_augmentations).to_vec())
+    for name in d.info.ambient_module_names.of(d.p.ast.store.lists.ambient_module_names).to_vec() {
+        d.out.push_str("AMB ")
+        d.escaped(d.p.ast.bytes(name).to_vec())
+        d.out.push_byte('\n')
+    }
+    for c in d.info.comment_directives.of(d.p.ast.store.lists.comment_directives).to_vec() {
+        let kind: u32 = match c.kind {
+            .Unknown => 0
+            .ExpectError => 1
+            .Ignore => 2
+        }
+        d.out.push_str("CD ${c.loc.pos} ${c.loc.end} $kind\n")
+    }
+    for n in d.info.reparsed_clones.of(d.p.ast.store.lists.reparsed_clones).to_vec() { d.ref_line("RC ", .Some(n)) }
+    for pragma in d.info.pragmas.of(d.p.ast.store.lists.pragmas).to_vec() {
+        let r = pragma.comment_range
+        d.out.push_str("PRAGMA ${pragma.name} ${r.kind.to_u32()} ${r.pos} ${r.end} ${r.has_trailing_new_line}")
+        let args = pragma.args.clone()
+        args.sort_by { a, b => a.name.cmp(b.name) }
+        for a in args {
+            d.out.push_str(" ${a.name}=(${a.loc.pos},${a.loc.end},")
+            d.escaped(a.name)
+            d.out.push_byte(',')
+            d.escaped(a.value)
+            d.out.push_byte(')')
+        }
+        d.out.push_byte('\n')
+    }
+    d.file_refs("REF", d.info.referenced_files.of(d.p.ast.store.lists.referenced_files).to_vec())
+    d.file_refs("TREF", d.info.type_reference_directives.of(d.p.ast.store.lists.type_reference_directives).to_vec())
+    d.file_refs("LREF", d.info.lib_reference_directives.of(d.p.ast.store.lists.lib_reference_directives).to_vec())
+    if d.info.check_js_directive is .Some(c) { d.out.push_str("CHECKJS ${c.enabled} ${c.range.pos} ${c.range.end}\n") }
+    d.ref_line("CJS ", d.info.common_js_module_indicator)
+    d.ref_line("EMI ", d.info.external_module_indicator)
+    d.p.ast.set_external_module_indicator(mut d.info, module_options("j"))
+    d.ref_line("EMI_J ", d.info.external_module_indicator)
+    d.p.ast.set_external_module_indicator(mut d.info, module_options("f"))
+    d.ref_line("EMI_F ", d.info.external_module_indicator)
+    p = d.p
+    d.out
+}
+
+/// The path and the flags of a list line.
+pub fn split_line(line: str) -> (str, str) {
+    let bytes: [u8] = line
+    let tab = bytes.find_byte(0, bytes.len(), '\t')
+    let flags = if tab < bytes.len() { line[tab + 1..].clone() } else { "" }
+    (line[..tab].clone(), flags)
+}
+
+/// The next line of a list of questions: a name, and its arguments in hex. Moves `at` behind the line.
+pub fn next_question(input: [u8], mut at: u64) -> (str, Vec<Vec<u8>>) fails { std.Malformed } {
+    let end = input.find_byte(at, input.len(), '\n')
+    let i = input.find_byte(at, end, ' ')
+    let name = std.bytes.to_str(input[at..i])?
+    let words: Vec<Vec<u8>> = []
+    while i < end {
+        let next = input.find_byte(i + 1, end, ' ')
+        words.push(std.enc.hex_decode_vec(std.bytes.to_str(input[i + 1..next])?)?)
+        i = next
+    }
+    at = end + 1
+    (name, words)
+}
+
+pub const STACK: u64 = 512 << 20 // of address space, as in Go and Rust
+
+/// Runs `entry` on `count` threads, each with the job that `new_job` makes for it.
+pub fn on_threads<J: ?Discard + std.Portable + std.Storable, R: std.Portable + std.Storable>(
+    count: u64,
+    new_job: u64 -> J,
+    entry: (move J) -> R,
+    drop_job: (move J) -> (),
+) -> Vec<R> needs { std.sys.Threads } {
+    let threads: Vec<std.sys.Thread<R>> = Vec.new_linear()
+    for i in 0..count {
+        match std.sys.Thread.spawn(new_job(i), .{ stack_bytes: .Some(STACK) }, entry) {
+            .Ok(t) => threads.push_linear(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move e
+                drop_job(move arg)
+                assert(false) // cannot start a thread
+            }
+        }
+    }
+    let results: Vec<R> = []
+    threads.drain_with { move t => results.push(std.sys.Thread.join(move t)) }
+    results
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.io.TooLong, std.Overflow } {
+    let args = std.os.args()
+    let p = parser.Parser.new()
+    if args.len() >= 2 && args[0] == "dump" {
+        let text = vfs.decode_bytes(std.sys.Fs.read(args[1])?)
+        let flags = args.get(2) ?? ""
+        let out = dump(mut p, args[1], flags, text)
+        let w = std.io.StdoutWriter.new()
+        w.write_bytes(out.view_of())?
+        return w.finish()?
+    }
+    let lines = std.io.StdinLineReader.new(std.io.Options.default())
+    if args.len() == 1 && args[0] == "hash" {
+        while lines.next_line()? is .Some(line) {
+            let (path, flags) = split_line(line)
+            let text = vfs.decode_bytes(std.sys.Fs.read(path)?)
+            let hash = std.hash.fnv1a(dump(mut p, path, flags, text).view_of())
+            // Written at once, so a crash on a later file leaves these.
+            std.sys.Stdio.write_out("${std.text.fmt_hex_u64(hash, 16)} $path\n")?
+        }
+        return
+    }
+    if args.len() == 2 && args[0] == "bench" { return bench(mut lines, std.text.parse_u64(args[1])?)? }
+    std.sys.Stdio.eprintln("usage: tsrs-blood dump FILE [FLAGS] | hash | bench ROUNDS")
+}
+
+priv fn bench(mut lines: std.io.StdinLineReader, rounds: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    let paths: Vec<str> = []
+    let flags: Vec<str> = []
+    let texts: Vec<Vec<u8>> = []
+    let total: u64 = 0
+    while lines.next_line()? is .Some(line) {
+        let (path, file_flags) = split_line(line)
+        let text = vfs.decode_bytes(std.sys.Fs.read(path)?)
+        total += text.len()
+        paths.push(path)
+        flags.push(file_flags)
+        texts.push(text)
+    }
+    // Every tree of every round is kept, as in the Rust benchmark and as a compiler does.
+    let parsers: Vec<parser.Parser> = []
+    let files: Vec<ast.NodeId> = Vec.with_capacity(rounds * paths.len())
+    for _ in 0..rounds {
+        let allocs = std.perf.heap_allocs()
+        let timer = std.time.Timer.start()
+        let nodes: u64 = 0
+        let p = parser.Parser.new()
+        p.ast.reserve(total)
+        for i in 0..paths.len() {
+            let file = parse(mut p, paths[i], flags[i], texts[i])
+            nodes += p.ast.file(file).node_count
+            files.push(file)
+        }
+        let us = timer.elapsed_ns() / 1000
+        parsers.push(p)
+        allocs = std.perf.heap_allocs() - allocs
+        std.sys.Stdio.write_out("blood: ${paths.len()} files, ${total / 1000} kB, $nodes nodes, $allocs heap allocations, $us us\n")?
+    }
+}

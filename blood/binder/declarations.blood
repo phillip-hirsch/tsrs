@@ -1,0 +1,314 @@
+namespace binder
+
+@inline(never)
+pub fn Binder.bind_source_file_if_external_module(mut b: Binder) {
+    let root = b.root
+    b.set_export_context_flag(root)
+    if b.is_external_or_common_js_module() {
+        b.bind_source_file_as_external_module()
+    } else if b.ast.file(b.root).script_kind == .JSON {
+        b.bind_source_file_as_external_module()
+        // Create symbol equivalent for the module.exports = {}
+        let original_symbol = b.ast.symbol(root)
+        b.declare_export(root, root, ast.SymbolFlags.Property, ast.SymbolFlags.All)
+        b.ast.set_symbol(root, original_symbol)
+    }
+}
+
+pub fn Binder.bind_source_file_as_external_module(mut b: Binder) {
+    let text: Vec<u8> = ['"']
+    text.push_bytes(tspath.remove_file_extension(b.ast.file_name(b.ast.file(b.root))))
+    text.push('"')
+    let name = b.ast.new_name(text)
+    b.bind_anonymous_declaration(b.root, ast.SymbolFlags.ValueModule, name.id)
+}
+
+@inline(never)
+pub fn Binder.bind_module_declaration(mut b: Binder, node: ast.NodeId) {
+    b.set_export_context_flag(node)
+    if b.ast.is_ambient_module(node) {
+        if b.ast.has_syntactic_modifier(node, ast.ModifierFlags.Export) {
+            b.error_on_first_token(node, diagnostics.X_EXPORT_MODIFIER_CANNOT_BE_APPLIED_TO_AMBIENT_MODULES_AND_MODULE_AUGMENTATIONS_SINCE_THEY_ARE_ALWAYS_VISIBLE, [])
+        }
+        if b.ast.is_module_augmentation_external(node) {
+            b.declare_module_symbol(node)
+            return
+        }
+        let name = b.ast.module_declaration_name(node)
+        let symbol = b.declare_symbol_and_add_to_symbol_table(node, ast.SymbolFlags.ValueModule, ast.SymbolFlags.ValueModuleExcludes)
+        if !b.ast.is_string_literal(name) { return }
+        let text = b.ast.text(name)
+        let .Some(pattern) = core.try_parse_pattern(b.ast.bytes(text)) else {
+            // An invalid pattern - must have multiple wildcards.
+            let shown = core.display(b.ast.bytes(text))
+            return b.error_on_first_token(name, diagnostics.PATTERN_0_CAN_HAVE_AT_MOST_ONE_ASTERISK_CHARACTER, [shown])
+        }
+        if pattern.star_index.is_some() {
+            b.ast.store.lists.pattern_ambient_modules.push(ast.PatternAmbientModule { text, pattern, symbol })
+        } else if b.ast.module_declaration_attributes(node).is_some() {
+            b.error_on_node(name, diagnostics.AN_AMBIENT_MODULE_DECLARATION_WITH_IMPORT_ATTRIBUTES_MUST_USE_A_PATTERN_NAME_WITH_AN_ASTERISK_CHARACTER, [])
+        }
+        return
+    }
+    let state = b.declare_module_symbol(node)
+    if state == .NonInstantiated { return }
+    let symbol = b.ast.symbol(node)
+    // if module was already merged with some function, class or non-const enum, treat it as non-const-enum-only
+    let const_enum_only_module = b.ast.symbol_flags(symbol) & (ast.SymbolFlags.Function | ast.SymbolFlags.Class | ast.SymbolFlags.RegularEnum) == 0
+        // Current must be `const enum` only
+        && state == .ConstEnumOnly
+        // Can't have been set to 'false' in a previous merged symbol. ('undefined' OK)
+        && !b.not_const_enum_only_modules.contains(symbol.ix)
+    if const_enum_only_module {
+        b.ast.add_symbol_flags(symbol, ast.SymbolFlags.ConstEnumOnlyModule)
+    } else {
+        b.ast.remove_symbol_flags(symbol, ast.SymbolFlags.ConstEnumOnlyModule)
+        let _ = b.not_const_enum_only_modules.insert(symbol.ix)
+    }
+}
+
+priv fn Binder.declare_module_symbol(mut b: Binder, node: ast.NodeId) -> ast.ModuleInstanceState {
+    let state = b.ast.get_module_instance_state(node)
+    let instantiated = state != .NonInstantiated
+    b.declare_symbol_and_add_to_symbol_table(
+        node,
+        if instantiated { ast.SymbolFlags.ValueModule } else { ast.SymbolFlags.NamespaceModule },
+        if instantiated { ast.SymbolFlags.ValueModuleExcludes } else { ast.SymbolFlags.NamespaceModuleExcludes },
+    )
+    state
+}
+
+@inline(never)
+pub fn Binder.bind_namespace_export_declaration(mut b: Binder, node: ast.NodeId) {
+    if b.ast.modifiers(node).is_some() { b.error_on_node(node, diagnostics.MODIFIERS_CANNOT_APPEAR_HERE, []) }
+    let parent = b.ast.up(node)
+    if !b.ast.is_source_file(parent) {
+        b.error_on_node(node, diagnostics.GLOBAL_MODULE_EXPORTS_MAY_ONLY_APPEAR_AT_TOP_LEVEL, [])
+    } else if b.external_module_indicator.is_none() {
+        b.error_on_node(node, diagnostics.GLOBAL_MODULE_EXPORTS_MAY_ONLY_APPEAR_IN_MODULE_FILES, [])
+    } else if !b.is_declaration_file {
+        b.error_on_node(node, diagnostics.GLOBAL_MODULE_EXPORTS_MAY_ONLY_APPEAR_IN_DECLARATION_FILES, [])
+    } else {
+        if b.global_exports == ast.TableId.NONE { b.global_exports = b.ast.new_symbol_table() }
+        let parent_symbol = b.ast.symbol(b.root)
+        let _ = b.declare_symbol(b.global_exports, parent_symbol, node, ast.SymbolFlags.Alias, ast.SymbolFlags.AliasExcludes)
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_import_clause(mut b: Binder, node: ast.NodeId) {
+    if b.ast.import_clause_name(node).is_some() {
+        let _ = b.declare_symbol_and_add_to_symbol_table(node, ast.SymbolFlags.Alias, ast.SymbolFlags.AliasExcludes)
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_export_declaration(mut b: Binder, node: ast.NodeId) {
+    if b.ast.symbol(b.container) == ast.SymbolId.NONE {
+        // Export * in some sort of block construct
+        let name = b.get_declaration_name(node)
+        b.bind_anonymous_declaration(node, ast.SymbolFlags.ExportStar, name.id)
+        return
+    }
+    let .Some(clause) = b.ast.export_declaration_export_clause(node) else {
+        // All export * declarations are collected in an __export symbol
+        b.declare_export(b.container, node, ast.SymbolFlags.ExportStar, ast.SymbolFlags.None)
+        return
+    }
+    if b.ast.is_namespace_export(clause) {
+        let _ = b.declare_export(b.container, clause, ast.SymbolFlags.Alias, ast.SymbolFlags.AliasExcludes)
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_export_assignment(mut b: Binder, node: ast.NodeId) {
+    if b.ast.symbol(b.container) == ast.SymbolId.NONE {
+        // Incorrect export assignment in some sort of block construct
+        let name = b.get_declaration_name(node)
+        b.bind_anonymous_declaration(node, ast.SymbolFlags.Value, name.id)
+        return
+    }
+    // If there is an `export default x;` alias declaration, can't `export default` anything else.
+    // (In contrast, you can still have `export default function f() {}` and `export default interface I {}`.)
+    let is_alias = b.ast.expression_is_alias(b.ast.export_assignment_expression(node))
+    let flags = if is_alias { ast.SymbolFlags.Alias } else { ast.SymbolFlags.Property }
+    let symbol = b.declare_export(b.container, node, flags, ast.SymbolFlags.All)
+    // Ensure export assignments have a ValueDeclaration set.
+    if b.ast.export_assignment_is_export_equals(node) { set_value_declaration(mut b.ast, symbol, node) }
+}
+
+priv fn Binder.set_export_context_flag(mut b: Binder, node: ast.NodeId) {
+    // A declaration source file or ambient module declaration that contains no export declarations (but possibly
+    // regular declarations with export modifiers) is an export context in which declarations are implicitly exported.
+    let flags = b.ast.flags(node)
+    if flags & ast.NodeFlags.Ambient != 0 && !b.has_export_declarations(node) {
+        b.ast.add_flags(node, ast.NodeFlags.ExportContext)
+    } else if flags & ast.NodeFlags.ExportContext != 0 {
+        b.ast.set_flags(node, flags & ~ast.NodeFlags.ExportContext)
+    }
+}
+
+priv fn Binder.has_export_declarations(b: Binder, node: ast.NodeId) -> bool {
+    let statements = match b.ast.kind(node) {
+        .SourceFile => b.ast.nodes_of(b.ast.source_file_statements(node)),
+        .ModuleDeclaration => {
+            if b.ast.module_declaration_body(node) is .Some(body) && b.ast.is_module_block(body) {
+                b.ast.nodes_of(b.ast.module_block_statements(body))
+            } else {
+                ast.Nodes.EMPTY
+            }
+        }
+        _ => ast.Nodes.EMPTY,
+    }
+    b.ast.view_nodes(statements).any { ix => b.ast.kind(ast.NodeId { ix }) is .ExportDeclaration | .ExportAssignment }
+}
+
+/// Notes in `emit_flags` that the file has async functions. Go repeats these lines in three functions.
+pub fn Binder.note_async_function(mut b: Binder, node: ast.NodeId) {
+    if !b.is_declaration_file && b.ast.flags(node) & ast.NodeFlags.Ambient == 0 && b.ast.is_async_function(node) {
+        b.emit_flags |= ast.NodeFlags.HasAsyncFunctions
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_class_like_declaration(mut b: Binder, node: ast.NodeId) {
+    let name = b.ast.name(node)
+    if b.ast.flags(node) & ast.NodeFlags.Ambient == 0 { b.check_strict_mode_eval_or_arguments(node, name) }
+    if b.ast.kind(node) == .ClassDeclaration {
+        b.bind_block_scoped_declaration(node, ast.SymbolFlags.Class, ast.SymbolFlags.ClassExcludes)
+    } else {
+        let name_text = if name is .Some(name) { b.ast.text(name) } else { ast.NameId.CLASS }
+        b.bind_anonymous_declaration(node, ast.SymbolFlags.Class, name_text)
+    }
+    let symbol = b.ast.symbol(node)
+    // TypeScript 1.0 spec (April 2014): 8.4
+    // Every class automatically contains a static property member named 'prototype', the
+    // type of which is an instantiation of the class type with type Any supplied as a type
+    // argument for each type parameter. It is an error to explicitly declare a static
+    // property member with the name 'prototype'.
+    //
+    // Note: we check for this here because this class may be merging into a module.  The
+    // module might have an exported variable called 'prototype'.  We can't allow that as
+    // that would clash with the built-in 'prototype' for the class.
+    let prototype_symbol = b.new_symbol(ast.SymbolFlags.Property | ast.SymbolFlags.Prototype, ast.NameId.PROTOTYPE)
+    let exports = b.ast.get_exports(symbol)
+    let prototype = b.ast.name_at(ast.NameId.PROTOTYPE)
+    let symbol_export = b.ast.table_get(exports, prototype)
+    if symbol_export != ast.SymbolId.NONE {
+        b.error_on_node(b.ast.at(b.ast.declarations(symbol_export), 0), diagnostics.DUPLICATE_IDENTIFIER_0, ["prototype"])
+    }
+    b.ast.table_set(exports, prototype, prototype_symbol)
+    b.ast.set_symbol_parent(prototype_symbol, symbol)
+}
+
+@inline(never)
+pub fn Binder.bind_property_or_method_or_accessor(mut b: Binder, node: ast.NodeId, symbol_flags: u32, symbol_excludes: u32) {
+    b.note_async_function(node)
+    if b.current_flow != ast.FlowId.NONE && b.ast.is_object_literal_or_class_expression_method_or_accessor(node) {
+        b.ast.set_node_flow(node, b.current_flow)
+    }
+    if b.ast.has_dynamic_name(node) {
+        b.bind_anonymous_declaration(node, symbol_flags, ast.NameId.COMPUTED)
+    } else {
+        let _ = b.declare_symbol_and_add_to_symbol_table(node, symbol_flags, symbol_excludes)
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_function_or_constructor_type(mut b: Binder, node: ast.NodeId) {
+    // For a given function symbol "<...>(...) => T" we want to generate a symbol identical
+    // to the one we would get for: { <...>(...): T }
+    //
+    // We do that by making an anonymous type literal symbol, and then setting the function
+    // symbol as its sole member. To the rest of the system, this symbol will be indistinguishable
+    // from an actual type literal symbol you would have gotten had you used the long form.
+    let name = b.get_declaration_name(node)
+    let symbol = b.new_symbol(ast.SymbolFlags.Signature, name.id)
+    b.add_declaration_to_symbol(symbol, node, ast.SymbolFlags.Signature)
+    let type_literal_symbol = b.new_symbol(ast.SymbolFlags.TypeLiteral, ast.NameId.TYPE)
+    b.add_declaration_to_symbol(type_literal_symbol, node, ast.SymbolFlags.TypeLiteral)
+    let members = b.ast.new_symbol_table()
+    b.ast.set_symbol_members(type_literal_symbol, members)
+    b.ast.table_set(members, name, symbol)
+}
+
+@inline(never)
+pub fn Binder.bind_enum_declaration(mut b: Binder, node: ast.NodeId) {
+    if b.ast.is_enum_const(node) {
+        b.bind_block_scoped_declaration(node, ast.SymbolFlags.ConstEnum, ast.SymbolFlags.ConstEnumExcludes)
+    } else {
+        b.bind_block_scoped_declaration(node, ast.SymbolFlags.RegularEnum, ast.SymbolFlags.RegularEnumExcludes)
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_variable_declaration_or_binding_element(mut b: Binder, node: ast.NodeId) {
+    let .Some(name) = b.ast.name(node) else { return }
+    b.check_strict_mode_eval_or_arguments(node, .Some(name))
+    if b.ast.is_binding_pattern(name) { return }
+    if b.ast.is_variable_declaration_initialized_to_require(node) {
+        let _ = b.declare_symbol_and_add_to_symbol_table(node, ast.SymbolFlags.Alias, ast.SymbolFlags.AliasExcludes)
+    } else if b.ast.is_block_or_catch_scoped(node) {
+        b.bind_block_scoped_declaration(node, ast.SymbolFlags.BlockScopedVariable, ast.SymbolFlags.BlockScopedVariableExcludes)
+    } else {
+        // It is safe to walk up parent chain to find whether the node is a destructuring parameter declaration
+        // because its parent chain has already been set up, since parents are set before descending into children.
+        //
+        // If node is a binding element in parameter declaration, we need to use ParameterExcludes.
+        // Using ParameterExcludes flag allows the compiler to report an error on duplicate identifiers in Parameter
+        // Declaration For example:
+        //      function foo([a,a]) {} // Duplicate Identifier error
+        //      function bar(a,a) {}   // Duplicate Identifier error, parameter declaration in this case is handled in
+        //                             bindParameter
+        //                             // which correctly set excluded symbols
+        let excludes = if b.ast.is_part_of_parameter_declaration(node) {
+            ast.SymbolFlags.ParameterExcludes
+        } else {
+            ast.SymbolFlags.FunctionScopedVariableExcludes
+        }
+        let _ = b.declare_symbol_and_add_to_symbol_table(node, ast.SymbolFlags.FunctionScopedVariable, excludes)
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_parameter(mut b: Binder, node: ast.NodeId) {
+    let name = b.ast.parameter_declaration_name(node)
+    // It is a SyntaxError if the identifier eval or arguments appears within a FormalParameterList of a
+    // strict mode FunctionLikeDeclaration or FunctionExpression(13.1)
+    if b.ast.flags(node) & ast.NodeFlags.Ambient == 0 { b.check_strict_mode_eval_or_arguments(node, .Some(name)) }
+    let parent = b.ast.up(node)
+    if b.ast.is_binding_pattern(name) {
+        let index: u32 = 0
+        let parameters = b.ast.parameters(parent)
+        while b.ast.at(parameters, index) != node { index += 1 }
+        let name = b.ast.new_name("__$index")
+        b.bind_anonymous_declaration(node, ast.SymbolFlags.FunctionScopedVariable, name.id)
+    } else {
+        let _ = b.declare_symbol_and_add_to_symbol_table(node, ast.SymbolFlags.FunctionScopedVariable, ast.SymbolFlags.ParameterExcludes)
+    }
+    // If this is a property-parameter, then also declare the property symbol into the
+    // containing class.
+    if b.ast.is_parameter_property_declaration(node, parent) {
+        let optional = if b.ast.parameter_declaration_question_token(node).is_some() { ast.SymbolFlags.Optional } else { ast.SymbolFlags.None }
+        let _ = b.declare_member(b.ast.up(parent), node, ast.SymbolFlags.Property | optional, ast.SymbolFlags.PropertyExcludes)
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_function_declaration(mut b: Binder, node: ast.NodeId) {
+    b.note_async_function(node)
+    b.check_strict_mode_function_name(node)
+    b.bind_block_scoped_declaration(node, ast.SymbolFlags.Function, ast.SymbolFlags.FunctionExcludes)
+}
+
+priv fn get_infer_type_container<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> Option<ast.NodeId> {
+    let .Some(extends_type) = a.find_ancestor(node, { n, _ =>
+        let parent = a.up(n)
+        a.is_conditional_type_node(parent) && a.conditional_type_node_extends_type(parent) == n
+    }) else { return .None }
+    a.parent(extends_type)
+}
+
+priv fn is_effective_module_declaration<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> bool {
+    a.kind(node) is .ModuleDeclaration | .Identifier
+}

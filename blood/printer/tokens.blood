@@ -1,0 +1,90 @@
+namespace printer
+
+// Go's `tokenEmitFlags`.
+priv const TOKEN_NONE: u32 = 0
+
+priv const TOKEN_NO_COMMENTS: u32 = 1 << 0
+priv const TOKEN_INDENT_LEADING_COMMENTS: u32 = 1 << 1
+priv const TOKEN_NO_SOURCE_MAPS: u32 = 1 << 2
+
+@inline
+pub fn Printer.write_token_text(mut p: Printer, token: ast.Kind, write_kind: WriteKind, pos: u32) -> u32 {
+    let token_string = scanner.token_to_string(token)
+    p.writer.write_token(token_string, write_kind)
+    if ast.position_is_synthesized(pos) { pos } else { pos + token_string.len().to_u32() }
+}
+
+@inline(always)
+pub fn Printer.emit_token(mut p: Printer, e: EmitContext, f: ast.ForestReader, token: ast.Kind, pos: u32, write_kind: WriteKind, context_node: ast.NodeId) -> u32 {
+    p.emit_token_ex(e, f, token, pos, write_kind, context_node, TOKEN_NONE)
+}
+
+pub fn Printer.emit_token_ex(mut p: Printer, e: EmitContext, f: ast.ForestReader, token: ast.Kind, pos: u32, write_kind: WriteKind, context_node: ast.NodeId, flags: u32) -> u32 {
+    let (state, start) = p.enter_token(e, f, token, pos, context_node, flags)
+    let end = p.write_token_text(token, write_kind, start)
+    p.exit_token(e, f, end, context_node, state)
+    end
+}
+
+pub fn Printer.emit_keyword_node(mut p: Printer, e: EmitContext, f: ast.ForestReader, node: ast.NodeId) { p.emit_token_node_as(e, f, node, .Keyword, TOKEN_NONE) }
+
+pub fn Printer.emit_punctuation_node(mut p: Printer, e: EmitContext, f: ast.ForestReader, node: ast.NodeId) { p.emit_token_node_as(e, f, node, .Punctuation, TOKEN_NONE) }
+
+/// Go `emitKeywordNodeEx` and `emitPunctuationNodeEx`.
+priv fn Printer.emit_token_node_as(mut p: Printer, e: EmitContext, f: ast.ForestReader, node: ast.NodeId, write_kind: WriteKind, flags: u32) {
+    let state = p.enter_token_node(e, f, node, flags)
+    p.write_token_text(e.at(f).kind(node), write_kind, e.at(f).pos(node))
+    p.exit_node(e, f, node, state)
+}
+
+@inline(always)
+pub fn Printer.emit_token_node(mut p: Printer, e: EmitContext, f: ast.ForestReader, node: Option<ast.NodeId>) { p.emit_token_node_ex(e, f, node, TOKEN_NONE) }
+
+@inline
+pub fn Printer.emit_token_node_ex(mut p: Printer, e: EmitContext, f: ast.ForestReader, node: Option<ast.NodeId>, flags: u32) {
+    let .Some(given) = node else { return }
+    let kind = e.at(f).kind(given)
+    if ast.is_keyword_kind(kind) { return p.emit_token_node_as(e, f, given, .Keyword, flags) }
+    if !ast.is_punctuation_kind(kind) { core.unreachable<()>() }
+    p.emit_token_node_as(e, f, given, .Punctuation, flags)
+}
+
+/// Emits a literal of one of these kinds: NumericLiteral, BigIntLiteral, StringLiteral, NoSubstitutionTemplateLiteral,
+/// RegularExpressionLiteral, TemplateHead, TemplateMiddle, TemplateTail.
+priv fn Printer.emit_literal(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, start: u32) {
+    let flags = start
+    // Add NeverAsciiEscape flag if the printer option is set
+    if p.options.never_ascii_escape { flags |= GetLiteralTextFlags.NeverAsciiEscape }
+    if p.options.terminate_unterminated_literals { flags |= GetLiteralTextFlags.TerminateUnterminatedLiterals }
+
+    // Quick info expects every literal as `.StringLiteral`, because numbers have no kind of their own.
+    let links = e.links_of(node)
+    let a = e.at(f)
+    if links.text_source == 0 && p.current.is_some() && !has_other_source_text(a, node) && can_use_original_text(a, node, p.literal_text_flags(links.emit_flags, flags)) {
+        // Most literals are written as they are in the file, without a copy.
+        return p.writer.write(source_text_of_node(a, text_of_file(e.at(f), p.text_file, p.source), node), .StringLiteral)
+    }
+    let text = std.mem.take(mut p.scratch)
+    text.clear()
+    p.push_literal_text_of_node(mut e, f, node, flags, mut text)
+    p.writer.write(text, .StringLiteral)
+    p.scratch = text
+}
+
+/// Go has a function for each kind of literal.
+pub fn Printer.emit_literal_node(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let state = p.enter_node(e, f, node)
+    p.emit_literal(mut e, f, node, GetLiteralTextFlags.None)
+    p.exit_node(e, f, node, state)
+}
+
+pub fn Printer.emit_snippet_node(mut p: Printer, a: ast.Ast<ast.Both>, node: ast.NodeId, snippet_element: SnippetElement) {
+    match snippet_element.kind {
+        .TabStop => {
+            assert(a.kind(node) == .EmptyStatement) // "Snippet tab stops can only be emitted on empty statements"
+            let text: Vec<u8> = ['$']
+            text.push_u64(snippet_element.order.to_u64())
+            p.writer.raw_write(text)
+        }
+    }
+}

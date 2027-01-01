@@ -1,0 +1,375 @@
+/// Go `emittextwriter.go`, `textwriter.go`, `singlelinestringwriter.go`, `semicolon_writer.go` and the writer of
+/// `changetrackerwriter.go`.
+namespace printer
+
+@derive(Copy, Eq)
+pub enum WriteKind {
+    Unset
+    Keyword
+    Operator
+    Punctuation
+    StringLiteral
+    Parameter
+    Property
+    Comment
+    Literal
+    Space
+    Symbol
+    TrailingSemicolon
+    Line
+    Raw
+}
+
+@derive(Copy, Eq)
+priv enum TextWriter.Mode {
+    Text // Go's `textWriter`
+    SingleLine // Go's `singleLineStringWriter`
+    ChangeTracker // Go's `ChangeTrackerWriter`
+}
+
+/// One call of a write function. Go lets a user of the printer write its own writer; here it reads what was written,
+/// and what for.
+@derive(Copy)
+pub struct TextWriter.Part {
+    pub kind: WriteKind
+    pub start: u32
+    pub end: u32
+    pub symbol: ast.SymbolId // `NONE` for most parts
+}
+
+/// Go has an interface with a class for each `TextWriter.Mode`, and one more around it that holds back semicolons. One
+/// type for all of them needs no dynamic call for each token.
+pub struct TextWriter {
+    pub text: Vec<u8>
+    pub mode: TextWriter.Mode
+    pub parts: Vec<TextWriter.Part> // for the writers that Go's language service has, if `records_parts`
+    priv records_parts: bool
+    pub new_line: core.NewLineKind
+    priv indent_size: u32
+    priv indent: u32
+    priv line_count: u32
+    priv line_pos: u64
+    priv line_start: bool
+    priv has_trailing_comment: bool
+    priv last_is_empty: bool // Go's `lastWritten` is empty. If not, it ends as `text` ends.
+    priv last_start: u64 // where it starts, for text that may start inside a character
+    priv defers_semicolon: bool
+    priv has_pending_semicolon: bool
+    priv is_simple: bool // text that does not start a line and has no line break can go straight to `text`
+    priv column_at: u64 // the column of this place in `text` is known
+    priv column: u32
+    priv last_non_trivia_position: u32
+    priv pos: core.IdMap // of nodes: the position and 1, or 0
+    priv end: core.IdMap
+    priv lists: Map<u32, core.TextRange> // An `IdMap` can't take lists: an empty one has fewer words than a node.
+}
+
+priv const DEFAULT_INDENT_SIZE: u32 = 4
+
+priv fn get_default_indent_size() -> u32 { DEFAULT_INDENT_SIZE }
+
+pub fn TextWriter.new(mode: TextWriter.Mode, new_line: core.NewLineKind, indent_size: u32) -> TextWriter {
+    TextWriter {
+        text: [],
+        mode,
+        parts: [],
+        records_parts: false,
+        new_line,
+        indent_size,
+        indent: 0,
+        line_count: 0,
+        line_pos: 0,
+        line_start: mode != .SingleLine,
+        has_trailing_comment: false,
+        last_is_empty: true,
+        last_start: 0,
+        defers_semicolon: false,
+        has_pending_semicolon: false,
+        is_simple: false,
+        column_at: 0,
+        column: 0,
+        last_non_trivia_position: 0,
+        pos: core.IdMap.new(),
+        end: core.IdMap.new(),
+        lists: [],
+    }
+}
+
+/// Go `NewTextWriter`.
+pub fn new_text_writer(new_line: core.NewLineKind, indent_size: u32) -> TextWriter {
+    TextWriter.new(.Text, new_line, if indent_size == 0 { DEFAULT_INDENT_SIZE } else { indent_size })
+}
+
+/// Go `GetSingleLineStringWriter`. Keep it and `clear` it to use it again.
+pub fn new_single_line_string_writer() -> TextWriter { TextWriter.new(.SingleLine, .LF, 0) }
+
+/// Go `NewChangeTrackerWriter`. Here 0 stands for no indentation. Where Go gives -1, give `get_default_indent_size()`.
+/// It knows the nodes by their ids, so make a new one after `EmitContext.reset`.
+pub fn new_change_tracker_writer(new_line: core.NewLineKind, indent_size: u32) -> TextWriter { TextWriter.new(.ChangeTracker, new_line, indent_size) }
+
+/// Drops the text and keeps its memory. As in Go, a change tracker keeps the positions of nodes.
+pub fn TextWriter.clear(mut w: TextWriter) {
+    w.text.clear()
+    w.parts.clear()
+    w.indent = 0
+    w.line_count = 0
+    w.line_pos = 0
+    w.line_start = w.mode != .SingleLine
+    w.has_trailing_comment = false
+    w.last_is_empty = true
+    w.last_start = 0
+    w.has_pending_semicolon = false
+    w.is_simple = false
+    w.column_at = 0
+    w.column = 0
+    w.last_non_trivia_position = 0
+}
+
+/// Records each write from now on.
+pub fn TextWriter.record_parts(mut w: TextWriter) {
+    w.records_parts = true
+    w.is_simple = false
+}
+
+/// The text so far, without a semicolon that is held back.
+pub fn TextWriter.string(w: TextWriter) -> [u8] { w.text }
+
+/// Hands the text over and starts again.
+pub fn TextWriter.take_string(mut w: TextWriter) -> Vec<u8> {
+    let text = std.mem.take(mut w.text)
+    w.clear()
+    text
+}
+
+pub fn TextWriter.get_text_pos(w: TextWriter) -> u32 { w.text.len().to_u32() }
+
+pub fn TextWriter.get_line(w: TextWriter) -> u32 { w.line_count }
+
+pub fn TextWriter.get_indent(w: TextWriter) -> u32 { if w.mode == .SingleLine { 0 } else { w.indent } }
+
+/// The column in UTF-16 code units, for source maps.
+pub fn TextWriter.get_column(mut w: TextWriter) -> u32 {
+    if w.mode == .SingleLine { return 0 }
+    if w.line_start { return w.indent * w.indent_size }
+    // Go counts from the start of the line each time. The text before `column_at` does not change.
+    if w.column_at < w.line_pos {
+        w.column_at = w.line_pos
+        w.column = 0
+    }
+    let len = w.text.len()
+    let count = len - w.column_at
+    if count == 0 { return w.column }
+    // Most often a few bytes were written since the last call. Here one load finds that they are ASCII.
+    let is_short_ascii = count <= 8 && len >= 8 && std.bytes.load_u64_le(w.text, len - 8) >> (64 - count * 8) & 0x8080_8080_8080_8080 == 0
+    if !is_short_ascii && w.text[w.column_at] & 0xC0 == 0x80 {
+        // The new text may complete a character, whose first bytes were counted one by one.
+        w.column_at = w.line_pos
+        w.column = 0
+    }
+    w.column += if is_short_ascii { count.to_u32() } else { core.utf16_len(w.text[w.column_at..len]) }
+    w.column_at = len
+    w.column
+}
+
+pub fn TextWriter.is_at_start_of_line(w: TextWriter) -> bool { w.line_start }
+
+pub fn TextWriter.has_trailing_comment(w: TextWriter) -> bool { w.has_trailing_comment }
+
+pub fn TextWriter.has_trailing_whitespace(w: TextWriter) -> bool {
+    if w.text.is_empty() || w.last_is_empty { return false }
+    let (ch, size) = stringutil.decode_last_rune(w.text)
+    if w.text.len() - size < w.last_start { return false } // Go sees only a part of the character
+    ch != stringutil.RUNE_ERROR && stringutil.is_white_space_like(ch)
+}
+
+pub fn TextWriter.increase_indent(mut w: TextWriter) {
+    w.commit_semicolon()
+    w.indent += 1
+}
+
+@overflow(wrap)
+pub fn TextWriter.decrease_indent(mut w: TextWriter) {
+    w.commit_semicolon()
+    w.indent -= 1
+}
+
+@inline(always)
+priv fn TextWriter.commit_semicolon(mut w: TextWriter) { if w.has_pending_semicolon { w.write_pending_semicolon() } }
+
+@cold
+priv fn TextWriter.write_pending_semicolon(mut w: TextWriter) {
+    w.has_pending_semicolon = false
+    w.write_any(";", .TrailingSemicolon, ast.SymbolId.NONE)
+}
+
+/// For text of the printer itself, which is not empty and has no line break.
+@inline(always)
+pub fn TextWriter.write_token(mut w: TextWriter, s: str, kind: WriteKind) {
+    if w.is_simple { w.text.push_bytes(s) } else { w.write_any(s, kind, ast.SymbolId.NONE) }
+}
+
+/// Go `Write`, `WriteKeyword` and so on.
+@inline(always)
+pub fn TextWriter.write(mut w: TextWriter, s: [u8], kind: WriteKind) {
+    if w.is_simple && s.len() <= 32 && !may_have_line_break(s) && kind != .Comment && s.len() > 0 { w.text.push_bytes(s) } else { w.write_any(s, kind, ast.SymbolId.NONE) }
+}
+
+pub fn TextWriter.write_symbol(mut w: TextWriter, s: [u8], symbol: ast.SymbolId) { w.write_any(s, .Symbol, symbol) }
+
+/// Whether `s` has a byte that a line break has, or is not ASCII.
+priv fn may_have_line_break(s: [u8]) -> bool {
+    for b in s { if b == '\n' || b == '\r' || b >= 0x80 { return true } }
+    false
+}
+
+@inline(never)
+priv fn TextWriter.write_any(mut w: TextWriter, s: [u8], kind: WriteKind, symbol: ast.SymbolId) {
+    w.commit_semicolon()
+    let start = w.text.len()
+    if w.mode == .SingleLine {
+        w.last_is_empty = s.is_empty()
+        w.last_start = start
+        w.text.push_bytes(s)
+    } else if s.len() > 0 {
+        if w.line_start {
+            w.text.resize_u8(start + w.indent.to_u64() * w.indent_size.to_u64(), ' ')
+            start = w.text.len()
+        }
+        w.last_start = start
+        w.text.push_bytes(s)
+        w.last_is_empty = false
+        w.has_trailing_comment = kind == .Comment
+        w.update_line_count_and_pos_for(s)
+        if w.mode == .ChangeTracker && kind != .Comment { w.set_last_non_trivia_position(s, kind == .Literal) }
+    } else if w.mode == .ChangeTracker && kind == .Literal {
+        w.set_last_non_trivia_position(s, true)
+    }
+    w.record(kind, start, symbol)
+    w.set_simple()
+}
+
+@inline(always)
+priv fn TextWriter.set_simple(mut w: TextWriter) {
+    w.is_simple = w.mode == .Text && !w.line_start && !w.last_is_empty && !w.has_pending_semicolon && !w.has_trailing_comment && !w.records_parts
+}
+
+pub fn TextWriter.record(mut w: TextWriter, kind: WriteKind, start: u64, symbol: ast.SymbolId) {
+    let end = w.text.len().to_u32()
+    if w.records_parts && end.to_u64() > start { w.parts.push(TextWriter.Part { kind, start: start.to_u32(), end, symbol }) }
+}
+
+pub fn TextWriter.raw_write(mut w: TextWriter, s: [u8]) {
+    w.commit_semicolon()
+    let start = w.text.len()
+    w.text.push_bytes(s)
+    if w.mode == .SingleLine || s.len() > 0 { w.last_start = start }
+    if w.mode == .SingleLine {
+        w.last_is_empty = s.is_empty()
+    } else {
+        if s.len() > 0 {
+            w.last_is_empty = false
+            w.has_trailing_comment = false
+        }
+        w.update_line_count_and_pos_for(s)
+        if w.mode == .ChangeTracker { w.set_last_non_trivia_position(s, false) }
+    }
+    w.record(.Raw, start, ast.SymbolId.NONE)
+    w.set_simple()
+}
+
+priv fn TextWriter.update_line_count_and_pos_for(mut w: TextWriter, s: [u8]) {
+    w.line_start = false
+    let i: u64 = 0
+    let len = s.len()
+    loop {
+        i = s.find_byte3(i, len, '\n', '\r', 0xE2)
+        if i == len { return }
+        let b = s[i]
+        i += 1
+        if b == 0xE2 {
+            if !(i + 1 < len && s[i] == 0x80 && (s[i + 1] == 0xA8 || s[i + 1] == 0xA9)) { continue }
+            i += 2
+        } else if b == '\r' && i < len && s[i] == '\n' {
+            continue
+        }
+        w.line_count += 1
+        w.line_pos = w.text.len() - (len - i)
+        w.line_start = i == len
+    }
+}
+
+@inline(always)
+pub fn TextWriter.write_line(mut w: TextWriter) {
+    w.commit_semicolon()
+    if !w.line_start { w.write_line_raw() }
+}
+
+pub fn TextWriter.write_line_force(mut w: TextWriter, force: bool) {
+    w.commit_semicolon()
+    if !w.line_start || force { w.write_line_raw() }
+}
+
+@inline(never)
+priv fn TextWriter.write_line_raw(mut w: TextWriter) {
+    let start = w.text.len()
+    w.text.push_bytes(if w.mode == .SingleLine { " " } else { w.new_line.get_new_line_character() })
+    w.last_is_empty = false
+    if w.mode != .SingleLine {
+        w.line_count += 1
+        w.line_pos = w.text.len()
+        w.line_start = true
+        w.has_trailing_comment = false
+        w.is_simple = false
+    }
+    w.record(.Line, start, ast.SymbolId.NONE)
+}
+
+pub fn TextWriter.write_trailing_semicolon(mut w: TextWriter) {
+    if !w.defers_semicolon { return w.write_token(";", .TrailingSemicolon) }
+    w.has_pending_semicolon = true
+    w.is_simple = false
+}
+
+/// Go `getTrailingSemicolonDeferringWriter`: from now on a semicolon is only written when something comes after it.
+pub fn TextWriter.defer_trailing_semicolon(mut w: TextWriter, defers: bool) {
+    w.defers_semicolon = defers
+    w.has_pending_semicolon = false
+    w.set_simple()
+}
+
+// What Go's `ChangeTrackerWriter` adds
+
+priv fn TextWriter.set_last_non_trivia_position(mut w: TextWriter, s: [u8], force: bool) {
+    let len = s.len().to_u32()
+    if !force && scanner.skip_trivia(s, 0) == len { return }
+    // trim trailing whitespaces
+    let pos = s.len()
+    while pos > 0 {
+        let (r, size) = stringutil.decode_last_rune(s[..pos])
+        if !stringutil.is_white_space_like(r) { break }
+        pos -= size
+    }
+    w.last_non_trivia_position = w.get_text_pos() - (len - pos.to_u32())
+}
+
+pub fn TextWriter.set_pos(mut w: TextWriter, id: u32) { w.pos.set(id, w.last_non_trivia_position + 1) }
+
+pub fn TextWriter.set_end(mut w: TextWriter, id: u32) { w.end.set(id, w.last_non_trivia_position + 1) }
+
+pub fn TextWriter.set_list_pos(mut w: TextWriter, l: ast.ListId) {
+    let end = w.range_of_list(l).end
+    w.lists.insert(l.ix, core.new_text_range(w.last_non_trivia_position, end))
+}
+
+pub fn TextWriter.set_list_end(mut w: TextWriter, l: ast.ListId) {
+    let pos = w.range_of_list(l).pos
+    w.lists.insert(l.ix, core.new_text_range(pos, w.last_non_trivia_position))
+}
+
+/// Where the list was written, 0 if it was not.
+pub fn TextWriter.range_of_list(w: TextWriter, l: ast.ListId) -> core.TextRange { w.lists.lookup(l.ix) ?? core.new_text_range(0, 0) }
+
+/// Where the node `id` was written, 0 if it was not.
+pub fn TextWriter.range_of(w: TextWriter, id: u32) -> core.TextRange {
+    core.new_text_range(w.pos.get(id).saturating_sub(1), w.end.get(id).saturating_sub(1))
+}

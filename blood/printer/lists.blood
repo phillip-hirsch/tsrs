@@ -1,0 +1,320 @@
+namespace printer
+
+pub fn Printer.should_allow_trailing_comma(p: Printer, a: ast.Ast<ast.Both>, node: ast.NodeId, list: Option<ast.ListId>) -> bool {
+    if p.current.is_none() || p.script_kind == .JSON { return false }
+    match a.kind(node) {
+        .ObjectLiteralExpression | .ArrayLiteralExpression | .ArrowFunction | .Constructor | .GetAccessor | .SetAccessor | .TypeAliasDeclaration | .JSTypeAliasDeclaration => true
+        .FunctionType | .ConstructorType | .CallSignature | .ConstructSignature | .TaggedTemplateExpression | .ObjectBindingPattern | .ArrayBindingPattern => true
+        .NamedImports | .NamedExports | .ImportAttributes | .FunctionDeclaration | .FunctionExpression | .MethodDeclaration | .CallExpression | .NewExpression => true
+        .ClassExpression | .ClassDeclaration | .InterfaceDeclaration => list == a.type_parameter_list(node)
+        _ => false
+    }
+}
+
+/// Go gives a list the function that emits an item of it.
+@derive(Copy, Eq)
+priv enum ListItem {
+    KeywordNode
+    ModifierLike
+    TypeParameter
+    Parameter
+    Statement
+    TypeElement
+    TupleElementType
+    TypeArgument
+    DisplayTypeArgument
+    UnionTypeConstituent
+    IntersectionTypeConstituent
+    BindingElement
+    ArrayLiteralExpressionElement
+    ObjectLiteralElement
+    Argument
+    TemplateTypeSpan
+    TemplateSpan
+    HeritageClause
+    HeritageClauseElement
+    ClassElement
+    VariableDeclaration
+    EnumMember
+    CaseOrDefaultClause
+    ImportSpecifier
+    ImportAttribute
+    ExportSpecifier
+    JsxChild
+    JsxAttributeLike
+}
+
+priv fn Printer.emit_list_item(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, item: ListItem, node: ast.NodeId) {
+    match item {
+        .Statement => p.emit_statement(mut e, f, node)
+        .Argument | .ArrayLiteralExpressionElement => p.emit_expression(mut e, f, node, .Spread)
+        .Parameter => p.emit_parameter(mut e, f, node)
+        .ObjectLiteralElement => p.emit_object_literal_element(mut e, f, node)
+        .VariableDeclaration => p.emit_variable_declaration(mut e, f, node)
+        .ClassElement => p.emit_class_element(mut e, f, node)
+        .TypeElement => p.emit_type_element(mut e, f, node)
+        .KeywordNode => p.emit_keyword_node(e, f, node)
+        .ModifierLike => p.emit_modifier_like(mut e, f, node)
+        .TypeParameter => p.emit_type_parameter(mut e, f, node)
+        .TypeArgument | .TupleElementType => p.emit_type_node_outside_extends(mut e, f, node)
+        .DisplayTypeArgument => p.emit_display_type_argument(mut e, f, node)
+        .UnionTypeConstituent | .IntersectionTypeConstituent => p.emit_type_node(mut e, f, node, .TypeOperator)
+        .BindingElement => p.emit_binding_element(mut e, f, node)
+        .TemplateTypeSpan => p.emit_template_type_span(mut e, f, node)
+        .TemplateSpan => p.emit_template_span(mut e, f, node)
+        .HeritageClause => p.emit_heritage_clause(mut e, f, node)
+        .HeritageClauseElement => p.emit_heritage_clause_element(mut e, f, node)
+        .EnumMember => p.emit_enum_member(mut e, f, node)
+        .CaseOrDefaultClause => p.emit_case_or_default_clause_node(mut e, f, node)
+        .ImportSpecifier => p.emit_import_specifier(mut e, f, node)
+        .ImportAttribute => p.emit_import_attribute(mut e, f, node)
+        .ExportSpecifier => p.emit_export_specifier(mut e, f, node)
+        .JsxChild => p.emit_jsx_child(mut e, f, node)
+        .JsxAttributeLike => p.emit_jsx_attribute_like(mut e, f, node)
+    }
+}
+
+pub fn Printer.emit_list(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, item: ListItem, parent_node: ast.NodeId, children: Option<ast.ListId>, format: u32) {
+    let more = if e.emit_flags(parent_node) & EmitFlags.MultiLine != 0 { ListFormat.PreferNewLine | ListFormat.Indented } else { 0 }
+    p.emit_list_range(mut e, f, item, parent_node, children, format | more, 0, .None)
+}
+
+/// Emits `count` items from `start` on, or all that are left.
+pub fn Printer.emit_list_range(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, item: ListItem, parent_node: ast.NodeId, children: Option<ast.ListId>, format: u32, start: u32, count: Option<u32>) {
+    if children.is_none() && format & ListFormat.OptionalIfNil != 0 { return }
+
+    let nodes = e.at(f).nodes_of_optional(children)
+    let is_empty = start >= nodes.count || count == .Some(0)
+    if is_empty && format & ListFormat.OptionalIfEmpty != 0 {
+        p.before_emit_node_list(children)
+        p.after_emit_node_list(children)
+        return
+    }
+
+    if format & ListFormat.BracketsMask != 0 {
+        p.write_punctuation(get_opening_bracket(format))
+        // Emit comments within empty lists
+        if is_empty && children is .Some(list) { p.emit_trailing_comments(e, f, e.at(f).list_pos(list), .Before) }
+    }
+
+    p.before_emit_node_list(children)
+
+    if is_empty {
+        // Write a line terminator if the parent node was multi-line
+        if format & ListFormat.MultiLine != 0 && !(p.options.preserve_source_newlines && p.current.is_some() && p.range_is_on_single_line(text_of_file(e.at(f), p.text_file, p.source), e.at(f).loc(parent_node))) {
+            p.write_line()
+        } else if format & ListFormat.SpaceBetweenBraces != 0 && format & ListFormat.NoSpaceIfEmpty == 0 {
+            p.write_space()
+        }
+    } else {
+        let list = core.unwrap(children)
+        let items = ast.Nodes { start: nodes.start + start, count: if count is .Some(most) { std.num.min(most, nodes.count - start) } else { nodes.count - start } }
+        // Only a list with commas asks for the last one.
+        let has_trailing_comma = format & ListFormat.AllowTrailingComma != 0 && p.has_trailing_comma(e, f, parent_node, list)
+        p.emit_list_items(mut e, f, item, parent_node, items, format, has_trailing_comma, e.at(f).list_loc(list))
+    }
+
+    p.after_emit_node_list(children)
+
+    if format & ListFormat.BracketsMask != 0 {
+        // Emit comments within empty lists
+        if is_empty && children is .Some(list) { let _ = p.emit_leading_comments(e, f, e.at(f).list_end(list), false) }
+        p.write_punctuation(get_closing_bracket(format))
+    }
+}
+
+@inline
+pub fn Printer.before_emit_node_list(mut p: Printer, list: Option<ast.ListId>) { if p.writer.mode == .ChangeTracker && list is .Some(l) { p.writer.set_list_pos(l) } }
+
+@inline
+pub fn Printer.after_emit_node_list(mut p: Printer, list: Option<ast.ListId>) { if p.writer.mode == .ChangeTracker && list is .Some(l) { p.writer.set_list_end(l) } }
+
+pub fn Printer.has_trailing_comma(p: Printer, e: EmitContext, f: ast.ForestReader, parent_node: ast.NodeId, children: ast.ListId) -> bool {
+    // NodeList.HasTrailingComma() is unreliable on transformed nodes as some nodes may have been removed. In the event
+    // we believe we may need to emit a trailing comma, we must first look to the respective node list on the original
+    // node first.
+    let a = e.at(f)
+    if !a.has_trailing_comma(children) { return false }
+
+    let original_parent = e.most_original(parent_node)
+    // if this node is the original node, we can trust the result
+    if original_parent == parent_node { return true }
+
+    // if the original node is some other kind of node, we cannot correlate the list
+    let kind = a.kind(original_parent)
+    if kind != a.kind(parent_node) { return false }
+
+    // find the respective node list on the original parent
+    let found: Option<ast.ListId> = .Some(children)
+    let original_list: Option<ast.ListId> = match kind {
+        .ObjectLiteralExpression => .Some(a.object_literal_expression_properties(original_parent))
+        .ArrayLiteralExpression | .NamedImports | .NamedExports => .Some(a.element_list(original_parent))
+        .CallExpression | .NewExpression => {
+            if found == a.type_argument_list(parent_node) {
+                a.type_argument_list(original_parent)
+            } else if found == argument_list(a, parent_node) {
+                argument_list(a, original_parent)
+            } else {
+                found
+            }
+        }
+        .Constructor | .MethodDeclaration | .GetAccessor | .SetAccessor | .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .FunctionType | .ConstructorType | .CallSignature | .ConstructSignature => {
+            if found == a.type_parameter_list(parent_node) {
+                a.type_parameter_list(original_parent)
+            } else if found == a.parameter_list(parent_node) {
+                a.parameter_list(original_parent)
+            } else {
+                found
+            }
+        }
+        .ClassDeclaration | .ClassExpression | .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration => if found == a.type_parameter_list(parent_node) { a.type_parameter_list(original_parent) } else { found }
+        .ObjectBindingPattern | .ArrayBindingPattern => if found == .Some(a.element_list(parent_node)) { .Some(a.element_list(original_parent)) } else { found }
+        .ImportAttributes => .Some(a.import_attributes_attributes(original_parent))
+        _ => found
+    }
+
+    // if we have the original list, we can use its result.
+    if original_list is .Some(list) { a.has_trailing_comma(list) } else { false }
+}
+
+priv fn argument_list(a: ast.Ast<ast.Both>, node: ast.NodeId) -> Option<ast.ListId> {
+    if a.kind(node) == .NewExpression { a.new_expression_arguments(node) } else { .Some(a.call_expression_arguments(node)) }
+}
+
+priv fn is_array_hole(a: ast.Ast<ast.Both>, node: ast.NodeId) -> bool {
+    a.kind(node) == .OmittedExpression || a.kind(node) == .BindingElement && a.name(node).is_none()
+}
+
+@inline
+priv fn Printer.write_delimiter(mut p: Printer, format: u32) {
+    let delimiter = format & ListFormat.DelimitersMask
+    if delimiter == 0 { return } // no delimiter for this format
+    if delimiter == ListFormat.CommaDelimited { return p.write_punctuation(",") }
+    p.write_space()
+    if delimiter == ListFormat.BarDelimited {
+        p.write_punctuation("|")
+    } else if delimiter == ListFormat.AsteriskDelimited {
+        p.write_punctuation("*")
+        p.write_space()
+    } else {
+        p.write_punctuation("&")
+    }
+}
+
+/// Emits a list without brackets or raising events.
+///
+/// NOTE: You probably don't want to call this directly and should be using `emit_list` instead.
+pub fn Printer.emit_list_items(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, item: ListItem, parent_node: ast.NodeId, children: ast.Nodes, format: u32, has_trailing_comma: bool, children_text_range: core.TextRange) {
+    // Write the opening line terminator or leading whitespace.
+    let may_emit_intervening_comments = format & ListFormat.NoInterveningComments == 0
+    let should_emit_intervening_comments = may_emit_intervening_comments
+
+    let leading_line_terminator_count = if children.count > 0 { p.get_leading_line_terminator_count(e, f, parent_node, e.at(f).first(children), format) } else { 0 }
+    if leading_line_terminator_count > 0 {
+        p.write_line_repeat(lines_or_zero(leading_line_terminator_count))
+        should_emit_intervening_comments = false
+    } else if format & ListFormat.SpaceBetweenBraces != 0 {
+        p.write_space()
+    }
+
+    // Increase the indent, if requested.
+    if format & ListFormat.Indented != 0 { p.increase_indent() }
+
+    let parent_end = e.at(f).end(parent_node)
+
+    // Emit each child.
+    let previous_sibling: Option<ast.NodeId> = .None
+    let previous_end: u32 = 0
+    let should_decrease_indent_after_emit = false
+    for i in 0..children.count {
+        let child = e.at(f).at(children, i)
+        // Write the delimiter if this is not the first node.
+        if format & ListFormat.AsteriskDelimited != 0 {
+            // always write JSDoc in the format "\n *"
+            p.write_line()
+            p.write_delimiter(format)
+        } else if previous_sibling is .Some(previous) {
+            // i.e
+            //      function commentedParameters(
+            //          /* Parameter a */
+            //          a
+            //          /* End of parameter a */ -> this comment isn't considered to be trailing comment of parameter
+            //          "a" due to newline
+            //          ,
+            if format & ListFormat.DelimitersMask != 0 && previous_end != parent_end {
+                if !p.comments_disabled && e.emit_flags(previous) & EmitFlags.NoTrailingComments == 0 { let _ = p.emit_leading_comments(e, f, previous_end, false) }
+            }
+
+            p.write_delimiter(format)
+
+            // Write either a line terminator or whitespace to separate the elements.
+            let separating_line_terminator_count = p.get_separating_line_terminator_count(e, f, previous_sibling, child, format)
+            if separating_line_terminator_count > 0 {
+                // If a synthesized node in a single-line list starts on a new
+                // line, we should increase the indent.
+                if format & (ListFormat.LinesMask | ListFormat.Indented) == ListFormat.SingleLine {
+                    p.increase_indent()
+                    should_decrease_indent_after_emit = true
+                }
+
+                if should_emit_intervening_comments && format & ListFormat.DelimitersMask != 0 && !ast.position_is_synthesized(e.at(f).pos(child)) && e.emit_flags(child) & EmitFlags.NoLeadingComments == 0 {
+                    p.emit_trailing_comments_of_position(e, f, e.comment_range(f, child).pos, .{ prefix_space: format & ListFormat.SpaceBetweenSiblings != 0, force_no_newline: true })
+                }
+
+                p.write_line_repeat(separating_line_terminator_count)
+                should_emit_intervening_comments = false
+            } else if format & ListFormat.SpaceBetweenSiblings != 0 {
+                p.write_space()
+            }
+        }
+
+        // Emit this child.
+        if should_emit_intervening_comments && !p.comments_disabled && e.emit_flags(child) & EmitFlags.NoLeadingComments == 0 {
+            p.emit_trailing_comments_of_position(e, f, e.comment_range(f, child).pos, .{})
+        } else {
+            should_emit_intervening_comments = may_emit_intervening_comments
+        }
+
+        let pos = e.at(f).pos(child)
+        p.next_list_element_pos = if signed_less(0, pos) { std.NonZeroU32.new(pos) } else { .None }
+        p.emit_list_item(mut e, f, item, child)
+
+        if should_decrease_indent_after_emit {
+            p.decrease_indent()
+            should_decrease_indent_after_emit = false
+        }
+
+        previous_sibling = .Some(child)
+        previous_end = e.at(f).end(child)
+    }
+
+    // Write a trailing comma, if requested.
+    let skip_trailing_comments = p.comments_disabled || previous_sibling is .Some(previous) && e.emit_flags(previous) & EmitFlags.NoTrailingComments != 0
+    // A trailing hole is only an element if it is followed by a comma.
+    let emit_trailing_comma = format & ListFormat.AllowTrailingComma != 0 && format & ListFormat.CommaDelimited != 0 && (has_trailing_comma || previous_sibling is .Some(previous) && is_array_hole(e.at(f), previous))
+    if emit_trailing_comma {
+        if previous_sibling is .Some(previous) && !skip_trailing_comments { p.emit_token(e, f, .CommaToken, previous_end, .Punctuation, previous) } else { p.write_punctuation(",") }
+    }
+
+    // Emit any trailing comment of the last element in the list
+    // i.e
+    //       var array = [...
+    //          2
+    //          /* end of element 2 */
+    //       ];
+    if previous_sibling.is_some() && parent_end != previous_end && format & ListFormat.DelimitersMask != 0 && !skip_trailing_comments {
+        let comments_pos = if emit_trailing_comma && signed_less(0, children_text_range.end) { children_text_range.end } else { previous_end }
+        let _ = p.emit_leading_comments(e, f, comments_pos, false)
+    }
+
+    // Decrease the indent, if requested.
+    if format & ListFormat.Indented != 0 { p.decrease_indent() }
+
+    // Write the closing line terminator or closing whitespace.
+    let closing_line_terminator_count = p.get_closing_line_terminator_count(e, f, parent_node, e.at(f).last(children), format, children_text_range)
+    if closing_line_terminator_count > 0 {
+        p.write_line_repeat(closing_line_terminator_count)
+    } else if format & (ListFormat.SpaceAfterList | ListFormat.SpaceBetweenBraces) != 0 {
+        p.write_space()
+    }
+}

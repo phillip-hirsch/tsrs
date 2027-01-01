@@ -1,0 +1,135 @@
+namespace oracle.sourcemap
+
+/// A source without contents is "<null>", so that it differs from an empty one.
+priv fn content_text(content: Option<Vec<u8>>) -> Vec<u8> {
+    let .Some(text) = content else { return std.bytes.of_str("<null>") }
+    let out = std.bytes.of_str("=")
+    out.push_bytes(text)
+    out
+}
+
+/// What a generator has after some calls.
+priv fn Answers.generated(mut out: Answers, mut gen: sourcemap.Generator) {
+    let raw = gen.raw_source_map()
+    out.list("raw", [std.bytes.of_str("${raw.version}"), raw.file.clone(), raw.source_root.clone(), raw.mappings.clone()])
+    out.list("rawSources", raw.sources)
+    out.list("rawNames", raw.names)
+    out.list("rawContents", [content_text(c) for c in raw.sources_content])
+    out.list("sources", gen.sources())
+    out.put("string", gen.string())
+    out.put("base64", gen.base64_data_url())
+}
+
+pub fn Answers.generate(mut out: Answers, args: [Vec<u8>]) fails { std.Malformed, std.Overflow } {
+    let gen = sourcemap.Generator.new(args[0], args[1], tspath.to_rooted_path(args[2], "/"), sensitivity(args[3]))
+    let i: u64 = 4
+    while i < args.len() {
+        let op = args[i].to_str()?
+        i += 1
+        match op {
+            "source" => {
+                out.put("source", "${gen.add_source(tspath.to_rooted_path(args[i], "/"))}")
+                i += 1
+            }
+            "content" => {
+                let index = std.text.parse_i64(args[i].to_str()?)?
+                out.put("content", try {
+                    gen.set_source_content(index, args[i + 1])?
+                    "<none>"
+                } catch { e => e.message() })
+                i += 2
+            }
+            "name" => {
+                out.put("name", "${gen.add_name(args[i])}")
+                i += 1
+            }
+            "look" => out.generated(mut gen)
+            _ => {
+                let count: u64 = match op { "map0" => 2, "map3" => 5, _ => 6 }
+                let v = [std.text.parse_i64(arg.to_str()?)? for arg in args[i..i + count]]
+                i += count
+                out.put(op, try {
+                    match count {
+                        2 => gen.add_generated_mapping(v[0], v[1])?
+                        5 => gen.add_source_mapping(v[0], v[1], v[2], v[3], v[4])?
+                        _ => gen.add_named_source_mapping(v[0], v[1], v[2], v[3], v[4], v[5])?
+                    }
+                    "<none>"
+                } catch { e => e.message() })
+            }
+        }
+    }
+    out.generated(mut gen)
+    out.decode(gen.raw_source_map().mappings)
+}
+
+priv fn mapping_text(m: sourcemap.Mapping) -> Vec<u8> {
+    std.bytes.of_str("${m.generated_line} ${m.generated_character} ${m.source_index} ${m.source_line} ${m.source_character} ${m.name_index} ${m.is_source_mapping()}")
+}
+
+pub fn Answers.decode(mut out: Answers, mappings: [u8]) {
+    let d = sourcemap.decode_mappings()
+    let last: Option<sourcemap.Mapping> = .None
+    for _ in 0..mappings.len() + 2 {
+        let .Some(m) = d.next(mappings) else {
+            out.list("end", [std.bytes.of_str("${d.pos()}"), mapping_text(d.state()), std.bytes.of_str(if d.error() is .Some(e) { e.message() } else { "<none>" })])
+            let done = d.next(mappings).is_none()
+            return out.list("after", [std.bytes.of_str(yes(done)), std.bytes.of_str("${d.pos()}"), mapping_text(d.state())])
+        }
+        out.list("m", [mapping_text(m), std.bytes.of_str("${d.pos()}"), std.bytes.of_str(yes(last == .Some(m)))])
+        last = .Some(m)
+    }
+    core.unreachable()
+}
+
+pub fn Answers.lines(mut out: Answers, text: [u8]) {
+    let starts = core.compute_ecma_line_starts(text)
+    let info = sourcemap.create_ecma_line_info(text, starts)
+    out.put("count", "${info.line_count()}")
+    for i in 0..info.line_count() { out.put("line", info.line_text(i)) }
+    out.put("url", sourcemap.try_get_source_mapping_url(info))
+}
+
+/// The files, and where the lines start in those that were asked for.
+priv struct Host {
+    pub files: core.ByteMap<Vec<u8>>
+    pub starts: core.ByteMap<Vec<u32>>
+    pub sensitivity: tspath.CaseSensitivity
+}
+
+impl sourcemap.Host for Host {
+    fn case_sensitivity(h: Host) -> tspath.CaseSensitivity { h.sensitivity }
+    fn get_ecma_line_info(h: Host, file_name: [u8]) -> Option<([u8], [u32])> {
+        let .Some(file) = h.files.find(file_name) else { return .None }
+        let starts = h.starts.find(file_name) ?? core.unreachable()
+        .Some((h.files.value_at(file).view_of(), h.starts.value_at(starts).view_of()))
+    }
+}
+
+pub fn Answers.mapper(mut out: Answers, args: [Vec<u8>]) fails { std.Malformed, std.Overflow } {
+    let host = Host { files: core.ByteMap.new(), starts: core.ByteMap.new(), sensitivity: sensitivity(args[0]) }
+    let skips_mark = args[1] == b"1"
+    let count = std.text.parse_u64(args[3].to_str()?)?
+    for i in 0..count { host.files.insert(args[4 + i * 2], args[5 + i * 2].clone()) }
+    let mapper = sourcemap.get_document_position_mapper(mut host, args[2], { mut h, move name =>
+        if h.files.find(name) is .Some(i) {
+            let text = h.files.value_at(i).view_of()
+            let starts = core.compute_ecma_line_starts(text)
+            if skips_mark && text.starts_with([0xef, 0xbb, 0xbf]) { starts[0] = 3 }
+            h.starts.insert(name, starts)
+        }
+    }) { mut h, move name => if h.files.find(name) is .Some(i) { .Some(h.files.value_at(i).view_of().to_vec()) } else { .None } }
+    out.put("mapper", yes(mapper.is_some()))
+    let .Some(m) = mapper else { return }
+    let i = 4 + count * 2
+    while i < args.len() {
+        let pos = std.text.parse_i64(args[i + 1].to_str()?)?
+        out.place("source", m.get_source_position(pos))
+        out.place("generated", m.get_generated_position(tspath.to_rooted_path(args[i], "/"), pos))
+        i += 2
+    }
+}
+
+priv fn Answers.place(mut out: Answers, name: str, place: Option<([u8], i64)>) {
+    if place is .Some((file, pos)) { out.list(name, [file.to_vec(), std.bytes.of_str("$pos")]) } else { out.put(name, "<none>") }
+}

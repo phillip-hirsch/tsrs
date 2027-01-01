@@ -1,0 +1,231 @@
+namespace module
+
+priv fn Request.containing_directory_path(r: Request) -> Vec<u8> {
+    if r.containing_directory_has_trailing_separator { return tspath.ensure_trailing_directory_separator(r.containing_directory) }
+    r.containing_directory.to_vec()
+}
+
+pub fn Request.has_directory(r: Request, mut s: State, directory: [u8]) -> bool needs { std.os.Libc } {
+    if s.known_directory.view_of().eq(directory) { return s.known_directory_exists }
+    s.known_directory_exists = r.fs.directory_exists(directory)
+    s.known_directory.clear()
+    s.known_directory.push_bytes(directory)
+    s.known_directory_exists
+}
+
+pub fn Request.directory_exists(r: Request, mut s: State, directory: [u8]) -> bool needs { std.os.Libc } {
+    if r.has_directory(mut s, directory) { return true }
+    s.tracer.write1(diagnostics.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, directory)
+    false
+}
+
+pub fn Request.resolve_type_reference_directive(r: Request, mut s: State, type_roots: core.TypeRoots, from_inferred_types_containing_file: bool) -> Draft needs { std.os.Libc } {
+    // Primary lookup
+    if type_roots.paths.len() > 0 {
+        if s.tracer.on { s.tracer.write1(diagnostics.RESOLVING_WITH_PRIMARY_SEARCH_PATH_0, join(type_roots.paths, ", ")) }
+        for root in type_roots.paths {
+            let found = r.resolve_from_one_type_root(mut s, root, type_roots.from_config)
+            if found.is_some() { return r.create_resolved_type_reference_directive(mut s, move found, true) }
+        }
+    } else {
+        s.tracer.write(diagnostics.ROOT_DIRECTORY_CANNOT_BE_DETERMINED_SKIPPING_PRIMARY_SEARCH_PATHS)
+    }
+
+    // Secondary lookup
+    let resolved: Option<Resolved> = .None
+    if !type_roots.from_config || !from_inferred_types_containing_file {
+        if s.tracer.on { s.tracer.write1(diagnostics.LOOKING_UP_IN_NODE_MODULES_FOLDER_INITIAL_LOCATION_0, r.containing_directory_path()) }
+        if !tspath.is_external_module_name_relative(r.name) {
+            resolved = r.load_module_from_nearest_node_modules_directory(mut s, false)
+        } else {
+            resolved = r.node_load_module_by_relative_name(mut s, DECLARATION, normalize_path_for_cjs_resolution(r.containing_directory, r.name), true)
+        }
+    } else {
+        s.tracer.write(diagnostics.RESOLVING_TYPE_REFERENCE_DIRECTIVE_FOR_PROGRAM_THAT_SPECIFIES_CUSTOM_TYPE_ROOTS_SKIPPING_LOOKUP_IN_NODE_MODULES_FOLDER)
+    }
+    r.create_resolved_type_reference_directive(mut s, move resolved, false)
+}
+
+/// The body of the loops in Go's `resolveTypeReferenceDirective` and `resolveFromTypeRoot`. Roots from the options have
+/// files and directories, as modules do, and the usual ones only directories.
+priv fn Request.resolve_from_one_type_root(r: Request, mut s: State, root: [u8], from_config: bool) -> Option<Resolved> needs { std.os.Libc } {
+    let candidate = r.get_candidate_from_type_root(mut s, root)
+    if !r.directory_exists(mut s, root) { return .None }
+    if from_config && !candidate.directory_only {
+        if r.load_module_from_file(mut s, DECLARATION, candidate) is .Some(found) {
+            found.package_id = r.get_package_id_of_file(mut s, found.path)
+            return .Some(found)
+        }
+    }
+    r.load_node_module_from_directory(mut s, DECLARATION, candidate, true)
+}
+
+priv fn Request.get_candidate_from_type_root(r: Request, mut s: State, root: [u8]) -> ResolutionCandidate {
+    if tspath.base_name(root).eq("@types") && tspath.base_name(tspath.directory(root)).eq("node_modules") {
+        return resolution_candidate_from_directory_path(root, s.mangle_scoped_package_name(r.name))
+    }
+    resolution_candidate_from_directory_path(root, r.name)
+}
+
+/// Also writes the name to the trace if it is another one.
+pub fn State.mangle_scoped_package_name(mut s: State, name: [u8]) -> Vec<u8> {
+    let mangled = mangle_scoped_package_name(name)
+    if s.tracer.on && !mangled.view_of().eq(name) { s.tracer.write1(diagnostics.SCOPED_PACKAGE_DETECTED_LOOKING_IN_0, mangled) }
+    mangled
+}
+
+/// The option `typeRoots` also helps to find modules, after `node_modules` had none.
+priv fn Request.resolve_from_type_root(r: Request, mut s: State) -> Option<Resolved> needs { std.os.Libc } {
+    let .Some(roots) = r.options.type_roots else { return .None }
+    for root in roots {
+        let found = r.resolve_from_one_type_root(mut s, root, true)
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+/// The `package.json` that `directory` belongs to, and the length of its own directory, which is the start of
+/// `directory`.
+pub fn Request.get_package_scope_for_path(r: Request, mut s: State, directory: [u8]) -> (packagejson.Info, u64) needs { std.os.Libc } {
+    let length = directory.len()
+    loop {
+        let info = r.get_package_json_info(mut s, directory[..length])
+        if info.exists() { return (move info, length) }
+        let .Some(parent) = tspath.next_ancestor(directory[..length], r.resolver.typings_location) else { return (move info, length) }
+        info.release()
+        length = parent.len()
+    }
+}
+
+pub fn Request.resolve_node_like(r: Request, mut s: State) -> Draft needs { std.os.Libc } {
+    if s.tracer.on {
+        let conditions: Vec<Vec<u8>> = []
+        for condition in r.conditions {
+            let quoted = b"'".to_vec()
+            quoted.push_bytes(condition)
+            quoted.push('\'')
+            conditions.push(quoted)
+        }
+        s.tracer.write2(diagnostics.RESOLVING_IN_0_MODE_WITH_CONDITIONS_1, if s.esm_mode { "ESM" } else { "CJS" }, join(conditions, ", "))
+    }
+    let result = r.resolve_node_like_worker(mut s)
+    if s.resolved_package_directory && !r.is_config_lookup && s.features & FEATURE_EXPORTS != 0 && s.extensions & (TYPE_SCRIPT | DECLARATION) != 0
+        && !tspath.is_external_module_name_relative(r.name) && result.is_resolved() && result.is_external_library_import
+        && !extension_is_ok(TYPE_SCRIPT | DECLARATION, result.extension) && r.has_condition("import")
+    {
+        s.tracer.write(diagnostics.RESOLUTION_OF_NON_RELATIVE_NAME_FAILED_TRYING_WITH_MODERN_NODE_RESOLUTION_FEATURES_DISABLED_TO_SEE_IF_NPM_LIBR_6277)
+        s.features &= ~FEATURE_EXPORTS
+        s.extensions &= TYPE_SCRIPT | DECLARATION
+        let count = s.diagnostics.len()
+        let without_exports = r.resolve_node_like_worker(mut s)
+        if without_exports.is_resolved() && without_exports.is_external_library_import { result.alternate_result = move without_exports.resolved_file_name }
+        s.diagnostics.truncate(count)
+    }
+    result
+}
+
+priv fn Request.resolve_node_like_worker(r: Request, mut s: State) -> Draft needs { std.os.Libc } {
+    let resolved = r.try_load_module_using_optional_resolution_settings(mut s)
+    if resolved.is_some() { return r.create_resolved_module_handling_symlink(mut s, move resolved) }
+
+    if tspath.is_external_module_name_relative(r.name) {
+        let found = r.node_load_module_by_relative_name(mut s, s.extensions, normalize_path_for_cjs_resolution(r.containing_directory, r.name), true)
+        let is_external = found is .Some(f) && tspath.is_in_node_modules(f.path)
+        return create_resolved_module(s, move found, is_external)
+    }
+    if s.features & FEATURE_IMPORTS != 0 && r.name.starts_with("#") {
+        let found = r.load_module_from_imports(mut s)
+        if found.is_some() { return r.create_resolved_module_handling_symlink(mut s, move found) }
+    }
+    if s.features & FEATURE_SELF_NAME != 0 {
+        let found = r.load_module_from_self_name_reference(mut s)
+        if found.is_some() { return r.create_resolved_module_handling_symlink(mut s, move found) }
+    }
+    if r.name.count_byte(':') > 0 {
+        if s.tracer.on { s.tracer.write2(diagnostics.SKIPPING_MODULE_0_THAT_LOOKS_LIKE_AN_ABSOLUTE_URI_TARGET_FILE_TYPES_COLON_1, r.name, extensions_text(s.extensions)) }
+        return create_resolved_module(s, .None, false)
+    }
+    if s.tracer.on { s.tracer.write2(diagnostics.LOADING_MODULE_0_FROM_NODE_MODULES_FOLDER_TARGET_FILE_TYPES_COLON_1, r.name, extensions_text(s.extensions)) }
+    let found = r.load_module_from_nearest_node_modules_directory(mut s, false)
+    if found.is_none() && s.extensions & DECLARATION != 0 { found = r.resolve_from_type_root(mut s) }
+    if found.is_some() { return r.create_resolved_module_handling_symlink(mut s, move found) }
+    create_resolved_module(s, .None, false)
+}
+
+pub fn Request.create_resolved_module_handling_symlink(r: Request, mut s: State, move resolved: Option<Resolved>) -> Draft needs { std.os.Libc } {
+    let .Some(f) = move resolved else { return create_resolved_module(s, .None, false) }
+    let is_external_library_import = tspath.is_in_node_modules(f.path)
+    if is_external_library_import && f.original_path.len() == 0 && r.should_resolve_symlink(f.path) {
+        if r.real_path_if_different(mut s, f.path) is .Some(real) { f.original_path = std.mem.replace(mut f.path, real) }
+    }
+    create_resolved_module(s, .Some(f), is_external_library_import)
+}
+
+/// Whether a file with this name is loaded from where its links lead.
+pub fn Request.should_resolve_symlink(r: Request, file_name: [u8]) -> bool {
+    r.options.preserve_symlinks != .True && tspath.is_in_node_modules(file_name) && !tspath.is_external_module_name_relative(r.name)
+}
+
+priv fn create_resolved_module(s: State, move resolved: Option<Resolved>, is_external_library_import: bool) -> Draft {
+    let result = Draft { resolution_diagnostics: s.diagnostics.clone() }
+    let .Some(found) = move resolved else { return result }
+    result.resolved_file_name = move found.path
+    result.original_path = move found.original_path
+    result.extension = move found.extension
+    result.package_id = move found.package_id
+    result.is_external_library_import = is_external_library_import
+    result.resolved_using_ts_extension = found.resolved_using_ts_extension
+    result.resolved_using_extra_extensions = found.resolved_using_extra_extensions
+    result
+}
+
+priv fn Request.create_resolved_type_reference_directive(r: Request, mut s: State, move resolved: Option<Resolved>, primary: bool) -> Draft needs { std.os.Libc } {
+    let result = Draft { resolution_diagnostics: s.diagnostics.clone() }
+    let .Some(found) = move resolved else { return result }
+    if found.path.len() == 0 { return result }
+    assert tspath.extension_is_ts(found.extension)
+    result.primary = primary
+    result.package_id = move found.package_id
+    result.is_external_library_import = tspath.is_in_node_modules(found.path)
+    if r.options.preserve_symlinks != .True && r.real_path_if_different(mut s, found.path) is .Some(real) {
+        result.resolved_file_name = real
+        result.original_path = move found.path
+    } else {
+        result.resolved_file_name = move found.path
+    }
+    result
+}
+
+/// Go `getOriginalAndResolvedFileName`: the real path of a file with links. If only the case differs, the name stays as
+/// it is, so that `forceConsistentCasingInFileNames` can report it.
+pub fn Request.real_path_if_different(r: Request, mut s: State, file_name: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let real = r.real_path(mut s, file_name)
+    if r.fs.case_sensitivity().compare_paths(file_name, real) == .Equal { .None } else { .Some(real) }
+}
+
+pub fn Request.real_path(r: Request, mut s: State, path: [u8]) -> Vec<u8> needs { std.os.Libc } {
+    let real = r.fs.realpath(path)
+    s.tracer.write2(diagnostics.RESOLVING_REAL_PATH_FOR_0_RESULT_1, path, real)
+    real
+}
+
+/// Go `slices.Contains(r.conditions, …)`.
+priv fn Request.has_condition(r: Request, condition: [u8]) -> bool { contains(r.conditions.view_of(), condition) }
+
+pub fn Request.condition_matches(r: Request, condition: [u8]) -> bool {
+    if condition.eq("default") || r.has_condition(condition) { return true }
+    // Conditions with a version count only where `types` does.
+    r.has_condition("types") && is_applicable_versioned_types_key(condition)
+}
+
+/// `.` and `..` mean a directory, which their normalized path doesn't show any more. Node treats them as `./`.
+priv fn normalize_path_for_cjs_resolution(containing_directory: [u8], module_name: [u8]) -> ResolutionCandidate {
+    let end = module_name.len()
+    while end > 0 && (module_name[end - 1] == '/' || module_name[end - 1] == '\\') { end -= 1 }
+    let start = end
+    while start > 0 && module_name[start - 1] != '/' && module_name[start - 1] != '\\' { start -= 1 }
+    let last = module_name[start..end]
+    let candidate = resolution_candidate_from_directory_path(containing_directory, module_name)
+    candidate.directory_only = end < module_name.len() || last.eq(".") || last.eq("..") || tspath.has_trailing_directory_separator(candidate.path)
+    candidate
+}

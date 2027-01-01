@@ -1,0 +1,224 @@
+namespace module
+
+/// If the target is an output of this project, finds the source file that it is made from, so that a package can import
+/// itself before it is built. It never guesses the root: without `rootDir` and a config file it reports an error.
+pub fn Request.try_load_input_file_for_path(r: Request, mut s: State, candidate: ResolutionCandidate, entry: [u8], package_directory: [u8], is_imports: bool) -> Option<Resolved> needs { std.os.Libc } {
+    if candidate.directory_only || r.is_config_lookup { return .None }
+    let o: view core.CompilerOptions = r.options
+    if o.declaration_dir.len() == 0 && o.out_dir.len() == 0 || tspath.is_in_node_modules(candidate.path) { return .None }
+    let case_sensitivity = r.fs.case_sensitivity()
+    if o.config_file_path.len() > 0 && !case_sensitivity.contains_path(package_directory, o.config_file_path) { return .None }
+    if o.root_dir.len() == 0 && o.config_file_path.len() == 0 {
+        let message = if is_imports { diagnostics.THE_PROJECT_ROOT_IS_AMBIGUOUS_BUT_IS_REQUIRED_TO_RESOLVE_IMPORT_MAP_ENTRY_0_IN_FILE_1_SUPPLY_THE_ROOT_DIR_COMP_2210 } else { diagnostics.THE_PROJECT_ROOT_IS_AMBIGUOUS_BUT_IS_REQUIRED_TO_RESOLVE_EXPORT_MAP_ENTRY_0_IN_FILE_1_SUPPLY_THE_ROOT_DIR_COMP_2209 }
+        let package_path = tspath.resolve(package_directory, "package.json")
+        s.diagnostics.push(ast.new_diagnostic(core.new_text_range(0, 0), message, [if entry.len() == 0 { "." } else { core.display(entry) }, core.display(package_path)]))
+        return .Some(Resolved {})
+    }
+    // Without the option `rootDir`, the directory of the `tsconfig.json` is the root.
+    let root_dir = if o.root_dir.len() > 0 { o.root_dir.view_of() } else { tspath.directory(o.config_file_path) }
+    for output in [o.declaration_dir.view_of(), o.out_dir.view_of()] {
+        if output.len() == 0 { continue }
+        let .Some(fragment) = case_sensitivity.trim_contained_path(output, candidate.path) else { continue }
+        let possible_input = tspath.resolve_relative(root_dir, fragment)
+        for extension in [".mjs", ".cjs", ".js", ".json", ".d.mts", ".d.cts", ".d.ts"] {
+            if !tspath.file_extension_is(possible_input, extension) { continue }
+            for input_extension in tspath.get_possible_original_input_extension_for_extension(possible_input) {
+                if !extension_is_ok(s.extensions, input_extension) { continue }
+                let input = tspath.change_extension(possible_input, input_extension)
+                if !r.fs.file_exists(input) { continue }
+                let found = r.load_file_name_from_package_json_field(mut s, s.extensions, resolution_candidate_from_file_name(move input), "")
+                if found.is_some() { return found }
+            }
+        }
+        if o.declaration_dir == o.out_dir { break }
+    }
+    .None
+}
+
+pub fn Request.node_load_module_by_relative_name(r: Request, mut s: State, extensions: u32, candidate: ResolutionCandidate, consider_package_json: bool) -> Option<Resolved> needs { std.os.Libc } {
+    if s.tracer.on { s.tracer.write2(diagnostics.LOADING_MODULE_AS_FILE_SLASH_FOLDER_CANDIDATE_MODULE_LOCATION_0_TARGET_FILE_TYPES_COLON_1, candidate.to_bytes(), extensions_text(extensions)) }
+    if !candidate.directory_only {
+        if !r.directory_exists(mut s, tspath.directory(candidate.path)) { return .None }
+        let found = r.load_module_from_file(mut s, extensions, candidate)
+        if move found is .Some(f) {
+            if consider_package_json { f.package_id = r.get_package_id_of_file(mut s, f.path) }
+            return .Some(f)
+        }
+    }
+    if !r.has_directory(mut s, candidate.as_directory_path()) {
+        if s.tracer.on { s.tracer.write1(diagnostics.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, candidate.to_bytes()) }
+        return .None
+    }
+    // A relative import in an ES module never means a directory, neither by its `package.json` nor by an `index.js`.
+    if s.esm_mode { return .None }
+    r.load_node_module_from_directory(mut s, extensions, candidate, consider_package_json)
+}
+
+pub fn Request.load_module_from_file(r: Request, mut s: State, extensions: u32, candidate: ResolutionCandidate) -> Option<Resolved> needs { std.os.Libc } {
+    // ./foo.js -> ./foo.ts
+    let found = r.load_module_from_file_no_implicit_extensions(mut s, extensions, candidate)
+    // ./foo -> ./foo.ts
+    if found.is_some() || s.esm_mode { return found }
+    r.try_adding_extensions(mut s, candidate.path, tspath.directory(candidate.path), extensions, "")
+}
+
+pub fn Request.load_module_from_file_no_implicit_extensions(r: Request, mut s: State, extensions: u32, candidate: ResolutionCandidate) -> Option<Resolved> needs { std.os.Libc } {
+    // without an extension there is no such file
+    if tspath.base_name(candidate.path).count_byte('.') == 0 { return .None }
+    let all: view Vec<Vec<u8>> = r.resolver.all_content_mapper_extensions
+    if s.extensions & TYPE_SCRIPT != 0 && all.len() > 0 {
+        let (extensionless, extension) = candidate.split_extension(all.view_of())
+        if !contains(r.content_mapper_extensions.view_of(), extension) && contains(all.view_of(), extension) {
+            // Only a referenced project has a mapper for this extension, so exactly its files resolve, and others as if
+            // there was no mapper.
+            let found = r.try_mapped_project_reference_source(mut s, extensionless, extension)
+            if found.is_some() { return found }
+        }
+    }
+    let (extensionless, extension) = candidate.split_extension(r.content_mapper_extensions.view_of())
+    if s.tracer.on { s.tracer.write2(diagnostics.FILE_NAME_0_HAS_A_1_EXTENSION_STRIPPING_IT, candidate.to_bytes(), extension) }
+    r.try_adding_extensions(mut s, extensionless, tspath.directory(candidate.path), extensions, extension)
+}
+
+priv fn contains(list: [Vec<u8>], text: [u8]) -> bool {
+    for item in list { if item.view_of().eq(text) { return true } }
+    false
+}
+
+// The extensions to try for a name whose own extension was one of each group, in order.
+
+priv const TRY_FOR_MTS: [(u32, str); 3] = [(TYPE_SCRIPT, ".mts"), (DECLARATION, ".d.mts"), (JAVA_SCRIPT, ".mjs")]
+priv const TRY_FOR_CTS: [(u32, str); 3] = [(TYPE_SCRIPT, ".cts"), (DECLARATION, ".d.cts"), (JAVA_SCRIPT, ".cjs")]
+priv const TRY_FOR_JSON: [(u32, str); 2] = [(DECLARATION, ".d.json.ts"), (JSON, ".json")]
+priv const TRY_FOR_TSX: [(u32, str); 5] = [(TYPE_SCRIPT, ".tsx"), (TYPE_SCRIPT, ".ts"), (DECLARATION, ".d.ts"), (JAVA_SCRIPT, ".jsx"), (JAVA_SCRIPT, ".js")]
+priv const TRY_FOR_TS: [(u32, str); 5] = [(TYPE_SCRIPT, ".ts"), (TYPE_SCRIPT, ".tsx"), (DECLARATION, ".d.ts"), (JAVA_SCRIPT, ".js"), (JAVA_SCRIPT, ".jsx")]
+
+priv fn Request.try_adding_extensions(r: Request, mut s: State, extensionless: [u8], directory: [u8], extensions: u32, original: [u8]) -> Option<Resolved> needs { std.os.Libc } {
+    if directory.len() > 0 && !r.has_directory(mut s, directory) { return .None }
+    if tspath.is_one_of(original, [".mjs", ".mts", ".d.mts"]) { return r.try_extensions(mut s, TRY_FOR_MTS, extensionless, extensions, !original.eq(".mjs")) }
+    if tspath.is_one_of(original, [".cjs", ".cts", ".d.cts"]) { return r.try_extensions(mut s, TRY_FOR_CTS, extensionless, extensions, !original.eq(".cjs")) }
+    if original.eq(".json") { return r.try_extensions(mut s, TRY_FOR_JSON, extensionless, extensions, false) }
+    if tspath.is_one_of(original, [".tsx", ".jsx"]) { return r.try_extensions(mut s, TRY_FOR_TSX, extensionless, extensions, original.eq(".tsx")) }
+    if original.len() == 0 || tspath.is_one_of(original, [".ts", ".d.ts", ".js"]) {
+        let found = r.try_extensions(mut s, TRY_FOR_TS, extensionless, extensions, original.eq(".ts") || original.eq(".d.ts"))
+        if found.is_some() || !r.is_config_lookup { return found }
+        return r.try_extension(mut s, ".json", extensionless, false)
+    }
+    if s.extensions & TYPE_SCRIPT != 0 && contains(r.content_mapper_extensions.view_of(), original) {
+        if r.try_extension(mut s, original, extensionless, false) is .Some(found) {
+            found.resolved_using_extra_extensions = true
+            return .Some(found)
+        }
+    }
+    let file_name = tspath.append_suffix(extensionless, original)
+    if extensions & DECLARATION == 0 || tspath.is_declaration_file_name(file_name) { return .None }
+    // Several mappers may have extensions that end alike, and any of them may be in the name of the declarations.
+    let extension = original
+    while extension.len() > 0 {
+        let declaration = b".d".to_vec()
+        declaration.push_bytes(extension)
+        declaration.push_bytes(".ts")
+        let found = r.try_extension(mut s, declaration, file_name[..file_name.len() - extension.len()], false)
+        if found.is_some() { return found }
+        extension = tspath.get_longest_extension_from_path(extension[1..], r.content_mapper_extensions.view_of(), .CaseSensitive)
+    }
+    .None
+}
+
+priv fn Request.try_extensions(r: Request, mut s: State, attempts: [(u32, str)], extensionless: [u8], extensions: u32, original_is_ts: bool) -> Option<Resolved> needs { std.os.Libc } {
+    for (kind, extension) in attempts {
+        if extensions & kind == 0 { continue }
+        let found = r.try_extension(mut s, extension, extensionless, original_is_ts && kind != JAVA_SCRIPT)
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+priv fn Request.try_extension(r: Request, mut s: State, extension: [u8], extensionless: [u8], resolved_using_ts_extension: bool) -> Option<Resolved> needs { std.os.Libc } {
+    let candidate = resolution_candidate_from_file_name(tspath.append_suffix(extensionless, extension))
+    let .Some(path) = r.try_file(mut s, candidate, extension) else { return .None }
+    .Some(Resolved { path, extension: extension.to_vec(), resolved_using_ts_extension: !s.candidate_ending_is_from_config && resolved_using_ts_extension })
+}
+
+/// The name of the file, which may have one of the option `moduleSuffixes` before its extension.
+pub fn Request.try_file(r: Request, mut s: State, candidate: ResolutionCandidate, extension: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if candidate.directory_only { return .None }
+    if r.options.module_suffixes is .Some(suffixes) && suffixes.len() > 0 {
+        let known_extension = if contains(r.resolver.all_content_mapper_extensions, extension) { extension } else { tspath.try_get_extension_from_path(candidate.path) }
+        for suffix in suffixes {
+            let path = candidate.path[..candidate.path.len() - known_extension.len()].to_vec()
+            path.push_bytes(suffix)
+            path.push_bytes(known_extension)
+            if r.try_file_lookup(mut s, path) { return .Some(path) }
+        }
+        return .None
+    }
+    if r.try_file_lookup(mut s, candidate.path) { .Some(candidate.path.clone()) } else { .None }
+}
+
+priv fn Request.try_file_lookup(r: Request, mut s: State, file_name: [u8]) -> bool needs { std.os.Libc } {
+    if !r.fs.file_exists(file_name) {
+        s.tracer.write1(diagnostics.FILE_0_DOES_NOT_EXIST, file_name)
+        return false
+    }
+    if r.unclaimed_content_mapper_file(mut s, file_name) is .Some(unclaimed) {
+        if r.content_mapper_file_matcher is .Some(matcher) && matcher.has_registered_extension(unclaimed) {
+            s.tracer.write1(diagnostics.FILE_0_HAS_A_REGISTERED_CONTENT_MAPPER_EXTENSION_BUT_DOES_NOT_MATCH_ANY_CONTENT_MAPPER_S_INCLUDE, unclaimed)
+            if s.unclaimed_candidate.len() == 0 { s.unclaimed_candidate = unclaimed }
+        }
+        return false
+    }
+    s.tracer.write1(diagnostics.FILE_0_EXISTS_USE_IT_AS_A_NAME_RESOLUTION_RESULT, file_name)
+    true
+}
+
+/// Like `try_extension` for source files with a mapper in a referenced project only.
+priv fn Request.try_mapped_project_reference_source(r: Request, mut s: State, extensionless: [u8], extension: [u8]) -> Option<Resolved> needs { std.os.Libc } {
+    let suffixes: Vec<Vec<u8>> = r.options.module_suffixes.clone() ?? []
+    if suffixes.is_empty() { suffixes.push([]) }
+    for suffix in suffixes {
+        let path = extensionless.to_vec()
+        path.push_bytes(suffix)
+        path.push_bytes(extension)
+        if !r.fs.file_exists(path) {
+            s.tracer.write1(diagnostics.FILE_0_DOES_NOT_EXIST, path)
+            continue
+        }
+        if !r.is_mapped_project_reference_source(r.loaded_path(mut s, path)) { continue }
+        s.tracer.write1(diagnostics.FILE_0_EXISTS_USE_IT_AS_A_NAME_RESOLUTION_RESULT, path)
+        return .Some(Resolved { path, extension: extension.to_vec(), resolved_using_extra_extensions: true })
+    }
+    .None
+}
+
+/// The path that an existing file is loaded under, if it has the extension of a content mapper but no mapper takes it.
+pub fn Request.unclaimed_content_mapper_file(r: Request, mut s: State, file_name: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let all: view Vec<Vec<u8>> = r.resolver.all_content_mapper_extensions
+    if all.len() == 0 || tspath.get_longest_extension_from_path(file_name, all.view_of(), .CaseSensitive).len() == 0 { return .None }
+    let loaded = r.loaded_path(mut s, file_name)
+    if r.content_mapper_file_matcher is .Some(matcher) {
+        if matcher.get_mapper_for_file_name(loaded).is_some() { return .None }
+    } else if tspath.get_longest_extension_from_path(loaded, r.content_mapper_extensions.view_of(), .CaseSensitive).len() > 0 {
+        return .None
+    }
+    if r.is_mapped_project_reference_source(loaded) { return .None }
+    .Some(loaded)
+}
+
+/// The path that a file is loaded under: the real one if resolution follows links. The "include" of mappers and the
+/// files of referenced projects go by it.
+priv fn Request.loaded_path(r: Request, mut s: State, file_name: [u8]) -> Vec<u8> needs { std.os.Libc } {
+    if r.should_resolve_symlink(file_name) { r.real_path(mut s, file_name) } else { file_name.to_vec() }
+}
+
+priv fn Request.is_mapped_project_reference_source(r: Request, loaded_path: [u8]) -> bool {
+    r.resolver.content_mappers.project_reference_sources.contains(r.fs.case_sensitivity().path_key(loaded_path))
+}
+
+/// Whether files with `extension` are among those that `extensions` stands for.
+priv fn extension_is_ok(extensions: u32, extension: [u8]) -> bool {
+    extensions & JAVA_SCRIPT != 0 && tspath.is_one_of(extension, tspath.SUPPORTED_JS_EXTENSIONS_FLAT)
+        || extensions & TYPE_SCRIPT != 0 && tspath.is_one_of(extension, tspath.SUPPORTED_TS_IMPLEMENTATION_EXTENSIONS)
+        || extensions & DECLARATION != 0 && tspath.is_one_of(extension, tspath.SUPPORTED_DECLARATION_EXTENSIONS)
+        || extensions & JSON != 0 && extension.eq(".json")
+}

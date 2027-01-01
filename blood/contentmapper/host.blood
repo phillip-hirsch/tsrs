@@ -1,0 +1,852 @@
+/// Go `contentmapper/hostimpl.go`: runs the content mappers. Each mapper is one child process, also if several projects
+/// use it.
+///
+/// Go names mappers by their address. Here a mapper is its place in `ProjectSpec.mappers`.
+namespace contentmapper
+
+pub struct HostOptions {
+    pub logger: ipc.Logger = .Silent
+    // Go has no limit for these. A mapper that doesn't keep them is stopped, and every later question to it fails at
+    // once.
+    pub request_limit: u64 = 600_000_000_000 // nanoseconds, for a project to open and for a file
+    pub close_project_limit: u64 = 10_000_000_000
+}
+
+/// Go `initializeTimeout`.
+priv const INITIALIZE_TIMEOUT_SECONDS: u32 = 5
+
+/// All content mappers of this process. Any number of threads can use it at the same time. Without a mapper it has no
+/// thread and no child. It ends with `release`. Go also ends it with a context; the owner of a signal handler calls
+/// `close` instead.
+pub struct Host { priv core: std.sync.Shared<HostCore> }
+
+priv struct HostCore {
+    priv options: HostOptions
+    priv timing: std.sync.Mutex<TimingCollector>
+    /// held to read by everything that uses a process, and to write by what ends all of them
+    priv lifecycle: ReadWriteLock
+    priv is_closing: std.sync.Atomic<bool> // Go cancels a context
+    priv handles: std.sync.Atomic<u64> // `Host`s, but not projects
+    /// every process, also one that still starts, so that `close` can reach it while `tables` is locked
+    priv live: std.sync.Mutex<Vec<Live>>
+    priv tables: std.sync.Mutex<Tables> // Go `mu`. It stays locked while a mapper starts and while it opens a project.
+}
+
+priv struct Live {
+    priv number: u64
+    priv process: std.sync.Shared<MapperProcess>
+}
+
+priv struct Tables {
+    priv is_closed: bool
+    priv locale: Vec<u8>
+    priv conns: Vec<ConnEntry>
+    priv leases: Vec<Lease>
+    priv next_project_id: u64
+    priv next_lease: u64
+}
+
+/// Go `mapperConn`.
+priv struct ConnEntry {
+    priv identity: Vec<u8>
+    priv state: ConnState
+    priv refs: u64
+}
+
+priv enum ConnState {
+    Idle
+    Connected(Connection)
+    Failed(Error) // It is not started again.
+}
+
+priv struct Connection {
+    priv process: std.sync.Shared<MapperProcess>
+    priv number: u64 // in `HostCore.live`
+    priv position_encoding: PositionEncoding
+    priv diagnostic_source: Vec<u8>
+}
+
+/// Go `projectLease` with its `projectEntry`s. All callers of `Host.project` with one spec share it.
+priv struct Lease {
+    priv number: u64
+    priv spec: ProjectSpec
+    priv entries: Vec<ProjectEntry> // one for each mapper of the spec
+    priv refs: u64
+}
+
+priv struct ProjectEntry {
+    priv project_handle: Vec<u8>
+    priv static_identity: Vec<u8> // empty until somebody asks
+    priv is_opened: bool
+    priv opened: OpenedProject
+}
+
+priv struct OpenedProject {
+    priv config_identity: Vec<u8> = []
+    priv watched_files: Vec<Vec<u8>> = []
+    priv option_diagnostics: Vec<OptionDiagnostic> = []
+}
+
+/// Go `sync.RWMutex`: a writer that waits keeps new readers out.
+priv struct ReadWriteLock {
+    priv gate: std.sync.Semaphore
+    priv permits: std.sync.Semaphore
+}
+
+priv const ALL_PERMITS: u64 = 1 << 30
+
+priv fn ReadWriteLock.new() -> ReadWriteLock { ReadWriteLock { gate: std.sync.Semaphore.new(1), permits: std.sync.Semaphore.new(ALL_PERMITS) } }
+
+priv fn ReadWriteLock.start_reading(l: ReadWriteLock) {
+    l.gate.acquire(1)
+    l.permits.acquire(1)
+    l.gate.release(1)
+}
+
+priv fn ReadWriteLock.stop_reading(l: ReadWriteLock) { l.permits.release(1) }
+
+priv fn ReadWriteLock.start_writing(l: ReadWriteLock) {
+    l.gate.acquire(1)
+    l.permits.acquire(ALL_PERMITS)
+}
+
+priv fn ReadWriteLock.stop_writing(l: ReadWriteLock) {
+    l.permits.release(ALL_PERMITS)
+    l.gate.release(1)
+}
+
+priv struct TimingCollector {
+    priv mappers: Vec<(Vec<u8>, MapperTimings)>
+    priv active_requests: u64
+    priv request_wait_start: u64
+    priv request_wait: u64
+}
+
+@derive(Copy, Eq)
+priv enum Operation { Spawn, Initialize, OpenProject, CloseProject, Transform }
+
+priv fn Operation.method(o: Operation) -> str {
+    match o {
+        .Spawn => ""
+        .Initialize => METHOD_INITIALIZE.clone()
+        .OpenProject => METHOD_OPEN_PROJECT.clone()
+        .CloseProject => METHOD_CLOSE_PROJECT.clone()
+        .Transform => METHOD_TRANSFORM.clone()
+    }
+}
+
+priv fn TimingCollector.record(mut t: TimingCollector, identity: [u8], operation: Operation, nanoseconds: u64) {
+    let i = t.mappers.find_index({ m => m.0.view_of().eq(identity) }) ?? t.mappers.len()
+    if i == t.mappers.len() { t.mappers.push((identity.to_vec(), MapperTimings {})) }
+    match operation {
+        .Spawn => t.mappers[i].1.spawn.add(nanoseconds)
+        .Initialize => t.mappers[i].1.initialize.add(nanoseconds)
+        .OpenProject => t.mappers[i].1.open_project.add(nanoseconds)
+        .CloseProject => t.mappers[i].1.close_project.add(nanoseconds)
+        .Transform => t.mappers[i].1.transform.add(nanoseconds)
+    }
+}
+
+pub fn OperationTiming.add(mut t: OperationTiming, nanoseconds: u64) {
+    t.count += 1
+    t.nanoseconds += nanoseconds
+}
+
+/// Go `Timings`.
+pub fn Host.timings(h: Host) -> Timings needs { std.sys.Clock } {
+    std.sync.Shared.with(h.core, { h => std.sync.Mutex.with(h.timing, { mut t =>
+        let wait = if t.active_requests > 0 { t.request_wait + (std.sys.Clock.now() - t.request_wait_start) } else { t.request_wait }
+        Timings { mappers: t.mappers.clone(), request_wait_nanoseconds: wait }
+    }) })
+}
+
+/// Sends a request and waits for its answer. `push` appends the parameters.
+priv fn HostCore.ask(
+    h: HostCore,
+    identity: [u8],
+    process: std.sync.Shared<MapperProcess>,
+    operation: Operation,
+    limit: u64,
+    push: (mut Vec<u8>) -> () from { push },
+) -> jsonrpc.Message needs { std.os.Libc, std.sys.Clock, std.sys.Process } fails { ipc.CallError } {
+    let start = std.sys.Clock.now()
+    std.sync.Mutex.with(h.timing, { mut t =>
+        if t.active_requests == 0 { t.request_wait_start = start }
+        t.active_requests += 1
+    })
+    let answer = std.sync.Shared.with(process, { p =>
+        let (number, frame) = p.conn.open_request(operation.method())
+        push(mut frame.bytes)
+        try p.conn.call(operation.method(), number, move frame, limit)
+    })
+    let end = std.sys.Clock.now()
+    std.sync.Mutex.with(h.timing, { mut t =>
+        t.record(identity, operation, end - start)
+        t.active_requests -= 1
+        if t.active_requests == 0 { t.request_wait += end.saturating_sub(t.request_wait_start) }
+    })
+    match move answer { .Ok(message) => move message, .Err(error) => fail error }
+}
+
+/// The function that Go's `NewHostWithOptions` gives to `newWithDial`: starts a mapper and shakes hands.
+priv fn HostCore.dial(
+    h: HostCore,
+    mapper: Mapper,
+    locale: [u8],
+) -> Connection needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
+    let command = mapper.manifest.exec
+    if command.is_empty() { fail .Message("content mapper ${json.quoted(mapper.package)} declares no command to run") }
+    let identity = mapper.identity()
+    let name = mapper.diagnostic_name().to_vec()
+    if h.is_closing.load(.Acquire) {
+        fail .Initialize(InitializeError {
+            mapper_name: name,
+            kind: .NoResponse { timeout_seconds: INITIALIZE_TIMEOUT_SECONDS },
+        })
+    }
+    let start = std.sys.Clock.now()
+    let started = start_process(command, mapper.package_directory, ipc.Log { logger: h.options.logger.share(), name: name.clone() })
+    let spawn_time = std.sys.Clock.now() - start
+    std.sync.Mutex.with(h.timing, { mut t => t.record(identity, .Spawn, spawn_time) })
+    let process = match move started {
+        .Ok(process) => move process
+        .Err(detail) => fail .Initialize(InitializeError { mapper_name: name, kind: .ProcessStart { command: command[0].clone(), detail } })
+    }
+    let number = std.sync.next_unique_id()
+    std.sync.Mutex.with(h.live, { mut live => live.push_linear(Live { number, process: std.sync.Shared.share(process) }) })
+    // `close` either finds the process in the list, or has set this before.
+    if h.is_closing.load(.Acquire) { std.sync.Shared.with(process, { p => p.conn.cancel() }) }
+    let problem = match h.handshake(identity, process, locale) {
+        .Ok(agreed) => return Connection { process, number, position_encoding: agreed.0, diagnostic_source: agreed.1 }
+        .Err(problem) => problem
+    }
+    let kind: InitializeErrorKind = match problem {
+        .Refused(kind) => kind
+        .Failed(error) => {
+            // The end of the process is a better reason than the broken pipe that comes from it. Go looks for it
+            // without waiting, so it is up to chance there.
+            let may_have_ended = match error { .Closed { cause } => cause.is_empty(), .Write => true, _ => false }
+            if may_have_ended {
+                .ProcessExit { exit_code: std.sync.Shared.with(process, { p =>
+                    p.close()
+                    p.exit_code.load(.Acquire)
+                }) }
+            } else if error == .Canceled || error == .DeadlineExceeded { .NoResponse { timeout_seconds: INITIALIZE_TIMEOUT_SECONDS } } else { .Request { detail: error.message() } }
+        }
+    }
+    h.end_process(number, move process)
+    fail .Initialize(InitializeError { mapper_name: name, kind })
+}
+
+/// Closes a process and forgets it. Nobody may need it after this.
+priv fn HostCore.end_process(
+    h: HostCore,
+    number: u64,
+    move process: std.sync.Shared<MapperProcess>,
+) needs { std.os.Libc } {
+    std.sync.Shared.with(process, { p => p.close() })
+    release_process(move process)
+    let live: Option<Live> = std.sync.Mutex.with(h.live, { mut live =>
+        let .Some(at) = live.find_index({ l => l.number == number }) else { return .None }
+        live.try_remove(at)
+    })
+    if move live is .Some(live) {
+        let Live { process: child, .. } = move live
+        release_process(move child)
+    }
+}
+
+priv enum HandshakeProblem {
+    Refused(InitializeErrorKind)
+    Failed(ipc.CallError)
+}
+
+/// Go `handshake`.
+priv fn HostCore.handshake(
+    h: HostCore,
+    identity: [u8],
+    process: std.sync.Shared<MapperProcess>,
+    locale: [u8],
+) -> std.Result<(PositionEncoding, Vec<u8>), HandshakeProblem> needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
+    let params = InitializeParams { locale, position_encodings: [.UTF8, .UTF16] }
+    let limit = INITIALIZE_TIMEOUT_SECONDS.to_u64() * 1_000_000_000
+    let answer = h.ask(identity, process, .Initialize, limit, { mut out => params.push_to(mut out) }) catch { error =>
+        return .Err(.Failed(error))
+    }
+    let result = decode_initialize_result(answer.result_text()) catch { error =>
+        return .Err(.Refused(.InvalidResponse { detail: error.message() }))
+    }
+    let encoding: PositionEncoding = if result.position_encoding.view_of().eq("utf-8") {
+        .UTF8
+    } else if result.position_encoding.view_of().eq("utf-16") {
+        .UTF16
+    } else {
+        return .Err(.Refused(.PositionEncoding { position_encoding: result.position_encoding }))
+    }
+    let source = result.diagnostic_source
+    if stringutil.trim_space(source).is_empty() { return .Err(.Refused(.EmptyDiagnosticSource)) }
+    if is_reserved_diagnostic_source(source) { return .Err(.Refused(.ReservedDiagnosticSource { diagnostic_source: source })) }
+    .Ok((encoding, source))
+}
+
+/// Errors with such a name would look like those of TypeScript, or like the name of a file.
+priv fn is_reserved_diagnostic_source(source: [u8]) -> bool {
+    if stringutil.equate_strings(source, "typescript", true) || stringutil.equate_strings(source, "tsc", true) { return true }
+    for group in tspath.with_json(tspath.all_supported_extensions()) {
+        for extension in group { if stringutil.equate_strings(source, extension[1..], true) { return true } }
+    }
+    false
+}
+
+priv fn Tables.find_lease(t: Tables, number: u64) -> Option<u64> { t.leases.find_index({ l => l.number == number }) }
+
+/// The place of the entry of a mapper, which is made if it isn't there.
+priv fn conn_entry(mut conns: Vec<ConnEntry>, identity: [u8]) -> u64 {
+    if conns.find_index({ c => c.identity.view_of().eq(identity) }) is .Some(i) { return i }
+    conns.push_linear(ConnEntry { identity: identity.to_vec(), state: .Idle, refs: 0 })
+    conns.len() - 1
+}
+
+/// Go `connForLocked`: the place of the entry of a mapper that runs. Starts the mapper if nobody has needed it before.
+priv fn HostCore.connect(
+    h: HostCore,
+    mut conns: Vec<ConnEntry>,
+    mapper: Mapper,
+    locale: [u8],
+) -> u64 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
+    let i = conn_entry(mut conns, mapper.identity())
+    match conns[i].state {
+        .Connected(_) => return i
+        .Failed(error) => fail error.clone()
+        .Idle => {}
+    }
+    let connection = h.dial(mapper, locale) catch { error => {
+        conns[i].set_state(.Failed(error.clone()))
+        fail error
+    } }
+    conns[i].set_state(.Connected(move connection))
+    i
+}
+
+/// Go `openProjectLocked`: opens the project for one mapper of a lease, unless it is open already.
+priv fn HostCore.open_project(
+    h: HostCore,
+    mut t: Tables,
+    lease: u64,
+    mapper: u64,
+) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
+    if t.leases[lease].entries[mapper].is_opened { return }
+    let conn = h.connect(mut t.conns, t.leases[lease].spec.mappers[mapper], t.locale)?
+    let opened = h.ask_to_open(t.conns[conn], t.leases[lease], mapper)?
+    t.leases[lease].entries[mapper].opened = opened
+    t.leases[lease].entries[mapper].is_opened = true
+}
+
+priv fn HostCore.ask_to_open(
+    h: HostCore,
+    conn: ConnEntry,
+    lease: Lease,
+    place: u64,
+) -> OpenedProject needs { std.os.Libc, std.sys.Clock, std.sys.Process } fails { Error } {
+    let .Connected(connection) = conn.state else { fail .Message("content mapper host is closed") }
+    let mapper = lease.spec.mappers[place]
+    let compiler_options: Vec<u8> = []
+    push_compiler_options(mut compiler_options, lease.spec.compiler_options)
+    let params = OpenProjectParams {
+        config_file_name: lease.spec.config_file_name,
+        project_handle: lease.entries[place].project_handle,
+        options: if mapper.options is .Some(options) { options.view_of() } else { "" },
+        compiler_options,
+    }
+    let answer = h.ask(conn.identity, connection.process, .OpenProject, h.options.request_limit, { mut out => params.push_to(mut out) }) catch { error => fail .Call(error) }
+    let result = decode_open_project_result(answer.result_text()) ?? fail .Project(.MalformedResponse)
+    let is_dynamic = mapper.manifest.dynamic_config
+    if is_dynamic && result.config_identity.is_empty() { fail .Project(.MissingConfigIdentity) }
+    if !is_dynamic && result.config_identity.len() > 0 { fail .Project(.UnexpectedConfigIdentity) }
+    if !is_dynamic && result.watched_files.len() > 0 { fail .Project(.UnexpectedWatchedFiles) }
+    let opened = OpenedProject { config_identity: result.config_identity }
+    for file in result.watched_files {
+        let .Some(name) = tspath.try_rooted_path_from_absolute(file) else { fail .Project(.NonAbsoluteWatchedFile) }
+        opened.watched_files.push(name)
+    }
+    for diagnostic in result.option_diagnostics {
+        let path: Vec<OptionPathSegment> = []
+        for segment in diagnostic.path { path.push(read_path_segment(segment)?) }
+        opened.option_diagnostics.push(OptionDiagnostic {
+            mapper: place,
+            path,
+            source: connection.diagnostic_source.clone(),
+            code: diagnostic.code,
+            message_text: diagnostic.message_text.clone(),
+        })
+    }
+    opened
+}
+
+/// The name of a member or an index. `text` is valid JSON.
+priv fn read_path_segment(text: [u8]) -> OptionPathSegment fails { Error } {
+    let at = json.skip_space(text, 0)
+    let first = text[at]
+    let index = try {
+        if first == '"' { return .Property(json.read_text(text, mut at)?) }
+        if first != '-' && (first < '0' || first > '9') { fail json.SyntaxError {} }
+        json.read_int(text, mut at, 64, true)?
+    } catch { json.SyntaxError {} => fail .Project(.MalformedResponse) }
+    if index < 0 { fail .Project(.MalformedResponse) }
+    .Index(index.to_u64())
+}
+
+/// Go `closeProject`, for all mappers of a lease that have it open. Returns what went wrong.
+priv fn HostCore.close_projects(
+    h: HostCore,
+    mut t: Tables,
+    lease: u64,
+) -> Vec<Error> needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
+    let errors: Vec<Error> = []
+    for i in 0..t.leases[lease].entries.len() {
+        if !t.leases[lease].entries[i].is_opened { continue }
+        t.leases[lease].entries[i].is_opened = false
+        let identity = t.leases[lease].spec.mappers[i].identity()
+        let .Some(conn) = t.conns.find_index({ c => c.identity == identity }) else { continue }
+        let .Connected(connection) = t.conns[conn].state else { continue }
+        let params = CloseProjectParams { project_handle: t.leases[lease].entries[i].project_handle }
+        let limit = h.options.close_project_limit
+        try {
+            let _ = h.ask(identity, connection.process, .CloseProject, limit, { mut out => params.push_to(mut out) })?
+        } catch { error => errors.push(.Call(error)) }
+    }
+    errors
+}
+
+priv fn join_errors(move errors: Vec<Error>) fails { Error } { if errors.len() > 0 { fail .Joined(errors) } }
+
+/// Go `release`: drops one reference to each mapper, and takes out those that nobody needs any more. The caller ends
+/// them when `tables` is free again.
+priv fn Tables.release(mut t: Tables, identities: [Vec<u8>]) -> Vec<Connection> {
+    let unused: Vec<Connection> = Vec.new_linear()
+    for identity in identities {
+        let .Some(i) = t.conns.find_index({ c => c.identity == identity }) else { continue }
+        t.conns[i].refs -= 1
+        if t.conns[i].refs > 0 { continue }
+        if move t.conns.try_remove(i) is .Some(entry) {
+            let ConnEntry { state, .. } = move entry
+            if state.into_connection() is .Some(connection) { unused.push_linear(move connection) }
+        }
+    }
+    unused
+}
+
+priv fn HostCore.end_all(h: HostCore, move connections: Vec<Connection>) needs { std.os.Libc } {
+    // All at once, so that nobody waits for the sum of their last seconds.
+    for connection in connections.view_linear() { std.sync.Shared.with(connection.process, { p => p.conn.stop() }) }
+    connections.drain_with({ move connection =>
+        let Connection { process, number, .. } = move connection
+        h.end_process(number, move process)
+    })
+}
+
+/// Go `NewHostWithOptions`. `locale` is what Go's `Locale.String()` returns: `en` or empty for no choice, for example.
+/// Go is given a function that starts processes. Here they are always real.
+pub fn Host.new(move locale: Vec<u8>, move options: HostOptions = HostOptions {}) -> Host {
+    Host { core: std.sync.Shared.new(HostCore {
+        options,
+        timing: std.sync.Mutex.new(TimingCollector { mappers: [], active_requests: 0, request_wait_start: 0, request_wait: 0 }),
+        lifecycle: ReadWriteLock.new(),
+        is_closing: std.sync.Atomic.new(false),
+        handles: std.sync.Atomic.new(1u64),
+        live: std.sync.Mutex.new(Vec.new_linear()),
+        tables: std.sync.Mutex.new(Tables { is_closed: false, locale, conns: Vec.new_linear(), leases: [], next_project_id: 0, next_lease: 1 }),
+    }) }
+}
+
+/// Another handle of the same host.
+pub fn Host.share(h: Host) -> Host {
+    std.sync.Shared.with(h.core, { h => let _ = h.handles.fetch_add(1, .Relaxed) })
+    Host { core: std.sync.Shared.share(h.core) }
+}
+
+/// Gives up this handle. The last one closes the host. Projects may still be there; they are closed then.
+pub fn Host.release(move h: Host) needs { std.os.Libc } {
+    if std.sync.Shared.with(h.core, { h => h.handles.fetch_sub(1, .AcqRel) }) == 1 { h.close() }
+    let Host { core } = move h
+    release_core(move core)
+}
+
+priv fn release_core(move core: std.sync.Shared<HostCore>) {
+    std.sync.Shared.release_with(move core, { move h =>
+        let HostCore { options, timing, live, tables, .. } = move h
+        let HostOptions { logger, .. } = move options
+        logger.release()
+        std.sync.Mutex.into_inner(move timing)
+        // A host that nobody can reach any more was closed, so both lists are empty.
+        std.sync.Mutex.into_inner(move live).drain_with({ move l =>
+            let Live { process, .. } = move l
+            release_process(move process)
+        })
+        let Tables { conns, .. } = std.sync.Mutex.into_inner(move tables)
+        conns.drain_with({ move entry =>
+            let ConnEntry { state, .. } = move entry
+            forget(state.into_connection())
+        })
+    })
+}
+
+priv fn ConnEntry.set_state(mut c: ConnEntry, move state: ConnState) { forget(std.mem.replace(mut c.state, move state).into_connection()) }
+
+priv fn ConnState.into_connection(move state: ConnState) -> Option<Connection> { if move state is .Connected(connection) { .Some(move connection) } else { .None } }
+
+priv fn forget(move connection: Option<Connection>) {
+    if move connection is .Some(given) {
+        let Connection { process, .. } = move given
+        release_process(move process)
+    }
+}
+
+/// Go `Close`: ends every mapper, also while other threads wait for answers. They get an error at once. Every later
+/// question fails.
+pub fn Host.close(h: Host) needs { std.os.Libc } {
+    std.sync.Shared.with(h.core, { h =>
+        h.is_closing.store(true, .Release)
+        std.sync.Mutex.with(h.live, { mut live => for l in live.view_linear() { std.sync.Shared.with(l.process, { p => p.conn.cancel() }) } })
+        h.lifecycle.start_writing()
+        let conns = std.sync.Mutex.with(h.tables, { mut t =>
+            t.is_closed = true
+            t.leases.clear()
+            std.mem.replace(mut t.conns, Vec.new_linear())
+        })
+        h.end_all(take_connections(move conns))
+        h.lifecycle.stop_writing()
+    })
+}
+
+priv fn take_connections(move conns: Vec<ConnEntry>) -> Vec<Connection> {
+    let result: Vec<Connection> = Vec.new_linear()
+    conns.drain_with({ move entry =>
+        let ConnEntry { state, .. } = move entry
+        if state.into_connection() is .Some(connection) { result.push_linear(move connection) }
+    })
+    result
+}
+
+/// Go `SetLocale`. Mappers write messages in this language. Another one ends those that run; they start again when
+/// somebody needs them. Waits until no thread waits for an answer.
+pub fn Host.set_locale(h: Host, locale: [u8]) needs { std.os.Libc } {
+    std.sync.Shared.with(h.core, { h =>
+        h.lifecycle.start_writing()
+        let unused = std.sync.Mutex.with(h.tables, { mut t =>
+            let unused: Vec<Connection> = Vec.new_linear()
+            if t.is_closed || t.locale.view_of().eq(locale) { return move unused }
+            t.locale = locale.to_vec()
+            for i in 0..t.conns.len() {
+                let before = std.mem.replace(mut t.conns[i].state, .Idle)
+                if before.into_connection() is .Some(connection) { unused.push_linear(move connection) }
+            }
+            for i in 0..t.leases.len() { for j in 0..t.leases[i].entries.len() { t.leases[i].entries[j].is_opened = false } }
+            move unused
+        })
+        h.end_all(move unused)
+        h.lifecycle.stop_writing()
+    })
+}
+
+/// Go `Project`: the project for `spec`, or `.None` if the host is closed. Every project must be released.
+pub fn Host.project(h: Host, spec: ProjectSpec) -> Option<Project> {
+    let .Some(lease) = std.sync.Shared.with(h.core, { h =>
+        h.lifecycle.start_reading()
+        let lease = std.sync.Mutex.with(h.tables, { mut t => t.acquire_lease(spec) })
+        h.lifecycle.stop_reading()
+        lease
+    }) else { return .None }
+    .Some(Project { core: std.sync.Shared.share(h.core), lease, is_released: std.sync.Atomic.new(false) })
+}
+
+/// Adds a use of the lease for `spec`, which is made if there is none. Returns its number, or `.None` if the host is
+/// closed.
+priv fn Tables.acquire_lease(mut t: Tables, spec: ProjectSpec) -> Option<u64> {
+    if t.is_closed { return .None }
+    if t.leases.find_index({ l => l.spec.key == spec.key && l.spec.config_file_name == spec.config_file_name }) is .Some(i) {
+        t.leases[i].refs += 1
+        return .Some(t.leases[i].number)
+    }
+    let entries: Vec<ProjectEntry> = []
+    for i in 0..spec.mappers.len() {
+        let identity = spec.mappers[i].identity()
+        let conn = conn_entry(mut t.conns, identity)
+        t.conns[conn].refs += 1
+        identity.push_bytes(":${t.next_project_id}")
+        t.next_project_id += 1
+        entries.push(ProjectEntry { project_handle: identity, static_identity: [], is_opened: false, opened: OpenedProject {} })
+    }
+    let number = t.next_lease
+    t.next_lease += 1
+    t.leases.push(Lease { number, spec: spec.clone(), entries, refs: 1 })
+    .Some(number)
+}
+
+/// Go `Acquire`: keeps the processes of `mappers` alive between projects, but starts none.
+pub fn Host.acquire(h: Host, mappers: [Mapper]) -> Acquisition {
+    let identities: Vec<Vec<u8>> = []
+    for mapper in mappers {
+        let identity = mapper.identity()
+        if !identities.contains(identity) { identities.push(identity) }
+    }
+    std.sync.Shared.with(h.core, { h => std.sync.Mutex.with(h.tables, { mut t =>
+        if t.is_closed {
+            identities.clear()
+            return
+        }
+        for identity in identities {
+            let i = conn_entry(mut t.conns, identity)
+            t.conns[i].refs += 1
+        }
+    }) })
+    Acquisition { core: std.sync.Shared.share(h.core), identities }
+}
+
+/// What `Host.acquire` keeps. It ends with `release`.
+pub struct Acquisition {
+    priv core: std.sync.Shared<HostCore>
+    priv identities: Vec<Vec<u8>>
+}
+
+pub fn Acquisition.release(move a: Acquisition) needs { std.os.Libc } {
+    let Acquisition { core, identities } = move a
+    std.sync.Shared.with(core, { h => h.end_all(std.sync.Mutex.with(h.tables, { mut t => t.release(identities) })) })
+    release_core(move core)
+}
+
+/// Go `Transform`: one file with one mapper, outside of any project.
+pub fn Host.transform(
+    h: Host,
+    mapper: Mapper,
+    request: Request,
+) -> Result needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
+    let .Some(project) = h.project(ProjectSpec.new([], [mapper.clone()], core.CompilerOptions {})) else { fail .Message("content mapper project is closed") }
+    let result = try project.transform(.Some(0), request)
+    project.discard()
+    unwrap(move result)?
+}
+
+/// Go `Project`: the content mappers of one config. Threads can share it.
+pub struct Project {
+    priv core: std.sync.Shared<HostCore>
+    priv lease: u64
+    priv is_released: std.sync.Atomic<bool>
+}
+
+priv fn unwrap<T>(move result: std.Result<T, Error>) -> T fails { Error } { match move result { .Ok(value) => value, .Err(error) => fail error } }
+
+/// Go `Refresh`: makes the mappers read the configuration again when they are asked the next time.
+pub fn Project.refresh(p: Project) needs { std.os.Libc, std.sys.Clock, std.sys.Process } fails { Error } {
+    join_errors(std.sync.Shared.with(p.core, { h => h.refresh(p.lease) }))?
+}
+
+priv fn HostCore.refresh(h: HostCore, number: u64) -> Vec<Error> needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
+    h.lifecycle.start_reading()
+    defer h.lifecycle.stop_reading()
+    std.sync.Mutex.with(h.tables, { mut t => if t.find_lease(number) is .Some(lease) { h.close_projects(mut t, lease) } else { [] } })
+}
+
+/// Go `Identities`: a fingerprint for each mapper with all of its configuration.
+pub fn Project.identities(
+    p: Project,
+) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
+    unwrap(std.sync.Shared.with(p.core, { h => try h.identities(p.lease) }))?
+}
+
+priv fn HostCore.identities(h: HostCore, number: u64) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
+    h.lifecycle.start_reading()
+    defer h.lifecycle.stop_reading()
+    std.sync.Mutex.with(h.tables, { mut t =>
+        let identities: Vec<Vec<u8>> = []
+        let .Some(lease) = t.find_lease(number) else { return identities }
+        for i in 0..t.leases[lease].entries.len() { identities.push(h.identity(mut t, lease, i)?) }
+        identities
+    })
+}
+
+/// Go `Identity`: the fingerprint for the mapper at a place in the spec. It is empty if the project is closed, and for
+/// a mapper of another project, which has no place.
+pub fn Project.identity(
+    p: Project,
+    mapper: Option<u64>,
+) -> Vec<u8> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
+    unwrap(std.sync.Shared.with(p.core, { h => try h.identity_at(p.lease, mapper) }))?
+}
+
+priv fn HostCore.identity_at(
+    h: HostCore,
+    number: u64,
+    mapper: Option<u64>,
+) -> Vec<u8> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
+    h.lifecycle.start_reading()
+    defer h.lifecycle.stop_reading()
+    std.sync.Mutex.with(h.tables, { mut t =>
+        let .Some(lease) = t.find_lease(number) else { return [] }
+        if mapper is .Some(i) && i < t.leases[lease].entries.len() { h.identity(mut t, lease, i)? } else { [] }
+    })
+}
+
+priv fn HostCore.identity(
+    h: HostCore,
+    mut t: Tables,
+    lease: u64,
+    i: u64,
+) -> Vec<u8> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
+    if t.leases[lease].spec.mappers[i].manifest.dynamic_config {
+        h.open_project(mut t, lease, i)?
+        let l = t.leases[lease]
+        return l.spec.mappers[i].combined_identity(l.entries[i].opened.config_identity, l.spec.compiler_options)
+    }
+    if t.leases[lease].entries[i].static_identity.is_empty() {
+        let identity = t.leases[lease].spec.mappers[i].static_identity(t.leases[lease].spec.compiler_options)
+        t.leases[lease].entries[i].static_identity = identity
+    }
+    t.leases[lease].entries[i].static_identity.clone()
+}
+
+/// Go `WatchedFiles`: the files that the configuration of the mappers comes from, sorted.
+pub fn Project.watched_files(p: Project) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
+    let files = unwrap(std.sync.Shared.with(p.core, { h => try h.watched_files(p.lease) }))?
+    files.sort()
+    files.dedup()
+    files
+}
+
+priv fn HostCore.watched_files(h: HostCore, number: u64) -> Vec<Vec<u8>> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
+    h.lifecycle.start_reading()
+    defer h.lifecycle.stop_reading()
+    std.sync.Mutex.with(h.tables, { mut t =>
+        let files: Vec<Vec<u8>> = []
+        let .Some(lease) = t.find_lease(number) else { return files }
+        for i in 0..t.leases[lease].entries.len() {
+            if t.leases[lease].spec.mappers[i].manifest.dynamic_config { h.open_project(mut t, lease, i)? }
+            files.append_cloned(t.leases[lease].entries[i].opened.watched_files)
+        }
+        files
+    })
+}
+
+/// Go `Diagnostics`: what the mappers that have the project open say about their options.
+pub fn Project.diagnostics(p: Project) -> Vec<OptionDiagnostic> {
+    std.sync.Shared.with(p.core, { h =>
+        h.lifecycle.start_reading()
+        defer h.lifecycle.stop_reading()
+        std.sync.Mutex.with(h.tables, { mut t =>
+            let diagnostics: Vec<OptionDiagnostic> = []
+            let .Some(lease) = t.find_lease(p.lease) else { return diagnostics }
+            for entry in t.leases[lease].entries { if entry.is_opened { diagnostics.append_cloned(entry.opened.option_diagnostics) } }
+            diagnostics
+        })
+    })
+}
+
+/// Go `Transform`: turns a file into TypeScript with the mapper at a place in the spec. That fails for a mapper of
+/// another project, which has no place. Several threads can wait here at the same time.
+pub fn Project.transform(
+    p: Project,
+    mapper: Option<u64>,
+    request: Request,
+) -> Result needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
+    unwrap(std.sync.Shared.with(p.core, { h =>
+        h.lifecycle.start_reading()
+        let result = try h.transform(p.lease, mapper, request)
+        h.lifecycle.stop_reading()
+        move result
+    }))?
+}
+
+/// What a transform needs from the tables, so that they are free while it waits.
+priv struct Target {
+    priv process: std.sync.Shared<MapperProcess>
+    priv identity: Vec<u8>
+    priv project_handle: Vec<u8>
+    priv position_encoding: PositionEncoding
+    priv diagnostic_source: Vec<u8>
+}
+
+priv fn HostCore.transform(
+    h: HostCore,
+    lease: u64,
+    mapper: Option<u64>,
+    request: Request,
+) -> Result needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
+    let target = std.sync.Mutex.with(h.tables, { mut t => h.target(mut t, lease, mapper)? })
+    let params = TransformParams { file_name: request.file_name, content: request.content, project_handle: target.project_handle }
+    let answer = try h.ask(target.identity, target.process, .Transform, h.options.request_limit, { mut out => params.push_to(mut out) })
+    let Target { process, position_encoding, diagnostic_source, .. } = move target
+    release_process(move process)
+    match answer {
+        .Ok(answer) => read_transform_answer(answer.result_text(), request.content, position_encoding, diagnostic_source) catch { error => fail error.in_transform(.Response) }
+        .Err(error) => fail Error.Call(error).in_transform(.Request)
+    }
+}
+
+priv fn HostCore.target(
+    h: HostCore,
+    mut t: Tables,
+    lease_number: u64,
+    place: Option<u64>,
+) -> Target needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } fails { Error } {
+    let .Some(lease) = t.find_lease(lease_number) else { fail .Message("content mapper project is closed") }
+    let .Some(mapper) = place else { fail .Message("content mapper project is closed") }
+    if mapper >= t.leases[lease].entries.len() { fail .Message("content mapper project is closed") }
+    h.open_project(mut t, lease, mapper) catch { error => {
+        let kind: TransformErrorKind = if error.to_initialize().is_some() { .Initialize } else { .Project }
+        fail error.in_transform(kind)
+    } }
+    let conn = h.connect(mut t.conns, t.leases[lease].spec.mappers[mapper], t.locale) catch { error => fail error.in_transform(.Initialize) }
+    let .Connected(connection) = t.conns[conn].state else { fail .Message("content mapper host is closed") }
+    Target {
+        process: std.sync.Shared.share(connection.process),
+        identity: t.conns[conn].identity.clone(),
+        project_handle: t.leases[lease].entries[mapper].project_handle.clone(),
+        position_encoding: connection.position_encoding,
+        diagnostic_source: connection.diagnostic_source.clone(),
+    }
+}
+
+/// Go `Close`: the first call gives up this handle's part of the project. The last handle closes it for the mappers,
+/// and ends the mappers that nobody else needs.
+pub fn Project.close(p: Project) needs { std.os.Libc, std.sys.Clock, std.sys.Process } fails { Error } { join_errors(p.finish())? }
+
+/// `close`, with what went wrong for each mapper.
+pub fn Project.finish(p: Project) -> Vec<Error> needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
+    if p.is_released.swap(true, .AcqRel) { return [] }
+    std.sync.Shared.with(p.core, { h =>
+        h.lifecycle.start_reading()
+        let (errors, unused) = std.sync.Mutex.with(h.tables, { mut t => h.release_lease(mut t, p.lease) })
+        h.end_all(move unused)
+        h.lifecycle.stop_reading()
+        errors
+    })
+}
+
+priv fn HostCore.release_lease(
+    h: HostCore,
+    mut t: Tables,
+    number: u64,
+) -> (Vec<Error>, Vec<Connection>) needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
+    let .Some(lease) = t.find_lease(number) else { return ([], Vec.new_linear()) }
+    t.leases[lease].refs -= 1
+    if t.leases[lease].refs > 0 { return ([], Vec.new_linear()) }
+    let errors = h.close_projects(mut t, lease)
+    let identities = [mapper.identity() for mapper in t.leases[lease].spec.mappers]
+    t.leases.try_remove(lease)
+    (errors, t.release(identities))
+}
+
+/// `close`, and gives up the handle.
+pub fn Project.release(move p: Project) needs { std.os.Libc, std.sys.Clock, std.sys.Process } fails { Error } {
+    let errors = p.finish()
+    let Project { core, .. } = move p
+    release_core(move core)
+    join_errors(errors)?
+}
+
+/// `release` for a caller that has nobody to tell about errors, like Go's `defer project.Close()`.
+pub fn Project.discard(move p: Project) needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
+    p.finish()
+    let Project { core, .. } = move p
+    release_core(move core)
+}

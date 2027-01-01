@@ -1,0 +1,129 @@
+namespace tsoptions
+
+/// Go's `any` for the values of options and of JSON.
+pub enum Value {
+    Null
+    Bool(bool)
+    Number(f64)
+    Int(i64) // a number of the command line
+    String(Vec<u8>)
+    Array(Vec<Value>)
+    NilArray // Go's nil slice, which a list of nulls becomes. It isn't `Null`, and JSON writes it as `[]`.
+    Object(core.ByteMap<Value>)
+    Enum(i32) // Go's constant for one of the names that the option takes
+    Missing // Go's `struct{}{}` for a file without a value. JSON writes it as `{}`.
+}
+
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+pub fn Value.is_list(v: Value) -> bool { v is .Array(_) | .NilArray }
+
+/// The elements of a list that isn't nil.
+pub fn Value.elements(v: Value) -> Option<[Value]> { if v is .Array(list) { .Some(list.view_of()) } else { .None } }
+
+/// The value of `key`, if this is an object that has it.
+pub fn Value.get(v: Value, key: str) -> Option<view Value> {
+    let .Object(map) = v else { return .None }
+    .Some(map.value_at(map.find(key)?))
+}
+
+/// Puts a member into an object.
+pub fn Value.set(mut v: Value, key: str, move member: Value) {
+    let taken = std.mem.replace(mut v, .Null)
+    if move taken is .Object(map) {
+        map.insert(key, move member)
+        v = .Object(map)
+    }
+}
+
+/// Go `normalizeJsonValue`: no list is nil.
+pub fn Value.normalize(mut v: Value) {
+    match v {
+        .NilArray => { v = .Array([]) }
+        .Array(_) => {
+            let list = std.mem.replace(mut v, .Null)
+            if move list is .Array(items) {
+                for item in mut items { item.normalize() }
+                v = .Array(items)
+            }
+        }
+        .Object(_) => {
+            let object = std.mem.replace(mut v, .Null)
+            if move object is .Object(map) {
+                for i in 0..map.len() {
+                    let member = map.take_value_at(i, .Null)
+                    member.normalize()
+                    map.set_value_at(i, move member)
+                }
+                v = .Object(map)
+            }
+        }
+        _ => ()
+    }
+}
+
+pub fn Value.has(v: Value, key: str) -> bool { v is .Object(map) && map.contains(key) }
+
+/// Go's `v == nil || v == false || v == float64(0) || v == ""`.
+pub fn Value.is_falsy(v: Value) -> bool {
+    match v {
+        .Null => true
+        .Bool(b) => !b
+        .Number(n) => n == 0.0
+        .String(s) => s.is_empty()
+        _ => false
+    }
+}
+
+/// Go `json.Marshal`. `.None` for a number that JSON doesn't have.
+pub fn Value.to_json(v: Value) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    if push_json(mut out, v, .None, 0) { .Some(out) } else { .None }
+}
+
+/// Go `json.MarshalIndentWrite`. With `indent`, each value has a line of its own.
+priv fn push_json(mut out: Vec<u8>, v: Value, indent: Option<str>, depth: u64) -> bool {
+    match v {
+        .Null => { out.push_str("null") }
+        .Bool(b) => { out.push_str(if b { "true" } else { "false" }) }
+        .Int(n) => { out.push_i64(n) }
+        .Enum(n) => { out.push_i64(n.to_i64()) }
+        .Number(n) => {
+            if !n.is_finite() { return false }
+            if n == 0.0 && n.to_bits() != 0 { out.push_byte('-') } // JavaScript writes 0
+            out.push_bytes(jsnum.spell(n).bytes())
+        }
+        .String(s) => { json.push_string(mut out, s) }
+        .NilArray => { out.push_str("[]") }
+        .Missing => { out.push_str("{}") }
+        .Array(list) => {
+            out.push_byte('[')
+            for i in 0..list.len() {
+                if i > 0 { out.push_byte(',') }
+                push_line(mut out, indent, depth + 1)
+                if !push_json(mut out, list[i], indent, depth + 1) { return false }
+            }
+            if list.len() > 0 { push_line(mut out, indent, depth) }
+            out.push_byte(']')
+        }
+        .Object(map) => {
+            out.push_byte('{')
+            for i in 0..map.len() {
+                if i > 0 { out.push_byte(',') }
+                push_line(mut out, indent, depth + 1)
+                json.push_string(mut out, map.key_at(i))
+                out.push_byte(':')
+                if indent.is_some() { out.push_byte(' ') }
+                if !push_json(mut out, map.value_at(i), indent, depth + 1) { return false }
+            }
+            if map.len() > 0 { push_line(mut out, indent, depth) }
+            out.push_byte('}')
+        }
+    }
+    true
+}
+
+priv fn push_line(mut out: Vec<u8>, indent: Option<str>, depth: u64) {
+    let .Some(text) = indent else { return }
+    out.push_byte('\n')
+    for _ in 0..depth { out.push_str(text) }
+}

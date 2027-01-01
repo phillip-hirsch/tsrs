@@ -1,0 +1,150 @@
+namespace parser
+
+@derive(Copy)
+priv struct EntityNameOptions {
+    pub allow_reserved_words: bool = false
+    pub allow_private_name: bool = false
+}
+
+pub fn Parser.parse_entity_name(
+    mut p: Parser,
+    options: EntityNameOptions,
+    diagnostic_message: Option<diagnostics.Message>
+) -> ast.NodeId {
+    let pos = p.node_pos()
+    let entity = if options.allow_reserved_words {
+        p.parse_identifier_name_with_diagnostic(diagnostic_message)
+    } else {
+        p.parse_identifier_with_diagnostic(diagnostic_message, .None)
+    }
+    while p.parse_optional(.DotToken) {
+        if p.token == .LessThanToken {
+            // The entity is part of a JSDoc-style generic. We will use the gap between `typeName` and
+            // `typeArguments` to report it as a grammar error in the checker.
+            break
+        }
+        let right = p.parse_right_side_of_dot(.{
+            allow_identifier_names: options.allow_reserved_words,
+            allow_private_identifiers: options.allow_private_name,
+            allow_unicode_escape_sequence_in_identifier_name: true,
+        })
+        let node = p.ast.new_qualified_name(entity, right)
+        entity = p.finish_node(node, pos)
+    }
+    entity
+}
+
+@derive(Copy)
+priv struct RightSideOfDotOptions {
+    pub allow_identifier_names: bool = false
+    pub allow_private_identifiers: bool = false
+    pub allow_unicode_escape_sequence_in_identifier_name: bool = false
+}
+
+priv const ANY_NAME: RightSideOfDotOptions = RightSideOfDotOptions {
+    allow_identifier_names: true,
+    allow_private_identifiers: true,
+    allow_unicode_escape_sequence_in_identifier_name: true,
+}
+
+pub fn Parser.parse_right_side_of_dot(mut p: Parser, options: RightSideOfDotOptions) -> ast.NodeId {
+    // Technically a keyword is valid here as all identifiers and keywords are identifier names.
+    // However, often we'll encounter this in error situations when the identifier or keyword
+    // is actually starting another valid construct.
+    //
+    // So, we check for the following specific case:
+    //
+    //      name.
+    //      identifierOrKeyword identifierNameOrKeyword
+    //
+    // Note: the newlines are important here.  For example, if that above code
+    // were rewritten into:
+    //
+    //      name.identifierOrKeyword
+    //      identifierNameOrKeyword
+    //
+    // Then we would consider it valid.  That's because ASI would take effect and
+    // the code would be implicitly: "name.identifierOrKeyword; identifierNameOrKeyword".
+    // In the first case though, ASI will not take effect because there is not a
+    // line terminator after the identifier or keyword.
+    if p.has_preceding_line_break()
+        && token_is_identifier_or_keyword(p.token)
+        && p.next_on_line_is(token_is_identifier_or_keyword)
+    {
+        // Report that we need an identifier.  However, report it right after the dot,
+        // and not on the next token.  This is because the next token might actually
+        // be an identifier and the error would be quite confusing.
+        let pos = p.node_pos()
+        p.parse_error_at(pos, pos, diagnostics.IDENTIFIER_EXPECTED, [])
+        return p.create_missing_identifier()
+    }
+    if p.token == .PrivateIdentifier {
+        let node = p.parse_private_identifier()
+        if options.allow_private_identifiers { return node }
+        let pos = p.node_pos()
+        p.parse_error_at(pos, pos, diagnostics.IDENTIFIER_EXPECTED, [])
+        return p.create_missing_identifier()
+    }
+    if options.allow_identifier_names {
+        if options.allow_unicode_escape_sequence_in_identifier_name { return p.parse_identifier_name() }
+        return p.parse_identifier_name_error_on_unicode_escape_sequence()
+    }
+    let save_has_await_identifier = p.statement_has_await_identifier
+    let id = p.parse_identifier()
+    p.statement_has_await_identifier = save_has_await_identifier
+    id
+}
+
+pub fn Parser.new_identifier(mut p: Parser, text: core.Text) -> ast.NodeId {
+    p.identifier_count += 1
+    if text.count == 5 && p.ast.raw_bytes(text).eq("await") { p.statement_has_await_identifier = true }
+    p.ast.new_identifier(text)
+}
+
+@cold
+pub fn Parser.create_missing_identifier(mut p: Parser) -> ast.NodeId {
+    p.create_missing_identifier_at(p.node_pos())
+}
+
+@cold
+pub fn Parser.create_missing_identifier_at(mut p: Parser, pos: u32) -> ast.NodeId {
+    let node = p.new_identifier(core.Text.EMPTY)
+    p.finish_node_with_end(node, pos, pos)
+}
+
+pub fn Parser.parse_private_identifier(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let text = p.token_value()
+    p.next_token()
+    let node = p.ast.new_private_identifier(text)
+    p.finish_node(node, pos)
+}
+
+pub fn Parser.parse_property_name(mut p: Parser) -> ast.NodeId {
+    let save_has_await_identifier = p.statement_has_await_identifier
+    let prop = p.parse_property_name_worker(true)
+    p.statement_has_await_identifier = save_has_await_identifier
+    prop
+}
+
+priv fn Parser.parse_property_name_worker(mut p: Parser, allow_computed_property_names: bool) -> ast.NodeId {
+    if p.token is .StringLiteral | .NumericLiteral | .BigIntLiteral { return p.parse_literal_expression() }
+    if allow_computed_property_names && p.token == .OpenBracketToken { return p.parse_computed_property_name() }
+    if p.token == .PrivateIdentifier { return p.parse_private_identifier() }
+    p.parse_identifier_name()
+}
+
+priv fn Parser.parse_computed_property_name(mut p: Parser) -> ast.NodeId {
+    // PropertyName [Yield]:
+    //      LiteralPropertyName
+    //      ComputedPropertyName[?Yield]
+    let pos = p.node_pos()
+    p.parse_expected(.OpenBracketToken)
+    // We parse any expression (including a comma expression). But the grammar
+    // says that only an assignment expression is allowed, so the grammar checker
+    // will error if it sees a comma expression.
+    let expression = p.parse_expression_allow_in()
+    p.parse_expected(.CloseBracketToken)
+    let node = p.ast.new_computed_property_name(expression)
+    p.finish_node(node, pos)
+}

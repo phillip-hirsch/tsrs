@@ -1,0 +1,189 @@
+namespace printer
+
+@inline(always)
+pub fn Printer.write_text(mut p: Printer, text: [u8]) { p.writer.write(text, p.write_kind) }
+
+@inline(always)
+pub fn Printer.write_punctuation(mut p: Printer, text: str) { p.writer.write_token(text, .Punctuation) }
+
+@inline(always)
+pub fn Printer.write_operator(mut p: Printer, text: str) { p.writer.write_token(text, .Operator) }
+
+@inline(always)
+pub fn Printer.write_keyword(mut p: Printer, text: str) { p.writer.write_token(text, .Keyword) }
+
+@inline(always)
+pub fn Printer.write_space(mut p: Printer) { p.writer.write_token(" ", .Space) }
+
+@inline(always)
+pub fn Printer.write_line(mut p: Printer) { p.writer.write_line() }
+
+pub fn Printer.write_line_repeat(mut p: Printer, count: u32) { for _ in 0..count { p.write_line() } }
+
+/// Go `writeLines`, which splits the text at line breaks and takes away the white space that all lines start with.
+pub fn Printer.write_lines(mut p: Printer, text: [u8]) {
+    let lines = split_lines(text)
+    let indentation = guess_indentation(text, lines)
+    for line in lines {
+        let line = text[line.pos.to_u64() + if line.pos == line.end { 0 } else { indentation }..line.end.to_u64()]
+        if line.len() > 0 {
+            p.write_line()
+            p.write_text(line)
+        }
+    }
+}
+
+priv fn split_lines(text: [u8]) -> Vec<core.TextRange> {
+    let lines: Vec<core.TextRange> = []
+    let start: u64 = 0
+    let pos: u64 = 0
+    while pos < text.len() {
+        let b = text[pos]
+        pos += 1
+        if b != '\n' && b != '\r' { continue }
+        lines.push(core.new_text_range(start.to_u32(), (pos - 1).to_u32()))
+        if b == '\r' && pos < text.len() && text[pos] == '\n' { pos += 1 }
+        start = pos
+    }
+    if start < text.len() { lines.push(core.new_text_range(start.to_u32(), text.len().to_u32())) }
+    lines
+}
+
+/// Go's `MAX_SMI_X86`. Go counts no further, and takes lines that all have so much white space for lines without any.
+priv const MAX_INDENTATION: u64 = 0x3FFF_FFFF
+
+priv fn guess_indentation(text: [u8], lines: [core.TextRange]) -> u64 {
+    let indentation: u64 = MAX_INDENTATION
+    for line in lines {
+        let line = text[line.pos.to_u64()..line.end.to_u64()]
+        if line.is_empty() { continue }
+        let i: u64 = 0
+        while i < line.len() && i < indentation {
+            let (ch, size) = stringutil.decode_rune(line[i..])
+            if !stringutil.is_white_space_like(ch) { break }
+            i += size
+        }
+        indentation = std.num.min(indentation, i)
+        if indentation == 0 { return 0 }
+    }
+    if indentation == MAX_INDENTATION { 0 } else { indentation }
+}
+
+@inline(always)
+pub fn Printer.write_trailing_semicolon(mut p: Printer) { p.writer.write_trailing_semicolon() }
+
+@inline(always)
+pub fn Printer.increase_indent(mut p: Printer) { p.writer.increase_indent() }
+
+@inline(always)
+pub fn Printer.decrease_indent(mut p: Printer) { p.writer.decrease_indent() }
+
+pub fn Printer.increase_indent_if(mut p: Printer, indent_requested: bool) { if indent_requested { p.increase_indent() } }
+
+pub fn Printer.decrease_indent_if(mut p: Printer, indent_requested: bool) { if indent_requested { p.decrease_indent() } }
+
+pub fn Printer.write_line_or_space(mut p: Printer, e: EmitContext, f: ast.ForestReader, parent_node: ast.NodeId, prev_child_node: ast.NodeId, next_child_node: ast.NodeId) {
+    if e.emit_flags(parent_node) & EmitFlags.SingleLine != 0 {
+        p.write_space()
+    } else if p.options.preserve_source_newlines {
+        let lines = p.get_lines_between_nodes(e, f, parent_node, prev_child_node, next_child_node)
+        if lines > 0 { p.write_line_repeat(lines) } else { p.write_space() }
+    } else {
+        p.write_line()
+    }
+}
+
+pub fn Printer.write_lines_and_indent(mut p: Printer, line_count: u32, write_space_if_not_indenting: bool) {
+    if line_count > 0 {
+        p.increase_indent()
+        p.write_line_repeat(line_count)
+    } else if write_space_if_not_indenting {
+        p.write_space()
+    }
+}
+
+pub fn Printer.write_line_separators_and_indent_before(mut p: Printer, e: EmitContext, f: ast.ForestReader, node: ast.NodeId, parent: ast.NodeId) -> bool {
+    if p.options.preserve_source_newlines {
+        let leading_newlines = p.get_leading_line_terminator_count(e, f, parent, .Some(node), ListFormat.None)
+        if leading_newlines > 0 {
+            p.write_lines_and_indent(lines_or_zero(leading_newlines), false)
+            return true
+        }
+    }
+    false
+}
+
+pub fn Printer.write_line_separators_after(mut p: Printer, e: EmitContext, f: ast.ForestReader, node: ast.NodeId, parent: ast.NodeId) {
+    if p.options.preserve_source_newlines {
+        let trailing_newlines = p.get_closing_line_terminator_count(e, f, parent, .Some(node), ListFormat.None, core.TextRange.UNDEFINED)
+        p.write_line_repeat(trailing_newlines)
+    }
+}
+
+/// Go `writeCommentRangeWorker` for a comment that may have several lines.
+priv fn write_multi_line_comment(mut w: TextWriter, text: [u8], line_map: [u32], first_line: u64, loc: core.TextRange) {
+    let start = loc.pos.to_u64()
+    let loc_end = loc.end.to_u64()
+    let first_comment_line_indent: Option<u32> = .None
+    let pos = start
+    let current_line = first_line
+    while pos < loc_end {
+        let next_line_start = if current_line + 1 == line_map.len() { text.len() + 1 } else { line_map[current_line + 1].to_u64() }
+
+        if pos != start {
+            // If we are not emitting first line, we need to write the spaces to adjust the alignment
+            let first_indent = first_comment_line_indent ?? calculate_indent(text, line_map[first_line].to_u64(), start)
+            first_comment_line_indent = .Some(first_indent)
+
+            // These are number of spaces writer is going to write at current indent
+            let current_writer_indent_spacing = w.get_indent() * DEFAULT_INDENT_SIZE
+
+            // Number of spaces we want to be writing
+            // eg: Assume writer indent
+            // module m {
+            //         /* starts at character 9 this is line 1
+            //    * starts at character pos 4 line                        --1  = 8 - 8 + 3
+            //   More left indented comment */                            --2  = 8 - 8 + 2
+            //     class c { }
+            // }
+            // module m {
+            //     /* this is line 1 -- Assume current writer indent 8
+            //      * line                                                --3 = 8 - 4 + 5
+            //            More right indented comment */                  --4 = 8 - 4 + 11
+            //     class c { }
+            // }
+            let spaces_to_emit = (current_writer_indent_spacing + calculate_indent(text, pos, next_line_start)).saturating_sub(first_indent)
+            // This writes them as Go does in pieces. If there are none, it writes an empty string.
+            let spaces: Vec<u8> = Vec.filled(spaces_to_emit.to_u64(), ' ')
+            w.raw_write(spaces)
+        }
+
+        // Write the comment line text
+        let end = std.num.min(loc_end, next_line_start)
+        if pos < end { end = scanner.line_end_before(text, pos, end) }
+        let current_line_text = stringutil.trim_space(text[pos..end])
+        if current_line_text.len() > 0 {
+            w.write(current_line_text, .Comment)
+            if end != loc_end { w.write_line() }
+        } else {
+            // Empty string - make sure we write empty line
+            w.write_line_force(true)
+        }
+
+        pos = next_line_start
+        current_line += 1
+    }
+}
+
+priv fn calculate_indent(text: [u8], start: u64, end: u64) -> u32 {
+    let indent: u32 = 0
+    let pos = start
+    while pos < end {
+        let (ch, size) = stringutil.decode_rune(text[pos..])
+        if !stringutil.is_white_space_single_line(ch) { break }
+        // Tabs = TabSize = indent size and go to next tabStop
+        indent += if ch == '\t' { DEFAULT_INDENT_SIZE - indent % DEFAULT_INDENT_SIZE } else { 1 }
+        pos += size
+    }
+    indent
+}

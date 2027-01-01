@@ -1,0 +1,393 @@
+namespace parser
+
+pub fn Parser.parse_class_declaration(
+    mut p: Parser,
+    pos: u32,
+    jsdoc: u32,
+    modifiers: Option<ast.ListId>
+) -> ast.NodeId {
+    p.parse_class_declaration_or_expression(pos, jsdoc, modifiers, .ClassDeclaration)
+}
+
+pub fn Parser.parse_class_expression(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let jsdoc = p.jsdoc_scanner_info()
+    p.parse_class_declaration_or_expression(pos, jsdoc, .None, .ClassExpression)
+}
+
+pub fn Parser.parse_class_declaration_or_expression(
+    mut p: Parser,
+    pos: u32,
+    jsdoc: u32,
+    modifiers: Option<ast.ListId>,
+    kind: ast.Kind
+) -> ast.NodeId {
+    let save_context_flags = p.context_flags
+    let save_has_await_identifier = p.statement_has_await_identifier
+    p.parse_expected(.ClassKeyword)
+    // We don't parse the name here in await context, instead we will report a grammar error in the checker.
+    let name = p.parse_name_of_class_declaration_or_expression()
+    let type_parameters = p.parse_type_parameters()
+    if modifiers is .Some(given)
+        && p.parsing_contexts & ParsingContext.SourceElements.bit() != 0
+        && p.parsing_contexts & (ParsingContext.BlockStatements.bit() | ParsingContext.SwitchClauseStatements.bit()) == 0
+        && p.ast.list_modifier_flags(given) & ast.ModifierFlags.Export != 0
+    {
+        p.set_context_flags(ast.NodeFlags.AwaitContext, true)
+    }
+    let heritage_clauses = p.parse_heritage_clauses(false)
+    let members = if p.parse_expected(.OpenBraceToken) {
+        // ClassTail[Yield,Await] : (Modified) See 14.5
+        //      ClassHeritage[?Yield,?Await]opt { ClassBody[?Yield,?Await]opt }
+        let list = p.parse_list(.ClassMembers, Parser.parse_class_element)
+        p.parse_expected(.CloseBraceToken)
+        list
+    } else {
+        p.create_missing_list()
+    }
+    p.context_flags = save_context_flags
+    if modifiers is .Some(given) && p.ast.list_modifier_flags(given) & ast.ModifierFlags.Ambient != 0 {
+        p.statement_has_await_identifier = save_has_await_identifier
+    }
+    let result = if kind == .ClassDeclaration {
+        p.ast.new_class_declaration(modifiers, name, type_parameters, heritage_clauses, members)
+    } else {
+        p.ast.new_class_expression(modifiers, name, type_parameters, heritage_clauses, members)
+    }
+    p.finish_node(result, pos)
+    p.with_jsdoc(result, jsdoc)
+    if p.ast.flags(result) & ast.NodeFlags.JavaScriptFile != 0 {
+        p.check_js_syntax(result)
+        if heritage_clauses is .Some(heritage_clauses) {
+            let clause_nodes = p.ast.nodes_of(heritage_clauses)
+            for clause_ix in 0..clause_nodes.count {
+                let clause = p.ast.at(clause_nodes, clause_ix)
+                if p.ast.heritage_clause_token(clause) == .ExtendsKeyword {
+                    let expr_nodes = p.ast.nodes_of(p.ast.heritage_clause_types(clause))
+                    for expr_ix in 0..expr_nodes.count { p.check_js_syntax(p.ast.at(expr_nodes, expr_ix)) }
+                }
+            }
+        }
+    }
+    result
+}
+
+priv fn Parser.parse_name_of_class_declaration_or_expression(mut p: Parser) -> Option<ast.NodeId> {
+    // implements is a future reserved word so
+    // 'class implements' might mean either
+    // - class expression with omitted name, 'implements' starts heritage clause
+    // - class with name 'implements'
+    // 'isImplementsClause' helps to disambiguate between these two cases
+    if p.is_binding_identifier() && !p.is_implements_clause() {
+        let save_has_await_identifier = p.statement_has_await_identifier
+        let id = p.create_identifier(p.is_binding_identifier())
+        p.statement_has_await_identifier = save_has_await_identifier
+        return .Some(id)
+    }
+    .None
+}
+
+priv fn Parser.is_implements_clause(mut p: Parser) -> bool {
+    p.token == .ImplementsKeyword
+        && p.next_is(token_is_identifier_or_keyword)
+}
+
+priv fn is_export_modifier<S: ast.TreeStore>(a: ast.Ast<S>, modifier: ast.NodeId) -> bool {
+    a.kind(modifier) == .ExportKeyword
+}
+
+pub fn Parser.parse_heritage_clauses(mut p: Parser, is_interface: bool) -> Option<ast.ListId> {
+    // ClassTail[Yield,Await] : (Modified) See 14.5
+    //      ClassHeritage[?Yield,?Await]opt { ClassBody[?Yield,?Await]opt }
+    if p.is_heritage_clause() {
+        return .Some(p.parse_list(.HeritageClauses, { mut p => p.parse_heritage_clause(is_interface) }))
+    }
+    .None
+}
+
+priv fn Parser.parse_heritage_clause(mut p: Parser, is_interface: bool) -> ast.NodeId {
+    let pos = p.node_pos()
+    let kind = p.token
+    p.next_token()
+    let types = core.unwrap(if is_type_heritage_clause(is_interface, kind) {
+        p.parse_delimited_list(.HeritageClauseElement, { mut p => .Some(p.parse_type_heritage_clause_element()) })
+    } else {
+        p.parse_delimited_list(.HeritageClauseElement, { mut p => .Some(p.parse_expression_with_type_arguments()) })
+    })
+    let result = p.ast.new_heritage_clause(kind, types)
+    let result = p.finish_node(result, pos)
+    p.check_js_syntax(result)
+}
+
+priv fn is_type_heritage_clause(is_interface: bool, token: ast.Kind) -> bool {
+    is_interface && token == .ExtendsKeyword
+        || !is_interface && token == .ImplementsKeyword
+}
+
+priv fn Parser.parse_type_heritage_clause_element(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let expression_with_type_arguments = p.parse_expression_with_type_arguments()
+    let expression = p.ast.expression_with_type_arguments_expression(expression_with_type_arguments)
+    if !is_valid_heritage_type_reference_expression(p.ast, expression) { return expression_with_type_arguments }
+    let type_name = p.convert_entity_name_expression_to_entity_name(expression)
+    let result = p.ast.new_type_reference_node(type_name, p.ast.expression_with_type_arguments_type_arguments(expression_with_type_arguments))
+    p.finish_node(result, pos)
+}
+
+priv fn is_valid_heritage_type_reference_expression<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> bool {
+    if a.is_identifier(node) { return a.node_is_present(.Some(node)) }
+    a.is_property_access_expression(node)
+        && !a.is_optional_chain(node)
+        && a.node_is_present(a.name(node))
+        && is_valid_heritage_type_reference_expression(a, core.unwrap(a.expression(node)))
+}
+
+priv fn Parser.convert_entity_name_expression_to_entity_name(mut p: Parser, node: ast.NodeId) -> ast.NodeId {
+    if p.ast.is_identifier(node) { return node }
+    let left = p.convert_entity_name_expression_to_entity_name(p.ast.property_access_expression_expression(node))
+    let result = p.ast.new_qualified_name(left, p.ast.property_access_expression_name(node))
+    p.finish_node_with_end(result, p.ast.pos(node), p.ast.end(node))
+}
+
+priv fn Parser.parse_expression_with_type_arguments(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let expression = p.parse_left_hand_side_expression_or_higher()
+    if p.ast.is_expression_with_type_arguments(expression) { return expression }
+    let type_arguments = p.parse_type_arguments()
+    let result = p.ast.new_expression_with_type_arguments(expression, type_arguments)
+    p.finish_node(result, pos)
+}
+
+priv fn Parser.parse_class_element(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let jsdoc = p.jsdoc_scanner_info()
+    if p.token == .SemicolonToken {
+        p.next_token()
+        let result = p.ast.new_semicolon_class_element()
+        let result = p.finish_node(result, pos)
+        p.with_jsdoc(result, jsdoc)
+        return result
+    }
+    let modifiers = p.parse_modifiers_ex(.{
+        allow_decorators: true,
+        permit_const_as_modifier: true,
+        stop_on_start_of_class_static_block: true,
+    })
+    if p.token == .StaticKeyword && p.next_is({ t => t == .OpenBraceToken }) {
+        return p.parse_class_static_block_declaration(pos, jsdoc, modifiers)
+    }
+    if p.parse_contextual_modifier(.GetKeyword) {
+        return p.parse_accessor_declaration(pos, jsdoc, modifiers, .GetAccessor, ParseFlags.None)
+    }
+    if p.parse_contextual_modifier(.SetKeyword) {
+        return p.parse_accessor_declaration(pos, jsdoc, modifiers, .SetAccessor, ParseFlags.None)
+    }
+    if p.token is .ConstructorKeyword | .StringLiteral
+        && p.try_parse_constructor_declaration(pos, jsdoc, modifiers) is .Some(constructor_declaration)
+    {
+        return constructor_declaration
+    }
+    p.take_over_token()
+    if p.is_index_signature() {
+        let result = p.parse_index_signature_declaration(pos, jsdoc, modifiers)
+        return p.check_js_syntax(result)
+    }
+    // It is very important that we check this *after* checking indexers because
+    // the [ token can start an index signature or a computed property name
+    if token_is_identifier_or_keyword(p.token)
+        || p.token is .StringLiteral | .NumericLiteral | .BigIntLiteral | .AsteriskToken | .OpenBracketToken
+    {
+        if modifiers is .Some(given) && p.ast.list_modifier_flags(given) & ast.ModifierFlags.Ambient != 0 {
+            let modifier_nodes = p.ast.nodes_of(given)
+            for i in 0..modifier_nodes.count { p.ast.add_flags(p.ast.at(modifier_nodes, i), ast.NodeFlags.Ambient) }
+            let save_context_flags = p.context_flags
+            p.set_context_flags(ast.NodeFlags.Ambient, true)
+            let result = p.parse_property_or_method_declaration(pos, jsdoc, modifiers)
+            p.context_flags = save_context_flags
+            return result
+        }
+        return p.parse_property_or_method_declaration(pos, jsdoc, modifiers)
+    }
+    if modifiers.is_some() {
+        // treat this as a property declaration with a missing name.
+        let node_pos = p.node_pos()
+        p.parse_error_at(node_pos, node_pos, diagnostics.DECLARATION_EXPECTED, [])
+        let name = p.create_missing_identifier()
+        return p.parse_property_declaration(pos, jsdoc, modifiers, name, .None)
+    }
+    // 'isClassMemberStart' should have hinted not to attempt parsing.
+    core.unreachable()
+}
+
+priv fn Parser.parse_class_static_block_declaration(
+    mut p: Parser,
+    pos: u32,
+    jsdoc: u32,
+    modifiers: Option<ast.ListId>
+) -> ast.NodeId {
+    p.parse_expected_token(.StaticKeyword)
+    let body = p.parse_class_static_block_body()
+    let result = p.ast.new_class_static_block_declaration(modifiers, body)
+    let result = p.finish_node(result, pos)
+    p.with_jsdoc(result, jsdoc)
+    result
+}
+
+priv fn Parser.parse_class_static_block_body(mut p: Parser) -> ast.NodeId {
+    let save_context_flags = p.context_flags
+    p.set_context_flags(ast.NodeFlags.YieldContext, false)
+    p.set_context_flags(ast.NodeFlags.AwaitContext, true)
+    let body = p.parse_block(false, .None)
+    p.context_flags = save_context_flags
+    body
+}
+
+priv fn Parser.try_parse_constructor_declaration(
+    mut p: Parser,
+    pos: u32,
+    jsdoc: u32,
+    modifiers: Option<ast.ListId>
+) -> Option<ast.NodeId> {
+    if p.token == .ConstructorKeyword
+        || p.token == .StringLiteral
+            && p.ast.raw_bytes(p.token_value()).eq("constructor")
+            && p.next_is({ t => t == .OpenParenToken })
+    {
+        p.next_token()
+        let type_parameters = p.parse_type_parameters()
+        let parameters = p.parse_parameters(ParseFlags.None)
+        let return_type = p.parse_return_type(.ColonToken, false)
+        let body = p.parse_function_block_or_semicolon(ParseFlags.None, .Some(diagnostics.X_OR_EXPECTED))
+        let result = p.ast.new_constructor_declaration(
+            modifiers,
+            type_parameters,
+            .Some(parameters),
+            return_type,
+            .None,
+            body,
+        )
+        let result = p.finish_node(result, pos)
+        p.with_jsdoc(result, jsdoc)
+        p.check_js_syntax(result)
+        return .Some(result)
+    }
+    .None
+}
+
+priv fn Parser.parse_property_or_method_declaration(
+    mut p: Parser,
+    pos: u32,
+    jsdoc: u32,
+    modifiers: Option<ast.ListId>
+) -> ast.NodeId {
+    let asterisk_token = p.parse_optional_token(.AsteriskToken)
+    let name = p.parse_property_name()
+    // Note: this is not legal as per the grammar.  But we allow it in the parser and
+    // report an error in the grammar checker.
+    let question_token = p.parse_optional_token(.QuestionToken)
+    if asterisk_token.is_some() || p.token is .OpenParenToken | .LessThanToken {
+        return p.parse_method_declaration(
+            pos,
+            jsdoc,
+            modifiers,
+            asterisk_token,
+            name,
+            question_token,
+            .Some(diagnostics.X_OR_EXPECTED),
+        )
+    }
+    p.parse_property_declaration(pos, jsdoc, modifiers, name, question_token)
+}
+
+pub fn Parser.parse_method_declaration(
+    mut p: Parser,
+    pos: u32,
+    jsdoc: u32,
+    modifiers: Option<ast.ListId>,
+    asterisk_token: Option<ast.NodeId>,
+    name: ast.NodeId,
+    question_token: Option<ast.NodeId>,
+    diagnostic_message: Option<diagnostics.Message>
+) -> ast.NodeId {
+    let signature_flags =
+        (if asterisk_token.is_some() { ParseFlags.Yield } else { ParseFlags.None })
+            | (if modifier_list_has_async(p.ast, modifiers) { ParseFlags.Await } else { ParseFlags.None })
+    let type_parameters = p.parse_type_parameters()
+    let parameters = p.parse_parameters(signature_flags)
+    let type_node = p.parse_return_type(.ColonToken, false)
+    let body = p.parse_function_block_or_semicolon(signature_flags, diagnostic_message)
+    let result = p.ast.new_method_declaration(
+        modifiers,
+        asterisk_token,
+        name,
+        question_token,
+        type_parameters,
+        .Some(parameters),
+        type_node,
+        .None,
+        body,
+    )
+    let result = p.finish_node(result, pos)
+    p.with_jsdoc(result, jsdoc)
+    p.check_js_syntax(result)
+}
+
+priv fn modifier_list_has_async<S: ast.TreeStore>(a: ast.Ast<S>, modifiers: Option<ast.ListId>) -> bool {
+    modifiers is .Some(given) && a.list_modifier_flags(given) & ast.ModifierFlags.Async != 0
+}
+
+priv fn Parser.parse_property_declaration(
+    mut p: Parser,
+    pos: u32,
+    jsdoc: u32,
+    modifiers: Option<ast.ListId>,
+    name: ast.NodeId,
+    question_token: Option<ast.NodeId>
+) -> ast.NodeId {
+    let postfix_token = question_token
+    if postfix_token.is_none() && !p.has_preceding_line_break() {
+        postfix_token = p.parse_optional_token(.ExclamationToken)
+    }
+    let type_node = p.parse_type_annotation()
+    let initializer = p.do_in_context(
+        ast.NodeFlags.YieldContext | ast.NodeFlags.AwaitContext | ast.NodeFlags.DisallowInContext,
+        false,
+        Parser.parse_initializer,
+    )
+    p.parse_semicolon_after_property_name(name, type_node, initializer)
+    let result = p.ast.new_property_declaration(modifiers, name, postfix_token, type_node, initializer)
+    let result = p.finish_node(result, pos)
+    p.with_jsdoc(result, jsdoc)
+    p.check_js_syntax(result)
+}
+
+priv fn Parser.parse_semicolon_after_property_name(
+    mut p: Parser,
+    name: ast.NodeId,
+    type_node: Option<ast.NodeId>,
+    initializer: Option<ast.NodeId>
+) {
+    if p.token == .AtToken && !p.has_preceding_line_break() {
+        p.parse_error_at_current_token(diagnostics.DECORATORS_MUST_PRECEDE_THE_NAME_AND_ALL_KEYWORDS_OF_PROPERTY_DECLARATIONS, [])
+        return
+    }
+    if p.token == .OpenParenToken {
+        p.parse_error_at_current_token(diagnostics.CANNOT_START_A_FUNCTION_CALL_IN_A_TYPE_ANNOTATION, [])
+        p.next_token()
+        return
+    }
+    if type_node.is_some() && !p.can_parse_semicolon() {
+        if initializer.is_some() {
+            p.parse_error_at_current_token(diagnostics.X_0_EXPECTED, [scanner.token_to_string(.SemicolonToken)])
+        } else {
+            p.parse_error_at_current_token(diagnostics.EXPECTED_FOR_PROPERTY_INITIALIZER, [])
+        }
+        return
+    }
+    if p.try_parse_semicolon() { return }
+    if initializer.is_some() {
+        p.parse_error_at_current_token(diagnostics.X_0_EXPECTED, [scanner.token_to_string(.SemicolonToken)])
+        return
+    }
+    p.parse_error_for_missing_semicolon_after(name)
+}

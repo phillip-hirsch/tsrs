@@ -1,0 +1,241 @@
+/// Go `fileInclude.go`: the words for why a file is in the program.
+namespace program
+
+/// A program with what it shares with others, opened once for many questions.
+@derive(Copy)
+pub struct OpenProgram {
+    pub program: view Program
+    pub config: view tsoptions.ParsedCommandLine
+    pub mapper: view ProjectReferenceFileMapper
+}
+
+/// The result can't be a part of what is lent.
+pub fn Program.open<R: std.Storable>(p: Program, body: OpenProgram -> R from { body }) -> R {
+    std.sync.Shared.with(p.config, { config => std.sync.Shared.with(p.mapper, { mapper => body(OpenProgram { program: p, config, mapper }) }) })
+}
+
+/// Go `referenceFileLocation`: the import or directive that brings in a file.
+priv struct ReferenceLocation {
+    pub file: File
+    priv loc: core.TextRange // without the spaces before a node; no place for an import that the program made up
+    priv node: ast.NodeId = ast.NodeId.NONE // of an import
+    priv result: Option<std.NonMaxU32> = .None // the resolution of an import, as in a `ResolutionEntry`
+}
+
+priv fn ReferenceLocation.is_synthetic(l: ReferenceLocation) -> bool { l.loc == core.TextRange.UNDEFINED }
+
+pub fn Program.tree_of(p: Program, file: File) -> view ast.Ast { p.trees[file.tree.to_u64()] }
+
+/// The name of a file by its number.
+pub fn Program.name_of(p: Program, file: u32) -> [u8] { p.names.files.key_at(file.to_u64()) }
+
+pub fn Program.resolutions_of(p: Program, file: File) -> [ResolutionEntry] { file.resolutions.of(p.made[file.worker.to_u64()].resolutions) }
+
+pub fn Program.type_resolutions_of(p: Program, file: File) -> [ResolutionEntry] { file.type_resolutions.of(p.made[file.worker.to_u64()].type_resolutions) }
+
+/// The file at a path number. It may be the one that this path is redirected to.
+pub fn Program.file_at(p: Program, path: u32) -> File { p.files[core.unwrap(p.paths[path.to_u64()].file).to_u64()] }
+
+/// Go `getReferencedLocation`.
+pub fn Program.reference_location(p: Program, r: IncludeReason) -> ReferenceLocation {
+    let file = p.file_at(core.unwrap<std.NonMaxU32>(r.file))
+    let a = p.tree_of(file)
+    let info: view ast.FileInfo = a.file(file.root)
+    let index = r.index.to_u64()
+    if r.kind != .Import {
+        let lists: view ast.FileLists = a.lists_of(info)
+        return ReferenceLocation { file, loc: match r.kind {
+            .ReferenceFile => info.referenced_files.of(lists.referenced_files)[index].loc
+            .TypeReferenceDirective => info.type_reference_directives.of(lists.type_reference_directives)[index].loc
+            _ => info.lib_reference_directives.of(lists.lib_reference_directives)[index].loc
+        } }
+    }
+    let node = match r.synthetic {
+        .Some(.Helpers) => file.import_helpers
+        .Some(.JSXRuntime) => file.jsx_runtime
+        .None => {
+            let lists: view ast.FileLists = a.lists_of(info)
+            let imports = info.imports.of(lists.imports)
+            if index < imports.len() {
+                imports[index]
+            } else {
+                // An augmentation. `declare global` doesn't count.
+                let named = [n for n in info.module_augmentations.of(lists.module_augmentations) if a.kind(n) == .StringLiteral]
+                named[index - imports.len()]
+            }
+        }
+    }
+    let result: Option<std.NonMaxU32> = .None
+    for entry in p.resolutions_of(file) { if entry.specifier == node { result = entry.result } }
+    let loc = if r.synthetic.is_none() {
+        core.new_text_range(scanner.skip_trivia(a.source(info), a.pos(node)), a.end(node))
+    } else {
+        core.TextRange.UNDEFINED
+    }
+    ReferenceLocation { file, loc, node, result }
+}
+
+/// Go `referenceFileLocation.text`.
+priv fn Program.reference_text(p: Program, l: ReferenceLocation) -> str {
+    let a = p.tree_of(l.file)
+    if l.is_synthetic() { return "\"${core.display(a.bytes(a.text(l.node)))}\"" }
+    core.display(a.source(a.file(l.file.root))[l.loc.pos.to_u64()..l.loc.end.to_u64()])
+}
+
+pub fn Program.diagnostic_at(p: Program, l: ReferenceLocation, message: diagnostics.Message, args: [str]) -> ast.FileDiagnostic {
+    let result = ast.FileDiagnostic { file: p.name_of(l.file.file).to_vec(), loc: l.loc, message, args: args.to_vec() }
+    let a = p.tree_of(l.file)
+    if a.file(l.file.root).is_content_mapped() { a.show_original_names(a.file(l.file.root), mut result) }
+    result
+}
+
+/// Go `PackageId.String`. Empty if the resolution leads to no package.
+pub fn Program.package_id_of(p: Program, result: Option<std.NonMaxU32>) -> str {
+    let .Some(number) = result else { return "" }
+    p.resolver.with_result(number, { r =>
+        if r.package_name().is_empty() { "" } else { core.display(r.package_id().to_bytes()) }
+    })
+}
+
+/// A file name as the user sees it: below or beside `relative_to`, if there is one.
+pub fn Program.shown_name(p: Program, file_name: [u8], relative_to: Option<[u8]>) -> str {
+    if relative_to is .Some(directory) && p.case_sensitivity.relative_path_from_directory(directory, file_name) is .Some(relative) { return core.display(relative) }
+    core.display(file_name)
+}
+
+/// Go `FileIncludeReason.toDiagnostic`.
+pub fn OpenProgram.explain_reason(o: OpenProgram, r: IncludeReason, relative_to: Option<[u8]>) -> ast.FileDiagnostic {
+    let p = o.program
+    let options = o.config.compiler_options
+    match r.kind {
+        .Import | .ReferenceFile | .TypeReferenceDirective | .LibReferenceDirective => p.explain_reference(r, relative_to)
+        .RootFile => {
+            if o.config.config_source.is_none() { return ast.new_compiler_diagnostic(diagnostics.ROOT_FILE_SPECIFIED_FOR_COMPILATION, []) }
+            let file_name = o.config.file_names[r.index.to_u64()]
+            let file_spec = o.config.get_matched_file_spec(file_name)
+            if file_spec.len() > 0 { return ast.new_compiler_diagnostic(diagnostics.PART_OF_FILES_LIST_IN_TSCONFIG_JSON, [core.display(file_spec), p.shown_name(file_name, relative_to)]) }
+            let (include_spec, is_default) = o.config.get_matched_include_spec(file_name)
+            if include_spec.is_empty() { return ast.new_compiler_diagnostic(diagnostics.ROOT_FILE_SPECIFIED_FOR_COMPILATION, []) }
+            if is_default { return ast.new_compiler_diagnostic(diagnostics.MATCHED_BY_DEFAULT_INCLUDE_PATTERN_ASTERISK_ASTERISK_SLASH_ASTERISK, []) }
+            ast.new_compiler_diagnostic(diagnostics.MATCHED_BY_INCLUDE_PATTERN_0_IN_1, [core.display(include_spec), p.shown_name(o.config.config_name(), relative_to)])
+        }
+        .AutomaticTypeDirectiveFile => {
+            let (name, result) = p.automatic_type_directive(r.index)
+            let id = p.package_id_of(result)
+            let args: Vec<str> = [core.display(name)]
+            let message = if options.uses_wildcard_types() {
+                if id.is_empty() { diagnostics.ENTRY_POINT_FOR_IMPLICIT_TYPE_LIBRARY_0 } else { diagnostics.ENTRY_POINT_FOR_IMPLICIT_TYPE_LIBRARY_0_WITH_PACKAGE_ID_1 }
+            } else {
+                if id.is_empty() { diagnostics.ENTRY_POINT_OF_TYPE_LIBRARY_0_SPECIFIED_IN_COMPILER_OPTIONS } else { diagnostics.ENTRY_POINT_OF_TYPE_LIBRARY_0_SPECIFIED_IN_COMPILER_OPTIONS_WITH_PACKAGE_ID_1 }
+            }
+            if id.len() > 0 { args.push(id) }
+            ast.new_compiler_diagnostic(message, args)
+        }
+        .ContentMapperSupplemental => {
+            let owner = p.file_at(core.unwrap<std.NonMaxU32>(r.file))
+            let message = diagnostics.SUPPLEMENTAL_VIRTUAL_FILE_PRODUCED_BY_THE_CONTENT_MAPPER_FOR_FILE_0
+            ast.new_compiler_diagnostic(message, [p.shown_name(p.name_of(owner.file), relative_to)])
+        }
+        .LibFile => if !r.is_default_lib && options.lib is .Some(libs) {
+            ast.new_compiler_diagnostic(diagnostics.LIBRARY_0_SPECIFIED_IN_COMPILER_OPTIONS, [core.display(libs[r.index.to_u64()])])
+        } else {
+            ast.new_compiler_diagnostic(diagnostics.DEFAULT_LIBRARY_FOR_TARGET_0, [options.get_emit_script_target().name()])
+        }
+    }
+}
+
+/// The name of an automatic type directive and its resolution.
+priv fn Program.automatic_type_directive(p: Program, index: u32) -> ([u8], Option<std.NonMaxU32>) {
+    let made: view Made = p.made_with_directives()
+    (made.directives[index.to_u64()], p.type_directives.of(made.type_resolutions)[index.to_u64()].result)
+}
+
+pub fn Program.has_automatic_type_directives(p: Program) -> bool { p.directives_worker.is_some() }
+
+/// The names of the automatic type directives, and their resolutions in the same order.
+pub fn Program.automatic_type_directive_names(p: Program) -> [Vec<u8>] {
+    let made: view Made = p.made_with_directives()
+    made.directives[..if p.has_automatic_type_directives() { made.directives.len() } else { 0 }]
+}
+
+priv fn Program.made_with_directives(p: Program) -> view Made { p.made[(p.directives_worker ?? 0).to_u64()] }
+
+pub fn Program.automatic_type_directive_resolutions(p: Program) -> [ResolutionEntry] { p.type_directives.of(p.made_with_directives().type_resolutions) }
+
+/// Go `computeReferenceFileDiagnostic`.
+priv fn Program.explain_reference(p: Program, r: IncludeReason, relative_to: Option<[u8]>) -> ast.FileDiagnostic {
+    let l = p.reference_location(r)
+    let args: Vec<str> = [p.reference_text(l), p.shown_name(p.name_of(l.file.file), relative_to)]
+    let message = match r.kind {
+        .ReferenceFile => diagnostics.REFERENCED_VIA_0_FROM_FILE_1
+        // As in Go, the version of the package is never shown.
+        .TypeReferenceDirective => diagnostics.TYPE_LIBRARY_REFERENCED_VIA_0_FROM_FILE_1
+        .LibReferenceDirective => diagnostics.LIBRARY_REFERENCED_VIA_0_FROM_FILE_1
+        _ => {
+            let id = p.package_id_of(l.result)
+            let has_id = id.len() > 0
+            if has_id { args.push(id) }
+            match r.synthetic {
+                .None => if has_id { diagnostics.IMPORTED_VIA_0_FROM_FILE_1_WITH_PACKAGE_ID_2 } else { diagnostics.IMPORTED_VIA_0_FROM_FILE_1 }
+                .Some(.Helpers) => if has_id {
+                    diagnostics.IMPORTED_VIA_0_FROM_FILE_1_WITH_PACKAGE_ID_2_TO_IMPORT_IMPORT_HELPERS_AS_SPECIFIED_IN_COMPILER_OPTIONS
+                } else {
+                    diagnostics.IMPORTED_VIA_0_FROM_FILE_1_TO_IMPORT_IMPORT_HELPERS_AS_SPECIFIED_IN_COMPILER_OPTIONS
+                }
+                .Some(.JSXRuntime) => if has_id {
+                    diagnostics.IMPORTED_VIA_0_FROM_FILE_1_WITH_PACKAGE_ID_2_TO_IMPORT_JSX_AND_JSXS_FACTORY_FUNCTIONS
+                } else {
+                    diagnostics.IMPORTED_VIA_0_FROM_FILE_1_TO_IMPORT_JSX_AND_JSXS_FACTORY_FUNCTIONS
+                }
+            }
+        }
+    }
+    ast.new_compiler_diagnostic(message, args)
+}
+
+/// Go `FileIncludeReason.toRelatedInfo`: a remark at the place that the reason comes from.
+pub fn OpenProgram.related_info(o: OpenProgram, r: IncludeReason) -> Option<ast.FileDiagnostic> {
+    let options = o.config.compiler_options
+    if r.is_referenced_file() {
+        let l = o.program.reference_location(r)
+        if l.is_synthetic() { return .None }
+        let message = match r.kind {
+            .ReferenceFile => diagnostics.FILE_IS_INCLUDED_VIA_REFERENCE_HERE
+            .TypeReferenceDirective => diagnostics.FILE_IS_INCLUDED_VIA_TYPE_LIBRARY_REFERENCE_HERE
+            .LibReferenceDirective => diagnostics.FILE_IS_INCLUDED_VIA_LIBRARY_REFERENCE_HERE
+            _ => diagnostics.FILE_IS_INCLUDED_VIA_IMPORT_HERE
+        }
+        return .Some(o.program.diagnostic_at(l, message, []))
+    }
+    let source = o.config.config_source?
+    let (node, message) = match r.kind {
+        .RootFile => {
+            let file_name = o.config.file_names[r.index.to_u64()]
+            let file_spec = o.config.get_matched_file_spec(file_name)
+            if file_spec.len() > 0 {
+                (source.find_string(source.config_value("files")?, file_spec), diagnostics.FILE_IS_MATCHED_BY_FILES_LIST_SPECIFIED_HERE)
+            } else {
+                let (include_spec, is_default) = o.config.get_matched_include_spec(file_name)
+                if include_spec.is_empty() || is_default { return .None }
+                (source.find_string(source.config_value("include")?, include_spec), diagnostics.FILE_IS_MATCHED_BY_INCLUDE_PATTERN_SPECIFIED_HERE)
+            }
+        }
+        .AutomaticTypeDirectiveFile => {
+            if options.uses_wildcard_types() { return .None }
+            let (name, _) = o.program.automatic_type_directive(r.index)
+            (source.find_string(source.property_value(source.compiler_options_object()?, "types")?, name), diagnostics.FILE_IS_ENTRY_POINT_OF_TYPE_LIBRARY_SPECIFIED_HERE)
+        }
+        .LibFile => {
+            let object = source.compiler_options_object()?
+            if r.is_default_lib {
+                // As in Go, only a target in a list would be found.
+                (source.find_string(source.property_value(object, "target")?, options.get_emit_script_target().name()), diagnostics.FILE_IS_DEFAULT_LIBRARY_FOR_TARGET_SPECIFIED_HERE)
+            } else {
+                let lib: [u8] = if options.lib is .Some(libs) { libs[r.index.to_u64()] } else { "" }
+                (source.find_string(source.property_value(object, "lib")?, lib), diagnostics.FILE_IS_LIBRARY_SPECIFIED_HERE)
+            }
+        }
+        _ => return .None
+    }
+    .Some(tsoptions.create_diagnostic_for_node_in_source_file(source, node?, message, []))
+}

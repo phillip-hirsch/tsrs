@@ -1,0 +1,305 @@
+namespace printer
+
+pub fn Printer.should_emit_block_function_body_on_single_line(mut p: Printer, e: EmitContext, f: ast.ForestReader, body: ast.NodeId) -> bool {
+    // We must emit a function body as a single-line body in the following case:
+    // * The body has EmitFlags.SingleLine specified.
+
+    // We must emit a function body as a multi-line body in the following cases:
+    // * The body is explicitly marked as multi-line.
+    // * A non-synthesized body's start and end position are on different lines.
+    // * Any statement in the body starts on a new line.
+
+    if e.emit_flags(body) & EmitFlags.SingleLine != 0 { return true }
+    let a = e.at(f)
+    if a.block_multi_line(body) { return false }
+    if !a.node_is_synthesized(body) && p.current.is_some() && !p.range_is_on_single_line(text_of_file(a, p.text_file, p.source), a.loc(body)) { return false }
+
+    let list = a.block_statements(body)
+    let statements = a.nodes_of(list)
+    if p.get_leading_line_terminator_count(e, f, body, a.first(statements), ListFormat.PreserveLines) > 0 { return false }
+    if p.get_closing_line_terminator_count(e, f, body, a.last(statements), ListFormat.PreserveLines, a.list_loc(list)) > 0 { return false }
+
+    let previous_statement: Option<ast.NodeId> = .None
+    for i in 0..statements.count {
+        let statement = a.at(statements, i)
+        if p.get_separating_line_terminator_count(e, f, previous_statement, statement, ListFormat.PreserveLines) > 0 { return false }
+        previous_statement = .Some(statement)
+    }
+    true
+}
+
+pub fn Printer.should_emit_on_new_line(p: Printer, e: EmitContext, node: ast.NodeId, format: u32) -> bool {
+    e.emit_flags(node) & EmitFlags.StartOnNewLine != 0 || format & ListFormat.PreferNewLine != 0
+}
+
+/// The text of `node`. `source_file` is the file that it belongs to, if there is one.
+pub fn Printer.emit(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, source_file: Option<ast.NodeId>) -> Vec<u8> {
+    let writer = std.mem.replace(mut p.own_writer, new_text_writer(p.options.new_line, 0))
+    p.write(mut e, f, node, source_file, mut writer)
+    let text = writer.take_string()
+    p.own_writer = writer
+    text
+}
+
+pub fn Printer.emit_source_file_text(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, source_file: ast.NodeId) -> Vec<u8> { p.emit(mut e, f, source_file, .Some(source_file)) }
+
+/// Go `setSourceFile`, and what each new value of `currentSourceFile` needs here.
+priv fn Printer.set_source_file(mut p: Printer, e: EmitContext, f: ast.ForestReader, source_file: Option<ast.NodeId>) {
+    p.set_current_source_file(e, f, source_file)
+    p.has_unique_helper_names = false
+    p.external_helpers_module_name = .None
+    if source_file is .Some(file) {
+        if e.emit_flags(p.original_file) & EmitFlags.ExternalHelpers != 0 {
+            p.has_unique_helper_names = true
+            p.unique_helper_names.clear()
+        }
+        p.external_helpers_module_name = e.get_external_helpers_module_name(f, file)
+        p.set_source_map_source(e, f, file)
+    }
+}
+
+pub fn Printer.set_current_source_file(mut p: Printer, e: EmitContext, f: ast.ForestReader, source_file: Option<ast.NodeId>) {
+    if source_file == p.current && source_file.is_some() { return }
+    p.current = source_file
+    p.finds_source = p.mapped_file.is_some() || source_file != p.source_map_source
+    p.lines.clear()
+    let .Some(file) = source_file else { return }
+    let a = e.at(f)
+    let info = a.file(file)
+    p.source = info.text
+    p.text_file = info.root
+    p.script_kind = info.script_kind
+    p.is_declaration_file = info.is_declaration_file
+    p.original_file = e.most_original(file)
+}
+
+/// Go `Write` with a nil generator. It clears `writer` first.
+pub fn Printer.write(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, source_file: Option<ast.NodeId>, mut writer: TextWriter) {
+    p.has_generator = false
+    p.write_worker(mut e, f, node, source_file, mut writer)
+}
+
+/// Go `Write` with a generator for the source map.
+pub fn Printer.write_with_source_map(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, source_file: Option<ast.NodeId>, mut writer: TextWriter, mut generator: sourcemap.Generator) {
+    p.has_generator = true
+    std.mem.swap(mut p.generator, mut generator)
+    p.write_worker(mut e, f, node, source_file, mut writer)
+    std.mem.swap(mut p.generator, mut generator)
+    p.has_generator = false
+}
+
+/// The switch of Go's `Write`.
+priv fn Printer.emit_any(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let kind = e.at(f).kind(node)
+    match kind {
+        // Pseudo-literals
+        .TemplateHead | .TemplateMiddle | .TemplateTail => p.emit_literal_node(mut e, f, node)
+
+        // Identifiers
+        .Identifier => p.emit_identifier_name(mut e, f, node)
+
+        // PrivateIdentifiers
+        .PrivateIdentifier => p.emit_private_identifier(mut e, f, node)
+
+        // Parse tree nodes
+        // Names
+        .QualifiedName => p.emit_qualified_name(mut e, f, node)
+        .ComputedPropertyName => p.emit_computed_property_name(mut e, f, node)
+
+        // Signature elements
+        .TypeParameter => p.emit_type_parameter(mut e, f, node)
+        .Parameter => p.emit_parameter(mut e, f, node)
+        .Decorator => p.emit_decorator(mut e, f, node)
+
+        // Type members
+        .PropertySignature => p.emit_property_signature(mut e, f, node)
+        .PropertyDeclaration => p.emit_property_declaration(mut e, f, node)
+        .MethodSignature => p.emit_method_signature(mut e, f, node)
+        .MethodDeclaration => p.emit_method_declaration(mut e, f, node)
+        .ClassStaticBlockDeclaration => p.emit_class_static_block_declaration(mut e, f, node)
+        .Constructor => p.emit_constructor(mut e, f, node)
+        .GetAccessor => p.emit_get_accessor_declaration(mut e, f, node)
+        .SetAccessor => p.emit_set_accessor_declaration(mut e, f, node)
+        .CallSignature => p.emit_call_signature(mut e, f, node)
+        .ConstructSignature => p.emit_construct_signature(mut e, f, node)
+        .IndexSignature => p.emit_index_signature(mut e, f, node)
+
+        // Binding patterns
+        .ObjectBindingPattern => p.emit_object_binding_pattern(mut e, f, node)
+        .ArrayBindingPattern => p.emit_array_binding_pattern(mut e, f, node)
+        .BindingElement => p.emit_binding_element(mut e, f, node)
+
+        // Misc
+        .TemplateSpan => p.emit_template_span(mut e, f, node)
+        .SemicolonClassElement => p.emit_semicolon_class_element(e, f, node)
+
+        // Declarations (non-statement)
+        .VariableDeclaration => p.emit_variable_declaration(mut e, f, node)
+        .VariableDeclarationList => p.emit_variable_declaration_list(mut e, f, node)
+        .ModuleBlock => p.emit_module_block(mut e, f, node)
+        .CaseBlock => p.emit_case_block(mut e, f, node)
+        .ImportClause => p.emit_import_clause(mut e, f, node)
+        .NamespaceImport => p.emit_namespace_import(mut e, f, node)
+        .NamespaceExport => p.emit_namespace_export(mut e, f, node)
+        .NamedImports => p.emit_named_imports(mut e, f, node)
+        .ImportSpecifier => p.emit_import_specifier(mut e, f, node)
+        .NamedExports => p.emit_named_exports(mut e, f, node)
+        .ExportSpecifier => p.emit_export_specifier(mut e, f, node)
+        .ImportAttributes => p.emit_import_attributes(mut e, f, node)
+        .ImportAttribute => p.emit_import_attribute(mut e, f, node)
+
+        // Module references
+        .ExternalModuleReference => p.emit_external_module_reference(mut e, f, node)
+
+        // JSX (non-expression)
+        .JsxText => p.emit_jsx_text(e, f, node)
+        .JsxOpeningElement => p.emit_jsx_opening_element(mut e, f, node)
+        .JsxOpeningFragment => p.emit_jsx_opening_fragment(e, f, node)
+        .JsxClosingElement => p.emit_jsx_closing_element(mut e, f, node)
+        .JsxClosingFragment => p.emit_jsx_closing_fragment(e, f, node)
+        .JsxAttribute => p.emit_jsx_attribute(mut e, f, node)
+        .JsxAttributes => p.emit_jsx_attributes(mut e, f, node)
+        .JsxSpreadAttribute => p.emit_jsx_spread_attribute(mut e, f, node)
+        .JsxExpression => p.emit_jsx_expression(mut e, f, node)
+        .JsxNamespacedName => p.emit_jsx_namespaced_name(mut e, f, node)
+
+        // Clauses
+        .CaseClause => p.emit_case_clause(mut e, f, node)
+        .DefaultClause => p.emit_default_clause(mut e, f, node)
+        .HeritageClause => p.emit_heritage_clause(mut e, f, node)
+        .CatchClause => p.emit_catch_clause(mut e, f, node)
+
+        // Property assignments
+        .PropertyAssignment => p.emit_property_assignment(mut e, f, node)
+        .ShorthandPropertyAssignment => p.emit_shorthand_property_assignment(mut e, f, node)
+        .SpreadAssignment => p.emit_spread_assignment(mut e, f, node)
+
+        // Enum
+        .EnumMember => p.emit_enum_member(mut e, f, node)
+
+        // Top-level nodes
+        .SourceFile => p.emit_source_file(mut e, f, node)
+
+        // Transformation nodes
+        .NotEmittedTypeElement => p.emit_not_emitted_type_element(e, f, node)
+
+        _ => {
+            let a = e.at(f)
+            if a.is_type_node(node) { return p.emit_type_node_outside_extends(mut e, f, node) }
+            if a.is_statement(node) { return p.emit_statement(mut e, f, node) }
+            if a.is_expression(node) { return p.emit_expression(mut e, f, node, ast.OperatorPrecedence.LOWEST) }
+            if ast.is_keyword_kind(kind) { return p.emit_keyword_node(e, f, node) }
+            // Go has no code for the nodes of JSDoc yet.
+            if !ast.is_punctuation_kind(kind) { core.unreachable<()>() }
+            p.emit_punctuation_node(e, f, node)
+        }
+    }
+}
+
+priv fn Printer.write_worker(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, source_file: Option<ast.NodeId>, mut writer: TextWriter) {
+    let resets = p.resets ?? e.resets
+    assert(resets == e.resets) // `Printer.reset` is missing after a reset of the context
+    p.resets = .Some(resets)
+    p.source_maps_disabled = !p.has_generator
+    p.source_map_source = .None
+    p.source_map_source_index = .None
+    p.mapped_source = .Pending
+    p.source_lines.clear()
+    p.current = .None
+
+    p.set_source_file(e, f, source_file)
+    std.mem.swap(mut p.writer, mut writer)
+    p.writer.clear()
+    p.writer.defer_trailing_semicolon(p.options.omit_trailing_semicolon)
+    if source_file == .Some(node) { p.writer.text.reserve(p.source.count.to_u64()) }
+
+    p.emit_any(mut e, f, node)
+
+    p.writer.defer_trailing_semicolon(false)
+    std.mem.swap(mut p.writer, mut writer)
+    p.current = .None
+    p.has_unique_helper_names = false
+    p.source_maps_disabled = true
+    p.source_map_source = .None
+    p.source_map_source_index = .None
+}
+
+@inline
+pub fn Printer.enter_node(mut p: Printer, e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> State { p.enter_token_node(e, f, node, TOKEN_NONE) }
+
+@inline
+pub fn Printer.exit_node(mut p: Printer, e: EmitContext, f: ast.ForestReader, node: ast.NodeId, previous_state: State) {
+    if previous_state.has_source_maps || previous_state.has_comments { p.exit_node_worker(e, f, previous_state) }
+    if p.writer.mode == .ChangeTracker { p.writer.set_end(node.ix) }
+}
+
+@inline(never)
+priv fn Printer.exit_node_worker(mut p: Printer, e: EmitContext, f: ast.ForestReader, state: State) {
+    p.emit_source_maps_after_node(e, f, state.kind, state)
+    p.emit_comments_after_node(e, f, state.kind, state)
+}
+
+/// Go also has `exitTokenNode`, which is the same as `exit_node`.
+@inline
+pub fn Printer.enter_token_node(mut p: Printer, e: EmitContext, f: ast.ForestReader, node: ast.NodeId, flags: u32) -> State {
+    if p.writer.mode == .ChangeTracker { p.writer.set_pos(node.ix) }
+    let state = State.EMPTY
+    if !p.comments_disabled || !p.source_maps_disabled { p.enter_node_worker(e, f, node, flags, mut state) }
+    state
+}
+
+@inline(never)
+priv fn Printer.enter_node_worker(mut p: Printer, e: EmitContext, f: ast.ForestReader, node: ast.NodeId, flags: u32, mut state: State) {
+    let a = e.at(f)
+    let (kind, loc) = a.kind_and_loc(node)
+    state.kind = kind
+    state.comment_range = loc
+    state.source_map_range = loc
+    if !e.has_no_links() {
+        let links = e.links_of(node)
+        state.emit_flags = links.emit_flags
+        state.extra = links.extra
+        state.type_node = links.type_node
+        if links.flags & HAS_COMMENT_RANGE != 0 { state.comment_range = links.comment_range }
+        if links.flags & HAS_SOURCE_MAP_RANGE != 0 { state.source_map_range = links.source_map_range }
+    }
+    if flags & TOKEN_NO_COMMENTS == 0 { p.emit_comments_before_node(e, f, kind, mut state) }
+    if flags & TOKEN_NO_SOURCE_MAPS == 0 { p.emit_source_maps_before_node(e, f, node, kind, mut state) }
+}
+
+pub fn Printer.enter_token(mut p: Printer, e: EmitContext, f: ast.ForestReader, token: ast.Kind, start_pos: u32, context_node: ast.NodeId, flags: u32) -> (State, u32) {
+    let state = State.EMPTY
+    if ast.position_is_synthesized(start_pos) && p.source_maps_disabled {
+        // There is nothing to find at this place.
+        if flags & TOKEN_NO_COMMENTS == 0 && !p.comments_disabled { state.has_comments = e.is_similar_to_parse_node(f, context_node) }
+        return (state, start_pos)
+    }
+    let (has_comments, pos) = if ast.position_is_synthesized(start_pos) { (flags & TOKEN_NO_COMMENTS == 0 && !p.comments_disabled && e.is_similar_to_parse_node(f, context_node), start_pos) } else { p.emit_comments_before_token(e, f, start_pos, context_node, flags) }
+    state.has_comments = has_comments
+
+    // Go `emitSourceMapsBeforeToken`. We don't emit source positions for most tokens as it tends to be quite noisy,
+    // however we need to emit source positions for open and close braces so that tools like istanbul can map branches
+    // for code coverage. However, we still omit brace source positions when the output is a declaration file.
+    if token is .OpenBraceToken | .CloseBraceToken && flags & TOKEN_NO_SOURCE_MAPS == 0 && !p.options.omit_brace_source_map_positions && p.should_emit_source_maps(e.at(f), context_node) {
+        state.has_source_maps = true
+        state.emit_flags = e.emit_flags(context_node)
+        let map_pos = pos
+        if e.token_source_map_range(context_node, token) is .Some(loc) {
+            state.has_token_source_map_range = true
+            state.source_map_range = loc
+            map_pos = loc.pos
+        }
+        if !ast.position_is_synthesized(map_pos) && p.current.is_some() { map_pos = scanner.skip_trivia(text_of_file(e.at(f), p.text_file, p.source), map_pos) }
+        if state.emit_flags & EmitFlags.NoTokenLeadingSourceMaps == 0 { p.emit_pos(e, f, map_pos) }
+    }
+    (state, pos)
+}
+
+pub fn Printer.exit_token(mut p: Printer, e: EmitContext, f: ast.ForestReader, pos: u32, context_node: ast.NodeId, previous_state: State) {
+    // Go `emitSourceMapsAfterToken`
+    if previous_state.has_source_maps && previous_state.emit_flags & EmitFlags.NoTokenTrailingSourceMaps == 0 {
+        p.emit_pos(e, f, if previous_state.has_token_source_map_range { previous_state.source_map_range.end } else { pos })
+    }
+    // Go `emitCommentsAfterToken`
+    if previous_state.has_comments && e.at(f).end(context_node) != pos { p.emit_trailing_comments(e, f, pos, if e.at(f).kind(context_node) == .JsxExpression { .Absent } else { .Before }) }
+}

@@ -1,0 +1,505 @@
+namespace ast
+
+@derive(Copy, Eq)
+priv enum JSDeclarationKind {
+    Absent
+    ModuleExports // module.exports = expr, except for module.exports = exports
+    ExportsProperty // exports.name = expr, module.exports.name = expr
+    ThisProperty // this.name = expr
+    Property // F.name = expr, F[name] = expr, in JS or TS file
+    ObjectDefinePropertyValue // Object.defineProperty(x, 'name', { ... })
+    ObjectDefinePropertyExports // Object.defineProperty(exports || module.exports, 'name', ...)
+}
+
+/// Go `NodeIsMissing`.
+pub fn Ast.node_is_missing<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.pos(node) == a.end(node) && a.pos(node) != core.NO_POS && a.kind(node) != .EndOfFile
+}
+
+pub fn Ast.node_is_present<S: TreeStore>(a: Ast<S>, node: Option<NodeId>) -> bool {
+    node is .Some(present) && !a.node_is_missing(present)
+}
+
+pub fn Ast.is_binding_pattern<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) is .ObjectBindingPattern | .ArrayBindingPattern
+}
+
+pub fn Ast.is_for_in_or_of_statement<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) is .ForInStatement | .ForOfStatement
+}
+
+/// Determines if a node is function-like (but is not a signature declaration)
+priv fn Ast.is_function_like_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { is_function_like_declaration_kind(a.kind(node)) }
+
+pub fn Ast.is_class_like<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.kind(node) is .ClassDeclaration | .ClassExpression }
+
+pub fn Ast.is_class_element<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) is .Constructor
+        | .PropertyDeclaration
+        | .MethodDeclaration
+        | .GetAccessor
+        | .SetAccessor
+        | .IndexSignature
+        | .ClassStaticBlockDeclaration
+        | .SemicolonClassElement
+}
+
+priv fn Ast.is_method_or_accessor<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.kind(node) is .MethodDeclaration | .GetAccessor | .SetAccessor }
+
+pub fn Ast.is_private_identifier_class_element_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    (a.is_property_declaration(node) || a.is_method_or_accessor(node)) && a.is_private_identifier(core.unwrap(a.name(node)))
+}
+
+pub fn Ast.is_object_literal_or_class_expression_method_or_accessor<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_method_or_accessor(node) && a.kind(a.up(node)) is .ObjectLiteralExpression | .ClassExpression
+}
+
+pub fn Ast.is_object_literal_method<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) == .MethodDeclaration && a.kind(a.up(node)) == .ObjectLiteralExpression
+}
+
+pub fn Ast.is_auto_accessor_property_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_property_declaration(node) && a.has_accessor_modifier(node)
+}
+
+pub fn Ast.is_parameter_property_declaration<S: TreeStore>(a: Ast<S>, node: NodeId, parent: NodeId) -> bool {
+    a.is_parameter_declaration(node)
+        && a.has_syntactic_modifier(node, ModifierFlags.ParameterPropertyModifier)
+        && a.kind(parent) == .Constructor
+}
+
+pub fn Ast.is_declaration_statement<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) is .FunctionDeclaration
+        | .MissingDeclaration
+        | .ClassDeclaration
+        | .InterfaceDeclaration
+        | .TypeAliasDeclaration
+        | .JSTypeAliasDeclaration
+        | .EnumDeclaration
+        | .ModuleDeclaration
+        | .ImportDeclaration
+        | .JSImportDeclaration
+        | .ImportEqualsDeclaration
+        | .ExportDeclaration
+        | .ExportAssignment
+        | .NamespaceExportDeclaration
+}
+
+pub fn Ast.is_block_or_catch_scoped<S: TreeStore>(a: Ast<S>, declaration: NodeId) -> bool {
+    a.get_combined_node_flags(declaration) & NodeFlags.BlockScoped != 0
+        || a.is_catch_clause_variable_declaration_or_binding_element(declaration)
+}
+
+priv fn Ast.is_catch_clause_variable_declaration_or_binding_element<S: TreeStore>(a: Ast<S>, declaration: NodeId) -> bool {
+    let node = a.get_root_declaration(declaration)
+    a.kind(node) == .VariableDeclaration && a.kind(a.up(node)) == .CatchClause
+}
+
+pub fn Ast.is_prologue_directive<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) == .ExpressionStatement && a.kind(a.expression_statement_expression(node)) == .StringLiteral
+}
+
+priv fn Ast.has_accessor_modifier<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.has_syntactic_modifier(node, ModifierFlags.Accessor) }
+
+pub fn Ast.has_static_modifier<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.has_syntactic_modifier(node, ModifierFlags.Static) }
+
+pub fn Ast.is_static<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    // https://tc39.es/ecma262/#sec-static-semantics-isstatic
+    a.is_class_element(node) && a.has_static_modifier(node) || a.is_class_static_block_declaration(node)
+}
+
+pub fn Ast.get_root_declaration<S: TreeStore>(a: Ast<S>, start: NodeId) -> NodeId {
+    let node = start
+    while a.kind(node) == .BindingElement { node = a.up(a.up(node)) }
+    node
+}
+
+pub fn Ast.get_combined_modifier_flags<S: TreeStore>(a: Ast<S>, declaration: NodeId) -> u32 {
+    let node = a.get_root_declaration(declaration)
+    let flags = a.modifier_flags(node)
+    if a.kind(node) == .VariableDeclaration { node = a.up(node) }
+    if a.kind(node) == .VariableDeclarationList {
+        flags |= a.modifier_flags(node)
+        node = a.up(node)
+    }
+    if a.kind(node) == .VariableStatement { flags |= a.modifier_flags(node) }
+    flags
+}
+
+priv fn Ast.get_combined_node_flags<S: TreeStore>(a: Ast<S>, declaration: NodeId) -> u32 {
+    let node = a.get_root_declaration(declaration)
+    let flags = a.flags(node)
+    if a.kind(node) == .VariableDeclaration { node = a.up(node) }
+    if a.kind(node) == .VariableDeclarationList {
+        flags |= a.flags(node)
+        node = a.up(node)
+    }
+    if a.kind(node) == .VariableStatement { flags |= a.flags(node) }
+    flags
+}
+
+pub fn Ast.is_in_js_file<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.flags(node) & NodeFlags.JavaScriptFile != 0 }
+
+pub fn Ast.modifiers_to_flags<S: TreeStore>(a: Ast<S>, modifiers: [NodeId]) -> u32 {
+    let flags = ModifierFlags.None
+    for m in modifiers { flags |= modifier_to_flag(a.kind(m)) }
+    flags
+}
+
+pub fn Ast.is_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    if a.kind(node) == .TypeParameter { return a.up(node) != NodeId.NONE }
+    a.is_declaration_node(node)
+}
+
+pub fn Ast.is_module_or_enum_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.kind(node) is .ModuleDeclaration | .EnumDeclaration }
+
+/// Determines if a node is function- or signature-like.
+pub fn Ast.is_function_like<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { is_function_like_kind(a.kind(node)) }
+
+pub fn Ast.get_name_of_declaration<S: TreeStore>(a: Ast<S>, declaration: NodeId) -> Option<NodeId> {
+    if a.get_non_assigned_name_of_declaration(declaration) is .Some(name) { return .Some(name) }
+    if a.kind(declaration) is .FunctionExpression | .ArrowFunction | .ClassExpression { return a.get_assigned_name(declaration) }
+    .None
+}
+
+pub fn Ast.get_non_assigned_name_of_declaration<S: TreeStore>(a: Ast<S>, declaration: NodeId) -> Option<NodeId> {
+    match a.kind(declaration) {
+        .BinaryExpression | .CallExpression => match a.get_assignment_declaration_kind(declaration) {
+            .Property | .ThisProperty | .ExportsProperty => {
+                let left = a.binary_expression_left(declaration)
+                .Some(a.get_element_or_property_access_name(left) ?? left)
+            }
+            .ObjectDefinePropertyValue | .ObjectDefinePropertyExports => .Some(a.at(a.arguments(declaration), 1)),
+            _ => .None,
+        },
+        .ExportAssignment => {
+            let expr = core.unwrap(a.expression(declaration))
+            if a.is_identifier(expr) { .Some(expr) } else { .None }
+        }
+        _ => a.name(declaration),
+    }
+}
+
+priv fn Ast.get_assigned_name<S: TreeStore>(a: Ast<S>, node: NodeId) -> Option<NodeId> {
+    let parent = a.up(node)
+    match a.kind(parent) {
+        .PropertyAssignment | .BindingElement => a.name(parent),
+        .BinaryExpression => {
+            if a.binary_expression_right(parent) != node { return .None }
+            let left = a.binary_expression_left(parent)
+            match a.kind(left) {
+                .Identifier => .Some(left),
+                .PropertyAccessExpression => a.name(left),
+                .ElementAccessExpression => {
+                    let arg = a.skip_parentheses(a.element_access_expression_argument_expression(left))
+                    if a.is_string_or_numeric_literal_like(arg) { .Some(arg) } else { .None }
+                }
+                _ => .None,
+            }
+        }
+        .VariableDeclaration => {
+            let name = core.unwrap(a.name(parent))
+            if a.is_identifier(name) { .Some(name) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// A declaration has a dynamic name if all of the following are true:
+///  1. The declaration has a computed property name.
+///  2. The computed name is *not* expressed as a StringLiteral.
+///  3. The computed name is *not* expressed as a NumericLiteral.
+///  4. The computed name is *not* expressed as a PlusToken or MinusToken
+///     immediately followed by a NumericLiteral.
+pub fn Ast.has_dynamic_name<S: TreeStore>(a: Ast<S>, declaration: NodeId) -> bool {
+    a.get_name_of_declaration(declaration) is .Some(name) && a.is_dynamic_name(name)
+}
+
+priv fn Ast.is_dynamic_name<S: TreeStore>(a: Ast<S>, name: NodeId) -> bool {
+    let expr = match a.kind(name) {
+        .ComputedPropertyName => a.computed_property_name_expression(name),
+        .ElementAccessExpression => a.skip_parentheses(a.element_access_expression_argument_expression(name)),
+        _ => { return false }
+    }
+    !a.is_string_or_numeric_literal_like(expr) && !a.is_signed_numeric_literal(expr)
+}
+
+pub fn Ast.get_containing_class<S: TreeStore>(a: Ast<S>, node: NodeId) -> Option<NodeId> {
+    NodeId.from_slot(a.climb(a.up(node), IS_CLASS).node.ix)
+}
+
+priv const IS_CLASS: [u8; 512] = kind_table(0u8, { kind => if kind is .ClassDeclaration | .ClassExpression | .Unknown { 1 } else { 0 } })
+
+pub fn Ast.is_part_of_type_query<S: TreeStore>(a: Ast<S>, start: NodeId) -> bool {
+    let node = start
+    while a.kind(node) is .QualifiedName | .Identifier { node = a.up(node) }
+    a.kind(node) == .TypeQuery
+}
+
+pub fn Ast.is_part_of_parameter_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.kind(a.get_root_declaration(node)) == .Parameter }
+
+pub fn Ast.is_in_top_level_context<S: TreeStore>(a: Ast<S>, start: NodeId) -> bool {
+    let node = start
+    // The name of a class or function declaration is a BindingIdentifier in its surrounding scope.
+    if a.is_identifier(node) {
+        let parent = a.up(node)
+        if a.kind(parent) is .ClassDeclaration | .FunctionDeclaration && a.name(parent) == .Some(node) { node = parent }
+    }
+    a.is_source_file(a.get_this_container(node, .{ include_arrow_functions: true }))
+}
+
+@derive(Copy)
+pub struct ThisContainerOptions {
+    pub include_arrow_functions: bool = false
+    pub include_class_computed_property_name: bool = false
+}
+
+pub fn Ast.get_this_container<S: TreeStore>(a: Ast<S>, start: NodeId, options: ThisContainerOptions) -> NodeId {
+    let node = start
+    loop {
+        let climbed = a.climb(a.up(node), MAY_BE_THIS_CONTAINER)
+        node = climbed.node
+        match climbed.kind {
+            .ComputedPropertyName => {
+                if options.include_class_computed_property_name && a.is_class_like(a.up(a.up(node))) { return node }
+                node = a.up(a.up(node))
+            }
+            .Decorator => {
+                let parent = a.up(node)
+                if a.kind(parent) == .Parameter && a.is_class_element(a.up(parent)) {
+                    // If the decorator's parent is a ParameterDeclaration, we resolve the this container from
+                    // the grandparent class declaration.
+                    node = a.up(parent)
+                } else if a.is_class_element(parent) {
+                    // If the decorator's parent is a class element, we resolve the 'this' container
+                    // from the parent class declaration.
+                    node = parent
+                }
+            }
+            .ArrowFunction => { if options.include_arrow_functions { return node } }
+            .Unknown => core.unreachable<()>(),
+            _ => { return node }
+        }
+    }
+}
+
+priv const MAY_BE_THIS_CONTAINER: [u8; 512] = kind_table(0u8, { kind =>
+    match kind {
+        .ComputedPropertyName | .Decorator | .ArrowFunction | .Unknown => 1,
+        .FunctionDeclaration
+        | .FunctionExpression
+        | .ModuleDeclaration
+        | .ClassStaticBlockDeclaration
+        | .PropertyDeclaration
+        | .PropertySignature
+        | .MethodDeclaration
+        | .MethodSignature
+        | .Constructor
+        | .GetAccessor
+        | .SetAccessor
+        | .CallSignature
+        | .ConstructSignature
+        | .IndexSignature
+        | .EnumDeclaration
+        | .SourceFile => 1,
+        _ => 0,
+    }
+})
+
+pub fn Ast.is_enum_const<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.get_combined_modifier_flags(node) & ModifierFlags.Const != 0 }
+priv fn Ast.is_json_source_file<S: TreeStore>(a: Ast<S>, file: NodeId) -> bool { a.file(file).script_kind == .JSON }
+
+pub fn Ast.node_has_name<S: TreeStore>(a: Ast<S>, statement: NodeId, id: NodeId) -> bool {
+    if a.name(statement) is .Some(name) { return a.is_identifier(name) && a.same_text(a.identifier_text(name), a.text(id)) }
+    if !a.is_variable_statement(statement) { return false }
+    let declarations = a.nodes_of(a.variable_declaration_list_declarations(a.variable_statement_declaration_list(statement)))
+    for ix in a.view_nodes(declarations) { if a.node_has_name(NodeId { ix }, id) { return true } }
+    false
+}
+
+pub fn Ast.get_declaration_of_kind<S: TreeStore>(a: Ast<S>, symbol: SymbolId, kind: Kind) -> Option<NodeId> {
+    for ix in a.view_nodes(a.declarations(symbol)) { if a.kind(NodeId { ix }) == kind { return .Some(NodeId { ix }) } }
+    .None
+}
+
+pub fn Ast.find_constructor_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -> Option<NodeId> {
+    for ix in a.view_nodes(a.members(node)) {
+        let member = NodeId { ix }
+        if a.is_constructor_declaration(member) && a.node_is_present(a.body(member)) { return .Some(member) }
+    }
+    .None
+}
+
+pub fn Ast.get_declaration_container<S: TreeStore>(a: Ast<S>, node: NodeId) -> NodeId {
+    let container = a.find_ancestor(a.get_root_declaration(node), { _, kind =>
+        !(kind is .VariableDeclaration
+            | .VariableDeclarationList
+            | .ImportSpecifier
+            | .NamedImports
+            | .NamespaceImport
+            | .ImportClause)
+    })
+    a.up(core.unwrap(container))
+}
+
+pub fn Ast.node_contains_position<S: TreeStore>(a: Ast<S>, node: NodeId, position: u32) -> bool {
+    let (pos, end) = (a.pos(node), a.end(node))
+    // First what is false for most of the statements of a file.
+    if position > end || pos == core.NO_POS || end == core.NO_POS { return false }
+    a.kind(node) >= Kind.FIRST_NODE && pos <= position && (position < end || position == end && a.kind(node) == .EndOfFile)
+}
+
+pub fn modifier_to_flag(token: Kind) -> u32 {
+    match token {
+        .StaticKeyword => ModifierFlags.Static,
+        .PublicKeyword => ModifierFlags.Public,
+        .ProtectedKeyword => ModifierFlags.Protected,
+        .PrivateKeyword => ModifierFlags.Private,
+        .AbstractKeyword => ModifierFlags.Abstract,
+        .AccessorKeyword => ModifierFlags.Accessor,
+        .ExportKeyword => ModifierFlags.Export,
+        .DeclareKeyword => ModifierFlags.Ambient,
+        .ConstKeyword => ModifierFlags.Const,
+        .DefaultKeyword => ModifierFlags.Default,
+        .AsyncKeyword => ModifierFlags.Async,
+        .ReadonlyKeyword => ModifierFlags.Readonly,
+        .OverrideKeyword => ModifierFlags.Override,
+        .InKeyword => ModifierFlags.In,
+        .OutKeyword => ModifierFlags.Out,
+        .Decorator => ModifierFlags.Decorator,
+        _ => ModifierFlags.None,
+    }
+}
+
+pub fn Ast.is_implicitly_exported_jsdoc_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    let parent = a.up(node)
+    if !a.is_source_file(parent) || !a.is_external_or_common_js_module(parent) { return false }
+    // A reparsed ModuleDeclaration synthesized from a JSDoc @typedef/@callback
+    // dotted name should also be treated as implicitly exported in modules.
+    a.is_js_type_alias_declaration(node) || a.is_module_declaration(node) && a.flags(node) & NodeFlags.Reparsed != 0
+}
+
+/// Whether the node is a statement or declaration that can hold code to run.
+pub fn Ast.is_potentially_executable_node<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    if Kind.FIRST_STATEMENT <= a.kind(node) && a.kind(node) <= Kind.LAST_STATEMENT {
+        if !a.is_variable_statement(node) { return true }
+        let declaration_list = a.variable_statement_declaration_list(node)
+        if a.get_combined_node_flags(declaration_list) & NodeFlags.BlockScoped != 0 { return true }
+        for ix in a.view_nodes(a.nodes_of(a.variable_declaration_list_declarations(declaration_list))) {
+            if a.initializer(NodeId { ix }).is_some() { return true }
+        }
+        return false
+    }
+    a.kind(node) is .ClassDeclaration | .EnumDeclaration | .ModuleDeclaration
+}
+
+pub fn Ast.is_async_function<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) is .FunctionDeclaration | .FunctionExpression | .ArrowFunction | .MethodDeclaration
+        && a.has_syntactic_modifier(node, ModifierFlags.Async)
+        && a.body(node).is_some()
+        && a.any_body_asterisk_token(node).is_none()
+}
+
+pub fn Ast.tag_names_are_equivalent<S: TreeStore>(a: Ast<S>, lhs: NodeId, rhs: NodeId) -> bool {
+    if a.kind(lhs) != a.kind(rhs) { return false }
+    match a.kind(lhs) {
+        .Identifier => a.same_text(a.text(lhs), a.text(rhs)),
+        .ThisKeyword => true,
+        .JsxNamespacedName => {
+            a.same_text(a.text(a.jsx_namespaced_name_namespace(lhs)), a.text(a.jsx_namespaced_name_namespace(rhs)))
+                && a.same_text(a.text(core.unwrap(a.name(lhs))), a.text(core.unwrap(a.name(rhs))))
+        }
+        .PropertyAccessExpression => {
+            a.same_text(a.text(core.unwrap(a.name(lhs))), a.text(core.unwrap(a.name(rhs))))
+                && a.tag_names_are_equivalent(core.unwrap(a.expression(lhs)), core.unwrap(a.expression(rhs)))
+        }
+        _ => core.unreachable(),
+    }
+}
+
+pub fn is_class_member_modifier(token: Kind) -> bool {
+    is_parameter_property_modifier(token) || token is .StaticKeyword | .OverrideKeyword | .AccessorKeyword
+}
+
+priv fn is_parameter_property_modifier(kind: Kind) -> bool {
+    modifier_to_flag(kind) & ModifierFlags.ParameterPropertyModifier != 0
+}
+
+pub fn Ast.can_have_illegal_decorators<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) is .PropertyAssignment
+        | .ShorthandPropertyAssignment
+        | .FunctionDeclaration
+        | .Constructor
+        | .IndexSignature
+        | .ClassStaticBlockDeclaration
+        | .MissingDeclaration
+        | .VariableStatement
+        | .InterfaceDeclaration
+        | .TypeAliasDeclaration
+        | .EnumDeclaration
+        | .ModuleDeclaration
+        | .ImportEqualsDeclaration
+        | .ImportDeclaration
+        | .JSImportDeclaration
+        | .NamespaceExportDeclaration
+        | .ExportDeclaration
+        | .ExportAssignment
+}
+
+pub fn Ast.can_have_decorators<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) is .Parameter
+        | .PropertyDeclaration
+        | .MethodDeclaration
+        | .GetAccessor
+        | .SetAccessor
+        | .ClassExpression
+        | .ClassDeclaration
+}
+
+pub fn Ast.is_modifier<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { is_modifier_kind(a.kind(node)) }
+
+pub fn Ast.has_syntactic_modifier<S: TreeStore>(a: Ast<S>, node: NodeId, flags: u32) -> bool {
+    a.modifier_flags(node) & flags != 0
+}
+
+pub fn Ast.is_parse_tree_node<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.flags(node) & NodeFlags.Synthesized == 0 }
+
+pub fn Ast.node_is_synthesized<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { range_is_synthesized(a.loc(node)) }
+
+pub fn range_is_synthesized(loc: core.TextRange) -> bool { position_is_synthesized(loc.pos) || position_is_synthesized(loc.end) }
+
+/// NOTE: a synthesized position is negative in Go. The other one than -1 is the -2 of a deep clone.
+pub fn position_is_synthesized(pos: u32) -> bool { pos >= 0x8000_0000 }
+
+pub fn Ast.has_trailing_comma<S: TreeStore>(a: Ast<S>, l: ListId) -> bool {
+    let .Some(last) = a.last(a.nodes_of(l)) else { return false }
+    a.end(last).to_i32() < a.list_end(l).to_i32()
+}
+
+pub fn Ast.try_get_property_name_of_binding_or_assignment_element<S: TreeStore>(a: Ast<S>, binding_element: NodeId) -> Option<NodeId> {
+    let name: Option<NodeId> = match a.kind(binding_element) {
+        .BindingElement => a.binding_element_property_name(binding_element)
+        .PropertyAssignment => .Some(a.property_assignment_name(binding_element))
+        .SpreadAssignment => return .None // it has no name
+        _ => .None
+    }
+    if name is .Some(property_name) {
+        if a.is_computed_property_name(property_name) && a.is_string_or_numeric_literal_like(a.computed_property_name_expression(property_name)) {
+            return .Some(a.computed_property_name_expression(property_name))
+        }
+        return name
+    }
+    if a.get_target_of_binding_or_assignment_element(binding_element) is .Some(target) && a.is_property_name(target) { return .Some(target) }
+    .None
+}
+
+pub fn Ast.is_in_json_file<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.flags(node) & NodeFlags.JsonFile != 0 }
+
+pub fn Ast.is_node_descendant_of<S: TreeStore>(a: Ast<S>, start: NodeId, ancestor: NodeId) -> bool {
+    let node = start
+    loop {
+        if node == ancestor { return true }
+        let .Some(parent) = a.parent(node) else { return false }
+        node = parent
+    }
+}

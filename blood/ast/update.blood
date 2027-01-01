@@ -1,0 +1,167 @@
+/// Copies of nodes for the code that changes trees after they were parsed. The original may belong to another `Ast` and
+/// does not change.
+namespace ast
+
+/// Whether this `Ast` handed out id `ix`.
+@inline(always)
+pub fn Ast.owns(a: Ast, ix: u32) -> bool { ix & ~a.store.mask == a.store.base }
+
+/// Appends a copy of the `count` words from id `ix` on.
+priv fn Ast.append_words_of(mut own: Ast, f: ForestReader, ix: u32, count: u64) -> u32 {
+    let to = own.next_id()
+    if own.owns(ix) {
+        own.take(count)
+        own.copy_words(own.word_at(ix), own.word_at(to), count)
+    } else {
+        let from = f.as_ast().view_words(ix, count)
+        let words = own.take(count)
+        for i in 0..count { words[i] = from[i] }
+    }
+    to
+}
+
+/// Go `node.Clone` without the hooks: a node like `n` with the same children, range and flags. What the binder knows
+/// about `n` does not come along, as in Go. The copy of a `SourceFile` stands for the same file.
+pub fn Ast.copy_node(mut own: Ast, f: ForestReader, n: NodeId) -> NodeId {
+    let kind = own.with_forest(f).kind(n)
+    let number = kind.to_u32()
+    let copy = NodeId { ix: own.append_words_of(f, n.ix, HEADER + SLOT_COUNTS[number].to_u64()) }
+    own.take(BINDER_SLOT_COUNTS[number].to_u64())
+    own.store.node_count += 1
+    if own.start_copy(copy) { own.keep_long_end(copy, own.with_forest(f).end(n)) }
+    for i in TEXT_START[number]..TEXT_END[number] {
+        let slot = TEXT_SLOTS[i].to_u32()
+        let text = own.text_from(f, n.text_at(slot))
+        own.set_any_slot(copy, slot, text.at)
+    }
+    if kind == .SourceFile { own.copy_file(f, n, copy) }
+    copy
+}
+
+/// The text `id` for a new node of `own`. It is copied only if it belongs to `f`.
+@inline
+pub fn Ast.text_from(mut own: Ast, f: ForestReader, id: NameId) -> core.Text {
+    if own.owns(id.ix) { return own.raw_text(id) }
+    let trees = f.as_ast().holder(id.ix)
+    own.intern(trees.raw_bytes(trees.raw_text(id)))
+}
+
+/// A new identifier with the text of the identifier `n`, whose hash is known.
+pub fn Ast.new_same_identifier(mut own: Ast, f: ForestReader, n: NodeId) -> NodeId {
+    let shared = f.words_after(n.ix)
+    let at = own.word_after(shared, n.ix, HEADER.to_u32())
+    let count = own.word_after(shared, n.ix, HEADER.to_u32() + 1)
+    let hash = own.word_after(shared, n.ix, HEADER.to_u32() + 2)
+    if shared.len() != 0 { at = own.intern(f.as_ast().holder(n.ix).raw_bytes(core.Text { at, count })).at }
+    own.store.text_count += 1
+    own.push_node(.Identifier, [at, count, hash], [], [])
+}
+
+/// Copies `n` and puts `children` in its fields `start` to `end` of `CHILD_SLOTS`.
+pub fn Ast.copy_with_children(mut own: Ast, f: ForestReader, n: NodeId, start: u32, end: u32, children: [u32]) -> NodeId {
+    let from = f.words_after(n.ix)
+    let number = own.word_after(from, n.ix, KIND.to_u32()) & KIND_MASK
+    if from.len() == 0 || number == Kind.SourceFile.to_u32() {
+        let copy = own.copy_node(f, n)
+        for i in start..end { own.set_any_slot(copy, (CHILD_SLOTS[i] / 4).to_u32(), children[(i - start).to_u64()]) }
+        return copy
+    }
+    // The same for a node of a file, with one view of the new words. No kind has both children and texts.
+    let copy = NodeId { ix: own.next_id() }
+    let count = HEADER + SLOT_COUNTS[number].to_u64()
+    let words = own.take(count + BINDER_SLOT_COUNTS[number].to_u64())
+    for i in 0..count { words[i] = from[i] }
+    words[PARENT] = 0
+    for i in start..end { words[CHILD_VISITS[i].slot.to_u64()] = children[(i - start).to_u64()] }
+    own.store.node_count += 1
+    if from[KIND] >> LENGTH_SHIFT == LONG { own.keep_long_end(copy, f.as_ast().end(n)) }
+    copy
+}
+
+@cold
+priv fn Ast.copy_file(mut own: Ast, f: ForestReader, n: NodeId, copy: NodeId) {
+    let a = own.with_forest(f)
+    let slot = a.binder_slot(n, FILE_SLOT)
+    let file = a.file(n)
+    let copied = file.to_owned()
+    // What Go's `SourceFile.copyFrom` leaves out.
+    copied.diagnostics = Run.EMPTY
+    copied.js_diagnostics = Run.EMPTY
+    copied.jsdoc_diagnostics = Run.EMPTY
+    copied.has_lazy_jsdoc = false
+    copied.reparsed_clones = Run.EMPTY
+    copied.check_js_directive = .None
+    copied.identifier_count = 0
+    copied.node_count = 0
+    copied.text_count = 0
+    copied.is_bound = false
+    copied.bind_diagnostics = Run.EMPTY
+    copied.symbol_count = 0
+    copied.pattern_ambient_modules = Run.EMPTY
+    copied.global_exports = TableId.NONE
+    own.store.files.push(copied)
+    own.set_binder_slot(copy, FILE_SLOT, own.store.files.len().to_u32() << 1 | slot & 1)
+}
+
+/// Writes slot `i` of `n`, whatever its kind. A child that it puts there keeps its parent.
+@inline(always)
+pub fn Ast.set_any_slot(mut a: Ast, n: NodeId, i: u32, v: u32) { a.store.words[slot_at(a, n, i)] = v }
+
+/// Go `NodeList.Clone` and `ModifierList.Clone`.
+pub fn Ast.copy_list(mut own: Ast, f: ForestReader, l: ListId) -> ListId {
+    let a = own.with_forest(f)
+    let count = LIST_HEADER + a.nodes_of(l).count.to_u64()
+    ListId { ix: own.append_words_of(f, l.ix, if a.is_modifier_list(l) { count + 1 } else { count }) }
+}
+
+/// Copies `nodes` into this tree.
+pub fn Ast.copy_run(mut own: Ast, f: ForestReader, nodes: Nodes) -> Nodes { Nodes { start: own.append_words_of(f, nodes.start, nodes.count.to_u64()), count: nodes.count } }
+
+/// Replaces node `i` of a run that was made for a copy.
+@inline(always)
+pub fn Ast.set_node_at(mut a: Ast, nodes: Nodes, i: u32, n: NodeId) { a.store.words[a.word_at(nodes.start + i)] = n.ix }
+
+/// A list with the range of `l` and other nodes. If `l` is a modifier list, so is the new one.
+pub fn Ast.new_list_like(mut own: Ast, f: ForestReader, l: ListId, nodes: [NodeId]) -> ListId {
+    let a = own.with_forest(f)
+    let loc = a.list_loc(l)
+    if !a.is_modifier_list(l) { return own.new_list(loc, nodes) }
+    let flags = a.modifiers_to_flags(nodes)
+    own.new_modifier_list_of(loc, nodes, flags)
+}
+
+/// Gives a list another range. For one that is not in use yet.
+pub fn Ast.set_list_loc(mut a: Ast, l: ListId, loc: core.TextRange) {
+    let at = a.word_at(l.ix)
+    a.store.words[at + LIST_POS] = loc.pos
+    a.store.words[at + LIST_END] = loc.end
+}
+
+/// How much there is in an `Ast` that no other one refers to, for `drop_to`.
+@derive(Copy)
+pub struct Mark {
+    pub used: u32
+    priv source: u64
+    priv pool: u64
+    priv files: u64
+    priv node_count: u64
+    priv text_count: u64
+}
+
+pub fn Ast.mark(a: Ast) -> Mark {
+    Mark { used: a.store.used, source: a.store.source.len(), pool: a.store.pool.len(), files: a.store.files.len(), node_count: a.store.node_count, text_count: a.store.text_count }
+}
+
+/// Forgets all nodes, texts and files since `mark` and keeps the memory.
+pub fn Ast.drop_to(mut a: Ast, mark: Mark) {
+    a.drop_since(mark.used)
+    a.store.source.truncate(mark.source)
+    a.store.pool.truncate(mark.pool)
+    a.store.files.truncate(mark.files)
+    a.store.node_count = mark.node_count
+    a.store.text_count = mark.text_count
+    a.store.facts.clear()
+    a.store.lists.jsdoc_cache.clear()
+    // A new node with a long end writes its own.
+    if mark.used == a.store.start { a.store.lists.long_ends.clear() }
+}

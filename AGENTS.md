@@ -5,6 +5,16 @@ practices. The Blood version in `blood/` has its own guide, `blood/PORTING.md`. 
 
 Do not update `README.md` files unless the user explicitly asks.
 
+## Blood code
+
+Write `blood/`, and the Blood code that `tools/gen-*/gen-blood.mjs` prints, the way Blood's own code is written. Before the first edit, read
+[How Blood code is written here](blood/PORTING.md#how-blood-code-is-written-here): our rules, and each exception from Blood's style with its reason.
+
+- When sources disagree, the first one wins: Go's answers, speed, `blood guide` of the pinned version, `docs/style.md` of the Blood repository.
+- Search the standard library before you write a helper: `blood map --sig 'std.*' | rg WORD`.
+- A new exception goes into that section, with its measured cost if the reason is speed.
+- Done means: `blood check`, `blood lint` with no findings and no advice (`blood lint --json | jq -e '.count == 0'`, as in `.github/workflows/blood.yml`), `blood test`, and the comparisons with Go that reach the change.
+
 ## Reproductions and fixes
 
 Every bug reproduction and fix must conform to the microsoft/TypeScript reference checkout in `ts-ref/`, at the

@@ -19,7 +19,7 @@
 // The names of private identifiers and of pattern modules hold an id that differs between the binders. The dump has the number of the id
 // among those in the dump. The prefix byte of internal names is printed as "@@" (Go and Blood use 0xFE, Rust 0x7F).
 //
-// Keep this file in sync with crates/tsrs_binder/examples/binder_oracle.rs and blood/src/binder_oracle/main.blood.
+// Keep this file in sync with crates/tsrs_binder/examples/binder_oracle.rs and blood/oracle/binder/main.blood.
 package main
 
 import (

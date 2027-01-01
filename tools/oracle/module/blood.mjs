@@ -103,7 +103,7 @@ if (isMain(import.meta.url))
         const options = args("Compare module resolution in Blood with Go", { count: 3000, disk: 150, seed: 1, files: [], project: null, names: 20_000 });
         const [count, disk, seed] = [options.count, options.disk, options.seed].map(Number);
         const go = buildGo("module", ["main.go"]);
-        const blood = buildBlood("tsrs-blood-module", "module_oracle");
+        const blood = buildBlood("tsrs-blood-module", "oracle.module");
         let different = 0;
         const check = (...input) => (different += compareScenarios(input[0], go, blood, ...input.slice(1)));
         if (options.files.length) for (const file of options.files) check(path.basename(file, ".jsonl"), fs.readFileSync(file, "utf8"));

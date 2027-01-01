@@ -1,0 +1,843 @@
+namespace parser
+
+pub fn Parser.parse_type(mut p: Parser) -> ast.NodeId {
+    let save_context_flags = p.context_flags
+    p.set_context_flags(ast.NodeFlags.TypeExcludesFlags, false)
+    let pos = p.node_pos()
+    let type_node = if STARTS_PLAIN_TYPE[p.token.to_u32()] {
+        // Most types start with a constituent and end after it. Only what `parse_type_operator_or_higher` does for the
+        // tokens that are no operator is left.
+        let context_flags = p.context_flags
+        p.set_context_flags(ast.NodeFlags.DisallowConditionalTypesContext, false)
+        let constituent = if p.token == .Identifier { p.parse_type_reference() } else { p.parse_non_array_type() }
+        if !CONTINUES_TYPE[p.token.to_u32()] {
+            // Neither a postfix operator, another constituent nor a conditional type follows.
+            p.context_flags = save_context_flags
+            return constituent
+        }
+        if is_postfix_type_operator(p.token) { constituent = p.parse_postfix_type_rest(pos, constituent) }
+        p.context_flags = context_flags
+        if p.token == .AmpersandToken { constituent = p.parse_union_or_intersection_type_rest(.AmpersandToken, pos, constituent) }
+        if p.token == .BarToken { constituent = p.parse_union_or_intersection_type_rest(.BarToken, pos, constituent) }
+        constituent
+    } else {
+        if p.is_start_of_function_type_or_constructor_type() {
+            let function_type = p.parse_function_or_constructor_type()
+            p.context_flags = save_context_flags
+            return function_type
+        }
+        p.parse_union_type_or_higher()
+    }
+    if !p.in_disallow_conditional_types_context()
+        && !p.has_preceding_line_break()
+        && p.parse_optional(.ExtendsKeyword)
+    {
+        // The type following 'extends' is not permitted to be another conditional type
+        let extends_type = p.do_in_context(ast.NodeFlags.DisallowConditionalTypesContext, true, Parser.parse_type)
+        p.parse_expected(.QuestionToken)
+        let true_type = p.do_in_context(ast.NodeFlags.DisallowConditionalTypesContext, false, Parser.parse_type)
+        p.parse_expected(.ColonToken)
+        let false_type = p.do_in_context(ast.NodeFlags.DisallowConditionalTypesContext, false, Parser.parse_type)
+        let conditional_type = p.ast.new_conditional_type_node(type_node, extends_type, true_type, false_type)
+        p.finish_node(conditional_type, pos)
+        type_node = conditional_type
+    }
+    p.context_flags = save_context_flags
+    type_node
+}
+
+/// The tokens that are no `|` or `&`, start no function type and are no operator of `parse_type_operator_or_higher`.
+/// For them `parse_type` can skip all functions down to `parse_postfix_type_or_higher`.
+priv const STARTS_PLAIN_TYPE: [bool; 512] = ast.kind_table(true, starts_plain_type)
+
+priv fn starts_plain_type(token: ast.Kind) -> bool {
+    !(token is .BarToken | .AmpersandToken | .LessThanToken | .OpenParenToken | .NewKeyword | .AbstractKeyword | .KeyOfKeyword
+        | .UniqueKeyword | .ReadonlyKeyword | .InferKeyword)
+}
+
+/// The tokens that can go on with a type after its first constituent.
+priv const CONTINUES_TYPE: [bool; 512] = ast.kind_table(false, continues_type)
+
+priv fn continues_type(token: ast.Kind) -> bool {
+    is_postfix_type_operator(token) || token is .AmpersandToken | .BarToken | .ExtendsKeyword
+}
+
+priv fn is_postfix_type_operator(token: ast.Kind) -> bool { token is .ExclamationToken | .QuestionToken | .OpenBracketToken }
+
+priv fn Parser.parse_union_type_or_higher(mut p: Parser) -> ast.NodeId { p.parse_union_or_intersection_type(.BarToken) }
+
+priv fn Parser.parse_intersection_type_or_higher(mut p: Parser) -> ast.NodeId {
+    p.parse_union_or_intersection_type(.AmpersandToken)
+}
+
+priv fn Parser.parse_union_or_intersection_type(mut p: Parser, operator: ast.Kind) -> ast.NodeId {
+    let pos = p.node_pos()
+    let is_union_type = operator == .BarToken
+    let has_leading_operator = p.parse_optional(operator)
+    let type_node = if has_leading_operator {
+        p.parse_function_or_constructor_type_to_error(is_union_type)
+    } else {
+        p.parse_constituent_type(is_union_type)
+    }
+    if p.token != operator && !has_leading_operator { return type_node }
+    p.parse_union_or_intersection_type_rest(operator, pos, type_node)
+}
+
+/// The constituents after the first one, and the node for all of them.
+priv fn Parser.parse_union_or_intersection_type_rest(mut p: Parser, operator: ast.Kind, pos: u32, first: ast.NodeId) -> ast.NodeId {
+    let start = p.node_stack.len()
+    p.node_stack.push(first)
+    while p.parse_optional(operator) {
+        let t = p.parse_function_or_constructor_type_to_error(operator == .BarToken)
+        p.node_stack.push(t)
+    }
+    let end = p.node_pos()
+    let list = p.finish_node_list(start, core.new_text_range(pos, end))
+    let type_node = p.create_union_or_intersection_type_node(operator, list)
+    p.finish_node(type_node, pos)
+}
+
+/// A member of a union type, or of an intersection type.
+priv fn Parser.parse_constituent_type(mut p: Parser, in_union_type: bool) -> ast.NodeId {
+    if in_union_type { p.parse_intersection_type_or_higher() } else { p.parse_type_operator_or_higher() }
+}
+
+priv fn Parser.create_union_or_intersection_type_node(
+    mut p: Parser,
+    operator: ast.Kind,
+    types: ast.ListId
+) -> ast.NodeId {
+    match operator {
+        .BarToken => p.ast.new_union_type_node(types),
+        .AmpersandToken => p.ast.new_intersection_type_node(types),
+        _ => core.unreachable()
+    }
+}
+
+priv fn Parser.parse_type_operator_or_higher(mut p: Parser) -> ast.NodeId {
+    // A dot after a contextual type prefix starts a qualified name.
+    if is_contextual_type_prefix_keyword(p.token) && p.next_is({ t => t == .DotToken }) {
+        return p.do_in_context(
+            ast.NodeFlags.DisallowConditionalTypesContext,
+            false,
+            Parser.parse_postfix_type_or_higher,
+        )
+    }
+
+    let operator = p.token
+    match operator {
+        .KeyOfKeyword | .UniqueKeyword | .ReadonlyKeyword => p.parse_type_operator(operator)
+        .InferKeyword => p.parse_infer_type()
+        _ => p.do_in_context(ast.NodeFlags.DisallowConditionalTypesContext, false, Parser.parse_postfix_type_or_higher)
+    }
+}
+
+priv fn Parser.parse_type_operator(mut p: Parser, operator: ast.Kind) -> ast.NodeId {
+    let pos = p.node_pos()
+    p.parse_expected(operator)
+    let type_node = p.parse_type_operator_or_higher()
+    let node = p.ast.new_type_operator_node(operator, type_node)
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.parse_infer_type(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    p.parse_expected(.InferKeyword)
+    let type_parameter = p.parse_type_parameter_of_infer_type()
+    let node = p.ast.new_infer_type_node(type_parameter)
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.parse_type_parameter_of_infer_type(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let name = p.parse_identifier()
+    let constraint = p.try_parse_constraint_of_infer_type()
+    let node = p.ast.new_type_parameter_declaration(.None, name, constraint, .None, .None)
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.try_parse_constraint_of_infer_type(mut p: Parser) -> Option<ast.NodeId> {
+    let state = p.mark()
+    if p.parse_optional(.ExtendsKeyword) {
+        p.held_states += 1
+        let constraint = p.do_in_context(ast.NodeFlags.DisallowConditionalTypesContext, true, Parser.parse_type)
+        p.held_states -= 1
+        if p.in_disallow_conditional_types_context() || p.token != .QuestionToken { return .Some(constraint) }
+    }
+    p.rewind(state)
+    .None
+}
+
+priv fn Parser.parse_postfix_type_or_higher(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let type_node = if p.token == .Identifier { p.parse_type_reference() } else { p.parse_non_array_type() }
+    if is_postfix_type_operator(p.token) { p.parse_postfix_type_rest(pos, type_node) } else { type_node }
+}
+
+@inline(never)
+priv fn Parser.parse_postfix_type_rest(mut p: Parser, pos: u32, first: ast.NodeId) -> ast.NodeId {
+    let type_node = first
+    while !p.has_preceding_line_break() {
+        match p.token {
+            .ExclamationToken => {
+                p.next_token()
+                let node = p.ast.new_jsdoc_non_nullable_type(type_node)
+                type_node = p.finish_node(node, pos)
+            }
+            .QuestionToken => {
+                // If next token is start of a type we have a conditional type
+                if p.glance().kind is .Identifier | .OpenBraceToken || p.look_ahead(Parser.next_is_start_of_type) {
+                    p.take_over_token()
+                    return type_node
+                }
+                p.next_token()
+                let node = p.ast.new_jsdoc_nullable_type(type_node)
+                type_node = p.finish_node(node, pos)
+            }
+            .OpenBracketToken => {
+                p.parse_expected(.OpenBracketToken)
+                if p.is_start_of_type(false) {
+                    let index_type = p.parse_type()
+                    p.parse_expected(.CloseBracketToken)
+                    let node = p.ast.new_indexed_access_type_node(type_node, index_type)
+                    type_node = p.finish_node(node, pos)
+                } else {
+                    p.parse_expected(.CloseBracketToken)
+                    let node = p.ast.new_array_type_node(type_node)
+                    type_node = p.finish_node(node, pos)
+                }
+            }
+            _ => return type_node,
+        }
+    }
+    type_node
+}
+
+priv fn Parser.next_is_start_of_type(mut p: Parser) -> bool {
+    p.next_token()
+    p.is_start_of_type(false)
+}
+
+@inline(never)
+priv fn Parser.parse_non_array_type(mut p: Parser) -> ast.NodeId {
+    match p.token {
+        .AnyKeyword
+        | .UnknownKeyword
+        | .StringKeyword
+        | .NumberKeyword
+        | .BigIntKeyword
+        | .SymbolKeyword
+        | .BooleanKeyword
+        | .UndefinedKeyword
+        | .NeverKeyword
+        | .ObjectKeyword => {
+            // Only a dot makes a difference.
+            let next = p.scanner.next_byte(p.ast.padded_source(p.file_text))
+            if next is ';' | ',' | ')' | '{' | '}' | '[' | ']' | '>' | '|' | '&' | '=' { return p.parse_keyword_type_node() }
+            // It may come after a comment, a space that is not ASCII or the `*` of a JSDoc line.
+            if next is '\n' | '\r' { next = p.scanner.next_visible_byte(p.ast.padded_source(p.file_text)) }
+            if next > ' ' && next < 0x7F && !(next is '.' | '/' | '*') { return p.parse_keyword_type_node() }
+            let state = p.mark()
+            let keyword_type_node = p.parse_keyword_type_node()
+            // If these are followed by a dot then parse these out as a dotted type reference instead
+            if p.token != .DotToken { return keyword_type_node }
+            p.rewind(state)
+            p.parse_type_reference()
+        }
+        .AsteriskEqualsToken => {
+            // If there is '*=', treat it as * followed by postfix =
+            p.scanner.re_scan_asterisk_equals_token()
+            p.report_scan_errors()
+            p.parse_jsdoc_all_type()
+        }
+        .AsteriskToken => p.parse_jsdoc_all_type(),
+        .QuestionQuestionToken => {
+            // If there is '??', treat it as prefix-'?' in JSDoc type.
+            p.scanner.re_scan_question_token()
+            p.report_scan_errors()
+            p.parse_jsdoc_nullable_type()
+        }
+        .QuestionToken => p.parse_jsdoc_nullable_type(),
+        .ExclamationToken => p.parse_jsdoc_non_nullable_type(),
+        .NoSubstitutionTemplateLiteral
+        | .StringLiteral
+        | .NumericLiteral
+        | .BigIntLiteral
+        | .TrueKeyword
+        | .FalseKeyword
+        | .NullKeyword => p.parse_literal_type_node(false),
+        .MinusToken => {
+            if p.next_is({ t => t is .NumericLiteral | .BigIntLiteral }) { return p.parse_literal_type_node(true) }
+            p.parse_type_reference()
+        }
+        .VoidKeyword => p.parse_keyword_type_node(),
+        .ThisKeyword => {
+            let this_keyword = p.parse_this_type_node()
+            if p.token == .IsKeyword && !p.has_preceding_line_break() {
+                return p.parse_this_type_predicate(this_keyword)
+            }
+            this_keyword
+        }
+        .TypeOfKeyword => {
+            if p.next_is({ t => t == .ImportKeyword }) { return p.parse_import_type() }
+            p.parse_type_query()
+        }
+        .OpenBraceToken => {
+            // A mapped type starts with `[`, `+`, `-` or `readonly`, maybe after the same
+            // things as the dot above.
+            let next = p.scanner.next_byte(p.ast.padded_source(p.file_text))
+            if next is '\n' | '\r' { next = p.scanner.next_visible_byte(p.ast.padded_source(p.file_text)) }
+            if (next is '[' | '+' | '-' | 'r' | '/' | '*' | '\\' || next <= ' ' || next >= 0x7F) && p.is_start_of_mapped_type() {
+                return p.parse_mapped_type()
+            }
+            p.take_over_token()
+            p.parse_type_literal()
+        }
+        .OpenBracketToken => p.parse_tuple_type(),
+        .OpenParenToken => p.parse_parenthesized_type(),
+        .ImportKeyword => p.parse_import_type(),
+        .AssertsKeyword => {
+            if p.next_on_line_is(token_is_identifier_or_keyword) { return p.parse_asserts_type_predicate() }
+            p.parse_type_reference()
+        }
+        .TemplateHead => p.parse_template_type(),
+        _ => p.parse_type_reference(),
+    }
+}
+
+pub fn Parser.parse_keyword_type_node(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let result = p.ast.new_keyword_type_node(p.token)
+    p.next_token()
+    p.finish_node(result, pos)
+}
+
+priv fn Parser.parse_this_type_node(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    p.next_token()
+    let node = p.ast.new_this_type_node()
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.parse_this_type_predicate(mut p: Parser, lhs: ast.NodeId) -> ast.NodeId {
+    p.next_token()
+    let type_node = p.parse_type()
+    let node = p.ast.new_type_predicate_node(.None, lhs, .Some(type_node))
+    p.finish_node(node, p.ast.pos(lhs))
+}
+
+priv fn Parser.parse_jsdoc_all_type(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    p.next_token()
+    let node = p.ast.new_jsdoc_all_type()
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.parse_jsdoc_non_nullable_type(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    p.next_token()
+    let type_node = p.parse_type_operator_or_higher()
+    let node = p.ast.new_jsdoc_non_nullable_type(type_node)
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.parse_jsdoc_nullable_type(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    // skip the ?
+    p.next_token()
+    let type_node = p.parse_type_operator_or_higher()
+    let node = p.ast.new_jsdoc_nullable_type(type_node)
+    p.finish_node(node, pos)
+}
+
+pub fn Parser.parse_jsdoc_type(mut p: Parser) -> ast.NodeId {
+    p.scanner.set_skip_jsdoc_leading_asterisks(true)
+    let pos = p.node_pos()
+
+    let has_dot_dot_dot = p.parse_optional(.DotDotDotToken)
+    let t = p.parse_type_or_type_predicate()
+    p.scanner.set_skip_jsdoc_leading_asterisks(false)
+    if has_dot_dot_dot {
+        let node = p.ast.new_jsdoc_variadic_type(t)
+        t = p.finish_node(node, pos)
+    }
+    if p.token == .EqualsToken {
+        p.next_token()
+        let node = p.ast.new_jsdoc_optional_type(t)
+        return p.finish_node(node, pos)
+    }
+    t
+}
+
+priv fn Parser.parse_literal_type_node(mut p: Parser, negative: bool) -> ast.NodeId {
+    let pos = p.node_pos()
+    if negative { p.next_token() }
+    let expression = if p.token is .TrueKeyword | .FalseKeyword | .NullKeyword {
+        p.parse_keyword_expression()
+    } else {
+        p.parse_literal_expression()
+    }
+    if negative {
+        let node = p.ast.new_prefix_unary_expression(.MinusToken, expression)
+        expression = p.finish_node(node, pos)
+    }
+    p.ast.new_finished_literal_type_node(expression, p.range_from(pos), p.take_node_flags())
+}
+
+priv fn Parser.parse_type_reference(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let type_name = p.parse_entity_name_of_type_reference()
+    let type_arguments = p.parse_type_arguments_of_type_reference()
+    p.ast.new_finished_type_reference_node(type_name, type_arguments, p.range_from(pos), p.take_node_flags())
+}
+
+priv fn Parser.parse_entity_name_of_type_reference(mut p: Parser) -> ast.NodeId {
+    p.parse_entity_name(.{ allow_reserved_words: true }, .Some(diagnostics.TYPE_EXPECTED))
+}
+
+priv fn Parser.parse_type_arguments_of_type_reference(mut p: Parser) -> Option<ast.ListId> {
+    if !p.has_preceding_line_break() && p.re_scan_less_than_token() == .LessThanToken {
+        return p.parse_type_arguments()
+    }
+    .None
+}
+
+@inline
+pub fn Parser.parse_type_arguments(mut p: Parser) -> Option<ast.ListId> {
+    if p.token == .LessThanToken { p.parse_type_arguments_worker() } else { .None }
+}
+
+@inline(never)
+priv fn Parser.parse_type_arguments_worker(mut p: Parser) -> Option<ast.ListId> {
+    p.parse_bracketed_list(.TypeArguments, { mut p => .Some(p.parse_type()) }, .LessThanToken, .GreaterThanToken)
+}
+
+priv fn Parser.parse_import_type(mut p: Parser) -> ast.NodeId {
+    p.source_flags |= ast.NodeFlags.PossiblyContainsDynamicImport
+    let pos = p.node_pos()
+    let is_type_of = p.parse_optional(.TypeOfKeyword)
+    p.parse_expected(.ImportKeyword)
+    p.parse_expected(.OpenParenToken)
+    let type_node = p.parse_type()
+    let attributes: Option<ast.NodeId> = .None
+    if p.parse_optional(.CommaToken) {
+        let open_brace_position = p.scanner.token_start()
+        p.parse_expected(.OpenBraceToken)
+        let current_token = p.token
+        if current_token is .WithKeyword | .AssertKeyword {
+            if current_token == .AssertKeyword {
+                p.parse_error_at_current_token(
+                    diagnostics.IMPORT_ASSERTIONS_HAVE_BEEN_REPLACED_BY_IMPORT_ATTRIBUTES_USE_WITH_INSTEAD_OF_ASSERT,
+                    [],
+                )
+            }
+            p.next_token()
+        } else {
+            p.parse_error_at_current_token(diagnostics.X_0_EXPECTED, [scanner.token_to_string(.WithKeyword)])
+        }
+        p.parse_expected(.ColonToken)
+        attributes = .Some(p.parse_import_attributes(current_token, true))
+        p.parse_optional(.CommaToken)
+        if !p.parse_expected(.CloseBraceToken)
+            && !p.diagnostics.is_empty()
+            && p.diagnostics[p.diagnostics.len() - 1].message == diagnostics.X_0_EXPECTED
+        {
+            let related = ast.new_diagnostic(core.new_text_range(open_brace_position, open_brace_position),
+                diagnostics.THE_PARSER_EXPECTED_TO_FIND_A_1_TO_MATCH_THE_0_TOKEN_HERE,
+                ["{", "}"],
+            )
+            p.add_related_info(related)
+        }
+    }
+    p.parse_expected(.CloseParenToken)
+    let qualifier: Option<ast.NodeId> = .None
+    if p.parse_optional(.DotToken) { qualifier = .Some(p.parse_entity_name_of_type_reference()) }
+    let type_arguments = p.parse_type_arguments_of_type_reference()
+    let node = p.ast.new_import_type_node(is_type_of, type_node, attributes, qualifier, type_arguments)
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.parse_type_query(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    p.parse_expected(.TypeOfKeyword)
+    let entity_name = p.parse_entity_name(.{ allow_reserved_words: true, allow_private_name: true }, .None)
+    // Make sure we perform ASI to prevent parsing the next line's type arguments as part of an instantiation expression
+    let type_arguments: Option<ast.ListId> = .None
+    if !p.has_preceding_line_break() { type_arguments = p.parse_type_arguments() }
+    let node = p.ast.new_type_query_node(entity_name, type_arguments)
+    p.finish_node(node, pos)
+}
+
+@inline(never)
+pub fn Parser.is_start_of_mapped_type(mut p: Parser) -> bool {
+    let bracket = p.glance()
+    if bracket.kind == .OpenBracketToken {
+        let name = p.glance_at(bracket.end)
+        let after = p.glance_at(name.end).kind
+        if after != .Unknown {
+            p.take_over_token()
+            return p.is_identifier_kind(name.kind) && after == .InKeyword
+        }
+    }
+    p.look_ahead(Parser.next_is_start_of_mapped_type)
+}
+
+pub fn Parser.next_is_start_of_mapped_type(mut p: Parser) -> bool {
+    p.next_token()
+    if p.token is .PlusToken | .MinusToken { return p.next_token() == .ReadonlyKeyword }
+    if p.token == .ReadonlyKeyword { p.next_token() }
+    p.token == .OpenBracketToken
+        && p.next_token_is_identifier()
+        && p.next_token() == .InKeyword
+}
+
+@inline(never)
+priv fn Parser.parse_mapped_type(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    p.parse_expected(.OpenBraceToken)
+    let readonly_token: Option<ast.NodeId> = .None // ReadonlyKeyword | PlusToken | MinusToken
+    if p.token is .ReadonlyKeyword | .PlusToken | .MinusToken {
+        let token = p.parse_token_node()
+        readonly_token = .Some(token)
+        if p.ast.kind(token) != .ReadonlyKeyword { p.parse_expected(.ReadonlyKeyword) }
+    }
+    p.parse_expected(.OpenBracketToken)
+    let type_parameter = p.parse_mapped_type_parameter()
+    let name_type: Option<ast.NodeId> = .None
+    if p.parse_optional(.AsKeyword) { name_type = .Some(p.parse_type()) }
+    p.parse_expected(.CloseBracketToken)
+    let question_token: Option<ast.NodeId> = .None // QuestionToken | PlusToken | MinusToken
+    if p.token is .QuestionToken | .PlusToken | .MinusToken {
+        let token = p.parse_token_node()
+        question_token = .Some(token)
+        if p.ast.kind(token) != .QuestionToken { p.parse_expected(.QuestionToken) }
+    }
+    let type_node = p.parse_type_annotation()
+    p.parse_semicolon()
+    let members = p.parse_list(.TypeMembers, Parser.parse_type_member)
+    p.parse_expected(.CloseBraceToken)
+    let node = p.ast.new_mapped_type_node(
+        readonly_token,
+        type_parameter,
+        name_type,
+        question_token,
+        type_node,
+        .Some(members),
+    )
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.parse_mapped_type_parameter(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let name = p.parse_identifier_name()
+    p.parse_expected(.InKeyword)
+    let type_node = p.parse_type()
+    let node = p.ast.new_type_parameter_declaration(.None, name, .Some(type_node), .None, .None)
+    p.finish_node(node, pos)
+}
+
+@inline(never)
+priv fn Parser.parse_tuple_type(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let elements = core.unwrap(p.parse_bracketed_list(
+            .TupleElementTypes,
+            { mut p => .Some(p.parse_tuple_element_name_or_tuple_element_type()) },
+            .OpenBracketToken,
+            .CloseBracketToken,
+        ))
+    let node = p.ast.new_tuple_type_node(elements)
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.parse_tuple_element_name_or_tuple_element_type(mut p: Parser) -> ast.NodeId {
+    if p.is_start_of_named_tuple_element() {
+        let pos = p.node_pos()
+        let jsdoc = p.jsdoc_scanner_info()
+        let dot_dot_dot_token = p.parse_optional_token(.DotDotDotToken)
+        let name = p.parse_identifier_name()
+        let question_token = p.parse_optional_token(.QuestionToken)
+        p.parse_expected(.ColonToken)
+        let type_node = p.parse_tuple_element_type()
+        let node = p.ast.new_named_tuple_member(dot_dot_dot_token, name, question_token, type_node)
+        let result = p.finish_node(node, pos)
+        p.with_jsdoc(result, jsdoc)
+        return result
+    }
+    p.parse_tuple_element_type()
+}
+
+pub fn Parser.is_start_of_named_tuple_element(mut p: Parser) -> bool {
+    if p.token != .DotDotDotToken {
+        let is_name = token_is_identifier_or_keyword(p.token)
+        let next = if is_name { p.glance().kind } else { ast.Kind.CommaToken }
+        if !(next is .Unknown | .QuestionToken) {
+            p.take_over_token()
+            return next == .ColonToken
+        }
+    }
+    p.look_ahead(Parser.scan_start_of_named_tuple_element)
+}
+
+pub fn Parser.scan_start_of_named_tuple_element(mut p: Parser) -> bool {
+    if p.token == .DotDotDotToken {
+        return token_is_identifier_or_keyword(p.next_token())
+            && p.next_token_is_colon_or_question_colon()
+    }
+    token_is_identifier_or_keyword(p.token) && p.next_token_is_colon_or_question_colon()
+}
+
+priv fn Parser.next_token_is_colon_or_question_colon(mut p: Parser) -> bool {
+    p.next_token() == .ColonToken
+        || p.token == .QuestionToken && p.next_token() == .ColonToken
+}
+
+priv fn Parser.parse_tuple_element_type(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    if p.parse_optional(.DotDotDotToken) {
+        let type_node = p.parse_type()
+        let node = p.ast.new_rest_type_node(type_node)
+        return p.finish_node(node, pos)
+    }
+    let type_node = p.parse_type()
+    if p.ast.is_jsdoc_nullable_type(type_node)
+        && p.ast.type_node(type_node) is .Some(inner)
+        && p.ast.pos(type_node) == p.ast.pos(inner)
+    {
+        let node = p.ast.new_optional_type_node(inner)
+        p.ast.set_flags(node, p.ast.flags(type_node))
+        p.ast.set_loc(node, p.ast.loc(type_node))
+        p.ast.set_parent(inner, .Some(node))
+        return node
+    }
+    type_node
+}
+
+@inline(never)
+priv fn Parser.parse_parenthesized_type(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    p.parse_expected(.OpenParenToken)
+    let type_node = p.parse_type()
+    p.parse_expected(.CloseParenToken)
+    let node = p.ast.new_parenthesized_type_node(type_node)
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.parse_asserts_type_predicate(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let asserts_modifier = p.parse_expected_token(.AssertsKeyword)
+
+    let parameter_name = if p.token == .ThisKeyword {
+        p.parse_this_type_node()
+    } else {
+        p.parse_identifier()
+    }
+    let type_node: Option<ast.NodeId> = .None
+    if p.parse_optional(.IsKeyword) { type_node = .Some(p.parse_type()) }
+    let node = p.ast.new_type_predicate_node(.Some(asserts_modifier), parameter_name, type_node)
+    p.finish_node(node, pos)
+}
+
+@inline(never)
+priv fn Parser.parse_template_type(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let head = p.parse_template_head(false)
+    let spans = p.parse_template_type_spans()
+    let node = p.ast.new_template_literal_type_node(head, spans)
+    p.finish_node(node, pos)
+}
+
+pub fn Parser.parse_template_head(mut p: Parser, is_tagged_template: bool) -> ast.NodeId {
+    if !is_tagged_template && p.scanner.token_flags() & ast.TokenFlags.IsInvalid != 0 {
+        p.re_scan_template_token(false)
+    }
+    let pos = p.node_pos()
+    let text = p.token_value()
+    let raw_text = p.get_template_literal_raw_text(2)
+    let result = p.ast.new_template_head(text, raw_text, p.scanner.token_flags())
+    p.next_token()
+    p.finish_node(result, pos)
+}
+
+priv fn Parser.get_template_literal_raw_text(p: Parser, end_length: u32) -> core.Text {
+    let token_text = p.scanner.token_text()
+    let cut = if p.scanner.token_flags() & ast.TokenFlags.Unterminated != 0 { 0 } else { end_length }
+    core.Text { at: token_text.at + 1, count: token_text.count - 1 - cut }
+}
+
+priv fn Parser.parse_template_type_spans(mut p: Parser) -> ast.ListId {
+    let pos = p.node_pos()
+    let start = p.node_stack.len()
+    loop {
+        let span = p.parse_template_type_span()
+        p.node_stack.push(span)
+        if p.ast.kind(p.ast.template_literal_type_span_literal(span)) != .TemplateMiddle { break }
+    }
+    let end = p.node_pos()
+    p.finish_node_list(start, core.new_text_range(pos, end))
+}
+
+priv fn Parser.parse_template_type_span(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let type_node = p.parse_type()
+    let literal = p.parse_literal_of_template_span(false)
+    let node = p.ast.new_template_literal_type_span(type_node, literal)
+    p.finish_node(node, pos)
+}
+
+pub fn Parser.parse_literal_of_template_span(mut p: Parser, is_tagged_template: bool) -> ast.NodeId {
+    if p.token == .CloseBraceToken {
+        p.re_scan_template_token(is_tagged_template)
+        return p.parse_template_middle_or_tail()
+    }
+    p.parse_error_at_current_token(diagnostics.X_0_EXPECTED, [scanner.token_to_string(.CloseBraceToken)])
+    let node = p.ast.new_template_tail(core.Text.EMPTY, core.Text.EMPTY, ast.TokenFlags.None)
+    let pos = p.node_pos()
+    p.finish_node(node, pos)
+}
+
+priv fn Parser.parse_template_middle_or_tail(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+
+    let result = if p.token == .TemplateMiddle {
+        let text = p.token_value()
+        let raw_text = p.get_template_literal_raw_text(2)
+        p.ast.new_template_middle(text, raw_text, p.scanner.token_flags())
+    } else {
+        let text = p.token_value()
+        let raw_text = p.get_template_literal_raw_text(1)
+        p.ast.new_template_tail(text, raw_text, p.scanner.token_flags())
+    }
+    p.next_token()
+    p.finish_node(result, pos)
+}
+
+priv fn Parser.parse_function_or_constructor_type_to_error(mut p: Parser, is_in_union_type: bool) -> ast.NodeId {
+    // the function type and constructor type shorthand notation
+    // are not allowed directly in unions and intersections, but we'll
+    // try to parse them gracefully and issue a helpful message.
+    if p.is_start_of_function_type_or_constructor_type() {
+        let type_node = p.parse_function_or_constructor_type()
+
+        let diagnostic: diagnostics.Message = if p.ast.kind(type_node) == .FunctionType {
+            if is_in_union_type {
+                diagnostics.FUNCTION_TYPE_NOTATION_MUST_BE_PARENTHESIZED_WHEN_USED_IN_A_UNION_TYPE
+            } else {
+                diagnostics.FUNCTION_TYPE_NOTATION_MUST_BE_PARENTHESIZED_WHEN_USED_IN_AN_INTERSECTION_TYPE
+            }
+        } else {
+            if is_in_union_type {
+                diagnostics.CONSTRUCTOR_TYPE_NOTATION_MUST_BE_PARENTHESIZED_WHEN_USED_IN_A_UNION_TYPE
+            } else {
+                diagnostics.CONSTRUCTOR_TYPE_NOTATION_MUST_BE_PARENTHESIZED_WHEN_USED_IN_AN_INTERSECTION_TYPE
+            }
+        }
+        p.parse_error_at_range(p.ast.loc(type_node), diagnostic, [])
+        return type_node
+    }
+    p.parse_constituent_type(is_in_union_type)
+}
+
+priv fn Parser.is_start_of_function_type_or_constructor_type(mut p: Parser) -> bool {
+    p.token == .LessThanToken
+        || p.token == .OpenParenToken
+            && p.is_start_of_function_type_parameters()
+        || p.token == .NewKeyword
+        || p.token == .AbstractKeyword
+            && p.next_is({ t => t == .NewKeyword })
+}
+
+priv fn Parser.parse_function_or_constructor_type(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let jsdoc = p.jsdoc_scanner_info()
+    let modifiers = p.parse_modifiers_for_constructor_type()
+    let is_constructor_type = p.parse_optional(.NewKeyword)
+    assert(modifiers.is_none() || is_constructor_type)
+    let type_parameters = p.parse_type_parameters()
+    let parameters = p.parse_parameters(ParseFlags.Type)
+    let return_type = p.parse_return_type(.EqualsGreaterThanToken, false)
+
+    let result = if is_constructor_type {
+        p.ast.new_constructor_type_node(modifiers, type_parameters, .Some(parameters), return_type)
+    } else {
+        p.ast.new_function_type_node(type_parameters, .Some(parameters), return_type)
+    }
+    p.finish_node(result, pos)
+    p.with_jsdoc(result, jsdoc)
+    result
+}
+
+priv fn Parser.parse_modifiers_for_constructor_type(mut p: Parser) -> Option<ast.ListId> {
+    if p.token == .AbstractKeyword {
+        let pos = p.node_pos()
+        let modifier = p.ast.new_token(p.token)
+        p.next_token()
+        p.finish_node(modifier, pos)
+        return .Some(p.new_modifier_list(p.ast.loc(modifier), [modifier]))
+    }
+    .None
+}
+
+@inline(never)
+pub fn Parser.is_start_of_function_type_parameters(mut p: Parser) -> bool {
+    let first = p.glance()
+    if first.kind == .CloseParenToken {
+        p.take_over_token()
+        return true
+    }
+    if !ast.is_modifier_kind(first.kind) && (p.is_identifier_kind(first.kind) || first.kind == .ThisKeyword) {
+        let second = p.glance_at(first.end).kind
+        if !(second is .Unknown | .CloseParenToken) {
+            p.take_over_token()
+            return second is .ColonToken | .CommaToken | .QuestionToken | .EqualsToken
+        }
+    }
+    p.look_ahead(Parser.next_is_unambiguously_start_of_function_type)
+}
+
+pub fn Parser.next_is_unambiguously_start_of_function_type(mut p: Parser) -> bool {
+    p.next_token()
+    if p.token is .CloseParenToken | .DotDotDotToken {
+        // ( )
+        // ( ...
+        return true
+    }
+    if p.skip_parameter_start() {
+        // We successfully skipped modifiers (if any) and an identifier or binding pattern,
+        // now see if we have something that indicates a parameter declaration
+        if p.token is .ColonToken | .CommaToken | .QuestionToken | .EqualsToken {
+            // ( xxx :
+            // ( xxx ,
+            // ( xxx ?
+            // ( xxx =
+            return true
+        }
+        if p.token == .CloseParenToken && p.next_token() == .EqualsGreaterThanToken {
+            // ( xxx ) =>
+            return true
+        }
+    }
+    false
+}
+
+priv fn Parser.skip_parameter_start(mut p: Parser) -> bool {
+    if ast.is_modifier_kind(p.token) {
+        // Skip modifiers
+        p.parse_modifiers()
+    }
+    p.parse_optional(.DotDotDotToken)
+    if p.is_identifier() || p.token == .ThisKeyword {
+        p.next_token()
+        return true
+    }
+    if p.token is .OpenBracketToken | .OpenBraceToken {
+        // Return true if we can parse an array or object binding pattern with no errors
+        let previous_error_count = p.diagnostics.len()
+        p.parse_identifier_or_pattern()
+        return previous_error_count == p.diagnostics.len()
+    }
+    false
+}
+
+priv fn is_contextual_type_prefix_keyword(token: ast.Kind) -> bool {
+    token is .KeyOfKeyword | .UniqueKeyword | .ReadonlyKeyword | .InferKeyword
+}

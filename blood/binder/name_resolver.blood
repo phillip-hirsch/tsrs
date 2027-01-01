@@ -1,0 +1,734 @@
+/// Go `nameresolver.go`: finds what a name means at a place in the tree.
+namespace binder
+
+/// The compiler options that name resolution asks for. Go has the whole `core.CompilerOptions` here. The defaults are
+/// what Go returns when no option is set.
+@derive(Copy)
+pub struct NameResolverOptions {
+    pub isolated_modules: bool = false // Go `GetIsolatedModules`
+    pub verbatim_module_syntax: bool = false
+    pub emit_standard_class_fields: bool = true
+    pub emit_script_target: core.ScriptTarget = core.ScriptTarget.ES2026
+}
+
+/// Go `NameResolver`. Its optional functions are the methods here, and a method that is left out does what Go does
+/// without the function. `P` is what the resolver only reads, in a checker the program: a method gets it as an
+/// argument, because a value that is changed cannot also hold a view of it.
+pub trait NameResolver<P> {
+    fn at(r: Self, p: P) -> ast.Ast<ast.Both> from { r, p }
+    fn compiler_options(r: Self, p: P) -> NameResolverOptions
+    fn globals(r: Self, p: P) -> ast.TableId
+    fn arguments_symbol(mut r: Self, p: P) -> ast.SymbolId
+
+    fn require_symbol(r: Self, p: P) -> ast.SymbolId { ast.SymbolId.NONE }
+
+    // Default implementation does not support merged symbols
+    fn get_symbol_of_declaration(mut r: Self, p: P, node: ast.NodeId) -> ast.SymbolId { r.at(p).symbol(node) }
+
+    // Default implementation does not report errors
+    fn error(mut r: Self, p: P, location: ast.NodeId, message: diagnostics.Message, args: [str]) {}
+
+    // Default implementation does not support following aliases or merged symbols
+    fn lookup(mut r: Self, p: P, symbols: ast.TableId, name: ast.Name, meaning: u32) -> ast.SymbolId {
+        if meaning == 0 { return ast.SymbolId.NONE }
+        let a = r.at(p)
+        let symbol = a.table_get(symbols, name)
+        if a.symbol_flags(symbol) & meaning != 0 { symbol } else { ast.SymbolId.NONE }
+    }
+
+    fn symbol_referenced(mut r: Self, p: P, symbol: ast.SymbolId, meaning: u32) {}
+    fn set_requires_scope_change_cache(mut r: Self, node: ast.NodeId, value: core.Tristate) {}
+    fn get_requires_scope_change_cache(r: Self, node: ast.NodeId) -> core.Tristate { .Unknown }
+
+    fn on_property_with_invalid_initializer(
+        mut r: Self,
+        p: P,
+        location: ast.NodeId,
+        name: ast.Name,
+        declaration: ast.NodeId,
+        result: ast.SymbolId,
+    ) -> bool {
+        false
+    }
+
+    fn on_failed_to_resolve_symbol(mut r: Self, p: P, location: ast.NodeId, name: ast.Name, meaning: u32, name_not_found_message: diagnostics.Message) {}
+
+    /// `associated_declaration` is Go's `associatedDeclarationForContainingInitializerOrBindingName`.
+    fn on_successfully_resolved_symbol(
+        mut r: Self,
+        p: P,
+        location: ast.NodeId,
+        result: ast.SymbolId,
+        meaning: u32,
+        last_location: ast.NodeId,
+        associated_declaration: ast.NodeId,
+        within_deferred_context: bool,
+    ) {
+    }
+}
+
+// The variables of Go's loop in `Resolve`.
+priv struct Walk {
+    priv result: ast.SymbolId
+    priv last_location: ast.NodeId
+    priv last_self_reference_location: ast.NodeId
+    priv property_with_invalid_initializer: ast.NodeId
+    priv associated_declaration: ast.NodeId
+    priv within_deferred_context: bool
+}
+
+@derive(Copy)
+pub struct ResolveOptions {
+    pub is_use: bool = false
+    pub exclude_globals: bool = false
+}
+
+/// Go `NameResolver.Resolve`. `location` may be `NodeId.NONE`.
+pub fn resolve<P, R: NameResolver<P>>(
+    mut r: R,
+    p: P,
+    location: ast.NodeId,
+    name: ast.Name,
+    meaning: u32,
+    name_not_found_message: Option<diagnostics.Message>,
+    options: ResolveOptions,
+) -> ast.SymbolId {
+    let w = Walk {
+        result: ast.SymbolId.NONE,
+        last_location: ast.NodeId.NONE,
+        last_self_reference_location: ast.NodeId.NONE,
+        property_with_invalid_initializer: ast.NodeId.NONE,
+        associated_declaration: ast.NodeId.NONE,
+        within_deferred_context: false,
+    }
+    if !walk_up(mut r, p, mut w, location, name, meaning, name_not_found_message) { return ast.SymbolId.NONE }
+    let result = w.result
+    // We just climbed up parents looking for the name, meaning that we started in a descendant node of `lastLocation`.
+    // If `result === lastSelfReferenceLocation.symbol`, that means that we are somewhere inside
+    // `lastSelfReferenceLocation` looking up a name, and resolving to `lastLocation` itself. That means that this is a
+    // self-reference of `lastLocation`, and shouldn't count this when considering whether `lastLocation` is used.
+    if options.is_use
+        && result != ast.SymbolId.NONE
+        && (w.last_self_reference_location == ast.NodeId.NONE || result != r.at(p).symbol(w.last_self_reference_location))
+    {
+        r.symbol_referenced(p, result, meaning)
+    }
+    if result == ast.SymbolId.NONE && !options.exclude_globals {
+        let globals = r.globals(p)
+        result = r.lookup(p, globals, name, meaning | ast.SymbolFlags.GlobalLookup)
+    }
+    if result == ast.SymbolId.NONE && location != ast.NodeId.NONE {
+        let a = r.at(p)
+        if a.is_in_js_file(location) && a.up(location) != ast.NodeId.NONE && a.is_require_call(a.up(location), false) { return r.require_symbol(p) }
+    }
+    if name_not_found_message is .Some(message) {
+        if w.property_with_invalid_initializer != ast.NodeId.NONE
+            && r.on_property_with_invalid_initializer(p, location, name, w.property_with_invalid_initializer, result)
+        {
+            return ast.SymbolId.NONE
+        }
+        if result == ast.SymbolId.NONE {
+            r.on_failed_to_resolve_symbol(p, location, name, meaning, message)
+        } else {
+            r.on_successfully_resolved_symbol(p, location, result, meaning, w.last_location, w.associated_declaration, w.within_deferred_context)
+        }
+    }
+    result
+}
+
+// What one step of the loop in `Resolve` has to do at a node of a kind. Most nodes above a name have none of these, so
+// the loop goes on to the parent after one look at this table.
+priv const HAS_LOCALS: u8 = 1
+
+priv const HAS_CASE: u8 = 1 << 1 // in Go's `switch`
+priv const MAY_DEFER: u8 = 1 << 2 // for `get_is_deferred_context`
+priv const IS_SELF_REFERENCE: u8 = 1 << 3 // for `is_self_reference_location`
+priv const IS_ASSERTION: u8 = 1 << 4
+priv const IS_MODULE_OR_ENUM: u8 = 1 << 5
+priv const IS_NONE: u8 = 1 << 6 // the parent of a root
+priv const IS_SOURCE_FILE: u8 = 1 << 7
+priv const IS_SPECIAL: u8 = IS_ASSERTION | IS_MODULE_OR_ENUM | IS_NONE | IS_SOURCE_FILE
+
+priv const STEPS: [u8; 512] = ast.kind_table(0u8, steps_of)
+
+priv fn steps_of(kind: ast.Kind) -> u8 {
+    let steps: u8 = 0
+    if ast.has_locals_kind(kind) { steps |= HAS_LOCALS }
+    if ast.is_function_like_kind(kind) || kind is .TypeQuery | .PropertyDeclaration { steps |= MAY_DEFER }
+    if kind is .SourceFile
+        | .ModuleDeclaration
+        | .EnumDeclaration
+        | .PropertyDeclaration
+        | .ClassDeclaration
+        | .ClassExpression
+        | .InterfaceDeclaration
+        | .ExpressionWithTypeArguments
+        | .ComputedPropertyName
+        | .MethodDeclaration
+        | .Constructor
+        | .GetAccessor
+        | .SetAccessor
+        | .FunctionDeclaration
+        | .FunctionExpression
+        | .Decorator
+        | .Parameter
+        | .BindingElement
+        | .InferType
+        | .ExportSpecifier
+    {
+        steps |= HAS_CASE
+    }
+    if kind is .Parameter
+        | .FunctionDeclaration
+        | .ClassDeclaration
+        | .InterfaceDeclaration
+        | .EnumDeclaration
+        | .TypeAliasDeclaration
+        | .JSTypeAliasDeclaration
+        | .ModuleDeclaration
+    {
+        steps |= IS_SELF_REFERENCE
+    }
+    if kind is .AsExpression | .TypeAssertionExpression { steps |= IS_ASSERTION }
+    if kind is .ModuleDeclaration | .EnumDeclaration { steps |= IS_MODULE_OR_ENUM }
+    if kind == .Unknown { steps |= IS_NONE }
+    if kind == .SourceFile { steps |= IS_SOURCE_FILE }
+    steps
+}
+
+priv const DEFAULT: ast.Name = ast.Name { id: ast.NameId.DEFAULT, hash: ast.hash_name("default") }
+priv const CONST_HASH: u32 = ast.hash_name("const")
+priv const ARGUMENTS_HASH: u32 = ast.hash_name("arguments")
+
+/// Whether `name` spells `word`. Almost no name does, and the hash tells it without a look at the text.
+@inline(always)
+priv fn is_word<S: ast.TreeStore>(a: ast.Ast<S>, name: ast.Name, word: str, hash: u32) -> bool { name.hash == hash && a.text_is(name.id, word) }
+
+/// The loop of Go's `Resolve`. Returns false where Go returns nil from inside it.
+priv fn walk_up<P, R: NameResolver<P>>(
+    mut r: R,
+    p: P,
+    mut w: Walk,
+    // needed for did-you-mean error reporting, which gathers candidates starting from the original location
+    original_location: ast.NodeId,
+    name: ast.Name,
+    meaning: u32,
+    name_not_found_message: Option<diagnostics.Message>,
+) -> bool {
+    let location = original_location
+    let name_is_const = is_word(r.at(p), name, "const", CONST_HASH)
+    loop {
+        let climbed = r.at(p).climb(location, STEPS)
+        location = climbed.node
+        let kind = climbed.kind
+        let parent = climbed.parent
+        if climbed.below != ast.NodeId.NONE { w.last_location = climbed.below }
+        let steps = STEPS[kind.to_u32()]
+        let is_module_attributes = false
+        if steps & IS_SPECIAL != 0 {
+            if steps == IS_NONE { return true }
+            // `const` in an `as const` has no symbol, but issues no error because there is no *actual* lookup of the
+            // type (it refers to the constant type of the expression instead)
+            if steps == IS_ASSERTION && name_is_const && r.at(p).is_const_assertion(location) { return false }
+            if steps & IS_MODULE_OR_ENUM != 0 && w.last_location != ast.NodeId.NONE {
+                let a = r.at(p)
+                if a.name(location) == .Some(w.last_location) {
+                    // If lastLocation is the name of a namespace or enum, skip the parent since it will have is own
+                    // locals that could conflict.
+                    w.last_location = location
+                    location = parent
+                    parent = a.up(location)
+                    kind = a.kind(location)
+                    steps = STEPS[kind.to_u32()]
+                }
+                is_module_attributes = kind == .ModuleDeclaration && a.module_declaration_attributes(location) == .Some(w.last_location)
+            }
+            if kind == .SourceFile && !r.at(p).is_external_or_common_js_module(location) {
+                // Locals of a source file are not in scope (because they get merged into the global symbol table), and
+                // it has no exports.
+                w.last_location = location
+                return true
+            }
+        }
+        if steps & HAS_LOCALS != 0 {
+            let locals = r.at(p).locals_of(location, kind)
+            if locals != ast.TableId.NONE {
+                let result = r.lookup(p, locals, name, meaning)
+                if result != ast.SymbolId.NONE
+                    && !is_module_attributes
+                    && is_visible_local(mut r, p, result, location, w.last_location, meaning)
+                {
+                    w.result = result
+                    return true
+                }
+            }
+        }
+        if steps & MAY_DEFER != 0 && !w.within_deferred_context {
+            w.within_deferred_context = get_is_deferred_context(r.at(p), location, kind, w.last_location)
+        }
+        if steps & HAS_CASE != 0 {
+            match resolve_in_container(mut r, p, mut w, original_location, location, kind, name, meaning, name_not_found_message, is_module_attributes) {
+                .Found => return true,
+                .Stop => return false,
+                .Next(l) => {
+                    // Only some decorators and export specifiers go on from another node.
+                    if l != location {
+                        kind = r.at(p).kind(l)
+                        parent = r.at(p).up(l)
+                        steps = STEPS[kind.to_u32()]
+                    }
+                    location = l
+                }
+            }
+        }
+        if steps & IS_SELF_REFERENCE != 0 && is_self_reference_location(r.at(p), location, kind, w.last_location) {
+            w.last_self_reference_location = location
+        }
+        w.last_location = location
+        // !!! In Strada, JSDocTemplateTag/JSDocParameterTag/JSDocReturnTag locations skip to
+        // getEffectiveContainerForJSDocTemplateTag/getHostSignatureFromJSDoc instead of location.parent.
+        // This is a no-op currently because JSDoc nodes have no locals and getEffectiveJSDocHost is not
+        // fully ported for JS assignment patterns.
+        location = parent
+    }
+}
+
+/// Go's `useResult`: whether `result`, one of the locals of `location`, is in scope for a name in `last_location`.
+priv fn is_visible_local<P, R: NameResolver<P>>(
+    mut r: R,
+    p: P,
+    result: ast.SymbolId,
+    location: ast.NodeId,
+    last_location: ast.NodeId,
+    meaning: u32,
+) -> bool {
+    let a = r.at(p)
+    let use_result = true
+    if a.is_function_like(location) && last_location != ast.NodeId.NONE && a.body(location) != .Some(last_location) {
+        let flags = a.symbol_flags(result)
+        let last_kind = a.kind(last_location)
+        let last_is_synthesized = a.flags(last_location) & ast.NodeFlags.Synthesized != 0
+        let last_is_type = a.type_node(location) == .Some(last_location)
+        // symbol lookup restrictions for function-like declarations
+        // - Type parameters of a function are in scope in the entire function declaration, including the parameter
+        //   list and return type. However, local types are only in scope in the function body.
+        // - parameters are only in the scope of function body
+        // This restriction does not apply to JSDoc comment types because they are parented
+        // at a higher level than type parameters would normally be
+        if meaning & flags & ast.SymbolFlags.Type != 0 && last_kind != .JSDoc {
+            // type parameters are visible in parameter list, return type and type parameter list.
+            // Synthetic fake scopes are added for signatures so type parameters are accessible from them.
+            use_result = flags & ast.SymbolFlags.TypeParameter != 0
+                && (last_is_synthesized || last_is_type || last_kind is .Parameter | .JSDocParameterTag | .JSDocReturnTag | .TypeParameter)
+        }
+        if meaning & flags & (ast.SymbolFlags.Variable | ast.SymbolFlags.Function) != 0 {
+            // parameters are visible only inside function body, parameter list and return type
+            // technically for parameter list case here we might mix parameters and variables declared in function,
+            // however it is detected separately when checking initializers of parameters
+            // to make sure that they reference no variables declared after them.
+            let is_visible_variable = flags & ast.SymbolFlags.FunctionScopedVariable == 0
+                || last_kind == .Parameter
+                || last_is_synthesized
+                || last_is_type
+                    && a.value_declaration(result) is .Some(declaration)
+                    && a.find_ancestor(declaration, { _, kind => kind == .Parameter }).is_some()
+            // Expressions inside parameters use the outer scope for declarations in the function body.
+            if use_outer_variable_scope_in_parameter(mut r, p, result, location, last_location) {
+                use_result = false
+            } else if flags & ast.SymbolFlags.FunctionScopedVariable != 0 {
+                use_result = is_visible_variable
+            }
+        }
+    } else if a.kind(location) == .ConditionalType {
+        // A type parameter declared using 'infer T' in a conditional type is visible only in
+        // the true branch of the conditional type.
+        use_result = last_location == a.conditional_type_node_true_type(location)
+    }
+    use_result
+}
+
+/// How the loop of `Resolve` goes on.
+@derive(Copy)
+priv enum Step {
+    Found // `Walk.result` is the result, which may be nil
+    Stop // `Resolve` returns nil
+    Next(ast.NodeId) // from this location to its parent
+}
+
+// The `switch` over the kind of `location` in Go's `Resolve`.
+priv fn resolve_in_container<P, R: NameResolver<P>>(
+    mut r: R,
+    p: P,
+    mut w: Walk,
+    original_location: ast.NodeId,
+    start: ast.NodeId,
+    kind: ast.Kind,
+    name: ast.Name,
+    meaning: u32,
+    name_not_found_message: Option<diagnostics.Message>,
+    is_module_attributes: bool,
+) -> Step {
+    let location = start
+    match kind {
+        .SourceFile | .ModuleDeclaration => {
+            if is_module_attributes { return .Next(location) }
+            let module_symbol = r.get_symbol_of_declaration(p, location)
+            if module_symbol == ast.SymbolId.NONE { return .Next(location) }
+            let a = r.at(p)
+            let module_exports = a.symbol_exports(module_symbol)
+            if kind == .SourceFile || a.flags(location) & ast.NodeFlags.Ambient != 0 && !a.is_global_scope_augmentation(location) {
+                // It's an external module. First see if the module has an export default and if the local
+                // name of that export default matches.
+                let result = a.table_get(module_exports, DEFAULT)
+                if result != ast.SymbolId.NONE {
+                    let local_symbol = get_local_symbol_for_export_default(a, result)
+                    if local_symbol != ast.SymbolId.NONE
+                        && a.symbol_flags(result) & meaning != 0
+                        && a.same_text(a.symbol_name(local_symbol), name.id)
+                    {
+                        w.result = result
+                        return .Found
+                    }
+                }
+                // Because of module/namespace merging, a module's exports are in scope,
+                // yet we never want to treat an export specifier as putting a member in scope.
+                // Therefore, if the name we find is purely an export specifier, it is not actually considered in scope.
+                // Two things to note about this:
+                //     1. We have to check this without calling getSymbol. The problem with calling getSymbol
+                //        on an export specifier is that it might find the export specifier itself, and try to
+                //        resolve it as an alias. This will cause the checker to consider the export specifier
+                //        a circular alias reference when it might not be.
+                //     2. We check === SymbolFlags.Alias in order to check that the symbol is *purely*
+                //        an alias. If we used &, we'd be throwing out symbols that have non alias aspects,
+                //        which is not the desired behavior.
+                let module_export = a.table_get(module_exports, name)
+                if a.symbol_flags(module_export) == ast.SymbolFlags.Alias
+                    && (a.get_declaration_of_kind(module_export, .ExportSpecifier).is_some()
+                        || a.get_declaration_of_kind(module_export, .NamespaceExport).is_some())
+                {
+                    return .Next(location)
+                }
+                if module_export == ast.SymbolId.NONE { return .Next(location) } // `lookup` would search the same table
+            }
+            if name.hash == DEFAULT.hash && a.same_text(name.id, DEFAULT.id) { return .Next(location) }
+            let is_common_js = kind == .SourceFile && a.file(location).common_js_module_indicator.is_some()
+            let result = r.lookup(p, module_exports, name, meaning & ast.SymbolFlags.ModuleMember)
+            if result != ast.SymbolId.NONE && !(is_common_js && r.at(p).symbol_flags(result) & ast.SymbolFlags.Type == 0) {
+                w.result = result
+                return .Found
+            }
+        }
+        .EnumDeclaration => {
+            let enum_symbol = r.get_symbol_of_declaration(p, location)
+            if enum_symbol == ast.SymbolId.NONE { return .Next(location) }
+            let exports = r.at(p).symbol_exports(enum_symbol)
+            let result = r.lookup(p, exports, name, meaning & ast.SymbolFlags.EnumMember)
+            if result == ast.SymbolId.NONE { return .Next(location) }
+            let options = r.compiler_options(p)
+            let a = r.at(p)
+            if name_not_found_message.is_some()
+                && options.isolated_modules
+                && a.flags(location) & ast.NodeFlags.Ambient == 0
+                && a.get_source_file_of_node(location) != a.get_source_file_of_node(a.value_declaration(result) ?? ast.NodeId.NONE)
+            {
+                let isolated_modules_like_flag_name = if options.verbatim_module_syntax { "verbatimModuleSyntax" } else { "isolatedModules" }
+                let shown = core.display(a.bytes(name.id))
+                let qualified = "${core.display(a.bytes(a.symbol_name(enum_symbol)))}.$shown"
+                r.error(
+                    p,
+                    original_location,
+                    diagnostics.CANNOT_ACCESS_0_FROM_ANOTHER_FILE_WITHOUT_QUALIFICATION_WHEN_1_IS_ENABLED_USE_2_INSTEAD,
+                    [shown, isolated_modules_like_flag_name, qualified],
+                )
+            }
+            w.result = result
+            return .Found
+        }
+        .PropertyDeclaration => {
+            let a = r.at(p)
+            if a.is_static(location) { return .Next(location) }
+            let .Some(ctor) = a.find_constructor_declaration(a.up(location)) else { return .Next(location) }
+            let locals = a.locals(ctor)
+            if locals != ast.TableId.NONE && r.lookup(p, locals, name, meaning & ast.SymbolFlags.Value) != ast.SymbolId.NONE {
+                // Remember the property node, it will be used later to report appropriate error
+                w.property_with_invalid_initializer = location
+            }
+        }
+        .ClassDeclaration | .ClassExpression | .InterfaceDeclaration => {
+            let result = lookup_type_parameter(mut r, p, location, name, meaning)
+            let a = r.at(p)
+            // ignore type parameters not declared in this container
+            if result != ast.SymbolId.NONE && is_type_parameter_symbol_declared_in_container(a, result, location) {
+                if w.last_location != ast.NodeId.NONE && a.is_static(w.last_location) {
+                    // TypeScript 1.0 spec (April 2014): 3.4.1
+                    // The scope of a type parameter extends over the entire declaration with which the type
+                    // parameter list is associated, with the exception of static member declarations in classes.
+                    if name_not_found_message.is_some() {
+                        r.error(p, original_location, diagnostics.STATIC_MEMBERS_CANNOT_REFERENCE_CLASS_TYPE_PARAMETERS, [])
+                    }
+                    return .Stop
+                }
+                w.result = result
+                return .Found
+            }
+            // Go leaves its `switch` here when it ignores a type parameter.
+            if result == ast.SymbolId.NONE
+                && kind == .ClassExpression
+                && meaning & ast.SymbolFlags.Class != 0
+                && a.name(location) is .Some(class_name)
+                && a.same_text(name.id, a.text(class_name))
+            {
+                w.result = a.symbol(location)
+                return .Found
+            }
+        }
+        .ExpressionWithTypeArguments => {
+            let a = r.at(p)
+            let clause = a.up(location)
+            let container = a.up(clause)
+            if a.expression(location) == .Some(w.last_location)
+                && a.is_heritage_clause(clause)
+                && a.heritage_clause_token(clause) == .ExtendsKeyword
+                && a.is_class_like(container)
+                && lookup_type_parameter(mut r, p, container, name, meaning) != ast.SymbolId.NONE
+            {
+                if name_not_found_message.is_some() {
+                    r.error(p, original_location, diagnostics.BASE_CLASS_EXPRESSIONS_CANNOT_REFERENCE_CLASS_TYPE_PARAMETERS, [])
+                }
+                return .Stop
+            }
+        }
+        // It is not legal to reference a class's own type parameters from a computed property name that
+        // belongs to the class. For example:
+        //
+        //   function foo<T>() { return '' }
+        //   class C<T> { // <-- Class's own type parameter T
+        //       [foo<T>()]() { } // <-- Reference to T from class's own computed property
+        //   }
+        .ComputedPropertyName => {
+            let a = r.at(p)
+            let grandparent = a.up(a.up(location))
+            if a.kind(grandparent) is .ClassDeclaration | .ClassExpression | .InterfaceDeclaration
+                // A reference to this grandparent's type parameters would be an error
+                && lookup_type_parameter(mut r, p, grandparent, name, meaning) != ast.SymbolId.NONE
+            {
+                if name_not_found_message.is_some() {
+                    let message = diagnostics.A_COMPUTED_PROPERTY_NAME_CANNOT_REFERENCE_A_TYPE_PARAMETER_FROM_ITS_CONTAINING_TYPE
+                    r.error(p, original_location, message, [])
+                }
+                return .Stop
+            }
+        }
+        .MethodDeclaration | .Constructor | .GetAccessor | .SetAccessor | .FunctionDeclaration | .FunctionExpression => {
+            let a = r.at(p)
+            if meaning & ast.SymbolFlags.Variable != 0 && is_word(a, name, "arguments", ARGUMENTS_HASH) {
+                w.result = r.arguments_symbol(p)
+                return .Found
+            }
+            if kind == .FunctionExpression
+                && meaning & ast.SymbolFlags.Function != 0
+                && a.function_expression_name(location) is .Some(function_name)
+                && a.same_text(name.id, a.text(function_name))
+            {
+                w.result = a.symbol(location)
+                return .Found
+            }
+        }
+        .Decorator => {
+            let a = r.at(p)
+            // Decorators are resolved at the class declaration. Resolving at the parameter
+            // or member would result in looking up locals in the method.
+            //
+            //   function y() {}
+            //   class C {
+            //       method(@y x, y) {} // <-- decorator y should be resolved at the class declaration, not the
+            //       parameter.
+            //   }
+            //
+            if a.kind(a.up(location)) == .Parameter { location = a.up(location) }
+            //   function y() {}
+            //   class C {
+            //       @y method(x, y) {} // <-- decorator y should be resolved at the class declaration, not the method.
+            //   }
+            //
+            // class Decorators are resolved outside of the class to avoid referencing type parameters of that class.
+            //
+            //   type T = number;
+            //   declare function y(x: T): any;
+            //   @param(1 as T) // <-- T should resolve to the type alias outside of class C
+            //   class C<T> {}
+            let parent = a.up(location)
+            if a.is_class_element(parent) || a.kind(parent) == .ClassDeclaration { location = parent }
+        }
+        .Parameter => {
+            let a = r.at(p)
+            if w.associated_declaration == ast.NodeId.NONE
+                && is_initializer_or_binding_name(
+                    a,
+                    w.last_location,
+                    a.parameter_declaration_initializer(location),
+                    .Some(a.parameter_declaration_name(location)),
+                )
+            {
+                w.associated_declaration = location
+            }
+        }
+        .BindingElement => {
+            let a = r.at(p)
+            if w.associated_declaration == ast.NodeId.NONE
+                && is_initializer_or_binding_name(a, w.last_location, a.binding_element_initializer(location), a.binding_element_name(location))
+                && a.is_part_of_parameter_declaration(location)
+            {
+                w.associated_declaration = location
+            }
+        }
+        .InferType => {
+            let a = r.at(p)
+            let type_parameter = a.infer_type_node_type_parameter(location)
+            if meaning & ast.SymbolFlags.TypeParameter != 0
+                && a.name(type_parameter) is .Some(parameter_name)
+                && a.same_text(name.id, a.text(parameter_name))
+            {
+                w.result = a.symbol(type_parameter)
+                return .Found
+            }
+        }
+        .ExportSpecifier => {
+            let a = r.at(p)
+            let declaration = a.up(a.up(location))
+            if w.last_location != ast.NodeId.NONE
+                && a.export_specifier_property_name(location) == .Some(w.last_location)
+                && a.module_specifier(declaration).is_some()
+            {
+                location = a.up(declaration)
+            }
+        }
+        _ => ()
+    }
+    .Next(location)
+}
+
+/// Looks for `name` among the members of a class or interface, for the type parameters that are there. They are the
+/// only members that are types, so the lookup of a value needs no search here. Go searches.
+priv fn lookup_type_parameter<P, R: NameResolver<P>>(mut r: R, p: P, container: ast.NodeId, name: ast.Name, meaning: u32) -> ast.SymbolId {
+    if meaning & ast.SymbolFlags.TypeParameter == 0 { return ast.SymbolId.NONE }
+    let symbol = r.get_symbol_of_declaration(p, container)
+    let members = r.at(p).symbol_members(symbol)
+    r.lookup(p, members, name, meaning & ast.SymbolFlags.Type)
+}
+
+priv fn is_initializer_or_binding_name<S: ast.TreeStore>(
+    a: ast.Ast<S>,
+    last_location: ast.NodeId,
+    initializer: Option<ast.NodeId>,
+    name: Option<ast.NodeId>,
+) -> bool {
+    last_location != ast.NodeId.NONE
+        && (initializer == .Some(last_location) || name == .Some(last_location) && a.is_binding_pattern(last_location))
+}
+
+priv fn use_outer_variable_scope_in_parameter<P, R: NameResolver<P>>(
+    mut r: R,
+    p: P,
+    result: ast.SymbolId,
+    location: ast.NodeId,
+    last_location: ast.NodeId,
+) -> bool {
+    let a = r.at(p)
+    if !a.is_parameter_declaration(last_location) { return false }
+    let .Some(body) = a.body(location) else { return false }
+    let .Some(declaration) = a.value_declaration(result) else { return false }
+    if a.pos(declaration) < a.pos(body) || a.end(declaration) > a.end(body) { return false }
+    // check for several cases where we introduce temporaries that require moving the name/initializer of the parameter
+    // to the body
+    // - static field in a class expression
+    // - optional chaining pre-es2020
+    // - nullish coalesce pre-es2020
+    // - spread assignment in binding pattern pre-es2017
+    let declaration_requires_scope_change = r.get_requires_scope_change_cache(location)
+    if declaration_requires_scope_change == .Unknown {
+        let options = r.compiler_options(p)
+        let parameters = a.view_nodes(a.parameters(location))
+        let changes = parameters.any { ix => options.requires_scope_change(a, ast.NodeId { ix }) }
+        declaration_requires_scope_change = core.Tristate.from_bool(changes)
+        r.set_requires_scope_change_cache(location, declaration_requires_scope_change)
+    }
+    declaration_requires_scope_change != .True
+}
+
+priv fn NameResolverOptions.requires_scope_change<S: ast.TreeStore>(options: NameResolverOptions, a: ast.Ast<S>, node: ast.NodeId) -> bool {
+    requires_scope_change_worker(options, a, a.parameter_declaration_name(node))
+        || a.parameter_declaration_initializer(node) is .Some(initializer) && requires_scope_change_worker(options, a, initializer)
+}
+
+priv fn requires_scope_change_worker<S: ast.TreeStore>(options: NameResolverOptions, a: ast.Ast<S>, node: ast.NodeId) -> bool {
+    match a.kind(node) {
+        .ArrowFunction | .FunctionExpression | .FunctionDeclaration | .Constructor => false,
+        .MethodDeclaration | .GetAccessor | .SetAccessor | .PropertyAssignment => {
+            requires_scope_change_worker(options, a, core.unwrap(a.name(node)))
+        }
+        .PropertyDeclaration => {
+            if a.has_static_modifier(node) { return !options.emit_standard_class_fields }
+            requires_scope_change_worker(options, a, a.property_declaration_name(node))
+        }
+        _ => {
+            if a.is_nullish_coalesce(node) || a.is_optional_chain(node) { return options.emit_script_target < core.ScriptTarget.ES2020 }
+            if a.is_binding_element(node) && a.binding_element_dot_dot_dot_token(node).is_some() && a.is_object_binding_pattern(a.up(node)) {
+                return options.emit_script_target < core.ScriptTarget.ES2017
+            }
+            if a.is_type_node(node) { return false }
+            a.for_each_child(node) { child => requires_scope_change_worker(options, a, child) }
+        }
+    }
+}
+
+priv fn get_local_symbol_for_export_default<S: ast.TreeStore>(a: ast.Ast<S>, symbol: ast.SymbolId) -> ast.SymbolId {
+    if !is_export_default_symbol(a, symbol) { return ast.SymbolId.NONE }
+    for ix in a.view_nodes(a.declarations(symbol)) {
+        let local_symbol = a.local_symbol(ast.NodeId { ix })
+        if local_symbol != ast.SymbolId.NONE { return local_symbol }
+    }
+    ast.SymbolId.NONE
+}
+
+priv fn is_export_default_symbol<S: ast.TreeStore>(a: ast.Ast<S>, symbol: ast.SymbolId) -> bool {
+    a.first(a.declarations(symbol)) is .Some(declaration) && a.has_syntactic_modifier(declaration, ast.ModifierFlags.Default)
+}
+
+/// `kind` is the kind of `location`.
+priv fn get_is_deferred_context<S: ast.TreeStore>(a: ast.Ast<S>, location: ast.NodeId, kind: ast.Kind, last_location: ast.NodeId) -> bool {
+    if !(kind is .ArrowFunction | .FunctionExpression) {
+        // initializers in instance property declaration of class like entities are executed in constructor and thus
+        // deferred A name is evaluated within the enclosing scope - so it shouldn't count as deferred
+        return kind == .TypeQuery
+            || (ast.is_function_like_declaration_kind(kind) || kind == .PropertyDeclaration && !a.is_static(location))
+                && (last_location == ast.NodeId.NONE || a.name(location) != .Some(last_location))
+    }
+    if last_location != ast.NodeId.NONE && a.name(location) == .Some(last_location) { return false }
+    // generator functions and async functions are not inlined in control flow when immediately invoked
+    if a.any_body_asterisk_token(location).is_some() || a.has_syntactic_modifier(location, ast.ModifierFlags.Async) { return true }
+    a.get_immediately_invoked_function_expression(location).is_none()
+}
+
+priv fn is_type_parameter_symbol_declared_in_container<S: ast.TreeStore>(a: ast.Ast<S>, symbol: ast.SymbolId, container: ast.NodeId) -> bool {
+    a.view_nodes(a.declarations(symbol)).any { ix =>
+        let declaration = ast.NodeId { ix }
+        a.kind(declaration) == .TypeParameter && a.up(declaration) == container
+    }
+}
+
+/// `kind` is the kind of `node`.
+@inline(always)
+priv fn is_self_reference_location<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId, kind: ast.Kind, last_location: ast.NodeId) -> bool {
+    match kind {
+        .Parameter => last_location != ast.NodeId.NONE && last_location == a.parameter_declaration_name(node),
+        .FunctionDeclaration
+        | .ClassDeclaration
+        | .InterfaceDeclaration
+        | .EnumDeclaration
+        | .TypeAliasDeclaration
+        | .JSTypeAliasDeclaration
+        | .ModuleDeclaration => true, // For `namespace N { N; }`
+        _ => false,
+    }
+}

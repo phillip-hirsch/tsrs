@@ -1,0 +1,126 @@
+namespace module
+
+pub const INFERRED_TYPES_CONTAINING_FILE: str = "__inferred type names__.ts"
+
+/// Whether `key` is a condition such as `types@>=5` that this version of TypeScript meets.
+pub fn is_applicable_versioned_types_key(key: [u8]) -> bool {
+    if !key.starts_with("types@") { return false }
+    let .Some(range) = semver.try_parse_version_range(key["types@".len()..]) else { return false }
+    range.contains(core.unwrap(semver.try_parse_version(core.VERSION)))
+}
+
+pub fn node_module_package_root_for_file(resolved: [u8]) -> [u8] { parse_node_module_package_root(resolved, .File) }
+
+pub fn node_module_package_root_for_directory(resolved: [u8]) -> [u8] { parse_node_module_package_root(resolved, .Directory) }
+
+// Go passes `isDirectory`.
+@derive(Copy, Eq)
+priv enum PathKind { File, Directory }
+
+/// The directory of the package that `path` is in, or an empty path outside of `node_modules`.
+priv fn parse_node_module_package_root(path: [u8], kind: PathKind) -> [u8] {
+    let .Some(at) = std.bytes.rfind(path, "/node_modules/") else { return path[..0] }
+    let after = at + "/node_modules/".len()
+    let end = move_to_next_directory_separator_if_available(path, after, kind)
+    if path[after] == '@' { end = move_to_next_directory_separator_if_available(path, end, kind) }
+    // The separator after a root stays: `//node_modules/` is a server, and `^/~ts-uri~/node_modules/a/` has the
+    // authority `a`.
+    if end > tspath.get_root_length(path[..end]) { return tspath.remove_trailing_directory_separator(path[..end]) }
+    if path[end - 1] != '/' && end < path.len() { path[..end + 1] } else { path[..end] }
+}
+
+priv fn move_to_next_directory_separator_if_available(path: [u8], previous: u64, kind: PathKind) -> u64 {
+    if previous + 1 <= path.len() {
+        let next = path.find_byte(previous + 1, path.len(), '/')
+        if next < path.len() { return next }
+    }
+    if kind == .Directory { path.len() } else { previous }
+}
+
+/// The name of the package that `module_name` starts with, and what follows its separator.
+pub fn parse_package_name(module_name: [u8]) -> ([u8], [u8]) {
+    let end = module_name.find_byte(0, module_name.len(), '/')
+    if module_name.len() > 0 && module_name[0] == '@' {
+        // Go starts again from the beginning if there is no separator at all.
+        end = if end < module_name.len() { module_name.find_byte(end + 1, module_name.len(), '/') } else { module_name.len() }
+    }
+    if end == module_name.len() { return (module_name, module_name[..0]) }
+    (module_name[..end], module_name[end + 1..])
+}
+
+priv fn mangle_scoped_package_name(package_name: [u8]) -> Vec<u8> {
+    let slash = package_name.find_byte(0, package_name.len(), '/')
+    if !package_name.starts_with("@") || slash == package_name.len() { return package_name.to_vec() }
+    let result = package_name[1..slash].to_vec()
+    result.push_bytes("__")
+    result.push_bytes(package_name[slash + 1..])
+    result
+}
+
+priv fn unmangle_scoped_package_name(package_name: [u8]) -> Vec<u8> {
+    let at = package_name.find(0, package_name.len(), "__")
+    if at == package_name.len() { return package_name.to_vec() }
+    let result = b"@".to_vec()
+    result.push_bytes(package_name[..at])
+    result.push('/')
+    result.push_bytes(package_name[at + 2..])
+    result
+}
+
+pub fn get_types_package_name(package_name: [u8]) -> Vec<u8> {
+    let result = b"@types/".to_vec()
+    result.push_bytes(mangle_scoped_package_name(package_name))
+    result
+}
+
+pub fn get_package_name_from_types_package_name(mangled_name: [u8]) -> Vec<u8> {
+    if mangled_name.starts_with("@types/") { return unmangle_scoped_package_name(mangled_name["@types/".len()..]) }
+    mangled_name.to_vec()
+}
+
+/// Orders the keys of `exports` and `imports` that have a `*` or end in `/`: the one with the most before its `*` comes
+/// first.
+pub fn compare_pattern_keys(a: [u8], b: [u8]) -> std.Ordering {
+    let star_a = a.find_byte(0, a.len(), '*')
+    let star_b = b.find_byte(0, b.len(), '*')
+    let base_a = std.num.min(star_a + 1, a.len())
+    let base_b = std.num.min(star_b + 1, b.len())
+    if base_a > base_b { return .Less }
+    if base_b > base_a { return .Greater }
+    if star_a == a.len() { return .Greater }
+    if star_b == b.len() { return .Less }
+    b.len().cmp(a.len())
+}
+
+/// Go `GetResolutionDiagnostic`: why a file that resolution found doesn't become part of the program.
+/// `is_declaration_file` is about the file with the import.
+pub fn get_resolution_diagnostic(options: core.CompilerOptions, resolved: Resolution, is_declaration_file: bool) -> Option<diagnostics.Message> {
+    if resolved.resolved_using_extra_extensions() { return .None }
+    let ext: [u8] = resolved.extension()
+    if tspath.is_one_of(ext, [".ts", ".d.ts", ".mts", ".d.mts", ".cts", ".d.cts"]) { return .None }
+    let needs_jsx = options.jsx == .Unset && (ext.eq(".tsx") || ext.eq(".jsx"))
+    if needs_jsx { return .Some(diagnostics.MODULE_0_WAS_RESOLVED_TO_1_BUT_JSX_IS_NOT_SET) }
+    if ext.eq(".tsx") { return .None }
+    if tspath.is_one_of(ext, tspath.SUPPORTED_JS_EXTENSIONS_FLAT) {
+        if options.get_allow_js() || !options.no_implicit_any.default_if_unknown(options.strict).is_true() { return .None }
+        return .Some(diagnostics.COULD_NOT_FIND_A_DECLARATION_FILE_FOR_MODULE_0_1_IMPLICITLY_HAS_AN_ANY_TYPE)
+    }
+    if ext.eq(".json") {
+        if options.get_resolve_json_module() { return .None }
+        return .Some(diagnostics.MODULE_0_WAS_RESOLVED_TO_1_BUT_RESOLVE_JSON_MODULE_IS_NOT_USED)
+    }
+    if is_declaration_file || options.allow_arbitrary_extensions.is_true() { return .None }
+    .Some(diagnostics.MODULE_0_WAS_RESOLVED_TO_1_BUT_ALLOW_ARBITRARY_EXTENSIONS_IS_NOT_SET)
+}
+
+/// The extension of the JavaScript that `file_name` becomes. It is empty if the extension isn't supported.
+priv fn try_get_js_extension_for_file(file_name: [u8], options: core.CompilerOptions) -> str {
+    let ext = tspath.try_get_extension_from_path(file_name)
+    if ext.eq(".ts") || ext.eq(".d.ts") || ext.eq(".js") { return ".js" }
+    if ext.eq(".tsx") { return if options.jsx == .Preserve { ".jsx" } else { ".js" } }
+    if ext.eq(".jsx") { return ".jsx" }
+    if ext.eq(".json") { return ".json" }
+    if tspath.is_one_of(ext, [".d.mts", ".mts", ".mjs"]) { return ".mjs" }
+    if tspath.is_one_of(ext, [".d.cts", ".cts", ".cjs"]) { return ".cjs" }
+    ""
+}

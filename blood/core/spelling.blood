@@ -1,0 +1,128 @@
+namespace core
+
+/// Given a name and a list of names that are *not* equal to the name, return a spelling suggestion if there is one that
+/// is close enough. Names less than length 3 only check for case-insensitive equality.
+///
+/// Finds the candidate with the smallest Levenshtein distance, except for candidates:
+///   * With no name
+///   * Whose length differs from the target name by more than 0.34 of the length of the name.
+///   * Whose levenshtein distance is more than 0.4 of the length of the name
+///     (0.4 allows 1 substitution/transposition for every 5 characters,
+///      and 1 insertion/deletion at 3 characters)
+pub fn get_spelling_suggestion_for_strings(name: [u8], candidates: [str]) -> Option<str> {
+    let target = Runes.new(name)
+    let target_len = target.all.len()
+    let runes = Runes { all: [], lower: [] }
+    let (previous, current): (Vec<f64>, Vec<f64>) = ([], [])
+    let maximum_length_difference = std.num.max((target_len.to_f64() * 0.34).to_u64(), 2)
+    // If the best result is worse than this, don't bother.
+    let best_distance = (target_len.to_f64() * 0.4).floor() + 0.9
+    let best: Option<str> = .None
+    let name_letters = letters(name)
+    for candidate in candidates {
+        // Go compares the candidate's byte length with the name's rune count here.
+        let len = candidate.len()
+        if len == 0 || abs_diff(len, target_len) > maximum_length_difference || name.eq(candidate) { continue }
+        // Only consider candidates less than 3 characters long when they differ by case.
+        // Otherwise, don't bother, since a user would usually notice differences of a 2-character name.
+        if len < 3 && !std.text.eq_ignore_ascii_case(candidate, display(name)) { continue }
+        // Most candidates end here. The half is more than all rounding of the distances.
+        if (name_letters ^ letters(candidate)).popcount().to_f64() > best_distance + 0.5 { continue }
+        runes.fill(candidate)
+        let .Some(distance) = levenshtein_with_max(mut previous, mut current, target, runes, best_distance) else { continue }
+        if distance < best_distance {
+            best_distance = distance
+            best = .Some(candidate.clone())
+        } else if best.is_none() || best is .Some(b) && std.text.cmp(candidate, b) == .Less {
+            best = .Some(candidate.clone())
+        }
+    }
+    best
+}
+
+priv fn abs_diff(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// The set of characters in `b`, without case. Different characters may share a bit. A bit that only one of two strings
+/// has stands for a character to insert or delete, which costs 1, or half of a substitution, which costs 2, so the
+/// strings are at least as far apart as their sets differ in bits.
+priv fn letters(b: [u8]) -> u64 {
+    let set: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] < 0x80 {
+            // The lowest six bits of a letter in lower case
+            set |= 1 << (std.text.ascii_lower(b[i]) & 63).to_u64()
+            i += 1
+            continue
+        }
+        let (r, size) = stringutil.decode_rune(b[i..])
+        set |= 1 << (stringutil.unicode_to_lower(r) & 63).to_u64()
+        i += size
+    }
+    set
+}
+
+/// The characters of a name, also in lower case.
+priv struct Runes {
+    priv all: Vec<u32>
+    priv lower: Vec<u32>
+}
+
+priv fn Runes.new(name: [u8]) -> Runes {
+    let result = Runes { all: [], lower: [] }
+    result.fill(name)
+    result
+}
+
+priv fn Runes.fill(mut r: Runes, b: [u8]) {
+    r.all.clear()
+    r.lower.clear()
+    let i: u64 = 0
+    while i < b.len() {
+        let (rune, size): (u32, u64) = if b[i] < 0x80 { (b[i].to_u32(), 1) } else { stringutil.decode_rune(b[i..]) }
+        r.all.push(rune)
+        r.lower.push(stringutil.unicode_to_lower(rune))
+        i += size
+    }
+}
+
+/// `previous` and `current` are only memory that the next call can use again.
+priv fn levenshtein_with_max(mut previous: Vec<f64>, mut current: Vec<f64>, s1: Runes, s2: Runes, max_value: f64) -> Option<f64> {
+    let (n1, n2) = (s1.all.len(), s2.all.len())
+    if abs_diff(n1, n2).to_f64() > max_value { return .None }
+    previous.clear()
+    for i in 0..n2 + 1 { previous.push(i.to_f64()) }
+    current.clear()
+    for _ in 0..n2 + 1 { current.push(0.0) }
+    let big = max_value + 0.01
+    for i in 1..n1 + 1 {
+        let c1 = s1.all[i - 1]
+        let c1_lower = s1.lower[i - 1]
+        let row = i.to_f64()
+        let min_j = if row > max_value { std.num.max((row - max_value).ceil().to_u64(), 1) } else { 1 }
+        let max_j = std.num.min((max_value + row).floor().to_u64(), n2)
+        let col_min = row
+        current[0] = col_min
+        // Adjacent bands shift by one cell, so later rows can only observe the
+        // sentinel immediately outside either edge of this row's band.
+        if min_j > 1 && min_j <= n2 { current[min_j - 1] = big }
+        for j in min_j..max_j + 1 {
+            let c2 = s2.all[j - 1]
+            let dist = if c1 == c2 {
+                previous[j - 1]
+            } else {
+                let substitution = previous[j - 1] + (if c1_lower == s2.lower[j - 1] { 0.1 } else { 2.0 })
+                std.num.min(previous[j] + 1.0, std.num.min(current[j - 1] + 1.0, substitution))
+            }
+            current[j] = dist
+            col_min = std.num.min(col_min, dist)
+        }
+        if max_j < n2 { current[max_j + 1] = big }
+        // Give up -- everything in this column is > max and it can't get better in future columns.
+        if col_min > max_value { return .None }
+        std.mem.swap(mut previous, mut current)
+    }
+    let res = previous[n2]
+    if res > max_value { return .None }
+    .Some(res)
+}

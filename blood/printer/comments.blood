@@ -1,0 +1,471 @@
+namespace printer
+
+@derive(Copy)
+priv struct DetachedCommentsInfo {
+    priv node_pos: u32
+    priv detached_comment_end_pos: u32
+}
+
+@derive(Copy, Eq)
+priv enum CommentSeparator {
+    Absent
+    Before
+    After
+}
+
+priv fn Printer.write_comment_range(mut p: Printer, e: EmitContext, f: ast.ForestReader, comment: ast.CommentRange) {
+    if p.current.is_none() { return }
+    let text = text_of_file(e.at(f), p.text_file, p.source)
+    if comment.kind != .MultiLineCommentTrivia { return p.writer.write(text[comment.pos.to_u64()..comment.end.to_u64()], .Comment) }
+    let first_line = p.lines.lines.line_of(text, comment.pos)
+    write_multi_line_comment(mut p.writer, text, p.lines.lines.starts, first_line.to_u64(), core.new_text_range(comment.pos, comment.end))
+}
+
+//
+// Custom emit behavior stubs (i.e., from `EmitNode`, `EmitFlags`, etc.)
+//
+
+priv fn Printer.should_write_comment(p: Printer, text: [u8], comment: ast.CommentRange) -> bool {
+    !p.options.only_print_jsdoc_style || is_jsdoc_like_text(text, comment) || is_pinned_comment(text, comment)
+}
+
+priv fn should_emit_detached_comments(a: ast.Ast<ast.Both>, node: ast.NodeId) -> bool {
+    if a.kind(node) != .SourceFile { return true }
+    // Emit detached comment if there are no prologue directives or if the first node is synthesized.
+    // The synthesized node will have no leading comment so some comments may be missed.
+    let .Some(first) = a.first(a.nodes_of(a.source_file_statements(node))) else { return true }
+    !a.is_prologue_directive(first) || a.node_is_synthesized(first)
+}
+
+pub fn Printer.has_comments_at_position(p: Printer, e: EmitContext, f: ast.ForestReader, pos: u32) -> bool {
+    if p.current.is_none() { return false }
+    let text = text_of_file(e.at(f), p.text_file, p.source)
+    let found = false
+    scanner.for_each_comment_range(text, pos + 1, true, { _ => found = true })
+    if !found { scanner.for_each_comment_range(text, pos + 1, false, { _ => found = true }) }
+    found
+}
+
+/// Go `emitCommentsBeforeNode`. The caller has filled in `state` with what the emit context knows about the node.
+@inline
+pub fn Printer.emit_comments_before_node(mut p: Printer, e: EmitContext, f: ast.ForestReader, kind: ast.Kind, mut state: State) {
+    if p.comments_disabled || kind == .SourceFile { return }
+    // Nothing to write or to restore, as for most nodes that code makes.
+    if state.comment_range.pos == state.comment_range.end && state.emit_flags & EmitFlags.NoNestedComments == 0 && state.extra.is_none() && state.type_node == 0 { return }
+    state.has_comments = true
+    state.container_pos = p.container_pos
+    state.container_end = p.container_end
+    state.declaration_list_container_end = p.declaration_list_container_end
+
+    // Emit leading comments
+    p.emit_leading_comments_of_node(e, f, kind, state.emit_flags, state.comment_range)
+    if state.extra is .Some(extra) { p.emit_leading_synthetic_comments_of_node(e, extra.to_u64()) }
+    if state.emit_flags & EmitFlags.NoNestedComments != 0 { p.comments_disabled = true }
+}
+
+@inline
+pub fn Printer.emit_comments_after_node(mut p: Printer, e: EmitContext, f: ast.ForestReader, kind: ast.Kind, state: State) {
+    if !state.has_comments { return }
+
+    // Emit trailing comments
+    if state.emit_flags & EmitFlags.NoNestedComments != 0 { p.comments_disabled = false }
+
+    if state.extra is .Some(extra) { p.emit_trailing_synthetic_comments_of_node(e, extra.to_u64()) }
+    p.emit_trailing_comments_of_node(e, f, kind, state.comment_range, state)
+
+    // Preserve comments from erased type annotation
+    if ast.NodeId.from_slot(state.type_node) is .Some(type_node) { p.emit_trailing_comments_of_node(e, f, kind, e.at(f).loc(type_node), state) }
+}
+
+pub fn Printer.emit_comments_before_token(mut p: Printer, e: EmitContext, f: ast.ForestReader, start_pos: u32, context_node: ast.NodeId, flags: u32) -> (bool, u32) {
+    let pos = start_pos
+    // Skip trivia even without comments, so that the returned pos correctly identifies the token position.
+    // This is needed for trailing source map positions (write_token_text advances pos by token length).
+    if p.current.is_some() { pos = scanner.skip_trivia(text_of_file(e.at(f), p.text_file, p.source), start_pos) }
+    if flags & TOKEN_NO_COMMENTS != 0 || p.comments_disabled { return (false, pos) }
+
+    let a = e.at(f)
+    let .Some(node) = e.parse_node(f, context_node) else { return (false, pos) }
+    if a.kind(node) != a.kind(context_node) { return (false, pos) }
+
+    if a.pos(context_node) != start_pos {
+        let needs_indent = flags & TOKEN_INDENT_LEADING_COMMENTS != 0 && p.current.is_some() && !p.positions_are_on_same_line(text_of_file(a, p.text_file, p.source), start_pos, pos)
+        p.increase_indent_if(needs_indent)
+        p.emit_leading_comments(e, f, start_pos, false)
+        p.decrease_indent_if(needs_indent)
+    }
+
+    (true, pos)
+}
+
+pub fn Printer.emit_detached_comments_before_statement_list(mut p: Printer, e: EmitContext, f: ast.ForestReader, node: ast.NodeId, detached_range: core.TextRange) -> State {
+    let state = State.EMPTY
+    if !should_emit_detached_comments(e.at(f), node) { return state }
+
+    state.has_comments = true
+    state.emit_flags = e.emit_flags(node)
+    if !ast.position_is_synthesized(detached_range.pos) && state.emit_flags & EmitFlags.NoLeadingComments == 0 { p.emit_detached_comments_and_update_comments_info(e, f, detached_range) }
+
+    if state.emit_flags & EmitFlags.NoNestedComments != 0 { p.comments_disabled = true }
+    state
+}
+
+pub fn Printer.emit_detached_comments_after_statement_list(mut p: Printer, e: EmitContext, f: ast.ForestReader, detached_range: core.TextRange, state: State) {
+    if !state.has_comments { return }
+    if p.comments_disabled || ast.position_is_synthesized(detached_range.end) || state.emit_flags & EmitFlags.NoTrailingComments != 0 { return }
+    let has_written_comment = p.emit_leading_comments(e, f, detached_range.end, false)
+    if has_written_comment && !p.writer.is_at_start_of_line() { p.write_line() }
+}
+
+@inline
+priv fn Printer.emit_leading_comments_of_node(mut p: Printer, e: EmitContext, f: ast.ForestReader, kind: ast.Kind, emit_flags: u32, comment_range: core.TextRange) {
+    let core.TextRange { pos, end } = comment_range
+    let is_pos_synthesized = ast.position_is_synthesized(pos)
+    let is_end_synthesized = ast.position_is_synthesized(end)
+
+    // Save current container state on the stack.
+    if is_pos_synthesized && is_end_synthesized || pos == end { return }
+    // We have to explicitly check that the node is JsxText because if the compilerOptions.jsx is "preserve" we will not
+    // do any transformation. It is expensive to walk entire tree just to set one kind of node to have no comments.
+    let is_jsx_text = kind == .JsxText
+    let skip_leading_comments = is_pos_synthesized || emit_flags & EmitFlags.NoLeadingComments != 0 || is_jsx_text
+    let skip_trailing_comments = is_end_synthesized || emit_flags & EmitFlags.NoTrailingComments != 0 || is_jsx_text
+
+    // Emit leading comments if the position is not synthesized and the node
+    // has not opted out from emitting leading comments.
+    if !skip_leading_comments && pos != p.container_pos { let _ = p.emit_leading_comments(e, f, pos, kind == .NotEmittedStatement) }
+
+    // Advance the container position if comments get emitted or if they've been disabled explicitly using
+    // NoLeadingComments.
+    if !skip_leading_comments || !is_pos_synthesized && emit_flags & EmitFlags.NoLeadingComments != 0 { p.container_pos = pos }
+
+    if !skip_trailing_comments || !is_end_synthesized && emit_flags & EmitFlags.NoTrailingComments != 0 {
+        // Advance the container end if comments get emitted or if they've been disabled explicitly using
+        // NoTrailingComments.
+        p.container_end = end
+
+        // To avoid invalid comment emit in a down-level binding pattern, we
+        // keep track of the last declaration list container's end
+        if kind == .VariableDeclarationList { p.declaration_list_container_end = end }
+    }
+}
+
+@inline
+priv fn Printer.emit_trailing_comments_of_node(mut p: Printer, e: EmitContext, f: ast.ForestReader, kind: ast.Kind, comment_range: core.TextRange, state: State) {
+    let core.TextRange { pos, end } = comment_range
+    let is_end_synthesized = ast.position_is_synthesized(end)
+    if ast.position_is_synthesized(pos) && is_end_synthesized || pos == end { return }
+    // Restore previous container state.
+    p.container_pos = state.container_pos
+    p.container_end = state.container_end
+    p.declaration_list_container_end = state.declaration_list_container_end
+
+    // Emit trailing comments if the position is not synthesized and the node
+    // has not opted out from emitting leading comments and is an emitted node.
+    if !is_end_synthesized && state.emit_flags & EmitFlags.NoTrailingComments == 0 && kind != .JsxText && kind != .NotEmittedStatement { p.emit_trailing_comments(e, f, end, .Before) }
+}
+
+@inline(never)
+priv fn Printer.emit_leading_synthetic_comments_of_node(mut p: Printer, e: EmitContext, extra: u64) {
+    for comment in e.extras[extra].leading_comments {
+        let is_single_line = comment.kind == .SingleLineCommentTrivia
+        if comment.has_leading_new_line || is_single_line { p.write_line() }
+        p.write_synthesized_comment(e, comment)
+        if comment.has_trailing_new_line || is_single_line { p.write_line() } else { p.write_space() }
+    }
+}
+
+@inline(never)
+priv fn Printer.emit_trailing_synthetic_comments_of_node(mut p: Printer, e: EmitContext, extra: u64) {
+    for comment in e.extras[extra].trailing_comments {
+        if comment.has_leading_new_line {
+            p.write_line()
+        } else if !p.writer.is_at_start_of_line() {
+            p.write_space()
+        }
+        p.write_synthesized_comment(e, comment)
+        // A single-line comment must end the line, or it would comment out the code that follows it.
+        if comment.has_trailing_new_line || comment.kind == .SingleLineCommentTrivia { p.write_line() }
+    }
+}
+
+priv fn Printer.write_synthesized_comment(mut p: Printer, e: EmitContext, comment: SynthesizedComment) {
+    let is_multi_line = comment.kind == .MultiLineCommentTrivia
+    let text: Vec<u8> = []
+    text.push_bytes(if is_multi_line { "/*" } else { "//" })
+    text.push_bytes(e.own.raw_bytes(comment.text))
+    if !is_multi_line { return p.writer.write(text, .Comment) }
+    text.push_bytes("*/")
+    write_multi_line_comment(mut p.writer, text, core.compute_ecma_line_starts(text), 0, core.new_text_range(0, text.len().to_u32()))
+}
+
+pub fn Printer.emit_leading_comments(mut p: Printer, e: EmitContext, f: ast.ForestReader, start: u32, elided: bool) -> bool {
+    // Emit the leading comments only if the container's pos doesn't match because the container should take care of
+    // emitting these comments
+    if p.comments_disabled || p.current.is_none() || ast.position_is_synthesized(start) || start == p.container_pos { return false }
+
+    let pos = start
+    let triple_slash = core.Tristate.Unknown
+    if !elided {
+        if pos == 0 && p.is_declaration_file { triple_slash = .False }
+    } else if pos == 0 {
+        // If the node will not be emitted in JS, remove all the comments(normal, pinned and ///) associated with the
+        // node, unless it is a triple slash comment at the top of the file.
+        // For Example:
+        //      /// <reference-path ...>
+        //      declare var x;
+        //      /// <reference-path ...>
+        //      interface F {}
+        //  The first /// will NOT be removed while the second one will be removed even though both node will not be
+        //  emitted
+        triple_slash = .True
+    } else {
+        return false
+    }
+
+    // skip detached comments
+    let depth = p.detached_comments_info.len()
+    if depth > 0 && p.detached_comments_info[depth - 1].node_pos == pos {
+        pos = p.detached_comments_info[depth - 1].detached_comment_end_pos
+        p.detached_comments_info.truncate(depth - 1)
+    }
+
+    let text = text_of_file(e.at(f), p.text_file, p.source)
+    if !scanner.may_have_comment(text, pos) { return false }
+    p.emit_leading_comments_at(e, f, text, pos, triple_slash)
+}
+
+/// `triple_slash` is `.True` for only the triple slash directives, `.False` for only the others.
+@inline(never)
+priv fn Printer.emit_leading_comments_at(mut p: Printer, e: EmitContext, f: ast.ForestReader, text: [u8], pos: u32, triple_slash: core.Tristate) -> bool {
+    let comments = p.collect_comments(text, pos, false)
+    if p.options.only_print_jsdoc_style || triple_slash != .Unknown {
+        comments.retain({ c => p.should_write_comment(text, c) && (triple_slash == .Unknown || is_recognized_triple_slash_comment(text, c) == (triple_slash == .True)) })
+    }
+
+    if !comments.is_empty() && p.should_emit_new_line_before_leading_comment_of_position(text, pos, comments[0].pos) { p.write_line() }
+
+    // Leading comments are emitted as /*leading comment1*/space/*leading comment*/space
+    let emitted = p.emit_comments(e, f, comments, .After)
+    p.comments = comments
+    emitted
+}
+
+/// The comments after `pos`, in the memory of `p.comments`. The caller gives it back.
+priv fn Printer.collect_comments(mut p: Printer, text: [u8], pos: u32, trailing: bool) -> Vec<ast.CommentRange> {
+    let comments = std.mem.take(mut p.comments)
+    comments.clear()
+    scanner.for_each_comment_range(text, pos, trailing, { c => comments.push(c) })
+    comments
+}
+
+/// Whether the first leading comment is on another line than `pos`, so that a new line goes before it.
+priv fn Printer.should_emit_new_line_before_leading_comment_of_position(mut p: Printer, text: [u8], pos: u32, comment_pos: u32) -> bool { !p.positions_are_on_same_line(text, pos, comment_pos) }
+
+pub fn Printer.emit_leading_comments_of_position(mut p: Printer, e: EmitContext, f: ast.ForestReader, pos: u32) { let _ = p.emit_leading_comments(e, f, pos, false) }
+
+@inline
+pub fn Printer.emit_trailing_comments(mut p: Printer, e: EmitContext, f: ast.ForestReader, pos: u32, comment_separator: CommentSeparator) {
+    if p.skips_trailing_comments(pos) { return }
+    let text = text_of_file(e.at(f), p.text_file, p.source)
+    if scanner.may_have_comment(text, pos) { p.emit_trailing_comments_at(e, f, text, pos, comment_separator) }
+}
+
+/// Whether the trailing comments at `pos` are left out: comments are off, there is no source file,
+/// or a container ends there and writes them itself.
+@inline
+priv fn Printer.skips_trailing_comments(p: Printer, pos: u32) -> bool {
+    p.comments_disabled || p.current.is_none() || p.container_end != core.NO_POS && (pos == p.container_end || pos == p.declaration_list_container_end)
+}
+
+@inline(never)
+priv fn Printer.emit_trailing_comments_at(mut p: Printer, e: EmitContext, f: ast.ForestReader, text: [u8], pos: u32, comment_separator: CommentSeparator) {
+    let comments = p.collect_comments(text, pos, true)
+    if p.options.only_print_jsdoc_style { comments.retain({ c => p.should_write_comment(text, c) }) }
+    // trailing comments are normally emitted as space/*trailing comment1*/space/*trailing comment2*/
+    p.emit_comments(e, f, comments, comment_separator)
+    p.comments = comments
+}
+
+@derive(Copy)
+priv struct TrailingCommentOptions {
+    pub prefix_space: bool = false
+    pub force_no_newline: bool = false
+}
+
+@inline
+pub fn Printer.emit_trailing_comments_of_position(mut p: Printer, e: EmitContext, f: ast.ForestReader, pos: u32, options: TrailingCommentOptions) {
+    if p.skips_trailing_comments(pos) { return }
+    let text = text_of_file(e.at(f), p.text_file, p.source)
+    if scanner.may_have_comment(text, pos) { p.emit_trailing_comments_of_position_at(e, f, text, pos, options) }
+}
+
+@inline(never)
+priv fn Printer.emit_trailing_comments_of_position_at(mut p: Printer, e: EmitContext, f: ast.ForestReader, text: [u8], pos: u32, options: TrailingCommentOptions) {
+    let comments = p.collect_comments(text, pos, true)
+    for comment in comments {
+        if options.prefix_space {
+            if !p.should_write_comment(text, comment) { continue }
+            if !p.writer.is_at_start_of_line() { p.write_space() }
+            p.emit_comment(e, f, comment)
+            if comment.has_trailing_new_line { p.write_line() }
+            continue
+        }
+
+        p.emit_comment(e, f, comment)
+        if options.force_no_newline {
+            if comment.kind == .SingleLineCommentTrivia { p.write_line() }
+        } else if comment.has_trailing_new_line {
+            p.write_line()
+        } else {
+            p.write_space()
+        }
+    }
+    p.comments = comments
+}
+
+priv fn Printer.emit_detached_comments_and_update_comments_info(mut p: Printer, e: EmitContext, f: ast.ForestReader, text_range: core.TextRange) {
+    if p.current.is_none() { return }
+    if p.emit_detached_comments(e, f, text_range) is .Some(info) { p.detached_comments_info.push(info) }
+}
+
+priv fn Printer.emit_detached_comments(mut p: Printer, e: EmitContext, f: ast.ForestReader, text_range: core.TextRange) -> Option<DetachedCommentsInfo> {
+    let text = text_of_file(e.at(f), p.text_file, p.source)
+    let pos = text_range.pos
+    // removeComments is true, only reserve pinned comment at the top of file
+    // For example:
+    //      /*! Pinned Comment */
+    //
+    //      var x = 10;
+    if p.comments_disabled && pos != 0 || !scanner.may_have_comment(text, pos) { return .None }
+    let comments = p.collect_comments(text, pos, false)
+    if p.comments_disabled { comments.retain({ c => is_pinned_comment(text, c) }) }
+
+    let result: Option<DetachedCommentsInfo> = .None
+    if !comments.is_empty() {
+        let count: u64 = 1
+        while count < comments.len() {
+            let last_comment_line = p.lines.lines.line_of(text, comments[count - 1].end)
+            let comment_line = p.lines.lines.line_of(text, comments[count].pos)
+            // There was a blank line between the last comment and this comment.  This
+            // comment is not part of the copyright comments.  Return what we have so
+            // far.
+            if comment_line >= last_comment_line + 2 { break }
+            count += 1
+        }
+        comments.truncate(count)
+
+        // All comments look like they could have been part of the copyright header.  Make
+        // sure there is at least one blank line between it and the node.  If not, it's not
+        // a copyright header.
+        let end = comments[count - 1].end
+        let last_comment_line = p.lines.lines.line_of(text, end)
+        let node_line = p.lines.lines.line_of(text, scanner.skip_trivia(text, pos))
+        if node_line >= last_comment_line + 2 {
+            // Valid detachedComments
+
+            // Filter to only comments that should be written (e.g., JSDoc-style in declaration emit)
+            comments.retain({ c => p.should_write_comment(text, c) })
+            if !comments.is_empty() {
+                if p.should_emit_new_line_before_leading_comment_of_position(text, pos, comments[0].pos) { p.write_line() }
+                let _ = p.emit_comments(e, f, comments, .After)
+            }
+            result = .Some(DetachedCommentsInfo { node_pos: pos, detached_comment_end_pos: end })
+        }
+    }
+    p.comments = comments
+    result
+}
+
+priv fn Printer.emit_comments(mut p: Printer, e: EmitContext, f: ast.ForestReader, comments: [ast.CommentRange], comment_separator: CommentSeparator) -> bool {
+    if comments.is_empty() { return false }
+    if comment_separator == .Before { p.write_space() }
+
+    let intervening_separator = false
+    for comment in comments {
+        if intervening_separator {
+            p.write_space()
+            intervening_separator = false
+        }
+
+        p.emit_comment(e, f, comment)
+
+        if comment.kind == .SingleLineCommentTrivia || comment.has_trailing_new_line && comment_separator != .Absent {
+            p.write_line()
+        } else {
+            intervening_separator = comment_separator != .Absent
+        }
+    }
+
+    if intervening_separator && comment_separator == .After { p.write_space() }
+    true
+}
+
+priv fn Printer.emit_comment(mut p: Printer, e: EmitContext, f: ast.ForestReader, comment: ast.CommentRange) {
+    p.emit_pos(e, f, comment.pos)
+    p.write_comment_range(e, f, comment)
+    p.emit_pos(e, f, comment.end)
+}
+
+priv fn skip_white_space_single_line(text: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i < text.len() {
+        let (ch, size) = stringutil.decode_rune(text[i..])
+        if !stringutil.is_white_space_single_line(ch) { break }
+        i += size
+    }
+    text[i..]
+}
+
+/// What follows a string in quotes, with white space before it.
+priv fn after_quoted_string(text: [u8]) -> Option<[u8]> {
+    let rest = skip_white_space_single_line(text)
+    if rest.is_empty() || rest[0] != '\'' && rest[0] != '"' { return .None }
+    let end = std.bytes.find_byte(rest, 1, rest.len(), rest[0])
+    if end < rest.len() { .Some(rest[end + 1..]) } else { .None }
+}
+
+/// What follows ` name="..."`, for one of `names`.
+priv fn after_attribute(text: [u8], names: [str]) -> Option<[u8]> {
+    let rest = skip_white_space_single_line(text)
+    if rest.len() == text.len() { return .None }
+    for name in names {
+        if !rest.starts_with(name) { continue }
+        let rest = skip_white_space_single_line(rest[name.len()..])
+        return if rest.starts_with("=") { after_quoted_string(rest[1..]) } else { .None }
+    }
+    .None
+}
+
+/// Whether `comment` is one of these directives:
+/// /// <reference path="..." />
+/// /// <reference types="..." />
+/// /// <reference lib="..." />
+/// /// <reference no-default-lib="..." />
+/// /// <amd-dependency path="..." />
+/// /// <amd-module />
+priv fn is_recognized_triple_slash_comment(text: [u8], comment: ast.CommentRange) -> bool {
+    let start = comment.pos.to_u64()
+    if comment.kind != .SingleLineCommentTrivia || comment.end - comment.pos <= 2 || text[start + 1] != '/' || text[start + 2] != '/' { return false }
+    let after = skip_white_space_single_line(text[start + 3..comment.end.to_u64()])
+    let rest: Option<[u8]> = if after.starts_with("<reference") {
+        after_attribute(after[10..], ["path", "types", "lib", "no-default-lib"])
+    } else if after.starts_with("<amd-dependency") {
+        after_attribute(after[15..], ["path"])
+    } else if after.starts_with("<amd-module") {
+        .Some(after[11..])
+    } else {
+        .None
+    }
+    let .Some(rest) = rest else { return false }
+    std.bytes.find(rest, 0, rest.len(), "/>") < rest.len()
+}
+
+priv fn is_jsdoc_like_text(text: [u8], comment: ast.CommentRange) -> bool {
+    let start = comment.pos.to_u64()
+    comment.kind == .MultiLineCommentTrivia && comment.end - comment.pos >= 5 && text[start + 2] == '*' && text[start + 3] != '/'
+}
+
+priv fn is_pinned_comment(text: [u8], comment: ast.CommentRange) -> bool {
+    comment.kind == .MultiLineCommentTrivia && comment.end - comment.pos > 5 && text[comment.pos.to_u64() + 2] == '!'
+}

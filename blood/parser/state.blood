@@ -1,0 +1,431 @@
+/// The parser (Go `internal/parser`). See PORTING.md for how this port differs in shape from the Go code.
+namespace parser
+
+@derive(Copy)
+priv struct JSDocInfo {
+    pub parent: ast.NodeId
+    pub js_docs: ast.Nodes
+}
+
+/// A flag set: what the scanner saw in the JSDoc comment before a token. These are the scanner's own token flags.
+@derive(Copy)
+pub struct JsdocScannerInfo {}
+
+pub const JsdocScannerInfo.HasJSDoc: u32 = ast.TokenFlags.PrecedingJSDocComment
+pub const JsdocScannerInfo.HasDeprecated: u32 = ast.TokenFlags.PrecedingJSDocWithDeprecated
+pub const JsdocScannerInfo.HasSeeOrLink: u32 = ast.TokenFlags.PrecedingJSDocWithSeeOrLink
+pub const JsdocScannerInfo.ALL: u32 = JsdocScannerInfo.HasJSDoc | JsdocScannerInfo.HasDeprecated | JsdocScannerInfo.HasSeeOrLink
+
+pub struct Parser {
+    pub scanner: scanner.Scanner
+    pub ast: ast.Ast
+
+    pub options: ast.SourceFileParseOptions
+    pub file_text: core.Text
+    pub nodes_before: u64 // of the files parsed earlier into the same `ast`
+    pub texts_before: u64
+    pub script_kind: core.ScriptKind
+    pub language_variant: core.LanguageVariant
+    pub diagnostics: Vec<ast.Diagnostic>
+    pub js_diagnostics: Vec<ast.Diagnostic>
+    pub jsdoc_diagnostics: Vec<ast.Diagnostic>
+
+    pub token: ast.Kind
+    pub source_flags: u32
+    pub context_flags: u32
+    pub parsing_contexts: u32
+    pub last_declaration: Option<DeclarationStart> // the last one that `look_ahead_start_of_declaration` found
+    pub statement_has_await_identifier: bool
+    pub has_deprecated_tag: bool
+    pub has_parse_error: bool
+
+    // Whether the closing name of a JSX element in this file was not that of its start.
+    pub jsx_names_differ: bool
+    pub identifier_count: u64
+    pub has_decorators: bool
+    pub not_parenthesized_arrow: Set<u32>
+    priv arrow_tries: Vec<State>
+    // How many saved states there are that the parser may go back to after it parsed a statement.
+    pub held_states: u32
+    pub jsdoc_infos: Vec<JSDocInfo>
+    pub jsdoc_file: Option<ast.NodeId> // the root of the file that `jsdoc_of` made the parser ready for
+    pub shared_texts: Map<u32, core.Text> // the texts that `jsdoc_of_shared` copied, by the root of their file
+    pub possible_await_spans: Vec<u32>
+    pub reparse_list: Vec<ast.NodeId>
+    pub reparsed_clones: Vec<ast.NodeId>
+
+    pub common_js_module_indicator: Option<ast.NodeId>
+    pub jsdoc_has_common_js_construct: bool
+
+    // Go builds each list in its own slice. Here a nested list pushes above its parent's elements and pops them
+    // when it is done, so building a list allocates nothing.
+    pub node_stack: Vec<ast.NodeId>
+}
+
+pub fn Parser.new() -> Parser { Parser.new_in(ast.IdRange.ALL) }
+
+/// A parser for trees with ids in `range`.
+pub fn Parser.new_in(range: ast.IdRange) -> Parser {
+    Parser {
+        scanner: scanner.Scanner.new(),
+        ast: ast.Ast.new_in(range),
+        options: NO_OPTIONS,
+        file_text: core.Text.EMPTY,
+        nodes_before: 0,
+        texts_before: 0,
+        script_kind: .Unknown,
+        language_variant: .Standard,
+        diagnostics: [],
+        js_diagnostics: [],
+        jsdoc_diagnostics: [],
+        token: .Unknown,
+        source_flags: ast.NodeFlags.None,
+        context_flags: ast.NodeFlags.None,
+        parsing_contexts: 0,
+        last_declaration: .None,
+        statement_has_await_identifier: false,
+        has_deprecated_tag: false,
+        has_parse_error: false,
+        jsx_names_differ: false,
+        identifier_count: 0,
+        has_decorators: false,
+        not_parenthesized_arrow: [],
+        arrow_tries: [],
+        held_states: 0,
+        jsdoc_infos: [],
+        jsdoc_file: .None,
+        shared_texts: [],
+        possible_await_spans: [],
+        reparse_list: [],
+        reparsed_clones: [],
+        common_js_module_indicator: .None,
+        jsdoc_has_common_js_construct: false,
+        node_stack: [],
+    }
+}
+
+/// Go `initializeState`, for a parser that may have parsed another file. `file_text` is the text of the file
+/// in the tree.
+pub fn Parser.initialize_state(mut p: Parser, options: ast.SourceFileParseOptions, file_text: core.Text, script_kind: core.ScriptKind) {
+    p.options = options
+    p.file_text = file_text
+    p.nodes_before = p.ast.store.node_count
+    p.texts_before = p.ast.store.text_count
+    p.script_kind = script_kind
+    p.language_variant = get_language_variant(script_kind)
+    p.scanner.reset(file_text)
+    p.scanner.set_on_error(true)
+    p.scanner.set_language_variant(p.language_variant)
+    p.diagnostics.clear()
+    p.js_diagnostics.clear()
+    p.jsdoc_diagnostics.clear()
+    p.token = .Unknown
+    p.source_flags = ast.NodeFlags.None
+    p.context_flags = match script_kind {
+        .JS | .JSX => ast.NodeFlags.JavaScriptFile
+        .JSON => ast.NodeFlags.JavaScriptFile | ast.NodeFlags.JsonFile
+        _ => ast.NodeFlags.None
+    }
+    p.parsing_contexts = 0
+    p.last_declaration = .None
+    p.statement_has_await_identifier = false
+    p.has_deprecated_tag = false
+    p.has_parse_error = false
+    p.jsx_names_differ = false
+    p.identifier_count = 0
+    p.has_decorators = false
+    p.not_parenthesized_arrow.clear()
+    p.arrow_tries.clear()
+    p.held_states = 0
+    p.jsdoc_infos.clear()
+    p.jsdoc_file = .None
+    p.possible_await_spans.clear()
+    p.reparse_list.clear()
+    p.reparsed_clones.clear()
+    p.common_js_module_indicator = .None
+    p.jsdoc_has_common_js_construct = false
+    p.node_stack.clear()
+}
+
+/// The current token's value as a text of the tree.
+@inline
+pub fn Parser.token_value(mut p: Parser) -> core.Text {
+    let value = p.scanner.token_value()
+    if value.is_pooled() { p.keep_token_value(value) } else { value }
+}
+
+@inline(never)
+priv fn Parser.keep_token_value(mut p: Parser, value: core.Text) -> core.Text {
+    p.ast.intern(p.scanner.value([], value)) // it is in the pool, so this needs no source
+}
+
+/// A text of the tree as a diagnostic argument.
+pub fn Parser.display(p: Parser, text: core.Text) -> str { core.display(p.ast.raw_bytes(text)) }
+
+/// The text of an identifier as a diagnostic argument.
+pub fn Parser.display_name(p: Parser, node: ast.NodeId) -> str { core.display(p.ast.bytes(p.ast.text(node))) }
+
+/// Reports what Go's scanner reports through its error callback. It must run right after every scanner call that can
+/// report (`scan`, `re_scan_*`, `scan_jsx_*`, `scan_jsdoc_*`), so that scanner and parser errors keep Go's order.
+@inline
+pub fn Parser.report_scan_errors(mut p: Parser) { if p.scanner.has_errors() { p.report_pending_scan_errors() } }
+
+@cold
+priv fn Parser.report_pending_scan_errors(mut p: Parser) {
+    for error in p.scanner.take_errors() {
+        p.parse_error_at_range(core.new_text_range(error.start, error.start + error.length), error.message, error.args)
+    }
+}
+
+/// Reports an error, unless the last one is at the same position. Go returns the
+/// diagnostic; a caller that adds related information checks that `diagnostics` grew.
+@cold
+pub fn Parser.parse_error_at_range(mut p: Parser, loc: core.TextRange, message: diagnostics.Message, args: [str]) {
+    p.has_parse_error = true
+    let n = p.diagnostics.len()
+    if n != 0 && p.diagnostics[n - 1].loc.pos == loc.pos { return }
+    p.diagnostics.push(ast.new_diagnostic(loc, message, args))
+}
+
+/// Adds to the error reported last.
+pub fn Parser.add_related_info(mut p: Parser, move related: ast.Diagnostic) {
+    let last = p.diagnostics.len() - 1
+    p.diagnostics[last].related_information.push(related)
+}
+
+priv struct State {
+    priv scanner_state: scanner.State
+    priv context_flags: u32
+    pub diagnostics_len: u64
+    priv js_diagnostics_len: u64
+    priv jsdoc_infos_len: u64
+    priv reparsed_clones_len: u64
+    priv reparse_list_len: u64
+    priv words_used: u32
+    priv statement_has_await_identifier: bool
+    priv has_parse_error: bool
+    priv common_js_module_indicator: Option<ast.NodeId>
+    priv jsdoc_has_common_js_construct: bool
+}
+
+pub fn Parser.mark(p: Parser) -> State {
+    State {
+        scanner_state: p.scanner.mark(),
+        context_flags: p.context_flags,
+        diagnostics_len: p.diagnostics.len(),
+        js_diagnostics_len: p.js_diagnostics.len(),
+        jsdoc_infos_len: p.jsdoc_infos.len(),
+        reparsed_clones_len: p.reparsed_clones.len(),
+        reparse_list_len: p.reparse_list.len(),
+        words_used: p.ast.store.used,
+        statement_has_await_identifier: p.statement_has_await_identifier,
+        has_parse_error: p.has_parse_error,
+        common_js_module_indicator: p.common_js_module_indicator,
+        jsdoc_has_common_js_construct: p.jsdoc_has_common_js_construct,
+    }
+}
+
+/// Goes back to `state` and drops the nodes made since then.
+pub fn Parser.rewind(mut p: Parser, state: State) {
+    p.rewind_keeping_nodes(state)
+    // `reparse_list` keeps its nodes, as in Go. They stay, and the others with them.
+    if p.reparse_list.len() == state.reparse_list_len { p.ast.drop_since(state.words_used) }
+}
+
+/// `rewind` for a caller that keeps nodes it parsed after `mark`.
+pub fn Parser.rewind_keeping_nodes(mut p: Parser, state: State) {
+    p.scanner.rewind(state.scanner_state)
+    p.token = p.scanner.token()
+    p.context_flags = state.context_flags
+    core.truncate(mut p.diagnostics, state.diagnostics_len)
+    core.truncate(mut p.js_diagnostics, state.js_diagnostics_len)
+    core.truncate(mut p.jsdoc_infos, state.jsdoc_infos_len)
+    core.truncate(mut p.reparsed_clones, state.reparsed_clones_len)
+    p.statement_has_await_identifier = state.statement_has_await_identifier
+    p.has_parse_error = state.has_parse_error
+    p.common_js_module_indicator = state.common_js_module_indicator
+    p.jsdoc_has_common_js_construct = state.jsdoc_has_common_js_construct
+}
+
+pub fn Parser.look_ahead(mut p: Parser, callback: (mut Parser) -> bool) -> bool {
+    let state = p.mark()
+    p.held_states += 1 // A binding pattern can have a function in it.
+    let result = callback(mut p)
+    p.held_states -= 1
+    p.rewind(state)
+    result
+}
+
+/// Sets the token of the parser to the one of the scanner, as each `rewind` does. They are the same, except after a JSX
+/// fragment without a closing tag. So whatever answers in place of a look ahead of Go must do this where Go rewinds, or
+/// broken code gets another tree.
+@inline(always)
+pub fn Parser.take_over_token(mut p: Parser) { p.token = p.scanner.token() }
+
+/// The next token, if its bytes tell which one it is. See `Scanner.glance`. No line break comes before it.
+@inline(always)
+pub fn Parser.glance(p: Parser) -> scanner.Glance { p.glance_at(p.scanner.token_end()) }
+
+/// The token at `pos`, which is where another glance ended. Out of line, so that the callers stay small enough to be
+/// inlined.
+@inline(never)
+pub fn Parser.glance_at(p: Parser, pos: u32) -> scanner.Glance { p.scanner.glance(p.ast.padded_source(p.file_text), pos) }
+
+/// Whether `accepts` holds for the kind of the next token.
+@inline(always)
+pub fn Parser.next_is(mut p: Parser, accepts: ast.Kind -> bool) -> bool {
+    let next = p.glance().kind
+    p.take_over_token()
+    accepts(if next != .Unknown { next } else { p.scan_ahead().0 })
+}
+
+/// Whether `accepts` holds for the kind of the next token and no line break comes before that token.
+@inline(always)
+pub fn Parser.next_on_line_is(mut p: Parser, accepts: ast.Kind -> bool) -> bool {
+    let next = p.glance().kind
+    p.take_over_token()
+    let (kind, after_line_break) = if next != .Unknown { (next, false) } else { p.scan_ahead() }
+    !after_line_break && accepts(kind)
+}
+
+/// The kind of the next token, and whether a line break comes before it. One token changes only what this saves.
+@inline(never)
+priv fn Parser.scan_ahead(mut p: Parser) -> (ast.Kind, bool) {
+    let (state, errors, has_parse_error) = (p.scanner.mark(), p.diagnostics.len(), p.has_parse_error)
+    let found = (p.next_token(), p.has_preceding_line_break())
+    p.scanner.rewind(state)
+    p.token = p.scanner.token()
+    core.truncate(mut p.diagnostics, errors)
+    p.has_parse_error = has_parse_error
+    found
+}
+
+/// Remembers where `parse_possible_parenthesized_arrow_function_expression` starts. The state is in a vector of the
+/// parser and not on the stack, because the body of an arrow function may be the next arrow function.
+@inline(never)
+pub fn Parser.start_arrow_try(mut p: Parser) {
+    p.arrow_tries.push(p.mark())
+    p.held_states += 1
+}
+
+/// If the last try failed, goes back to its start and remembers that no arrow function starts there.
+@inline(never)
+pub fn Parser.end_arrow_try(mut p: Parser, found: bool) {
+    let state = core.unwrap(p.arrow_tries.try_pop())
+    p.held_states -= 1
+    if found { return }
+    p.not_parenthesized_arrow.insert(state.scanner_state.token_start)
+    p.rewind(state)
+}
+
+/// Go `parseListIndex`, with the elements left on `node_stack` above the returned index.
+@inline(always)
+pub fn Parser.parse_list_index(mut p: Parser, kind: ParsingContext, parse_element: (mut Parser, u32) -> ast.NodeId) -> u64 {
+    let save_parsing_contexts = p.parsing_contexts
+    p.parsing_contexts |= kind.bit()
+    let outer_reparse_list = std.mem.take(mut p.reparse_list)
+    let start = p.node_stack.len()
+    while !p.is_list_terminator(kind) {
+        if p.is_list_element(kind, false) {
+            let index = (p.node_stack.len() - start).to_u32()
+            let elt = parse_element(mut p, index)
+            if !p.reparse_list.is_empty() {
+                for e in std.mem.take(mut p.reparse_list) {
+                    // Propagate @typedef type alias declarations outwards to a context that permits them.
+                    if (p.ast.is_js_type_alias_declaration(e) || p.ast.is_js_import_declaration(e))
+                        && !(kind is .SourceElements | .BlockStatements)
+                    {
+                        outer_reparse_list.push(e)
+                    } else {
+                        p.node_stack.push(e)
+                    }
+                }
+            }
+            p.node_stack.push(elt)
+            continue
+        }
+        if p.abort_parsing_list_or_move_to_next_token(kind) { break }
+    }
+    p.reparse_list = outer_reparse_list
+    p.parsing_contexts = save_parsing_contexts
+    start
+}
+
+/// Go returns a list that shares one `missingListNodes` slice; here the list says so itself.
+@cold
+pub fn Parser.create_missing_list(mut p: Parser) -> ast.ListId {
+    let list = p.parse_empty_node_list()
+    p.ast.mark_missing_list(list)
+    list
+}
+
+priv fn is_missing_node_list<S: ast.TreeStore>(a: ast.Ast<S>, list: Option<ast.ListId>) -> bool {
+    list is .Some(given) && a.is_missing_list(given)
+}
+
+/// True if positioned at element or terminator of the current list or any enclosing list.
+pub fn Parser.is_in_some_parsing_context(mut p: Parser) -> bool {
+    // We should be in at least one parsing context, be it SourceElements while parsing
+    // a SourceFile, or JSDocComment when lazily parsing JSDoc.
+    assert(p.parsing_contexts != 0)
+    for i in 0..ParsingContext.count() {
+        if ParsingContext.at(i) is .Some(context)
+            && p.parsing_contexts & context.bit() != 0
+            && (p.is_list_element(context, true) || p.is_list_terminator(context))
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Parser.new_node_list(mut p: Parser, loc: core.TextRange, nodes: [ast.NodeId]) -> ast.ListId {
+    p.ast.new_list(loc, nodes)
+}
+
+pub fn Parser.new_modifier_list(mut p: Parser, loc: core.TextRange, nodes: [ast.NodeId]) -> ast.ListId {
+    p.ast.new_modifier_list(loc, nodes)
+}
+
+pub fn Parser.finish_node_with_end(mut p: Parser, node: ast.NodeId, pos: u32, end: u32) -> ast.NodeId {
+    p.ast.finish(node, core.new_text_range(pos, end), p.take_node_flags())
+    node
+}
+
+/// The flags of a node that is complete now. Clears `has_parse_error`, so only the innermost node around an error gets
+/// `ThisNodeHasError`.
+@inline
+pub fn Parser.take_node_flags(mut p: Parser) -> u32 {
+    let flags = p.context_flags
+    if p.has_parse_error {
+        flags |= ast.NodeFlags.ThisNodeHasError
+        p.has_parse_error = false
+    }
+    flags
+}
+
+/// The source text of `node` as a diagnostic argument.
+pub fn Parser.text_of_node(p: Parser, node: ast.NodeId) -> str {
+    core.display(scanner.get_text_of_node_from_source_text(p.ast, p.source_text(), node, false))
+}
+
+/// Go `core.FindIndex`.
+pub fn Parser.find_index(p: Parser, nodes: ast.Nodes, matches: ast.NodeId -> bool) -> Option<u32> {
+    for i in 0..nodes.count { if matches(p.ast.at(nodes, i)) { return .Some(i) } }
+    .None
+}
+
+/// The suggestion to put a space after the keyword that `expression_text` starts with, or "".
+priv fn get_space_suggestion(expression_text: [u8]) -> str {
+    for keyword in scanner.KEYWORD_SUGGESTIONS {
+        if expression_text.len() > keyword.len() + 2 && expression_text.starts_with(keyword) {
+            return "$keyword ${core.display(expression_text[keyword.len()..])}"
+        }
+    }
+    ""
+}
+
+priv fn get_language_variant(script_kind: core.ScriptKind) -> core.LanguageVariant {
+    // .tsx and .jsx files are treated as jsx language variant.
+    if script_kind is .TSX | .JSX | .JS | .JSON { .JSX } else { .Standard }
+}

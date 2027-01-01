@@ -1,0 +1,65 @@
+// What tools/oracle/contentmapper can't compare: limits of time that Go doesn't have, and several threads that end one
+// host.
+namespace contentmapper
+
+/// A mapper that answers the first two questions and then never again. It ignores SIGTERM and the end of its input,
+/// also as `sleep`.
+priv const SILENT: str = "trap '' TERM
+answer() { printf 'Content-Length: %d\\r\\n\\r\\n%s' $${#1} \"$$1\"; }
+read -r _; read -r _
+answer '{\"jsonrpc\":\"2.0\",\"id\":\"api1\",\"result\":{\"positionEncoding\":\"utf-8\",\"diagnosticSource\":\"m\"}}'
+read -r _; read -r _
+answer '{\"jsonrpc\":\"2.0\",\"id\":\"api2\",\"result\":{}}'
+exec sleep 20"
+
+priv fn silent_mapper() -> Mapper {
+    Mapper { manifest: Manifest { name: b"silent".to_vec(), exec: [std.bytes.of_str(text) for text in ["/bin/sh", "-c", SILENT]] } }
+}
+
+/// With `lines` of text. A large text doesn't fit into a pipe.
+priv fn message_of(project: Project, lines: u64) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } {
+    try { "answered ${project.transform(.Some(0), Request { file_name: "/a.x", content: "a line of text\n".repeat(lines) })?.canonical.text.len()}" } catch { error => error.message() }
+}
+
+test "a mapper that never answers is stopped, and the next question fails at once" {
+    provide { std.os.Libc, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Threads.Live } {
+        for lines in [1u64, 20000] {
+            let host = Host.new([], HostOptions { request_limit: 300_000_000 })
+            let project = core.unwrap(host.project(ProjectSpec.new([], [silent_mapper()], core.CompilerOptions {})))
+            assert message_of(project, lines) == "content mapper transform failed: context deadline exceeded"
+            let start = std.sys.Clock.now()
+            assert message_of(project, lines) == "content mapper transform failed: ipc: connection closed\nno answer to transform in time"
+            assert std.sys.Clock.now() - start < 200_000_000
+            project.discard()
+            host.release()
+        }
+    }
+}
+
+test "several threads close a host while others wait for its mapper" {
+    provide { std.os.Libc, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.ProcSys, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let logger = ipc.Logger.keeping()
+        let host = Host.new([], HostOptions { logger: logger.share() })
+        let project = core.unwrap(host.project(ProjectSpec.new([], [silent_mapper()], core.CompilerOptions {})))
+        let start = std.sys.Clock.now()
+        let all_wait = std.sync.WaitFlag.new()
+        let messages = std.tasks.for_n_bounded(8, 8, { i =>
+            // Half of them wait for the pipe, the others for an answer.
+            if i < 4 { return message_of(project, if i % 2 == 0 { 1 } else { 20000 }) }
+            let asked: u64 = 0
+            while i == 4 && asked < 4 && std.sys.Clock.now() - start < 5_000_000_000 {
+                asked += logger.take_lines().count({ line => std.bytes.find(line, 0, line.len(), "\"method\":\"transform\"") < line.len() })
+                let _ = all_wait.wait_timeout(1_000_000)
+            }
+            if i == 4 { all_wait.notify_all() } else { let _ = all_wait.wait_timeout(5_000_000_000) }
+            host.close()
+            ""
+        })
+        assert std.sys.Clock.now() - start < 3_000_000_000
+        for i in 0..4 { assert messages[i] == "content mapper transform failed: context canceled" }
+        all_wait.close()
+        project.discard()
+        host.release()
+        logger.release()
+    }
+}

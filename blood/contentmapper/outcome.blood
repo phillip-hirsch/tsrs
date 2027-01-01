@@ -1,0 +1,297 @@
+/// Go `contentmapper/host.go`: what can go wrong with a content mapper, and what it returns.
+namespace contentmapper
+
+/// Every error of a content mapper. Go has one type each and wraps one in another. The functions `as_...` find one
+/// inside as `errors.As` does.
+@derive(Eq)
+pub enum Error {
+    ProjectUnavailable // Go `ErrProjectUnavailable`: external code may not run. Only the caller of the host knows that.
+    Transform { kind: TransformErrorKind, cause: Box<Error> }
+    TransformWithoutCause(TransformErrorKind)
+    Initialize(InitializeError)
+    Project(ProjectErrorKind)
+    DiagnosticDirective(DiagnosticDirectiveError)
+    InvalidVirtualExtension(Vec<u8>)
+    SupplementalFileCollision(Vec<u8>) // the name of the file
+    Mapping(spanmap.MappingError)
+    Tuple(spanmap.TupleError)
+    Result(ResultError) // the answer has another form than the protocol says
+    Call(ipc.CallError)
+    Joined(Vec<Error>)
+    Message(str)
+}
+
+/// The stage at which a transform failed.
+@derive(Copy, Eq, Show)
+priv enum TransformErrorKind {
+    Initialize
+    Project
+    Request
+    Response
+    Mappings
+}
+
+@derive(Copy, Eq, Show)
+priv enum DiagnosticDirectiveErrorKind {
+    InvalidRange
+    InvalidPolicy(u8)
+    ExpectMissingUnusedDiagnostic
+    InvalidUnusedDiagnosticIndex
+    Overlap
+}
+
+/// An invalid diagnostic directive in the answer to a transform.
+@derive(Copy, Eq)
+pub struct DiagnosticDirectiveError {
+    pub kind: DiagnosticDirectiveErrorKind
+    pub index: u64
+    pub supplemental_index: Option<u64> = .None // Go has -1 for the canonical output
+}
+
+/// Why the answer to `openProject` was refused.
+@derive(Copy, Eq, Show)
+priv enum ProjectErrorKind {
+    MalformedResponse
+    MissingConfigIdentity
+    NonAbsoluteWatchedFile
+    UnexpectedConfigIdentity
+    UnexpectedWatchedFiles
+}
+
+priv fn ProjectErrorKind.message(k: ProjectErrorKind) -> str {
+    match k {
+        .MalformedResponse => "content mapper returned a malformed project response"
+        .MissingConfigIdentity => "content mapper did not return configIdentity for dynamic configuration"
+        .NonAbsoluteWatchedFile => "content mapper returned a non-absolute path in watchedFiles"
+        .UnexpectedConfigIdentity => "content mapper returned configIdentity without declaring dynamicConfig"
+        .UnexpectedWatchedFiles => "content mapper returned watchedFiles without declaring dynamicConfig"
+    }
+}
+
+/// Why a mapper did not start. The variants have those fields of Go's `InitializeError` that Go fills in.
+@derive(Eq)
+priv enum InitializeErrorKind {
+    ProcessStart { command: Vec<u8>, detail: str }
+    ProcessExit { exit_code: i32 } // -1 for a signal
+    NoResponse { timeout_seconds: u32 }
+    InvalidResponse { detail: str }
+    Request { detail: str }
+    PositionEncoding { position_encoding: Vec<u8> }
+    EmptyDiagnosticSource
+    ReservedDiagnosticSource { diagnostic_source: Vec<u8> }
+}
+
+@derive(Eq)
+pub struct InitializeError {
+    pub mapper_name: Vec<u8>
+    pub kind: InitializeErrorKind
+}
+
+priv fn InitializeError.message(e: InitializeError) -> str {
+    match e.kind {
+        .ProcessStart { command, detail } => "could not start content mapper command ${json.quoted(command)}: $detail"
+        .ProcessExit { exit_code } => "content mapper process exited before initialization with code $exit_code"
+        .NoResponse => "content mapper did not respond to the initialize request"
+        .InvalidResponse { detail } => "content mapper returned an invalid initialize response: $detail"
+        .Request { detail } => "content mapper initialize request failed: $detail"
+        .PositionEncoding { position_encoding } => "unsupported position encoding ${json.quoted(position_encoding)}"
+        .EmptyDiagnosticSource => "diagnostic source must not be empty"
+        .ReservedDiagnosticSource { diagnostic_source } => "diagnostic source ${json.quoted(diagnostic_source)} is reserved by TypeScript"
+    }
+}
+
+/// Go `Error`.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .ProjectUnavailable => "content mapper project is unavailable"
+        .Transform { kind: _, cause } => "content mapper transform failed: ${cause.view().message()}"
+        .TransformWithoutCause(_) => "content mapper transform failed: <nil>"
+        .Initialize(error) => error.message()
+        .Project(kind) => kind.message()
+        .DiagnosticDirective(error) => "invalid content mapper diagnostic directive ${error.index}"
+        .InvalidVirtualExtension(extension) => "invalid virtual extension ${json.quoted(extension)}"
+        .SupplementalFileCollision(file_name) => "content mapper supplemental output file ${json.quoted(file_name)} already exists"
+        .Mapping(error) => error.message()
+        .Tuple(error) => error.message()
+        .Result(error) => error.message()
+        .Call(error) => error.message()
+        .Joined(list) => std.text.join([error.message() for error in list], "\n")
+        .Message(text) => text.clone()
+    }
+}
+
+/// The kind of the outermost Go `TransformError` in it.
+pub fn Error.as_transform(e: Error) -> Option<TransformErrorKind> {
+    match e {
+        .Transform { kind, cause: _ } => .Some(kind)
+        .TransformWithoutCause(kind) => .Some(kind)
+        .Joined(list) => {
+            for error in list { if error.as_transform() is .Some(kind) { return .Some(kind) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn Error.to_initialize(e: Error) -> Option<InitializeError> {
+    match e {
+        .Initialize(error) => .Some(error.clone())
+        .Transform { kind: _, cause } => cause.view().to_initialize()
+        .Joined(list) => {
+            for error in list { if error.to_initialize() is .Some(found) { return .Some(found) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn Error.as_project(e: Error) -> Option<ProjectErrorKind> {
+    match e {
+        .Project(kind) => .Some(kind)
+        .Transform { kind: _, cause } => cause.view().as_project()
+        .Joined(list) => {
+            for error in list { if error.as_project() is .Some(found) { return .Some(found) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn Error.as_diagnostic_directive(e: Error) -> Option<DiagnosticDirectiveError> {
+    match e {
+        .DiagnosticDirective(error) => .Some(error)
+        .Transform { kind: _, cause } => cause.view().as_diagnostic_directive()
+        _ => .None
+    }
+}
+
+/// The extension that the mapper returned, for Go's `InvalidVirtualExtensionError`.
+pub fn Error.to_invalid_virtual_extension(e: Error) -> Option<Vec<u8>> {
+    match e {
+        .InvalidVirtualExtension(extension) => .Some(extension.clone())
+        .Transform { kind: _, cause } => cause.view().to_invalid_virtual_extension()
+        _ => .None
+    }
+}
+
+/// Go `errors.As` for `MappingError`.
+pub fn Error.as_mapping(e: Error) -> Option<spanmap.MappingError> {
+    match e {
+        .Mapping(error) => .Some(error)
+        .Transform { kind: _, cause } => cause.view().as_mapping()
+        _ => .None
+    }
+}
+
+/// The name of the file that a supplemental output would hide, for Go's `SupplementalFileCollisionError`.
+pub fn Error.to_supplemental_file_collision(e: Error) -> Option<Vec<u8>> {
+    match e {
+        .SupplementalFileCollision(name) => .Some(name.clone())
+        .Transform { kind: _, cause } => cause.view().to_supplemental_file_collision()
+        _ => .None
+    }
+}
+
+pub fn Error.in_transform(move e: Error, kind: TransformErrorKind) -> Error { .Transform { kind, cause: Box.new(move e) } }
+
+/// Go `Result`: a file turned into TypeScript. Go's `Mappings` is never nil in what `transform` returns.
+pub struct Result {
+    pub canonical: MappedResult
+    pub diagnostics: Vec<ast.Diagnostic> = [] // syntax errors in the original text
+    pub supplemental: Vec<MappedResult> = []
+}
+
+/// Go `MappedResult`: a virtual file and its map to the original text.
+pub struct MappedResult {
+    pub text: Vec<u8>
+    pub virtual_extension: Vec<u8>
+    pub mappings: spanmap.SpanMap
+    pub diagnostic_directives: Vec<ast.MappedDiagnosticDirective>
+}
+
+/// Go `Request`.
+@derive(Copy)
+pub struct Request {
+    pub file_name: [u8]
+    pub content: [u8]
+}
+
+/// Go `ProjectSpec`: what a project says about its content mappers.
+///
+/// Two calls of `Host.project` with the same `key` get the same project. Go compares the addresses of the options and
+/// mappers, so make a new key with `ProjectSpec.new` for each config that was read, and keep it as long as the options
+/// and the mappers stay the same.
+pub struct ProjectSpec {
+    pub config_file_name: Vec<u8> // empty for a project without a config
+    pub mappers: Vec<Mapper>
+    pub compiler_options: core.CompilerOptions
+    pub key: u64
+}
+
+pub fn ProjectSpec.new(move config_file_name: Vec<u8>, move mappers: Vec<Mapper>, move compiler_options: core.CompilerOptions) -> ProjectSpec {
+    ProjectSpec { config_file_name, mappers, compiler_options, key: std.sync.next_unique_id() }
+}
+
+@derive(Eq)
+pub enum OptionPathSegment {
+    Property(Vec<u8>)
+    Index(u64)
+}
+
+/// Go `OptionDiagnostic`. `mapper` is the place of the mapper in `ProjectSpec.mappers`.
+@derive(Eq)
+priv struct OptionDiagnostic {
+    pub mapper: u64
+    pub path: Vec<OptionPathSegment>
+    pub source: Vec<u8>
+    pub code: i32
+    pub message_text: Vec<u8>
+}
+
+/// Go `OperationTiming`.
+@derive(Copy, Eq)
+pub struct OperationTiming {
+    pub count: u64 = 0
+    pub nanoseconds: u64 = 0
+}
+
+/// Go `MapperTimings`.
+@derive(Eq)
+priv struct MapperTimings {
+    pub spawn: OperationTiming = OperationTiming {}
+    pub initialize: OperationTiming = OperationTiming {}
+    pub open_project: OperationTiming = OperationTiming {}
+    pub close_project: OperationTiming = OperationTiming {}
+    pub transform: OperationTiming = OperationTiming {}
+}
+
+/// Go `Timings`: what all mappers did up to now.
+priv struct Timings {
+    pub mappers: Vec<(Vec<u8>, MapperTimings)> = [] // by identity, in the order of their first use
+    priv request_wait_nanoseconds: u64 = 0 // the time in which at least one request was open
+}
+
+priv fn Timings.of(t: Timings, identity: [u8]) -> MapperTimings {
+    for (name, timings) in t.mappers { if name.view_of().eq(identity) { return timings.clone() } }
+    MapperTimings {}
+}
+
+/// Go `Since`: what happened after `previous`.
+priv fn Timings.since(t: Timings, previous: Timings) -> Timings {
+    let result = Timings { request_wait_nanoseconds: t.request_wait_nanoseconds.saturating_sub(previous.request_wait_nanoseconds) }
+    for (identity, now) in t.mappers {
+        let before = previous.of(identity)
+        result.mappers.push((identity.clone(), MapperTimings {
+            spawn: now.spawn.since(before.spawn),
+            initialize: now.initialize.since(before.initialize),
+            open_project: now.open_project.since(before.open_project),
+            close_project: now.close_project.since(before.close_project),
+            transform: now.transform.since(before.transform),
+        }))
+    }
+    result
+}
+
+priv fn OperationTiming.since(t: OperationTiming, previous: OperationTiming) -> OperationTiming {
+    OperationTiming { count: t.count.saturating_sub(previous.count), nanoseconds: t.nanoseconds.saturating_sub(previous.nanoseconds) }
+}

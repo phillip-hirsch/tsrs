@@ -1,0 +1,86 @@
+namespace printer
+
+priv fn get_containing_node_array<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> Option<ast.ListId> {
+    let parent = a.parent(node)?
+    let kind = a.kind(node)
+    match kind {
+        .TypeParameter => {
+            // infer type nodes have no associated type parameter list
+            if a.kind(parent) != .InferType { return a.type_parameter_list(parent) }
+        }
+        .Parameter => return a.parameter_list(parent)
+        .TemplateLiteralTypeSpan => return .Some(a.template_literal_type_node_template_spans(parent))
+        .TemplateSpan => return .Some(a.template_expression_template_spans(parent))
+        .Decorator => return if can_have_decorators(a.kind(parent)) { a.modifiers(parent) } else { .None }
+        .HeritageClause => return if a.is_class_like(parent) { a.any_class_like_heritage_clauses(parent) } else { a.interface_declaration_heritage_clauses(parent) }
+        _ => ()
+    }
+
+    match a.kind(parent) {
+        .TypeLiteral | .InterfaceDeclaration => if a.is_type_element(node) { return a.member_list(parent) }
+        .UnionType => return .Some(a.union_type_node_types(parent))
+        .IntersectionType => return .Some(a.intersection_type_node_types(parent))
+        .ArrayLiteralExpression | .TupleType | .NamedImports | .NamedExports => return .Some(a.element_list(parent))
+        .ObjectLiteralExpression => return .Some(a.object_literal_expression_properties(parent))
+        .JsxAttributes => return .Some(a.jsx_attributes_properties(parent))
+        .CallExpression => {
+            if a.is_type_node(node) { return a.call_expression_type_arguments(parent) }
+            if node != a.call_expression_expression(parent) { return .Some(a.call_expression_arguments(parent)) }
+        }
+        .NewExpression => {
+            if a.is_type_node(node) { return a.new_expression_type_arguments(parent) }
+            if node != a.new_expression_expression(parent) { return a.new_expression_arguments(parent) }
+        }
+        .JsxElement => if a.is_jsx_child(node) { return .Some(a.jsx_element_children(parent)) }
+        .JsxFragment => if a.is_jsx_child(node) { return .Some(a.jsx_fragment_children(parent)) }
+        .JsxOpeningElement | .JsxSelfClosingElement => if a.is_type_node(node) { return a.type_argument_list(parent) }
+        .Block | .ModuleBlock | .CaseClause | .DefaultClause => return a.statement_list(parent)
+        .CaseBlock => return .Some(a.case_block_clauses(parent))
+        .ClassDeclaration | .ClassExpression => if a.is_class_element(node) { return a.member_list(parent) }
+        .EnumDeclaration => if kind == .EnumMember { return a.member_list(parent) }
+        .SourceFile => if a.is_statement(node) { return a.statement_list(parent) }
+        _ => ()
+    }
+
+    if a.is_modifier(node) { a.modifiers(parent) } else { .None }
+}
+
+priv fn can_have_decorators(kind: ast.Kind) -> bool {
+    kind is .Parameter | .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor | .ClassExpression | .ClassDeclaration
+}
+
+priv fn sibling_node_positions_are_comparable(e: EmitContext, f: ast.ForestReader, previous_node: ast.NodeId, next_node: ast.NodeId) -> bool {
+    let a = e.at(f)
+    if signed_less(a.pos(next_node), a.end(previous_node)) { return false }
+    let previous = e.most_original(previous_node)
+    let next = e.most_original(next_node)
+    let parent = a.parent(previous)
+    if parent.is_none() || parent != a.parent(next) { return false }
+    let .Some(list) = get_containing_node_array(a, previous) else { return false }
+    let nodes = a.nodes_of(list)
+    for i in 0..nodes.count {
+        let node = a.at(nodes, i)
+        // The first place counts, for a node that is in the list more than once.
+        if node == next { return false }
+        if node == previous { return i + 1 < nodes.count && a.at(nodes, i + 1) == next }
+    }
+    false
+}
+
+priv fn original_nodes_have_same_parent(e: EmitContext, f: ast.ForestReader, node_a: ast.NodeId, node_b: ast.NodeId) -> bool {
+    let a = e.at(f)
+    let .Some(parent) = a.parent(e.most_original(node_a)) else { return false }
+    a.parent(e.most_original(node_b)) == .Some(parent)
+}
+
+/// Compares positions as Go does, where a missing one is -1.
+@inline(always)
+priv fn signed_less(x: u32, y: u32) -> bool { x ^ 0x8000_0000 < y ^ 0x8000_0000 }
+
+/// Go `greatestEnd` for one more end. `core.NO_POS` stands for a node that is nil.
+@inline(always)
+priv fn greatest_end(end: u32, other: u32) -> u32 { if signed_less(end, other) { other } else { end } }
+
+priv fn end_of<S: ast.TreeStore>(a: ast.Ast<S>, node: Option<ast.NodeId>) -> u32 { if node is .Some(n) { a.end(n) } else { core.NO_POS } }
+
+priv fn list_end_of<S: ast.TreeStore>(a: ast.Ast<S>, list: Option<ast.ListId>) -> u32 { if list is .Some(l) { a.list_end(l) } else { core.NO_POS } }

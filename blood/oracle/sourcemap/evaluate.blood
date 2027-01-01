@@ -1,0 +1,127 @@
+namespace oracle.sourcemap
+
+/// The digits are 0-9 and a-f.
+priv fn parse_bits(text: [u8]) -> f64 {
+    let bits: u64 = 0
+    for b in text { bits = bits << 4 | (if b <= '9' { b - '0' } else { b - 'a' + 10 }).to_u64() }
+    std.f64.from_bits(bits)
+}
+
+priv fn bits(n: f64) -> Vec<u8> {
+    std.bytes.of_str(if n.is_nan() { "NaN" } else { std.text.fmt_hex_u64(n.to_bits(), 1) })
+}
+
+pub fn Answers.numbers(mut out: Answers, x: f64, y: f64) {
+    out.list("bits", [bits(jsnum.bitwise_not(x)), bits(jsnum.bitwise_or(x, y)), bits(jsnum.bitwise_and(x, y)), bits(jsnum.bitwise_xor(x, y))])
+    out.list("shifts", [bits(jsnum.left_shift(x, y)), bits(jsnum.signed_right_shift(x, y)), bits(jsnum.unsigned_right_shift(x, y))])
+    out.put("remainder", bits(jsnum.remainder(x, y)))
+    out.put("exponentiate", bits(jsnum.exponentiate(x, y)))
+}
+
+priv fn order(o: std.Ordering) -> str { match o { .Less => "-1", .Equal => "0", .Greater => "1" } }
+
+pub fn Answers.big_ints(mut out: Answers, a: [u8], b: [u8]) {
+    let (x, y) = (jsnum.parse_valid_big_int(a), jsnum.parse_valid_big_int(b))
+    let text: Vec<u8> = []
+    x.push_to(mut text)
+    out.list("bigint", [text, std.bytes.of_str(yes(x.negative)), x.base10_value.clone(), std.bytes.of_str("${x.sign()}"), std.bytes.of_str(order(x.compare(y))), std.bytes.of_str(yes(x == y))])
+}
+
+/// The constants of the file: every enum member as "E.A" and "A", and every variable. The first of a name counts.
+priv struct Constants {
+    priv names: core.ByteMap<ast.NodeId>
+    priv skip: u32
+    priv depth: u32
+    priv steps: u32
+}
+
+priv fn Constants.add(mut c: Constants, name: [u8], n: ast.NodeId) { if !c.names.contains(name) { c.names.insert(name, n) } }
+
+priv fn name_of(a: ast.Ast, n: Option<ast.NodeId>) -> Vec<u8> {
+    if n is .Some(given) && a.kind(given) is .Identifier | .StringLiteral { return a.bytes(a.text(given)).to_vec() }
+    std.bytes.of_str("?")
+}
+
+priv fn joined(move left: Vec<u8>, right: [u8]) -> Vec<u8> {
+    left.push('.')
+    left.push_bytes(right)
+    left
+}
+
+priv fn entity(a: ast.Ast, mut c: Constants, n: ast.NodeId, location: ast.NodeId) -> evaluator.Result {
+    let name = match a.kind(n) {
+        .Identifier => name_of(a, .Some(n))
+        .PropertyAccessExpression => joined(name_of(a, a.expression(n)), name_of(a, a.name(n)))
+        .ElementAccessExpression => joined(name_of(a, a.expression(n)), name_of(a, .Some(a.element_access_expression_argument_expression(n))))
+        _ => []
+    }
+    let has_location = location != ast.NodeId.NONE
+    c.steps += 1
+    let found: Option<u64> = if c.depth > 6 || c.steps > 500 { .None } else { c.names.find(name) }
+    let .Some(index) = found else {
+        let name = name.view_of()
+        if name.eq("Infinity") { return evaluator.Result { value: .Some(.Number(jsnum.from_string("Infinity"))) } }
+        if name.eq("NaN") { return evaluator.Result { value: .Some(.Number(jsnum.from_string("x"))), has_external_references: true } }
+        if name.eq("yes") { return evaluator.Result { value: .Some(.Boolean(true)), resolved_other_files: true } }
+        if name.eq("no") { return evaluator.Result { value: .Some(.Boolean(false)) } }
+        if name.eq("big") { return evaluator.Result { value: .Some(.BigInt(jsnum.PseudoBigInt.new("0012", true))) } }
+        if name.eq("zero") { return evaluator.Result { value: .Some(.BigInt(jsnum.PseudoBigInt.new("0", true))) } }
+        return evaluator.Result { has_external_references: has_location }
+    }
+    let declaration: ast.NodeId = c.names.value_at(index)
+    let .Some(initializer) = a.initializer(declaration) else {
+        return evaluator.Result { value: .Some(.Number(a.pos(declaration).to_f64())), resolved_other_files: true, has_external_references: has_location }
+    }
+    c.depth += 1
+    let result = evaluate_constant(a, mut c, initializer, declaration)
+    c.depth -= 1
+    result
+}
+
+priv fn evaluate_constant(a: ast.Ast, mut c: Constants, expr: ast.NodeId, location: ast.NodeId) -> evaluator.Result {
+    let skip = c.skip
+    evaluator.evaluate(a, mut c, skip, expr, location) { mut c, n, location => entity(a, mut c, n, location) }
+}
+
+pub fn Answers.evaluate(mut out: Answers, name: str, text: [u8]) {
+    let p = parser.Parser.new()
+    let root = p.parse_source_file(name, .{}, text, core.ensure_script_kind_from_file_name(name))
+    let c = Constants { names: core.ByteMap.new(), skip: 0, depth: 0, steps: 0 }
+    let found: Vec<ast.NodeId> = []
+    let stack = p.ast.children_of(root)
+    stack.reverse()
+    while stack.try_pop() is .Some(n) {
+        let is_member = p.ast.kind(n) == .EnumMember
+        if is_member || p.ast.kind(n) == .VariableDeclaration {
+            found.push(n)
+            let own_name = name_of(p.ast, p.ast.name(n))
+            if is_member { c.add(joined(name_of(p.ast, p.ast.name(core.unwrap(p.ast.parent(n)))), own_name), n) }
+            c.add(own_name, n)
+        }
+        let children = p.ast.children_of(n)
+        children.reverse()
+        stack.append_copy(children)
+    }
+    for n in found {
+        let .Some(initializer) = p.ast.initializer(n) else { continue }
+        for skip in [0u32, 62, 511] {
+            c.skip = skip
+            c.depth = 0
+            c.steps = 0
+            let r = evaluate_constant(p.ast, mut c, initializer, ast.NodeId.NONE)
+            let pos = std.bytes.of_str("${p.ast.pos(n)}")
+            let flags = std.bytes.of_str("${r.is_syntactically_string} ${r.resolved_other_files} ${r.has_external_references}")
+            let .Some(value) = r.value else {
+                out.list("nothing", [pos, flags])
+                continue
+            }
+            match value {
+                .Number(v) => out.list("number", [pos, flags, bits(v)])
+                .Literal(_) | .String(_) => out.list("text", [pos, flags])
+                .Boolean(_) => out.list("bool", [pos, flags])
+                .BigInt(_) => out.list("big", [pos, flags])
+            }
+            out.list("as", [evaluator.any_to_string(p.ast, value), std.bytes.of_str(yes(evaluator.is_truthy(p.ast, value)))])
+        }
+    }
+}

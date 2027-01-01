@@ -1,0 +1,202 @@
+namespace binder
+
+@derive(Copy)
+priv struct ExpandoAssignmentInfo {
+    priv node: ast.NodeId
+    priv container: ast.NodeId
+    priv block_scope_container: ast.NodeId
+}
+
+/// Returns whether the file is a CommonJS module, which the parser has already determined. The file symbol is created
+/// at the first CommonJS construct in the walk, rather than up front, to preserve symbol creation order.
+pub fn Binder.set_common_js_module_indicator(mut b: Binder) -> bool {
+    if b.common_js_module_indicator.is_none() {
+        // Otherwise the parser missed a CommonJS module indicator.
+        assert(b.external_module_indicator.is_some() && b.external_module_indicator != .Some(b.root))
+        return false
+    }
+    if !b.seen_common_js_module_indicator {
+        b.seen_common_js_module_indicator = true
+        if b.external_module_indicator.is_none() { b.bind_source_file_as_external_module() }
+    }
+    true
+}
+
+priv fn Binder.add_late_bound_assignment_declaration_to_symbol(mut b: Binder, node: ast.NodeId, symbol: ast.SymbolId) {
+    let exports = b.ast.get_exports(symbol)
+    let name = b.ast.name_at(ast.NameId.ASSIGNMENT_DECLARATION)
+    let assignment_symbol = b.ast.table_get(exports, name)
+    if assignment_symbol == ast.SymbolId.NONE {
+        assignment_symbol = b.new_symbol(ast.SymbolFlags.None, ast.NameId.ASSIGNMENT_DECLARATION)
+        b.ast.table_set(exports, name, assignment_symbol)
+    }
+    b.ast.add_declaration(assignment_symbol, node)
+}
+
+@inline(never)
+pub fn Binder.bind_module_exports_assignment(mut b: Binder, node: ast.NodeId) {
+    if !b.set_common_js_module_indicator() { return }
+    let is_alias = b.ast.expression_is_alias(b.ast.binary_expression_right(node))
+    let flags = if is_alias { ast.SymbolFlags.Alias } else { ast.SymbolFlags.Property }
+    let symbol = b.declare_export(b.root, node, flags, ast.SymbolFlags.None)
+    set_value_declaration(mut b.ast, symbol, node)
+}
+
+@inline(never)
+pub fn Binder.bind_expando_property_assignment(mut b: Binder, node: ast.NodeId) {
+    b.expando_assignments.push(ExpandoAssignmentInfo { node, container: b.container, block_scope_container: b.block_scope_container })
+}
+
+pub fn Binder.bind_deferred_expando_assignments(mut b: Binder) {
+    for i in 0..b.expando_assignments.len() {
+        let info = b.expando_assignments[i]
+        b.container = info.container
+        b.block_scope_container = info.block_scope_container
+        b.bind_deferred_expando_assignment(info.node)
+    }
+}
+
+/// If the given module symbol has an export= symbol, promote exports with a type or namespace meaning
+/// from the module symbol onto the export= symbol and, if any such exports exist, mark the export=
+/// symbol as a namespace module.
+pub fn Binder.bind_common_js_type_exports(mut b: Binder, module_symbol: ast.SymbolId) {
+    let module_exports = b.ast.symbol_exports(module_symbol)
+    let export_equals = b.ast.table_get(module_exports, b.ast.name_at(ast.NameId.EXPORT_EQUALS))
+    if export_equals == ast.SymbolId.NONE { return }
+    for i in 0..b.ast.table_len(module_exports) {
+        let symbol = b.ast.table_symbol(module_exports, i)
+        let name = b.ast.symbol_name(symbol)
+        if name == ast.NameId.EXPORT_EQUALS || b.ast.symbol_flags(symbol) & (ast.SymbolFlags.Type | ast.SymbolFlags.Namespace) == 0 { continue }
+        let exports = b.ast.get_exports(export_equals)
+        b.ast.table_set(exports, b.ast.name_at(name), symbol)
+        b.ast.add_symbol_flags(export_equals, ast.SymbolFlags.NamespaceModule)
+    }
+}
+
+priv fn Binder.bind_deferred_expando_assignment(mut b: Binder, node: ast.NodeId) {
+    let parent = get_parent_of_property_assignment(b.ast, node)
+    let symbol = b.lookup_entity(parent, b.block_scope_container)
+    if symbol == ast.SymbolId.NONE && b.container != b.block_scope_container { symbol = b.lookup_entity(parent, b.container) }
+    symbol = get_initializer_symbol(b.ast, symbol)
+    if symbol == ast.SymbolId.NONE { return }
+    if b.ast.has_dynamic_name(node) {
+        b.bind_anonymous_declaration(node, ast.SymbolFlags.Property | ast.SymbolFlags.Assignment, ast.NameId.COMPUTED)
+        b.add_late_bound_assignment_declaration_to_symbol(node, symbol)
+        return
+    }
+    // We declare expandos only when there are no non-expando declarations for that name.
+    let exports = b.ast.get_exports(symbol)
+    let existing = b.ast.table_get(exports, b.get_declaration_name(node))
+    if existing == ast.SymbolId.NONE || b.ast.symbol_flags(existing) & ast.SymbolFlags.Assignment != 0 {
+        let _ = b.declare_symbol(exports, symbol, node, ast.SymbolFlags.Property | ast.SymbolFlags.Assignment, ast.SymbolFlags.PropertyExcludes)
+    }
+}
+
+priv fn get_parent_of_property_assignment<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> ast.NodeId {
+    match a.kind(node) {
+        .BinaryExpression => core.unwrap(a.expression(a.binary_expression_left(node))),
+        .CallExpression => a.at(a.arguments(node), 0),
+        _ => core.unreachable(),
+    }
+}
+
+@inline(never)
+pub fn Binder.bind_exports_or_object_define_property(mut b: Binder, node: ast.NodeId) {
+    if !b.set_common_js_module_indicator() { return }
+    let is_alias = b.ast.is_binary_expression(node) && b.ast.expression_is_alias(b.ast.binary_expression_right(node))
+    let flags = if is_alias { ast.SymbolFlags.Alias } else { ast.SymbolFlags.FunctionScopedVariable }
+    let _ = b.declare_export(b.root, node, flags, ast.SymbolFlags.FunctionScopedVariableExcludes)
+}
+
+priv fn get_initializer_symbol<S: ast.TreeStore>(a: ast.Ast<S>, symbol: ast.SymbolId) -> ast.SymbolId {
+    let .Some(declaration) = a.value_declaration(symbol) else { return ast.SymbolId.NONE }
+    // For an assignment 'fn.xxx = ...', where 'fn' is a previously declared function or a previously
+    // declared const variable initialized with a function expression or arrow function, we add expando
+    // property declarations to the function's symbol. This also applies to class expressions in JS files,
+    // and empty object literals in JS files when the declaration doesn't have a type annotation.
+    let is_js = a.is_in_js_file(declaration)
+    let initializer: Option<ast.NodeId> = .None
+    if a.is_function_declaration(declaration) || is_js && a.is_class_declaration(declaration) {
+        return symbol
+    } else if a.is_variable_declaration(declaration) && (is_js || a.flags(a.up(declaration)) & ast.NodeFlags.Const != 0) {
+        initializer = a.variable_declaration_initializer(declaration)
+    } else if a.is_binary_expression(declaration) && is_js {
+        initializer = .Some(a.binary_expression_right(declaration))
+    }
+    if initializer is .Some(node) && a.is_expando_initializer(declaration, initializer) { a.symbol(node) } else { ast.SymbolId.NONE }
+}
+
+@inline(never)
+pub fn Binder.bind_this_property_assignment(mut b: Binder, node: ast.NodeId) {
+    if !b.ast.is_in_js_file(node) || b.this_container == ast.NodeId.NONE { return }
+    let left = b.ast.binary_expression_left(node)
+    if b.ast.is_property_access_expression(left) && b.ast.is_private_identifier(b.ast.property_access_expression_name(left)) { return }
+    let (class_symbol, symbol_table) = b.get_this_class_and_symbol_table()
+    if symbol_table == ast.TableId.NONE {
+        // !!! constructor functions
+        assert(b.ast.kind(b.this_container) is .FunctionDeclaration | .FunctionExpression)
+        return
+    }
+    if b.ast.has_dynamic_name(node) {
+        b.declare_symbol_ex(symbol_table, class_symbol, node, ast.SymbolFlags.Property, ast.SymbolFlags.None, .{ is_replaceable_by_method: true, is_computed_name: true })
+        b.add_late_bound_assignment_declaration_to_symbol(node, class_symbol)
+    } else {
+        let flags = ast.SymbolFlags.Property | ast.SymbolFlags.Assignment
+        let _ = b.declare_symbol_ex(symbol_table, class_symbol, node, flags, ast.SymbolFlags.None, .{ is_replaceable_by_method: true })
+    }
+}
+
+pub fn Binder.get_this_class_and_symbol_table(mut b: Binder) -> (ast.SymbolId, ast.TableId) {
+    match b.ast.kind(b.this_container) {
+        // this.property assignment in class member -- bind to the containing class
+        .Constructor | .PropertyDeclaration | .MethodDeclaration | .GetAccessor | .SetAccessor | .ClassStaticBlockDeclaration => {
+            let class_symbol = b.ast.symbol(b.ast.up(b.this_container))
+            (class_symbol, if b.ast.is_static(b.this_container) { b.ast.get_exports(class_symbol) } else { b.ast.get_members(class_symbol) })
+        }
+        // !!! constructor functions
+        _ => (ast.SymbolId.NONE, ast.TableId.NONE),
+    }
+}
+
+// The part of Go's `bindContainer` for the end of a JavaScript file.
+@inline(never)
+pub fn Binder.finish_js_source_file(mut b: Binder, node: ast.NodeId) {
+    // Binding of top-level JSTypeAliasDeclaration nodes is deferred to ensure CommonJS module
+    // indicators, if any, are processed first.
+    let statements = b.ast.nodes_of(b.ast.source_file_statements(node))
+    for i in 0..statements.count {
+        let statement = b.ast.at(statements, i)
+        if b.ast.is_js_type_alias_declaration(statement) {
+            b.bind_block_scoped_declaration(statement, ast.SymbolFlags.TypeAlias, ast.SymbolFlags.TypeAliasExcludes)
+        }
+    }
+    // binder missed a CommonJS module indicator
+    assert(b.seen_common_js_module_indicator == b.common_js_module_indicator.is_some())
+    if b.seen_common_js_module_indicator {
+        b.declare_common_js_variable(ast.NameId.MODULE)
+        b.declare_common_js_variable(ast.NameId.EXPORTS)
+    }
+}
+
+priv fn Binder.declare_common_js_variable(mut b: Binder, name: ast.NameId) {
+    let root = b.root
+    let locals = b.ast.get_locals(root)
+    if b.ast.table_get(locals, b.ast.name_at(name)) != ast.SymbolId.NONE { return }
+    let symbol = b.new_symbol(ast.SymbolFlags.FunctionScopedVariable | ast.SymbolFlags.ModuleExports, name)
+    b.ast.add_declaration(symbol, root)
+    b.ast.set_value_declaration(symbol, root)
+    if name == ast.NameId.MODULE {
+        let exports_property = b.new_symbol(ast.SymbolFlags.ModuleExports | ast.SymbolFlags.Property, ast.NameId.EXPORTS)
+        b.ast.add_declaration(exports_property, root)
+        b.ast.set_value_declaration(exports_property, root)
+        b.ast.set_symbol_parent(exports_property, symbol)
+        let members = b.ast.new_symbol_table()
+        b.ast.set_symbol_members(symbol, members)
+        b.ast.table_set(members, b.ast.name_at(ast.NameId.EXPORTS), exports_property)
+    }
+    b.ast.table_set(locals, b.ast.name_at(name), symbol)
+}
+
+priv fn is_assignment_declaration<S: ast.TreeStore>(a: ast.Ast<S>, decl: ast.NodeId) -> bool {
+    a.kind(decl) is .BinaryExpression | .PropertyAccessExpression | .ElementAccessExpression | .Identifier | .CallExpression
+}

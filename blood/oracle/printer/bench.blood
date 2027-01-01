@@ -1,0 +1,113 @@
+/// Measures the printer. Parsing is not part of the time.
+namespace oracle.printer
+
+priv struct Bench {
+    priv forest: ast.Forest
+    priv roots: Vec<ast.NodeId> // of the files without errors
+    priv kind: str
+    priv ids: Vec<ast.IdRange> // for each thread
+}
+
+priv linear struct BenchJob {
+    priv bench: std.sync.Shared<Bench>
+    priv thread: u64
+    priv rounds: u64
+}
+
+/// A visitor that makes each identifier anew, so that all nodes above one are made anew, too.
+@derive(Copy)
+priv struct Rename {}
+
+impl printer.NodeVisitor<()> for Rename {
+    fn visit(v: Self, mut s: (), mut e: printer.EmitContext, f: ast.ForestReader, node: ast.NodeId) -> Option<ast.NodeId> {
+        let a = e.at(f)
+        if a.kind(node) != .Identifier { return .Some(e.visit_each_child(v, mut s, f, node)) }
+        let loc = a.loc(node)
+        let name = e.new_identifier_from(f, node)
+        e.own.set_loc(name, loc)
+        e.set_original(name, node)
+        .Some(name)
+    }
+}
+
+/// Prints each file in one way, and returns the length of what it wrote:
+/// - `comments`, `plain`: with comments and without
+/// - `maps`: with comments and a source map
+/// - `clone`: a deep clone of each statement, without the file
+/// - `update`: the file with new identifiers, and a source map
+/// - `visit`: only makes the new identifiers of `update`, and prints nothing
+priv fn Bench.print(b: Bench, thread: u64, rounds: u64) -> u64 {
+    let f = b.forest.open()
+    let o = printer.Options {}
+    o.remove_comments = b.kind == "plain"
+    o.source_map = b.kind is "maps" | "update"
+    let e = printer.EmitContext.new(b.ids[thread])
+    let p = printer.Printer.new(o)
+    let w = printer.new_text_writer(.LF, 0)
+    let bytes: u64 = 0
+    for _ in 0..rounds { bytes += b.print_all(f, o, mut e, mut p, mut w, thread) }
+    bytes
+}
+
+priv fn Bench.print_all(b: Bench, f: ast.ForestReader, o: printer.Options, mut e: printer.EmitContext, mut p: printer.Printer, mut w: printer.TextWriter, thread: u64) -> u64 {
+    let bytes: u64 = 0
+    let i = thread
+    while i < b.roots.len() {
+        let root = b.roots[i]
+        e.reset()
+        p.reset(o)
+        if b.kind == "visit" { bytes += core.unwrap(e.visit_node(Rename {}, mut (), f, .Some(root))).ix.to_u64() & 1 } else if o.source_map {
+            let file = root
+            if b.kind == "update" { file = core.unwrap(e.visit_node(Rename {}, mut (), f, .Some(root))) }
+            let a = f.as_ast()
+            let generator = sourcemap.Generator.new("out.js", "", tspath.get_directory_path(a.text_near(root, a.file(root).parse_options.file_name)), .CaseSensitive)
+            p.write_with_source_map(mut e, f, file, .Some(file), mut w, mut generator)
+            bytes += w.take_string().len() + generator.string().len()
+        } else if b.kind == "clone" {
+            for statement in statements_of(f, root) {
+                let clone = e.deep_clone_node(f, statement)
+                p.write(mut e, f, clone, .None, mut w)
+                bytes += w.take_string().len()
+            }
+        } else {
+            p.write(mut e, f, root, .Some(root), mut w)
+            bytes += w.take_string().len()
+        }
+        i += b.ids.len()
+    }
+    bytes
+}
+
+priv fn BenchJob.run(move job: BenchJob) -> u64 {
+    let BenchJob { bench, thread, rounds } = move job
+    let bytes = bench.with { b => b.print(thread, rounds) }
+    std.sync.Shared.release(move bench)
+    bytes
+}
+
+priv fn bench(job: Job, threads: u64, rounds: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
+    let ids = ast.IdSpace.new()
+    let p = parser.Parser.new_in(core.unwrap(ids.take(1 << 29)))
+    // One tree for all files needs its room at once, or it is copied while it grows. That would be the peak memory of
+    // the whole run.
+    let total: u64 = 0
+    for path in job.paths { total += (std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }).len() }
+    p.ast.reserve(total)
+    let roots: Vec<ast.NodeId> = []
+    for root in parse(mut p, job) { if root is .Some(root) { if p.ast.file(root).diagnostics.count == 0 { roots.push(root) } } }
+    let forest = ast.Forest.new([std.mem.replace(mut p.ast, ast.Ast.new())])
+    let files = roots.len()
+    let b = std.sync.Shared.new(Bench { forest, roots, kind: job.mode.clone(), ids: [core.unwrap(ids.take(1 << 26)) for _ in 0..threads] })
+    let begin = std.sys.Clock.now()
+    let lengths = oracle.parser.on_threads(
+        threads, { thread => BenchJob { bench: b.share(), thread, rounds } }, BenchJob.run,
+    ) { move job =>
+        let BenchJob { bench, thread: _, rounds: _ } = move job
+        std.sync.Shared.release(move bench)
+    }
+    let bytes: u64 = 0
+    for length in lengths { bytes += length }
+    let took = std.sys.Clock.now() - begin
+    std.sync.Shared.release(move b)
+    std.sys.Stdio.eprintln("$files files, $bytes bytes, ${took / std.num.max(rounds, 1)} ns per round")
+}

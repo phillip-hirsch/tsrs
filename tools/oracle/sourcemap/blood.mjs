@@ -124,7 +124,7 @@ function mapText(r, wrong) {
     return r.chance(wrong / 3) ? bytes(out, r.pick([" ", "\n", "x", "{}"])) : out;
 }
 
-function mapper(r) {
+function mapper(r, marks = false) {
     const map = mapText(r, r.chance(0.6) ? 0 : 0.15);
     const base64 = map.toString("base64");
     const inline = () => bytes(r.pick(r.chance(0.8) ? ["data:application/json;base64,", "data:application/json;charset=utf-8;base64,", "data:application/json;charset=UTF-8;base64,"] : ["data:", "data:application/json,", "data:text/plain;base64,", "data:application/json;charset=x;base64,", "data:application/json;base64"]), r.chance(0.9) ? base64 : r.pick([base64.slice(1), base64.replace(/=+$/, ""), `${base64}=`, "", "=", "====", "QUI=", "QUJ=", "A-_A"]));
@@ -135,7 +135,10 @@ function mapper(r) {
     for (const name of ["/w/a.ts", "/w/b.ts", "/w/A.ts", "/w/src/a.ts", "/w/src/b.ts", "/w/é.ts", "http://h/w/a.ts"]) if (r.chance(0.85)) files.push([name, code(r, 8)]);
     const places = Array.from({ length: 12 }, () => [r.pick(["/w/a.js", "/w/a.ts", "/w/a.ts", "/w/b.ts", "/w/A.ts", "/w/src/a.ts", "/w/src/b.ts", "/w/é.ts", "/w/none.ts"]), r.chance(0.95) ? r.below(r.chance(0.7) ? 15 : 80) : r.pick([-1, -5, 10000])]);
     if (r.chance(0.02)) files.shift();
-    return [r.below(2), "/w/a.js", files.length, ...files.flat(), ...places.flat()];
+    const ignoresCase = r.below(2);
+    // Go can't read a map with a byte order mark, so few have one. A host may count the lines from the mark or from the first character after it.
+    if (marks) for (const file of files) if (r.chance(file[0].endsWith(".map") ? 0.02 : 0.5)) file[1] = bytes("\ufeff", r.chance(0.3) ? file[1].subarray(0, file[1].findIndex((b) => b === 10 || b === 13) >>> 0) : file[1]);
+    return [ignoresCase, marks ? r.below(2) : 0, "/w/a.js", files.length, ...files.flat(), ...places.flat()];
 }
 
 const NUMBERS = [0, 1, 2, 3, 5, 10, 31, 32, 33, 53, 63, 64, 100, 308, 1023, 1024, 1074, 0.5, 0.1, 1.5, 1 / 3, 2 ** 31, 2 ** 31 - 1, 2 ** 32, 2 ** 32 - 1, 2 ** 53, 2 ** 53 - 1, 2 ** 63, 2 ** 64, 1e21, 1e-7, 1.7976931348623157e308, 5e-324, 2.2250738585072014e-308, Infinity, NaN];
@@ -206,12 +209,13 @@ const CHECKS = {
     bigint: (r, count) => Array.from({ length: count }, () => [bigInt(r), bigInt(r)]),
     evaluate: (r, count) => Array.from({ length: count }, () => evaluate(r)),
     file: () => cases().map((file) => [file]),
+    "mapper marks": (r, count) => Array.from({ length: count }, () => mapper(r, true)),
 };
 
 /// `nodebuilder/types.go` has a constant for each bit of the node builder, which nothing here asks. So their names and values are compared as text.
 function compareFlags() {
     const go = [...read(path.join(ROOT, "ts-ref/tsc/internal/nodebuilder/types.go")).matchAll(/^\t((?:Internal)?Flags)(\w+)\s+\1 = (.*)$/gm)].map(([, type, name, value]) => `${type}.${name} = ${value.replaceAll(/\bFlags(?=[A-Z])/g, "Flags.")}`);
-    const blood = [...read(path.join(ROOT, "blood/src/nodebuilder/types.blood")).matchAll(/^pub const (\w+\.\w+): u32 = ([^;]*);/gm)].map(([, name, value]) => `${name} = ${value.replaceAll(/\s+/g, " ")}`);
+    const blood = [...read(path.join(ROOT, "blood/nodebuilder/types.blood")).matchAll(/^pub const (\w+\.\w+): u32 = (.*(?:\n +\|.*|(?<=\|)\n.*)*)$/gm)].map(([, name, value]) => `${name} = ${value.replaceAll(/\s+/g, " ")}`);
     const wrong = go.filter((line, i) => line !== blood[i]);
     console.log(`flags: ${go.length - wrong.length}/${go.length} identical`);
     requireValue(go.length > 0 && go.length === blood.length && wrong.length === 0, `the flags of the node builder differ from Go: ${wrong[0]}`);
@@ -246,7 +250,7 @@ const NAN = Buffer.from("NaN").toString("hex");
 main(() => {
     const { count, seed, only } = args("Compares source maps and constant expressions in the Blood version with Go.", { count: 20000, seed: 1, only: null });
     const go = buildGo("sourcemap", ["main.go"]);
-    const blood = buildBlood("tsrs-blood-sourcemap", "sourcemap_oracle");
+    const blood = buildBlood("tsrs-blood-sourcemap", "oracle.sourcemap");
     const isFused = run(["go", "env", "GOARCH"]).stdout.trim() === "arm64";
     let different = 0;
     compareFlags();

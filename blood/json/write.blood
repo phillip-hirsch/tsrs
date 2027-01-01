@@ -1,0 +1,151 @@
+/// Writes JSON as Go's `encoding/json/v2` does by default, and strings as Go's `strconv.Quote` does.
+namespace json
+
+/// Go `AppendQuote` with `AllowInvalidUTF8`: bytes that aren't UTF-8 become U+FFFD.
+pub fn push_string(mut out: Vec<u8>, s: [u8]) {
+    let is_valid = s.is_valid_utf8()
+    out.push('"')
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if is_valid { i = end_of_plain(s, i) }
+        if i >= s.len() { break }
+        let c = s[i]
+        if c >= 0x80 {
+            let (r, size) = stringutil.decode_rune(s[i..])
+            if r == 0xfffd && size == 1 {
+                out.push_bytes(s[from..i])
+                out.push_bytes("\u{fffd}")
+                from = i + 1
+            }
+            i += size
+            continue
+        }
+        i += 1
+        if c != '"' && c != '\\' && c >= 0x20 { continue }
+        out.push_bytes(s[from..i - 1])
+        from = i
+        match c {
+            '"' => out.push_bytes("\\\"")
+            '\\' => out.push_bytes("\\\\")
+            8 => out.push_bytes("\\b")
+            12 => out.push_bytes("\\f")
+            '\n' => out.push_bytes("\\n")
+            '\r' => out.push_bytes("\\r")
+            '\t' => out.push_bytes("\\t")
+            _ => {
+                out.push_bytes("\\u")
+                out.push_hex(c.to_u64(), 4, .Lower)
+            }
+        }
+    }
+    out.push_bytes(s[from..])
+    out.push('"')
+}
+
+/// Appends the valid value in `text` as Go writes a `jsontext.Value`: without white space, and with strings in their
+/// shortest form.
+pub fn push_value(mut out: Vec<u8>, text: [u8]) {
+    let at = skip_space(text, 0)
+    while at < text.len() {
+        if text[at] != '"' {
+            out.push(text[at])
+            at = skip_space(text, at + 1)
+            continue
+        }
+        let start = at
+        let has_escapes = try { skip_string(text, mut at)? } catch { SyntaxError {} => core.unreachable() }
+        if has_escapes {
+            let value: Vec<u8> = []
+            try { read_string(text, mut start, mut value)? } catch { SyntaxError {} => core.unreachable<()>() }
+            push_string(mut out, value)
+        } else {
+            out.push_bytes(text[start..at])
+        }
+        at = skip_space(text, at)
+    }
+}
+
+/// What Go's `omitempty` leaves out: nothing, `null`, and a text, a list or an object without anything in it. `text` is
+/// a valid value.
+pub fn is_empty_value(text: [u8]) -> bool {
+    let start = skip_space(text, 0)
+    if start == text.len() || text[start] == 'n' { return true }
+    let close: u8 = match text[start] { '"' => '"', '[' => ']', '{' => '}', _ => { return false } }
+    let end = skip_space(text, start + 1)
+    // White space in a text is a part of it.
+    end < text.len() && text[end] == close && (close != '"' || end == start + 1)
+}
+
+/// Appends a JSON array of strings, such as `["a","b"]`.
+pub fn push_strings(mut out: Vec<u8>, list: [Vec<u8>]) {
+    out.push('[')
+    for i in 0..list.len() {
+        if i > 0 { out.push(',') }
+        push_string(mut out, list[i])
+    }
+    out.push(']')
+}
+
+/// Go `strconv.Quote`, which `%q` prints.
+priv fn push_quoted(mut out: Vec<u8>, s: [u8]) {
+    out.push('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let (r, size) = stringutil.decode_rune(s[i..])
+        if r == 0xfffd && size == 1 {
+            out.push_bytes("\\x")
+            out.push_hex(s[i].to_u64(), 2, .Lower)
+        } else {
+            push_escaped_rune(mut out, r, '"')
+        }
+        i += size
+    }
+    out.push('"')
+}
+
+pub fn quoted(s: [u8]) -> str {
+    let out: Vec<u8> = []
+    push_quoted(mut out, s)
+    core.display(out)
+}
+
+/// Go `strconv.QuoteRune`.
+priv fn push_quoted_rune(mut out: Vec<u8>, r: u32) {
+    out.push('\'')
+    push_escaped_rune(mut out, r, '\'')
+    out.push('\'')
+}
+
+priv fn push_escaped_rune(mut out: Vec<u8>, r: u32, quote: u8) {
+    if r == quote.to_u32() || r == '\\' {
+        out.push('\\')
+        out.push(r.to_u8())
+        return
+    }
+    if is_print(r) {
+        stringutil.push_rune(mut out, r)
+        return
+    }
+    match r {
+        7 => out.push_bytes("\\a")
+        8 => out.push_bytes("\\b")
+        12 => out.push_bytes("\\f")
+        '\n' => out.push_bytes("\\n")
+        '\r' => out.push_bytes("\\r")
+        '\t' => out.push_bytes("\\t")
+        11 => out.push_bytes("\\v")
+        _ => {
+            let (prefix, width): (str, u64) = if r < ' ' || r == 0x7f { ("\\x", 2) }
+                else if r < 0x10000 { ("\\u", 4) } else { ("\\U", 8) }
+            out.push_bytes(prefix)
+            out.push_hex(r.to_u64(), width, .Lower)
+        }
+    }
+}
+
+/// Go `strconv.IsPrint`.
+priv fn is_print(r: u32) -> bool {
+    let at = std.slice.partition_point(PRINTABLE) { range => range.1 < r }
+    at < PRINTABLE.len() && r >= PRINTABLE[at].0
+}

@@ -35,7 +35,7 @@ async function compare(go, blood, name, lines, mode, diffs, isDetail = false) {
 main(async () => {
     const a = args("Compare the Blood printer with Go.", { mode: "all", list: null, seed: 1, count: 6000, diffs: 3, build: "true" });
     const bin = (name) => path.join(OUT, "bin", name);
-    const [go, blood] = a.build === "true" ? [buildGo("printer", ["main.go", "cases.go"]), buildBlood("tsrs-blood-printer", "printer_oracle")] : [bin("tsrs-oracle-printer"), bin("tsrs-blood-printer")];
+    const [go, blood] = a.build === "true" ? [buildGo("printer", ["main.go", "cases.go"]), buildBlood("tsrs-blood-printer", "oracle.printer")] : [bin("tsrs-oracle-printer"), bin("tsrs-blood-printer")];
     // With a seed that only one of them can read, nothing would be compared.
     const shape = (mode) => mode.replace(/^change:\d:/, "change:0:").replace(/:\d+$/, ":0");
     requireValue(["all", ...run([go, "modes"]).stdout.trim().split("\n")].map(shape).includes(shape(a.mode)), `there is no mode ${a.mode}`);

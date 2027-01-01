@@ -1,0 +1,157 @@
+/// What the format of a module depends on: its name, the nearest `package.json` and the options. The functions of Go's
+/// `utilities.go` and `parseoptions.go`.
+namespace ast
+
+/// The field `type` of a `package.json`.
+@derive(Copy, Eq)
+pub enum PackageJsonType { Absent, Module, CommonJS, Unknown }
+
+pub fn PackageJsonType.parse(text: [u8]) -> PackageJsonType {
+    if text.is_empty() {
+        .Absent
+    } else if text.eq("module") {
+        .Module
+    } else if text.eq("commonjs") {
+        .CommonJS
+    } else {
+        .Unknown
+    }
+}
+
+/// Go `SourceFileMetaData`.
+@derive(Copy)
+pub struct SourceFileMetaData {
+    pub package_json_type: PackageJsonType = .Absent
+    /// The directory of the `package.json` is the start of the file's path with this length.
+    pub package_json_directory_length: Option<std.NonMaxU32> = .None
+    pub implied_node_format: core.ModuleKind = core.ModuleKind.NONE
+}
+
+pub fn get_implied_node_format_for_file(file_name: [u8], package_json_type: PackageJsonType) -> core.ModuleKind {
+    if tspath.file_extension_is_one_of(file_name, [".d.mts", ".mts", ".mjs"]) { return core.ModuleKind.ES_NEXT }
+    if tspath.file_extension_is_one_of(file_name, [".d.cts", ".cts", ".cjs"]) { return core.ModuleKind.COMMON_JS }
+    if !tspath.file_extension_is_one_of(file_name, [".d.ts", ".ts", ".tsx", ".js", ".jsx"]) { return core.ModuleKind.NONE }
+    if package_json_type == .Module { core.ModuleKind.ES_NEXT } else { core.ModuleKind.COMMON_JS }
+}
+
+pub fn get_emit_module_format_of_file(file_name: [u8], options: core.CompilerOptions, meta: SourceFileMetaData) -> core.ModuleKind {
+    let kind = options.get_emit_module_kind()
+    let result = get_implied_node_format_for_emit(file_name, kind, meta)
+    if result != core.ModuleKind.NONE { result } else { kind }
+}
+
+pub fn get_implied_node_format_for_emit(file_name: [u8], emit_module_kind: core.ModuleKind, meta: SourceFileMetaData) -> core.ModuleKind {
+    if emit_module_kind >= core.ModuleKind.NODE16 && emit_module_kind <= core.ModuleKind.NODE_NEXT { return meta.implied_node_format }
+    if meta.implied_node_format == core.ModuleKind.COMMON_JS && (meta.package_json_type == .CommonJS || tspath.file_extension_is_one_of(file_name, [".cjs", ".cts"])) {
+        return core.ModuleKind.COMMON_JS
+    }
+    if meta.implied_node_format == core.ModuleKind.ES_NEXT && (meta.package_json_type == .Module || tspath.file_extension_is_one_of(file_name, [".mjs", ".mts"])) {
+        return core.ModuleKind.ES_NEXT
+    }
+    core.ModuleKind.NONE
+}
+
+pub fn get_external_module_indicator_options(file_name: [u8], options: core.CompilerOptions, meta: SourceFileMetaData) -> ExternalModuleIndicatorOptions {
+    if tspath.is_declaration_file_name(file_name) { return ExternalModuleIndicatorOptions {} }
+    match options.get_emit_module_detection_kind() {
+        // All non-declaration files are modules, declaration files still do the usual
+        // `is_file_probably_external_module`.
+        .Force => ExternalModuleIndicatorOptions { force: true }
+        // If module is nodenext or node16, all esm format files are modules.
+        // If jsx is react-jsx or react-jsxdev then jsx tags force module-ness.
+        // Otherwise, the presence of import or export statements (or import.meta) implies module-ness.
+        .Auto => ExternalModuleIndicatorOptions {
+            jsx: options.jsx == .ReactJSX || options.jsx == .ReactJSXDev,
+            force: is_file_forced_to_be_module_by_format(file_name, options, meta),
+        }
+        // Files are modules if they have imports, exports, or import.meta.
+        _ => ExternalModuleIndicatorOptions {}
+    }
+}
+
+/// Excludes declaration files: they still require an explicit `export {}` or the like for back compat purposes. The
+/// only non-declaration files _not_ forced to be a module are `.js` files that aren't esm-mode (meaning not in a `type:
+/// module` scope).
+priv fn is_file_forced_to_be_module_by_format(file_name: [u8], options: core.CompilerOptions, meta: SourceFileMetaData) -> bool {
+    get_implied_node_format_for_emit(file_name, options.get_emit_module_kind(), meta) == core.ModuleKind.ES_NEXT
+        || tspath.file_extension_is_one_of(file_name, [".cjs", ".cts", ".mjs", ".mts"])
+}
+
+pub fn should_transform_import_call(options: core.CompilerOptions, implied_node_format_for_emit: core.ModuleKind) -> bool {
+    let kind = options.get_emit_module_kind()
+    if kind >= core.ModuleKind.NODE16 && kind <= core.ModuleKind.NODE_NEXT || kind == core.ModuleKind.PRESERVE { return false }
+    implied_node_format_for_emit < core.ModuleKind.ES2015
+}
+
+/// Go `GetPragmaFromSourceFile`: the last one with this name among those of a file.
+priv fn get_pragma(pragmas: [Pragma], name: str) -> Option<view Pragma> from { pragmas } {
+    let i = pragmas.len()
+    while i > 0 {
+        i -= 1
+        if pragmas[i].name == name { return .Some(pragmas[i]) }
+    }
+    .None
+}
+
+/// Go `GetPragmaArgument`. Empty if there is none.
+priv fn get_pragma_argument(pragma: Option<view Pragma>, name: str) -> [u8] {
+    if pragma is .Some(p) { for arg in p.args { if arg.name == name { return arg.value.view_of() } } }
+    ""
+}
+
+/// Go `GetJSXImplicitImportBase`: the package whose functions JSX calls, or empty.
+pub fn Ast.get_jsx_implicit_import_base<S: TreeStore>(a: Ast<S>, options: core.CompilerOptions, file: FileInfo) -> Vec<u8> {
+    let lists: view FileLists = a.lists_of(file)
+    let pragmas = file.pragmas.of(lists.pragmas)
+    let source_pragma = get_pragma(pragmas, "jsximportsource")
+    let runtime = get_pragma_argument(get_pragma(pragmas, "jsxruntime"), "factory")
+    if runtime.eq("classic") { return [] }
+    if options.jsx != .ReactJSX && options.jsx != .ReactJSXDev && options.jsx_import_source.is_empty() && source_pragma.is_none() && !runtime.eq("automatic") { return [] }
+    let result = get_pragma_argument(source_pragma, "factory")
+    if result.len() > 0 { return result.to_vec() }
+    if options.jsx_import_source.len() > 0 { return options.jsx_import_source.clone() }
+    b"react".to_vec()
+}
+
+/// Go `GetJSXRuntimeImport`.
+pub fn get_jsx_runtime_import(move base: Vec<u8>, options: core.CompilerOptions) -> Vec<u8> {
+    if base.len() > 0 { base.push_bytes(if options.jsx == .ReactJSXDev { "/jsx-dev-runtime" } else { "/jsx-runtime" }) }
+    base
+}
+
+pub fn Ast.is_exclusively_type_only_import_or_export<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    match a.kind(node) {
+        .ExportDeclaration => a.is_type_only(node)
+        .ImportDeclaration | .JSImportDeclaration | .JSDocImportTag => if a.import_clause(node) is .Some(clause) { a.is_type_only(clause) } else { false }
+        _ => false
+    }
+}
+
+/// Go `ImportAttributesNode.GetResolutionModeOverride`, without its errors, which only the checker asks for.
+pub fn Ast.get_resolution_mode_override<S: TreeStore>(a: Ast<S>, attributes: Option<NodeId>) -> Option<core.ModuleKind> {
+    let list = a.import_attributes_attributes(attributes?)
+    for ix in a.view_list(list) {
+        let attribute = NodeId { ix }
+        if !a.bytes(a.text(core.unwrap(a.name(attribute)))).eq("resolution-mode") { continue }
+        let value = a.import_attribute_value(attribute)
+        if !a.is_string_literal_like(value) { return .None }
+        let text = a.bytes(a.text(value))
+        return if text.eq("import") { .Some(core.ModuleKind.ES_NEXT) } else if text.eq("require") { .Some(core.ModuleKind.COMMON_JS) } else { .None }
+    }
+    .None
+}
+
+pub fn Ast.is_source_phase_import_call<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) == .CallExpression && a.is_import_source_meta_property(a.call_expression_expression(node))
+}
+
+pub fn Ast.is_source_phase_import<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    if a.kind(node) == .ImportDeclaration { return if a.import_clause(node) is .Some(clause) { a.import_clause_phase_modifier(clause) == .SourceKeyword } else { false } }
+    a.is_source_phase_import_call(node)
+}
+
+pub fn Ast.walk_up_parenthesized_expressions<S: TreeStore>(a: Ast<S>, node: NodeId) -> NodeId {
+    let result = node
+    while a.kind(result) == .ParenthesizedExpression { result = a.up(result) }
+    result
+}

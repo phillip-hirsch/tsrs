@@ -1,0 +1,98 @@
+namespace module
+
+pub fn Request.try_load_module_using_optional_resolution_settings(r: Request, mut s: State) -> Option<Resolved> needs { std.os.Libc } {
+    let found = r.try_load_module_using_paths_if_eligible(mut s)
+    if found.is_some() || !tspath.is_external_module_name_relative(r.name) { return found }
+    r.try_load_module_using_root_dirs(mut s)
+}
+
+priv fn Request.try_load_module_using_paths_if_eligible(r: Request, mut s: State) -> Option<Resolved> needs { std.os.Libc } {
+    if r.options.path_count() == 0 || tspath.path_is_relative(r.name) { return .None }
+    let .Some(paths) = r.options.paths else { return .None }
+    s.tracer.write1(diagnostics.X_PATHS_OPTION_IS_SPECIFIED_LOOKING_FOR_A_PATTERN_TO_MATCH_MODULE_NAME_0, r.name)
+    let base_directory = r.options.get_paths_base_path(r.resolver.base_directory)
+    r.try_load_module_using_paths(mut s, s.extensions, r.name, base_directory, paths, { mut s, extensions, candidate => r.node_load_module_by_relative_name(mut s, extensions, candidate, true) })
+}
+
+/// Go's `loader` is `resolutionKindSpecificLoader`: how to look for the module that a pattern leads to.
+pub fn Request.try_load_module_using_paths(
+    r: Request,
+    mut s: State,
+    extensions: u32,
+    module_name: [u8],
+    containing_directory: [u8],
+    paths: core.PathMappings,
+    loader: (mut State, u32, ResolutionCandidate) -> Option<Resolved> from { loader },
+) -> Option<Resolved> needs { std.os.Libc } {
+    let .Some(index) = paths.match_pattern_or_exact(module_name) else { return .None }
+    let key = paths.key_at(index)
+    let matched_star = paths.pattern_at(index).matched_text(key, module_name)
+    s.tracer.write2(diagnostics.MODULE_NAME_0_MATCHED_PATTERN_1, module_name, key)
+    for substitution in paths.substitutions_at(index) {
+        let path: Vec<u8> = []
+        push_replaced(mut path, substitution, matched_star, 1)
+        let candidate = resolution_candidate_from_directory_path(containing_directory, path)
+        s.tracer.write2(diagnostics.TRYING_SUBSTITUTION_0_CANDIDATE_MODULE_LOCATION_COLON_1, substitution, path)
+        // The extension may come from the substitution. Then it isn't in the module name, and the checker must not look
+        // for it there.
+        let extension = tspath.try_get_extension_from_path(substitution)
+        let saved = s.candidate_ending_is_from_config
+        if extension.len() > 0 {
+            if r.try_file(mut s, candidate, extension) is .Some(file) { return .Some(Resolved { path: file, extension: extension.to_vec() }) }
+            s.candidate_ending_is_from_config = true
+        }
+        let found = loader(mut s, extensions, candidate)
+        s.candidate_ending_is_from_config = saved
+        if found.is_some() { return found }
+    }
+    .None
+}
+
+priv fn Request.try_load_module_using_root_dirs(r: Request, mut s: State) -> Option<Resolved> needs { std.os.Libc } {
+    let .Some(root_dirs) = r.options.root_dirs else { return .None }
+    if root_dirs.len() == 0 { return .None }
+    s.tracer.write1(diagnostics.X_ROOT_DIRS_OPTION_IS_SET_USING_IT_TO_RESOLVE_RELATIVE_MODULE_NAME_0, r.name)
+    let candidate = resolution_candidate_from_directory_path(r.containing_directory, r.name)
+    let matched: Option<u64> = .None
+    for i in 0..root_dirs.len() {
+        let is_longest = candidate.has_directory_prefix(root_dirs[i]) && (if matched is .Some(m) { root_dirs[m].len() < root_dirs[i].len() } else { true })
+        if s.tracer.on {
+            let is_longest_text = if is_longest { "true" } else { "false" }
+            s.tracer.write3(diagnostics.CHECKING_IF_0_IS_THE_LONGEST_MATCHING_PREFIX_FOR_1_2, tspath.ensure_trailing_directory_separator(root_dirs[i]), candidate.to_bytes(), is_longest_text)
+        }
+        if is_longest { matched = .Some(i) }
+    }
+    let .Some(index) = matched else { return .None }
+    let matched_root_dir = root_dirs[index].view_of()
+    let suffix = candidate.relative_to_directory(matched_root_dir)
+    if s.tracer.on {
+        let root_text = tspath.ensure_trailing_directory_separator(matched_root_dir)
+        s.tracer.write2(diagnostics.LONGEST_MATCHING_PREFIX_FOR_0_IS_1, candidate.to_bytes(), root_text)
+        s.tracer.write3(diagnostics.LOADING_0_FROM_THE_ROOT_DIR_1_CANDIDATE_LOCATION_2, suffix, root_text, candidate.to_bytes())
+    }
+    let found = r.node_load_module_by_relative_name(mut s, s.extensions, candidate, true)
+    if found.is_some() { return found }
+    s.tracer.write(diagnostics.TRYING_OTHER_ENTRIES_IN_ROOT_DIRS)
+    for root_dir in root_dirs {
+        if root_dir.view_of().eq(matched_root_dir) { continue }
+        let .Some(other) = move_to_root_dir(suffix, matched_root_dir, root_dir) else { continue }
+        if s.tracer.on { s.tracer.write3(diagnostics.LOADING_0_FROM_THE_ROOT_DIR_1_CANDIDATE_LOCATION_2, suffix, root_dir, other.to_bytes()) }
+        let found = r.node_load_module_by_relative_name(mut s, s.extensions, other, true)
+        if found.is_some() { return found }
+    }
+    s.tracer.write(diagnostics.MODULE_RESOLUTION_USING_ROOT_DIRS_HAS_FAILED)
+    .None
+}
+
+/// The candidate `suffix` under another root. `.None` if a name from an editor can't be one on a disk.
+priv fn move_to_root_dir(suffix: [u8], from: [u8], to: [u8]) -> Option<ResolutionCandidate> {
+    if tspath.is_encoded_dynamic_file_name(to) {
+        if tspath.is_encoded_dynamic_file_name(from) { return .Some(resolution_candidate_from_dynamic_logical_path(to, tspath.decode_dynamic_uri_path(suffix))) }
+        return .Some(resolution_candidate_from_dynamic_logical_path(to, suffix))
+    }
+    if tspath.is_encoded_dynamic_file_name(from) {
+        let .Some(path) = tspath.decode_dynamic_uri_path_for_disk(suffix) else { return .None }
+        return .Some(resolution_candidate_from_disk_logical_path(to, path, suffix.len() == 0 || tspath.has_trailing_directory_separator(suffix)))
+    }
+    .Some(resolution_candidate_from_relative_path(to, suffix))
+}

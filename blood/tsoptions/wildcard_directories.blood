@@ -1,0 +1,74 @@
+namespace tsoptions
+
+/// A folder to watch, because new files in it can belong to the project.
+@derive(Eq)
+priv struct WildcardDirectory {
+    pub path: Vec<u8>
+    pub recursive: bool
+}
+
+/// A folder while others may still take its place.
+priv struct FoundDirectory {
+    priv directory: WildcardDirectory
+    priv key: Vec<u8>
+    priv is_watched: bool = true // false after a folder above it came
+}
+
+/// Go `getWildcardDirectories`. Go returns a map; here they are in the order of the specs.
+///
+/// We watch a directory recursively if it contains a wildcard anywhere in a directory segment
+/// of the pattern:
+///
+///  /a/b/**/d   - Watch /a/b recursively to catch changes to any d in any subfolder recursively
+///  /a/b/*/d    - Watch /a/b recursively to catch any d in any immediate subfolder, even if a new subfolder is added
+///  /a/b        - Watch /a/b recursively to catch changes to anything in any recursive subfoler
+///
+/// We watch a directory without recursion if it contains a wildcard in the file segment of
+/// the pattern:
+///
+///  /a/b/*      - Watch /a/b directly to catch any new file
+///  /a/b/a?z    - Watch /a/b directly to catch any new file matching a?z
+priv fn get_wildcard_directories(include: [Vec<u8>], exclude: [Vec<u8>], current_directory: [u8], case_sensitivity: tspath.CaseSensitivity) -> Vec<WildcardDirectory> {
+    if include.is_empty() { return [] }
+    let exclude_matcher = vfsmatch.new_spec_matcher(exclude, current_directory, .Exclude, case_sensitivity)
+    let found: Vec<FoundDirectory> = []
+    for file in include {
+        let spec = tspath.normalize_path(tspath.combine_paths(current_directory, file))
+        if exclude_matcher is .Some(matcher) && matcher.match_string(spec) { continue }
+        let .Some(directory) = get_wildcard_directory_from_spec(spec) else { continue }
+        let key = case_sensitivity.path_key(directory.path)
+        if found.find_index({ row => row.key == key }) is .Some(i) {
+            if directory.recursive {
+                found[i].directory.recursive = true
+                found[i].is_watched = true
+            }
+        } else {
+            found.push(FoundDirectory { directory, key })
+        }
+        // Remove any subpaths under an existing recursively watched directory
+        for i in 0..found.len() {
+            if !found[i].is_watched { continue }
+            for j in 0..found.len() {
+                // One that was removed still counts, as in Go.
+                if i != j && found[j].directory.recursive && tspath.path_key_contains(found[j].key, found[i].key) { found[i].is_watched = false }
+            }
+        }
+    }
+    [row.directory for row in move found if row.is_watched]
+}
+
+priv fn get_wildcard_directory_from_spec(spec: [u8]) -> Option<WildcardDirectory> {
+    let last_separator = spec.rfind_byte('/')?
+    // Find the first occurrence of a wildcard character
+    if std.bytes.find_any2(spec, '*', '?') is .Some(wildcard) {
+        // Find the last directory separator before the wildcard
+        if spec[..wildcard].rfind_byte('/') is .Some(separator) {
+            // recursive if the wildcard appears in a directory segment (not just the final file segment)
+            return .Some(WildcardDirectory { path: directory_or_root(spec, spec[..separator]), recursive: wildcard < last_separator })
+        }
+    }
+    if !vfsmatch.is_implicit_glob(spec[last_separator + 1..]) { return .None }
+    .Some(WildcardDirectory { path: directory_or_root(spec, tspath.remove_trailing_directory_separator(spec)), recursive: true })
+}
+
+priv fn directory_or_root(spec: [u8], path: [u8]) -> Vec<u8> { if path.is_empty() { spec[..tspath.get_root_length(spec)].to_vec() } else { tspath.rooted_path_from_absolute(path) } }

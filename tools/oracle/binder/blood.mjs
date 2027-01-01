@@ -11,7 +11,7 @@ import { buildBlood, buildGo, buildGoAst, compareAll } from "../blood.mjs";
 const THREADS = "4";
 
 main(() => {
-    const blood = buildBlood("tsrs-blood-binder", "binder_oracle");
+    const blood = buildBlood("tsrs-blood-binder", "oracle.binder");
     compareAll(buildGoAst(), buildGo("binder", ["main.go"]), blood, (name, list, hashes) => {
         const found = new Set(run([blood, "hash", THREADS], { input: list }).stdout.split("\n"));
         const different = hashes.filter((line) => !found.has(line));

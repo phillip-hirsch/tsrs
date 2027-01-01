@@ -168,13 +168,20 @@ func lines(text string) {
 
 type host struct {
 	files       map[string]string
+	skipsMark   bool
 	sensitivity tspath.CaseSensitivity
 }
 
 func (h *host) CaseSensitivity() tspath.CaseSensitivity { return h.sensitivity }
 func (h *host) GetECMALineInfo(name tspath.RootedFilePath) *sourcemap.ECMALineInfo {
 	if text, ok := h.files[string(name)]; ok {
-		return lineInfo(text)
+		info := lineInfo(text)
+		if h.skipsMark && strings.HasPrefix(text, "\ufeff") {
+			starts := core.ComputeECMALineStarts(text)
+			starts[0] = 3
+			info = sourcemap.CreateECMALineInfo(text, starts)
+		}
+		return info
 	}
 	return nil
 }
@@ -184,14 +191,14 @@ func (h *host) ReadFile(name tspath.RootedFilePath) (string, bool) {
 }
 
 func mapper(args []string) {
-	h := &host{files: map[string]string{}, sensitivity: sensitivity(args[0])}
-	count := number(args[2])
-	rest := args[3:]
+	h := &host{files: map[string]string{}, skipsMark: args[1] == "1", sensitivity: sensitivity(args[0])}
+	count := number(args[3])
+	rest := args[4:]
 	for range count {
 		h.files[rest[0]] = rest[1]
 		rest = rest[2:]
 	}
-	m := sourcemap.GetDocumentPositionMapper(h, rooted(args[1]))
+	m := sourcemap.GetDocumentPositionMapper(h, rooted(args[2]))
 	put("mapper", yes(m != nil))
 	if m == nil {
 		return

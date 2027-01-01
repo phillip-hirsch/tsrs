@@ -1,0 +1,108 @@
+/// Go `internal/nativepath`, for macOS and Linux.
+namespace nativepath
+
+/// Whether Windows may ask the network for `path`: UNC paths (`//server/share`), device paths (`//?/`, `//./`) and
+/// object paths (`/??/`), with either separator. Reading one can send credentials to any host, so they are never read,
+/// on any system.
+pub fn is_network_path(path: [u8]) -> bool {
+    if path.len() < 2 || !is_any_directory_separator(path[0]) { return false }
+    if is_any_directory_separator(path[1]) { return true }
+    path.len() >= 3 && path[1] == '?' && path[2] == '?' && (path.len() == 3 || is_any_directory_separator(path[3]))
+}
+
+@inline
+priv fn is_any_directory_separator(b: u8) -> bool { b == '/' || b == '\\' }
+
+priv const O_PATH: i32 = 0x20_0000 // Linux, on x86-64 and arm64
+
+/// The path that `path` leads to, without links. `.None` where Go's returns an error.
+pub fn realpath(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    if std.os.linux() { linux_realpath(path) } else { eval_symlinks(path) }
+}
+
+/// Opens the file by its name only, and asks which path the system went. That is three calls for a path of any depth.
+priv fn linux_realpath(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let fd = try { std.os.open_bytes(path, O_PATH, 0)? } catch { std.os.Errno { .. } => return if has_proc() { .None } else { eval_symlinks(path) } }
+    let name = "/proc/self/fd/${fd.borrow().raw_fd()}"
+    let result = read_link(name)
+    std.os.close_quiet(move fd)
+    if result.is_none() && !has_proc() { return eval_symlinks(path) }
+    result
+}
+
+/// Some containers have no /proc. Go asks before the first path; here only a path without an answer needs to know.
+@cold
+priv fn has_proc() -> bool needs { std.os.Libc } {
+    try {
+        std.os.stat_bytes("/proc/self/fd/")?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// The target of the link `path`. `.None` also for a path that isn't UTF-8, which `std` does not take.
+pub fn read_link(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let here = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let size: u64 = 256
+    let result: Option<Vec<u8>> = loop {
+        let buffer = Vec.filled(size, 0u8)
+        let count = try {
+            let name = std.bytes.to_str(path)?
+            here.borrow_dir().readlinkat(name, mut buffer)?
+        } catch {
+            std.Malformed { .. } => break .None,
+            std.os.Errno { .. } => break .None,
+        }
+        if count < size {
+            buffer.truncate(count)
+            break .Some(move buffer)
+        }
+        size *= 2
+    }
+    let _ = here.into_raw()
+    result
+}
+
+/// Go `filepath.EvalSymlinks` for an absolute path: asks for every directory on the way whether it is a link.
+priv fn eval_symlinks(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let resolved = path.to_vec()
+    let result: Vec<u8> = []
+    let links = 0u32
+    let start: u64 = 0
+    while start < resolved.len() {
+        if resolved[start] == '/' {
+            start += 1
+            continue
+        }
+        let end = resolved.view_of().find_byte(start, resolved.len(), '/')
+        let name = resolved[start..end]
+        if name.eq(".") {
+            start = end
+            continue
+        }
+        if name.eq("..") {
+            // `result` has no links, so the parent is one name less. The root is its own parent.
+            result.truncate(result.view_of().rfind_byte('/') ?? 0)
+            start = end
+            continue
+        }
+        let parent = result.len()
+        result.push('/')
+        result.push_bytes(name)
+        let kind = try { std.sys.stat_meta(std.os.lstat_bytes(result)?).kind } catch { std.os.Errno { .. } => return .None }
+        if kind != .Symlink {
+            if kind != .Dir && end < resolved.len() { return .None }
+            start = end
+            continue
+        }
+        links += 1
+        if links > 255 { return .None }
+        let .Some(target) = read_link(result) else { return .None }
+        if target.len() == 0 { return .None }
+        result.truncate(if target[0] == '/' { 0 } else { parent })
+        target.push_bytes(resolved[end..])
+        resolved = target
+        start = 0
+    }
+    if result.is_empty() { result.push('/') }
+    .Some(result)
+}

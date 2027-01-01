@@ -1,0 +1,79 @@
+/// Go `syntheticfile.go` and `ChangeTrackerWriter.AssignPositionsToNode`: a node made by code gets the positions that
+/// it has in its printed text.
+namespace printer
+
+@derive(Copy)
+priv struct PositionVisitor {}
+
+impl NodeVisitor<TextWriter> for PositionVisitor {
+    fn has_scopes(v: Self) -> bool { false }
+    fn has_hook_node(v: Self) -> bool { true }
+
+    fn visit(v: Self, mut s: TextWriter, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> Option<ast.NodeId> { .Some(s.assign_positions_to_node(mut e, f, node)) }
+
+    fn hook_node(v: Self, mut s: TextWriter, mut e: EmitContext, f: ast.ForestReader, node: Option<ast.NodeId>) -> Option<ast.NodeId> {
+        .Some(s.assign_positions_to_node(mut e, f, node?))
+    }
+
+    fn hook_token(v: Self, mut s: TextWriter, mut e: EmitContext, f: ast.ForestReader, node: Option<ast.NodeId>) -> Option<ast.NodeId> { v.hook_node(mut s, mut e, f, node) }
+
+    fn hook_nodes(v: Self, mut s: TextWriter, mut e: EmitContext, f: ast.ForestReader, nodes: Option<ast.ListId>) -> Option<ast.ListId> {
+        let list = nodes?
+        let visited = core.unwrap(e.visit_nodes(v, mut s, f, nodes))
+        // clone nodearray if necessary
+        let copy = if visited == list { e.own.copy_list(f, list) } else { visited }
+        e.own.set_list_loc(copy, s.range_of_list(list))
+        .Some(copy)
+    }
+
+    /// Returns a new list so that `visit_each_child` sees a change and makes a new node.
+    fn hook_modifiers(v: Self, mut s: TextWriter, mut e: EmitContext, f: ast.ForestReader, nodes: Option<ast.ListId>) -> Option<ast.ListId> {
+        let copy = v.hook_nodes(mut s, mut e, f, nodes)
+        if copy is .Some(list) { e.own.set_list_loc(list, core.TextRange.UNDEFINED) }
+        copy
+    }
+}
+
+/// Go `AssignPositionsToNode`: a copy of `node` and all below it, with the positions at which this writer wrote them.
+/// The writer must be one of `new_change_tracker_writer`. Go lets the caller say whether the copies know their
+/// originals; here they do.
+pub fn TextWriter.assign_positions_to_node(mut w: TextWriter, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) -> ast.NodeId {
+    let visited = e.visit_each_child(PositionVisitor {}, mut w, f, node)
+    // The caller's node must not change: it may be printed again, and a node that has positions is printed by reading
+    // text back out of the source file. `visit_each_child` returns a new node only when a child changed.
+    let new_node = if visited == node { e.clone_node(f, node) } else { visited }
+    for child in e.at(f).children_of(new_node) { e.own.set_parent(child, .Some(new_node)) }
+    e.own.set_loc(new_node, w.range_of(node.ix))
+    new_node
+}
+
+/// Prints a synthesized node with the standard options of the change tracker, trims the trailing newline, and assigns
+/// positions to a copy of the node tree. If there is a `source_file`, its comments are kept.
+pub fn print_and_position_node(mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId, source_file: Option<ast.NodeId>, new_line: core.NewLineKind, indent_size: u32) -> (Vec<u8>, ast.NodeId) {
+    let writer = new_change_tracker_writer(new_line, indent_size)
+    let options = Options { new_line, never_ascii_escape: true, preserve_source_newlines: true, terminate_unterminated_literals: true }
+    let printer = Printer.new(options)
+    printer.write(mut e, f, node, source_file, mut writer)
+    let positioned = writer.assign_positions_to_node(mut e, f, node)
+    let text = writer.take_string()
+    let end = new_line.get_new_line_character()
+    if text.view_of().ends_with(end) { text.truncate(text.len() - end.len()) }
+    (text, positioned)
+}
+
+/// Go `CreateSyntheticSourceFile`: a file without statements that has the text and the lines for formatting a printed
+/// fragment. The fragment is formatted separately: it need not be a statement and must not be added to the statements
+/// of the file.
+pub fn EmitContext.create_synthetic_source_file(mut e: EmitContext, text: [u8], file_name: [u8], options: ast.ExternalModuleIndicatorOptions) -> ast.NodeId {
+    let end = text.len().to_u32()
+    let source = e.own.add_source(text)
+    let end_of_file = e.own.new_token(.EndOfFile)
+    e.own.set_loc(end_of_file, core.new_text_range(end, end))
+    let statements = e.own.new_list(core.new_text_range(0, 0), [])
+    let root = e.own.new_source_file(statements, end_of_file)
+    e.own.set_loc(root, core.new_text_range(0, end))
+    e.own.set_parent(end_of_file, .Some(root))
+    let file = ast.FileInfo.new(e.own, root, source, .{ file_name: e.own.intern(file_name), external_module_indicator_options: options })
+    e.own.keep_file(move file)
+    root
+}

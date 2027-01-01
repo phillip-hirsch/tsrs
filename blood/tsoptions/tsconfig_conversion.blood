@@ -1,0 +1,317 @@
+namespace tsoptions
+
+/// What the conversion of one file needs all the time.
+@derive(Copy)
+priv struct Conversion {
+    pub source: view ConfigSource
+    pub fs: view vfs.FS
+    pub base_path: [u8]
+}
+
+/// What Go's `onPropertySet` collects while the file is converted.
+priv struct OwnConfig {
+    pub active: bool = false // false for values that nobody has to hear of
+    pub options: ParsedCompilerOptions = ParsedCompilerOptions {}
+    pub type_acquisition: core.TypeAcquisition = core.TypeAcquisition {}
+    pub extended_config_paths: Vec<Vec<u8>> = []
+    pub root_compiler_options: Vec<ast.NodeId> = [] // names of compiler options outside of "compilerOptions"
+}
+
+/// Go `convertConfigFileToObject`. Unless `own` is active, this only makes the value.
+priv fn convert_config_file_to_object(c: Conversion, mut own: OwnConfig, mut errors: Vec<ast.FileDiagnostic>) -> Value needs { std.os.Libc } {
+    let root_option: Option<CommandLineOption> = if own.active { .Some(TSCONFIG_ROOT_OPTIONS_MAP) } else { .None }
+    let .Some(root) = c.source.root_expression() else { return .Missing }
+    if c.source.ast.kind(root) == .ObjectLiteralExpression { return convert_property_value_to_json(c, root, root_option, mut own, mut errors) }
+    // Last-ditch error recovery. Somewhat useful because the JSON parser will recover from some parse errors by
+    // synthesizing a top-level array literal expression. There's a reasonable chance the first element of that
+    // array is a well-formed configuration object, made into an array element by stray characters.
+    if c.source.elements(root) is .Some(elements) {
+        for i in 0..elements.count {
+            let element = c.source.ast.at(elements, i)
+            if c.source.ast.kind(element) == .ObjectLiteralExpression { return convert_property_value_to_json(c, element, root_option, mut own, mut errors) }
+        }
+    }
+    let base_file_name = if tspath.base_name(c.source.file_name).eq("jsconfig.json") { "jsconfig.json" } else { "tsconfig.json" }
+    errors.push(create_diagnostic_for_node_in_source_file(c.source, root, diagnostics.THE_ROOT_VALUE_OF_A_0_FILE_MUST_BE_AN_OBJECT, [base_file_name]))
+    .Object(core.ByteMap.new())
+}
+
+/// Go `convertToObject`.
+priv fn convert_to_object(c: Conversion, mut errors: Vec<ast.FileDiagnostic>) -> Value needs { std.os.Libc } {
+    let .Some(root) = c.source.root_expression() else { return .Missing }
+    let nothing = OwnConfig {}
+    convert_property_value_to_json(c, root, .None, mut nothing, mut errors)
+}
+
+/// Go `ParseConfigFileTextToJson`: the value and the errors, or only the first one of the parser.
+pub fn parse_config_file_text_to_json(file_name: [u8], text: [u8], fs: vfs.FS) -> (Value, Vec<ast.FileDiagnostic>) needs { std.os.Libc } {
+    let source = ConfigSource.parse(file_name, text)
+    let errors: Vec<ast.FileDiagnostic> = []
+    let nothing = OwnConfig {}
+    let value = convert_config_file_to_object(Conversion { source, fs, base_path: "" }, mut nothing, mut errors)
+    if source.diagnostics.len() > 0 { errors = [source.diagnostics[0].clone()] }
+    (value, errors)
+}
+
+/// Go `convertPropertyValueToJson`.
+priv fn convert_property_value_to_json(c: Conversion, value: ast.NodeId, option: Option<CommandLineOption>, mut own: OwnConfig, mut errors: Vec<ast.FileDiagnostic>) -> Value needs { std.os.Libc } {
+    let a: view ast.Ast = c.source.ast
+    match a.kind(value) {
+        .TrueKeyword => return .Bool(true)
+        .FalseKeyword => return .Bool(false)
+        .NullKeyword => return .Null
+        .StringLiteral => return .String(a.bytes(a.text(value)).to_vec())
+        .NumericLiteral => return .Number(jsnum.from_string(a.bytes(a.text(value))))
+        .PrefixUnaryExpression => {
+            let operand = a.prefix_unary_expression_operand(value)
+            if a.prefix_unary_expression_operator(value) == .MinusToken && a.kind(operand) == .NumericLiteral { return .Number(-jsnum.from_string(a.bytes(a.text(operand)))) }
+        }
+        .ObjectLiteralExpression => return convert_object_literal_expression_to_json(c, value, option, mut own, mut errors)
+        .ArrayLiteralExpression => return convert_array_literal_expression_to_json(c, a.elements(value), option, mut own, mut errors)
+        _ => ()
+    }
+    // Not in expected format
+    errors.push(match option {
+        .Some(o) => new_diagnostic(c.source, a.loc(value), diagnostics.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, [o.name(), o.value_type_string()])
+        .None => new_diagnostic(c.source, a.loc(value), diagnostics.PROPERTY_VALUE_CAN_ONLY_BE_STRING_LITERAL_NUMERIC_LITERAL_TRUE_FALSE_NULL_OBJECT_LITERAL_OR_ARRAY_LITERAL, [])
+    })
+    .Null
+}
+
+/// Go `convertArrayLiteralExpressionToJson`, which leaves out nulls and values with errors.
+priv fn convert_array_literal_expression_to_json(c: Conversion, elements: ast.Nodes, option: Option<CommandLineOption>, mut own: OwnConfig, mut errors: Vec<ast.FileDiagnostic>) -> Value needs { std.os.Libc } {
+    if elements.count == 0 { return .Array([]) }
+    let list: Vec<Value> = []
+    let was_active = own.active
+    own.active = false
+    for i in 0..elements.count {
+        let value = convert_property_value_to_json(c, c.source.ast.at(elements, i), option, mut own, mut errors)
+        if !value.is_null() { list.push(move value) }
+    }
+    own.active = was_active
+    if list.is_empty() { .NilArray } else { .Array(list) }
+}
+
+/// Go `convertObjectLiteralExpressionToJson`.
+priv fn convert_object_literal_expression_to_json(c: Conversion, node: ast.NodeId, object_option: Option<CommandLineOption>, mut own: OwnConfig, mut errors: Vec<ast.FileDiagnostic>) -> Value needs { std.os.Libc } {
+    let a: view ast.Ast = c.source.ast
+    let options: Option<OptionMap> = if object_option is .Some(o) { o.element_options() } else { .None }
+    let properties = a.properties(node)
+    let result: core.ByteMap<Value> = core.ByteMap.with_capacity(properties.count.to_u64())
+    for i in 0..properties.count {
+        let element = a.at(properties, i)
+        if a.kind(element) != .PropertyAssignment {
+            errors.push(new_diagnostic(c.source, a.loc(element), diagnostics.PROPERTY_ASSIGNMENT_EXPECTED, []))
+            continue
+        }
+        if a.question_token(element) is .Some(token) { errors.push(new_diagnostic(c.source, a.loc(token), diagnostics.THE_0_MODIFIER_CAN_ONLY_BE_USED_IN_TYPE_SCRIPT_FILES, ["?"])) }
+        let key_text: [u8] = c.source.name_text(a.property_assignment_name(element)) ?? ""
+        let option: Option<CommandLineOption> = .None
+        if key_text.len() > 0 && options is .Some(map) && map.get(key_text) is .Some(found) && key_text.eq(found.name()) {
+            option = .Some(found)
+        }
+        let value = convert_property_value_to_json(c, a.property_assignment_initializer(element), option, mut own, mut errors)
+        if key_text.is_empty() { continue }
+        if own.active { on_property_set(c, key_text, value, element, object_option, option, mut own, mut errors) }
+        result.insert(key_text, move value)
+    }
+    .Object(result)
+}
+
+/// Go's closure `onPropertySet` in `parseOwnConfigOfJsonSourceFile`.
+priv fn on_property_set(
+    c: Conversion,
+    key_text: [u8],
+    value: Value,
+    property: ast.NodeId,
+    parent_option: Option<CommandLineOption>,
+    option: Option<CommandLineOption>,
+    mut own: OwnConfig,
+    mut errors: Vec<ast.FileDiagnostic>,
+) needs { std.os.Libc } {
+    let .Some(parent) = parent_option else { return }
+    let a: view ast.Ast = c.source.ast
+    let name = Place { source: .Some(c.source), node: .Some(a.property_assignment_name(property)) }
+    let initializer = Place { source: .Some(c.source), node: .Some(a.property_assignment_initializer(property)) }
+    if parent == TSCONFIG_ROOT_OPTIONS_MAP {
+        match option {
+            .Some(o) if o == EXTENDS_OPTION_DECLARATION => { own.extended_config_paths = get_extends_config_path_or_array(value, c.fs, c.base_path, c.source.file_name, name, initializer, mut errors) }
+            // An object can't be wrong here, and its properties came before it.
+            .Some(o) => { if !(value is .Object(_) && o.kind() == .Object) { let _ = convert_json_option(o, value, c.base_path, name, initializer, mut errors) } }
+            .None => {
+                if key_text.eq("excludes") { errors.push(name.diagnostic(diagnostics.UNKNOWN_OPTION_EXCLUDES_DID_YOU_MEAN_EXCLUDE, [])) }
+                if is_option_for_compiler(key_text) { own.root_compiler_options.push(a.property_assignment_name(property)) }
+            }
+        }
+        return
+    }
+    // Ensure value is verified except for extends which is handled in its own way for error reporting
+    if option is .Some(o) {
+        let converted = convert_json_option(o, value, c.base_path, name, initializer, mut errors)
+        if converted.is_null() { return }
+        if parent == COMPILER_OPTIONS_DECLARATION { own.options.parse_option(o, converted) }
+        if parent == TYPE_ACQUISITION_DECLARATION { parse_type_acquisition(o.name(), converted, mut own.type_acquisition) }
+        return
+    }
+    if value.is_null() || parent != COMPILER_OPTIONS_DECLARATION && parent != TYPE_ACQUISITION_DECLARATION { return }
+    let options = core.unwrap(parent.element_options())
+    let text = core.display(key_text)
+    let possible: Option<str> = if options.get(key_text) is .Some(o) { .Some(o.name()) } else { options.get_spelling_suggestion(key_text) }
+    errors.push(match possible {
+        .Some(possible) => name.diagnostic(options.unknown_did_you_mean_diagnostic(), [text, possible])
+        .None => name.diagnostic(options.unknown_option_diagnostic(), [text])
+    })
+}
+
+priv fn is_option_for_compiler(name: [u8]) -> bool {
+    for ix in OPTIONS_FOR_COMPILER.0..OPTIONS_FOR_COMPILER.1 { if name.eq(DECLARATIONS[ix].name) { return true } }
+    false
+}
+
+/// Go `isCompilerOptionsValue`.
+priv fn is_compiler_options_value(option: CommandLineOption, value: Value) -> bool {
+    if value.is_null() { return !option.disallow_null_or_undefined() }
+    match option.kind() {
+        .List => value.is_list()
+        .ListOrElement => value.is_list() || is_compiler_options_value(core.unwrap(option.elements()), value)
+        .String | .Enum => value is .String(_)
+        .Boolean => value is .Bool(_)
+        .Number => value is .Number(_)
+        .Object => value is .Object(_)
+    }
+}
+
+/// Go `validateJsonOptionValue`.
+priv fn validate_json_option_value(option: CommandLineOption, text: [u8], place: Place, mut errors: Vec<ast.FileDiagnostic>) -> bool {
+    if !DECLARATIONS[option.ix].is_locale || locale.is_valid(text) { return true }
+    errors.push(place.diagnostic(diagnostics.LOCALE_MUST_BE_AN_IETF_BCP_47_LANGUAGE_TAG_EXAMPLES_COLON_0_1, ["en", "ja-jp"]))
+    false
+}
+
+priv const CONFIG_DIR_TEMPLATE: str = "$${configDir}"
+
+priv fn starts_with_config_dir_template(value: [u8]) -> bool {
+    if value.len() < CONFIG_DIR_TEMPLATE.len() || value[0] != '$' { return false }
+    // An `İ` has two bytes, and in lower case it is an `i`. The template has two of those.
+    stringutil.to_lower(value[..std.num.min(value.len(), CONFIG_DIR_TEMPLATE.len() + 2)]).view_of().starts_with("$${configdir}")
+}
+
+/// Go `isNetworkPathValue`: whether a path in a config file is on the network once it is resolved. This is what the
+/// file system doesn't open.
+priv fn is_network_path_value(value: [u8], base_path: [u8]) -> bool {
+    !stays_in_root(value, base_path) && nativepath.is_network_path(tspath.get_normalized_absolute_path(value, base_path))
+}
+
+/// Whether `value` clearly names something under the root `/`: most values do, and need no normal form to see that they
+/// aren't on a network.
+priv fn stays_in_root(value: [u8], base_path: [u8]) -> bool {
+    tspath.get_root_length(value) == 0 && base_path.len() > 1 && base_path[0] == '/' && base_path[1] != '/' && base_path[1] != '\\' && base_path[1] != '?' && value.find_byte_opt('?').is_none()
+}
+
+/// Go `convertJsonOption`: the checked value, with a path made absolute. `.Null` after an error.
+priv fn convert_json_option(option: CommandLineOption, value: Value, base_path: [u8], name: Place, place: Place, mut errors: Vec<ast.FileDiagnostic>) -> Value {
+    if option.is_command_line_only() {
+        errors.push(name.diagnostic(diagnostics.OPTION_0_CAN_ONLY_BE_SPECIFIED_ON_COMMAND_LINE, [option.name()]))
+        return .Null
+    }
+    if !is_compiler_options_value(option, value) {
+        errors.push(place.diagnostic(diagnostics.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, [option.name(), option.value_type_string()]))
+        return .Null
+    }
+    if option.kind() == .List || option.kind() == .ListOrElement && value.is_list() { return convert_json_option_of_list_type(option, value, base_path, name, place, mut errors) }
+    if option.kind() == .ListOrElement { return convert_json_option(core.unwrap(option.elements()), value, base_path, name, place, mut errors) }
+    let .String(text) = value else { return value.clone() }
+    if option.kind() == .Enum { return convert_json_option_of_enum_type(option, text, place, mut errors) }
+    if !validate_json_option_value(option, text, place, mut errors) { return .Null }
+    if !option.path_kind().is_rooted() { return value.clone() }
+    if is_network_path_value(text, base_path) {
+        errors.push(place.diagnostic(diagnostics.NETWORK_PATH_0_IS_NOT_SUPPORTED, [core.display(text)]))
+        return .Null
+    }
+    // Go `normalizeNonListOptionValue`
+    let path = tspath.normalize_slashes(text)
+    if !starts_with_config_dir_template(path) { path = tspath.get_normalized_absolute_path(path, base_path) }
+    if path.is_empty() { path.push('.') }
+    .String(path)
+}
+
+/// Go `convertJsonOptionOfListType`.
+priv fn convert_json_option_of_list_type(option: CommandLineOption, value: Value, base_path: [u8], name: Place, place: Place, mut errors: Vec<ast.FileDiagnostic>) -> Value {
+    let .Array(list) = value else { return .NilArray }
+    let element = core.unwrap(option.elements())
+    let result: Vec<Value> = []
+    for i in 0..list.len() {
+        let converted = convert_json_option(element, list[i], base_path, name, place.element(i), mut errors)
+        if DECLARATIONS[option.ix].list_preserve_falsy_values || !converted.is_falsy() { result.push(move converted) }
+    }
+    .Array(result)
+}
+
+/// The element of a list. Go counts the values that aren't null, so after a null this is the one before.
+pub fn Place.element(p: Place, i: u64) -> Place {
+    let .Some(source) = p.source else { return p }
+    let .Some(node) = p.node else { return p }
+    Place { source: p.source, node: .Some(source.ast.at(source.ast.elements(node), i.to_u32())) }
+}
+
+/// Go `getExtendsConfigPathOrArray`.
+priv fn get_extends_config_path_or_array(value: Value, fs: vfs.FS, base_path: [u8], config_file_name: [u8], name: Place, place: Place, mut errors: Vec<ast.FileDiagnostic>) -> Vec<Vec<u8>> needs { std.os.Libc } {
+    let new_base = if config_file_name.len() > 0 { tspath.directory(config_file_name) } else { base_path }
+    let paths: Vec<Vec<u8>> = []
+    match value {
+        .String(text) => { if get_extends_config_path(text, fs, new_base, place, mut errors) is .Some(path) { paths.push(path) } }
+        .Array(list) => {
+            for i in 0..list.len() {
+                if list[i] is .String(text) {
+                    if get_extends_config_path(text, fs, new_base, place.element(i), mut errors) is .Some(path) { paths.push(path) }
+                } else {
+                    let _ = convert_json_option(core.unwrap(EXTENDS_OPTION_DECLARATION.elements()), list[i], base_path, name, place.element(i), mut errors)
+                }
+            }
+        }
+        .NilArray => ()
+        _ => { let _ = convert_json_option(EXTENDS_OPTION_DECLARATION, value, base_path, name, place, mut errors) }
+    }
+    paths
+}
+
+/// Go `getExtendsConfigPath`.
+priv fn get_extends_config_path(name: [u8], fs: vfs.FS, base_path: [u8], place: Place, mut errors: Vec<ast.FileDiagnostic>) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let extended_config = tspath.normalize_slashes(name)
+    let text = core.display(extended_config)
+    if is_network_path_value(extended_config, base_path) {
+        errors.push(place.diagnostic(diagnostics.NETWORK_PATH_0_IS_NOT_SUPPORTED, [text]))
+        return .None
+    }
+    if tspath.is_rooted_disk_path(extended_config) || extended_config.view_of().starts_with("./") || extended_config.view_of().starts_with("../") {
+        let path = tspath.to_rooted_path(extended_config, base_path)
+        if tspath.file_extension_is(path, ".json") || fs.file_exists(path) { return .Some(path) }
+        path.push_bytes(".json")
+        if fs.file_exists(path) { return .Some(path) }
+        errors.push(place.diagnostic(diagnostics.FILE_0_NOT_FOUND, [text]))
+        return .None
+    }
+    // If the path isn't a rooted or relative path, resolve like a module
+    let resolved = module.resolve_config(extended_config, tspath.resolve(base_path, "tsconfig.json"), fs)
+    if resolved.is_resolved() { return .Some(resolved.resolved_file_name().to_vec()) }
+    if extended_config.is_empty() {
+        errors.push(place.diagnostic(diagnostics.COMPILER_OPTION_0_CANNOT_BE_GIVEN_AN_EMPTY_STRING, ["extends"]))
+    } else {
+        errors.push(place.diagnostic(diagnostics.FILE_0_NOT_FOUND, [text]))
+    }
+    .None
+}
+
+/// Go `getSubstitutedPathWithConfigDirTemplate`, which finds only a template with this exact case.
+priv fn get_substituted_path_with_config_dir_template(value: [u8], base_path: [u8]) -> Vec<u8> {
+    let .Some(at) = find_text(value, CONFIG_DIR_TEMPLATE) else { return tspath.get_normalized_absolute_path(value, base_path) }
+    let path = value[..at].to_vec()
+    path.push_bytes("./")
+    path.push_bytes(value[at + CONFIG_DIR_TEMPLATE.len()..])
+    tspath.get_normalized_absolute_path(path, base_path)
+}
+
+/// Go `getSubstitutedStringArrayWithConfigDirTemplate`.
+priv fn substitute_config_dir_in_list(list: [Vec<u8>], base_path: [u8]) -> Vec<Vec<u8>> {
+    [if starts_with_config_dir_template(v) { get_substituted_path_with_config_dir_template(v, base_path) } else { v.clone() } for v in list]
+}

@@ -1,0 +1,467 @@
+namespace printer
+
+pub fn Printer.emit_type_parameter(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let modifiers = a.type_parameter_declaration_modifiers(node)
+    let name = a.type_parameter_declaration_name(node)
+    let constraint = a.type_parameter_declaration_constraint(node)
+    let default_type = a.type_parameter_declaration_default_type(node)
+    let state = p.enter_node(e, f, node)
+    p.emit_modifier_list(mut e, f, node, modifiers, false)
+    p.emit_binding_identifier(mut e, f, name)
+    if constraint is .Some(constraint) {
+        p.write_space()
+        p.write_keyword("extends")
+        p.write_space()
+        p.emit_type_node_outside_extends(mut e, f, constraint)
+    }
+    if default_type is .Some(default_type) {
+        p.write_space()
+        p.write_operator("=")
+        p.write_space()
+        p.emit_type_node_outside_extends(mut e, f, default_type)
+    }
+    p.exit_node(e, f, node, state)
+}
+
+priv fn Printer.emit_parameter_name(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let saved_write_kind = p.write_kind
+    p.write_kind = .Parameter
+    p.emit_binding_name(mut e, f, node)
+    p.write_kind = saved_write_kind
+}
+
+pub fn Printer.emit_parameter(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let modifiers = a.parameter_declaration_modifiers(node)
+    let name = a.parameter_declaration_name(node)
+    let dot_dot_dot_token = a.parameter_declaration_dot_dot_dot_token(node)
+    let question_token = a.parameter_declaration_question_token(node)
+    let type_node = a.parameter_declaration_type(node)
+    let initializer = a.parameter_declaration_initializer(node)
+    let state = p.enter_node(e, f, node)
+    p.emit_modifier_list(mut e, f, node, modifiers, true)
+    p.emit_token_node(e, f, dot_dot_dot_token)
+    p.emit_parameter_name(mut e, f, name)
+    p.emit_token_node(e, f, question_token)
+
+    p.emit_type_annotation(mut e, f, type_node)
+
+    // The comment position has to fallback to any present node within the parameter declaration because as it turns
+    // out, the parser can make parameter declarations with _just_ an initializer.
+    if initializer.is_some() {
+        let a = e.at(f)
+        let end = greatest_end(a.pos(node), end_of(a, type_node))
+        end = greatest_end(end, end_of(a, question_token))
+        end = greatest_end(end, a.end(name))
+        end = greatest_end(end, list_end_of(a, modifiers))
+        p.emit_initializer(mut e, f, initializer, end, node)
+    }
+    p.exit_node(e, f, node, state)
+}
+
+pub fn Printer.emit_decorator(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let expression = a.decorator_expression(node)
+    let state = p.enter_node(e, f, node)
+    p.write_punctuation("@")
+    p.emit_expression(mut e, f, expression, .LeftHandSide)
+    p.exit_node(e, f, node, state)
+}
+
+pub fn Printer.emit_modifier_like(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    if e.at(f).is_decorator(node) { return p.emit_decorator(mut e, f, node) }
+    if !e.at(f).is_modifier(node) { core.unreachable<()>() }
+    p.emit_keyword_node(e, f, node)
+}
+
+pub fn Printer.emit_type_parameters(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, parent_node: ast.NodeId, nodes: Option<ast.ListId>) {
+    if nodes.is_none() { return }
+    let more = if e.at(f).is_arrow_function(parent_node) { ListFormat.AllowTrailingComma } else { ListFormat.None }
+    p.emit_list(mut e, f, .TypeParameter, parent_node, nodes, ListFormat.TypeParameters | more)
+}
+
+pub fn Printer.emit_signature_type_arguments_or_parameters(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let arguments = e.display_type_arguments(node)
+    if arguments.is_some() { return p.emit_display_type_arguments(mut e, f, node, arguments) }
+    p.emit_type_parameters(mut e, f, node, e.at(f).any_function_like_type_parameters(node))
+}
+
+pub fn Printer.emit_type_annotation(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: Option<ast.NodeId>) {
+    let .Some(given) = node else { return }
+
+    p.write_punctuation(":")
+    p.write_space()
+    p.emit_type_node_outside_extends(mut e, f, given)
+}
+
+pub fn Printer.emit_initializer(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: Option<ast.NodeId>, equal_token_pos: u32, context_node: ast.NodeId) {
+    let .Some(given) = node else { return }
+
+    p.write_space()
+    p.emit_token(e, f, .EqualsToken, equal_token_pos, .Operator, context_node)
+    p.write_space()
+    p.emit_expression(mut e, f, given, ast.OperatorPrecedence.DISALLOW_COMMA)
+}
+
+pub fn Printer.emit_parameters(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, parent_node: ast.NodeId, parameters: Option<ast.ListId>) {
+    p.generate_all_names(mut e, f, parameters)
+    p.emit_list(mut e, f, .Parameter, parent_node, parameters, ListFormat.Parameters)
+}
+
+priv fn can_emit_simple_arrow_head(a: ast.Ast<ast.Both>, parent: ast.NodeId, list: Option<ast.ListId>) -> bool {
+    // only arrow functions with a single parameter may have simple arrow head
+    let .Some(parameters) = list else { return false }
+    if a.kind(parent) != .ArrowFunction || a.nodes_of(parameters).count != 1 { return false }
+
+    let parameter = a.at(a.nodes_of(parameters), 0)
+    a.pos(parameter) == a.pos(parent) && // may not have parsed tokens between start of parent and parameter
+        a.arrow_function_type_parameters(parent).is_none() && // parent may not have type parameters
+        a.arrow_function_type(parent).is_none() && // parent may not have return type annotation
+        a.nodes_of_optional(a.arrow_function_modifiers(parent)).count == 0 && // parent may not have modifiers
+        !a.has_trailing_comma(parameters) && // parameters may not have a trailing comma
+        a.parameter_declaration_modifiers(parameter).is_none() && // parameter may not have decorators or modifiers
+        a.parameter_declaration_dot_dot_dot_token(parameter).is_none() && // parameter may not be rest
+        a.parameter_declaration_question_token(parameter).is_none() && // parameter may not be optional
+        a.parameter_declaration_type(parameter).is_none() && // parameter may not have a type annotation
+        a.parameter_declaration_initializer(parameter).is_none() && // parameter may not have an initializer
+        a.is_identifier(a.parameter_declaration_name(parameter)) // parameter name must be identifier
+}
+
+pub fn Printer.emit_parameters_for_arrow(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, parent_node: ast.NodeId, parameters: Option<ast.ListId>) {
+    if !can_emit_simple_arrow_head(e.at(f), parent_node, parameters) { return p.emit_parameters(mut e, f, parent_node, parameters) }
+    p.generate_all_names(mut e, f, parameters)
+    p.emit_list(mut e, f, .Parameter, parent_node, parameters, ListFormat.SingleArrowParameter)
+}
+
+priv fn Printer.emit_parameters_for_index_signature(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, parent_node: ast.NodeId, parameters: Option<ast.ListId>) {
+    p.generate_all_names(mut e, f, parameters)
+    p.emit_list(mut e, f, .Parameter, parent_node, parameters, ListFormat.IndexSignatureParameters)
+}
+
+pub fn Printer.emit_signature(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let parameters = a.any_function_like_parameters(node)
+    let type_node = a.any_function_like_type(node)
+    p.emit_signature_type_arguments_or_parameters(mut e, f, node)
+    p.emit_parameters(mut e, f, node, parameters)
+    p.emit_type_annotation(mut e, f, type_node)
+}
+
+pub fn Printer.emit_function_body(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, body: ast.NodeId) {
+    // Go adds `EFNoSourceMap` to the body here. Nothing reads it after that: the body has no `enter_node`.
+    let a = e.at(f)
+    let statements = a.block_statements(body)
+    let range = a.list_loc(statements)
+
+    // Use only notification hooks for the body block, not the full comment pipeline.
+    // Without this, trailing comments from the original method declaration
+    // (e.g., "// Error") leak into synthesized comma expressions when methods
+    // are hoisted into pending expressions.
+    let is_recorded = p.writer.mode == .ChangeTracker
+    if is_recorded { p.writer.set_pos(body.ix) }
+
+    p.generate_names(mut e, f, body)
+
+    p.write_punctuation("{")
+
+    p.increase_indent()
+    let detached_state = p.emit_detached_comments_before_statement_list(e, f, body, range)
+    let statement_offset = p.emit_prologue_directives(mut e, f, statements)
+    let pos = p.writer.get_text_pos()
+    p.emit_helpers(mut e, f, body)
+
+    if p.should_emit_block_function_body_on_single_line(e, f, body) && statement_offset == 0 && pos == p.writer.get_text_pos() {
+        p.decrease_indent()
+        p.emit_list_range(mut e, f, .Statement, body, .Some(statements), ListFormat.SingleLineFunctionBodyStatements, statement_offset, .None)
+        p.increase_indent()
+    } else {
+        p.emit_list_range(mut e, f, .Statement, body, .Some(statements), ListFormat.MultiLineFunctionBodyStatements, statement_offset, .None)
+    }
+
+    p.emit_detached_comments_after_statement_list(e, f, range, detached_state)
+    p.decrease_indent()
+
+    p.emit_token_ex(e, f, .CloseBraceToken, range.end, .Punctuation, body, TOKEN_NO_COMMENTS)
+
+    if is_recorded { p.writer.set_end(body.ix) }
+}
+
+pub fn Printer.emit_function_body_node(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: Option<ast.NodeId>) {
+    let .Some(given) = node else { return p.write_trailing_semicolon() }
+    p.write_space()
+    p.emit_function_body(mut e, f, given)
+}
+
+pub fn Printer.emit_property_signature(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let modifiers = a.property_signature_declaration_modifiers(node)
+    let name = a.property_signature_declaration_name(node)
+    let postfix_token = a.property_signature_declaration_postfix_token(node)
+    let type_node = a.property_signature_declaration_type(node)
+    let state = p.enter_node(e, f, node)
+    p.emit_modifier_list(mut e, f, node, modifiers, false)
+    p.emit_property_name(mut e, f, name)
+    p.emit_token_node(e, f, postfix_token)
+    p.emit_type_annotation(mut e, f, type_node)
+    p.write_trailing_semicolon()
+    p.exit_node(e, f, node, state)
+}
+
+pub fn Printer.emit_property_declaration(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let modifiers = a.property_declaration_modifiers(node)
+    let name = a.property_declaration_name(node)
+    let postfix_token = a.property_declaration_postfix_token(node)
+    let type_node = a.property_declaration_type(node)
+    let initializer = a.property_declaration_initializer(node)
+    let state = p.enter_node(e, f, node)
+    p.emit_modifier_list(mut e, f, node, modifiers, true)
+    p.emit_property_name(mut e, f, name)
+    p.emit_token_node(e, f, postfix_token)
+    p.emit_type_annotation(mut e, f, type_node)
+    if initializer.is_some() {
+        let a = e.at(f)
+        let end = greatest_end(a.end(name), end_of(a, type_node))
+        end = greatest_end(end, end_of(a, postfix_token))
+        p.emit_initializer(mut e, f, initializer, end, node)
+    }
+    p.write_trailing_semicolon()
+    p.exit_node(e, f, node, state)
+}
+
+pub fn Printer.emit_method_signature(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let modifiers = a.method_signature_declaration_modifiers(node)
+    let name = a.method_signature_declaration_name(node)
+    let postfix_token = a.method_signature_declaration_postfix_token(node)
+    let state = p.enter_node(e, f, node)
+    p.emit_modifier_list(mut e, f, node, modifiers, false)
+    p.emit_property_name(mut e, f, name)
+    p.emit_token_node(e, f, postfix_token)
+    let indented = e.emit_flags(node) & EmitFlags.Indented != 0
+    p.increase_indent_if(indented)
+    p.push_name_generation_scope(e, f, node)
+    p.emit_signature(mut e, f, node)
+    p.write_trailing_semicolon()
+    p.pop_name_generation_scope(e, f, node)
+    p.decrease_indent_if(indented)
+    p.exit_node(e, f, node, state)
+}
+
+pub fn Printer.emit_method_declaration(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let modifiers = a.method_declaration_modifiers(node)
+    let name = a.method_declaration_name(node)
+    let asterisk_token = a.method_declaration_asterisk_token(node)
+    let postfix_token = a.method_declaration_postfix_token(node)
+    let body = a.method_declaration_body(node)
+    let state = p.enter_node(e, f, node)
+    p.emit_modifier_list(mut e, f, node, modifiers, true)
+    p.emit_token_node(e, f, asterisk_token)
+    p.emit_property_name(mut e, f, name)
+    p.emit_token_node(e, f, postfix_token)
+    let indented = e.emit_flags(node) & EmitFlags.Indented != 0
+    p.increase_indent_if(indented)
+    p.push_name_generation_scope(e, f, node)
+    p.emit_signature(mut e, f, node)
+    p.emit_function_body_node(mut e, f, body)
+    p.pop_name_generation_scope(e, f, node)
+    p.decrease_indent_if(indented)
+    p.exit_node(e, f, node, state)
+}
+
+pub fn Printer.emit_class_static_block_declaration(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let body = a.class_static_block_declaration_body(node)
+    let state = p.enter_node(e, f, node)
+    p.write_keyword("static")
+    p.push_name_generation_scope(e, f, node)
+    p.emit_function_body_node(mut e, f, .Some(body))
+    p.pop_name_generation_scope(e, f, node)
+    p.exit_node(e, f, node, state)
+}
+
+pub fn Printer.emit_constructor(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let modifiers = a.constructor_declaration_modifiers(node)
+    let body = a.constructor_declaration_body(node)
+    let state = p.enter_node(e, f, node)
+    p.emit_modifier_list(mut e, f, node, modifiers, false)
+    p.write_keyword("constructor")
+    let indented = e.emit_flags(node) & EmitFlags.Indented != 0
+    p.increase_indent_if(indented)
+    p.push_name_generation_scope(e, f, node)
+    p.emit_signature(mut e, f, node)
+    p.emit_function_body_node(mut e, f, body)
+    p.pop_name_generation_scope(e, f, node)
+    p.decrease_indent_if(indented)
+    p.exit_node(e, f, node, state)
+}
+
+priv fn Printer.emit_accessor_declaration(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, token: ast.Kind, node: ast.NodeId) {
+    let a = e.at(f)
+    let modifiers = a.modifiers(node)
+    let name = a.name(node) ?? ast.NodeId.NONE
+    let body = a.body(node)
+    let state = p.enter_node(e, f, node)
+    let pos = p.emit_modifier_list(mut e, f, node, modifiers, true)
+    p.emit_token(e, f, token, pos, .Keyword, node)
+    p.write_space()
+    p.emit_property_name(mut e, f, name)
+    let indented = e.emit_flags(node) & EmitFlags.Indented != 0
+    p.increase_indent_if(indented)
+    p.push_name_generation_scope(e, f, node)
+    p.emit_signature(mut e, f, node)
+    p.emit_function_body_node(mut e, f, body)
+    p.pop_name_generation_scope(e, f, node)
+    p.decrease_indent_if(indented)
+    p.exit_node(e, f, node, state)
+}
+
+pub fn Printer.emit_get_accessor_declaration(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) { p.emit_accessor_declaration(mut e, f, .GetKeyword, node) }
+
+pub fn Printer.emit_set_accessor_declaration(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) { p.emit_accessor_declaration(mut e, f, .SetKeyword, node) }
+
+pub fn Printer.emit_call_signature(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let state = p.enter_node(e, f, node)
+    let indented = e.emit_flags(node) & EmitFlags.Indented != 0
+    p.increase_indent_if(indented)
+    p.push_name_generation_scope(e, f, node)
+    p.emit_signature(mut e, f, node)
+    p.write_trailing_semicolon()
+    p.pop_name_generation_scope(e, f, node)
+    p.decrease_indent_if(indented)
+    p.exit_node(e, f, node, state)
+}
+
+pub fn Printer.emit_construct_signature(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let state = p.enter_node(e, f, node)
+    p.write_keyword("new")
+    p.write_space()
+    let indented = e.emit_flags(node) & EmitFlags.Indented != 0
+    p.increase_indent_if(indented)
+    p.push_name_generation_scope(e, f, node)
+    p.emit_signature(mut e, f, node)
+    p.write_trailing_semicolon()
+    p.pop_name_generation_scope(e, f, node)
+    p.decrease_indent_if(indented)
+    p.exit_node(e, f, node, state)
+}
+
+pub fn Printer.emit_index_signature(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let modifiers = a.index_signature_declaration_modifiers(node)
+    let parameters = a.index_signature_declaration_parameters(node)
+    let type_node = a.index_signature_declaration_type(node)
+    let state = p.enter_node(e, f, node)
+    p.emit_modifier_list(mut e, f, node, modifiers, false)
+    let indented = e.emit_flags(node) & EmitFlags.Indented != 0
+    p.increase_indent_if(indented)
+    p.push_name_generation_scope(e, f, node)
+    p.emit_parameters_for_index_signature(mut e, f, node, parameters)
+    p.emit_type_annotation(mut e, f, type_node)
+    p.write_trailing_semicolon()
+    p.pop_name_generation_scope(e, f, node)
+    p.decrease_indent_if(indented)
+    p.exit_node(e, f, node, state)
+}
+
+pub fn Printer.emit_class_element(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    match e.at(f).kind(node) {
+        .PropertyDeclaration => p.emit_property_declaration(mut e, f, node)
+        .MethodDeclaration => p.emit_method_declaration(mut e, f, node)
+        .ClassStaticBlockDeclaration => p.emit_class_static_block_declaration(mut e, f, node)
+        .Constructor => p.emit_constructor(mut e, f, node)
+        .GetAccessor => p.emit_get_accessor_declaration(mut e, f, node)
+        .SetAccessor => p.emit_set_accessor_declaration(mut e, f, node)
+        .IndexSignature => p.emit_index_signature(mut e, f, node)
+        .SemicolonClassElement => p.emit_semicolon_class_element(e, f, node)
+        .NotEmittedStatement => p.emit_not_emitted_statement(e, f, node)
+        .JSTypeAliasDeclaration => p.emit_type_alias_declaration(mut e, f, node)
+        _ => core.unreachable<()>()
+    }
+}
+
+pub fn Printer.emit_type_element(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    match e.at(f).kind(node) {
+        .PropertySignature => p.emit_property_signature(mut e, f, node)
+        .MethodSignature => p.emit_method_signature(mut e, f, node)
+        .CallSignature => p.emit_call_signature(mut e, f, node)
+        .ConstructSignature => p.emit_construct_signature(mut e, f, node)
+        .GetAccessor => p.emit_get_accessor_declaration(mut e, f, node)
+        .SetAccessor => p.emit_set_accessor_declaration(mut e, f, node)
+        .IndexSignature => p.emit_index_signature(mut e, f, node)
+        .NotEmittedTypeElement => p.emit_not_emitted_type_element(e, f, node)
+        _ => core.unreachable<()>()
+    }
+}
+
+pub fn Printer.emit_object_literal_element(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    match e.at(f).kind(node) {
+        .PropertyAssignment => p.emit_property_assignment(mut e, f, node)
+        .ShorthandPropertyAssignment => p.emit_shorthand_property_assignment(mut e, f, node)
+        .SpreadAssignment => p.emit_spread_assignment(mut e, f, node)
+        .MethodDeclaration => p.emit_method_declaration(mut e, f, node)
+        .GetAccessor => p.emit_get_accessor_declaration(mut e, f, node)
+        .SetAccessor => p.emit_set_accessor_declaration(mut e, f, node)
+        _ => core.unreachable<()>()
+    }
+}
+
+pub fn Printer.emit_property_assignment(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let name = a.property_assignment_name(node)
+    let initializer = a.property_assignment_initializer(node)
+    let state = p.enter_node(e, f, node)
+    p.emit_property_name(mut e, f, name)
+    p.write_punctuation(":")
+    p.write_space()
+    // This is to ensure that we emit comment in the following case:
+    //      For example:
+    //          obj = {
+    //              id: ()=>void
+    //          }
+    // "comment1" is not considered to be leading comment for node.initializer
+    // but rather a trailing comment on the previous node.
+    if e.emit_flags(initializer) & EmitFlags.NoLeadingComments == 0 {
+        let comment_range = e.comment_range(f, initializer)
+        p.emit_trailing_comments(e, f, comment_range.pos, .After)
+    }
+    p.emit_expression(mut e, f, initializer, ast.OperatorPrecedence.DISALLOW_COMMA)
+    p.exit_node(e, f, node, state)
+}
+
+pub fn Printer.emit_shorthand_property_assignment(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let a = e.at(f)
+    let name = a.shorthand_property_assignment_name(node)
+    let object_assignment_initializer = a.shorthand_property_assignment_object_assignment_initializer(node)
+    let state = p.enter_node(e, f, node)
+    p.emit_property_name(mut e, f, name)
+    if object_assignment_initializer is .Some(object_assignment_initializer) {
+        p.write_space()
+        p.write_punctuation("=")
+        p.write_space()
+        p.emit_expression(mut e, f, object_assignment_initializer, ast.OperatorPrecedence.DISALLOW_COMMA)
+    }
+    p.exit_node(e, f, node, state)
+}
+
+pub fn Printer.emit_spread_assignment(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let expression = e.at(f).spread_assignment_expression(node)
+    let state = p.enter_node(e, f, node)
+    if expression != ast.NodeId.NONE {
+        p.emit_token(e, f, .DotDotDotToken, e.at(f).pos(node), .Punctuation, node)
+        p.emit_expression(mut e, f, expression, ast.OperatorPrecedence.DISALLOW_COMMA)
+    }
+    p.exit_node(e, f, node, state)
+}
+
+pub fn Printer.emit_enum_member(mut p: Printer, mut e: EmitContext, f: ast.ForestReader, node: ast.NodeId) {
+    let name = e.at(f).enum_member_name(node)
+    let initializer = e.at(f).enum_member_initializer(node)
+    let state = p.enter_node(e, f, node)
+    p.emit_property_name(mut e, f, name)
+    p.emit_initializer(mut e, f, initializer, e.at(f).end(name), node)
+    p.exit_node(e, f, node, state)
+}

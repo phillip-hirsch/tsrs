@@ -1,0 +1,167 @@
+namespace ast
+
+/// Go `ast.Diagnostic`. The errors of a parser and a binder are a `Diagnostic` until someone asks for them. This one
+/// names its file, so that it may outlive the tree.
+pub struct FileDiagnostic {
+    pub file: Vec<u8> = [] // empty for an error without a place
+    pub loc: core.TextRange = core.TextRange.UNDEFINED
+    pub message: diagnostics.Message
+    pub args: Vec<str> = []
+    pub message_chain: Vec<FileDiagnostic> = []
+    pub related_information: Vec<FileDiagnostic> = []
+    pub external: Option<Box<ExternalDiagnostic>> = .None // in place of `message` and `args`
+    /// The arguments as the user sees them, where a content mapper gave a name in the file another one. Go works them
+    /// out from the file each time.
+    pub shown_args: Option<Vec<str>> = .None
+}
+
+/// Go `ast.NewCompilerDiagnostic`.
+pub fn new_compiler_diagnostic(message: diagnostics.Message, args: [str]) -> FileDiagnostic { FileDiagnostic { message, args: args.to_vec() } }
+
+pub fn Diagnostic.in_file(d: Diagnostic, file: [u8]) -> FileDiagnostic {
+    FileDiagnostic {
+        file: file.to_vec(),
+        loc: d.loc,
+        message: d.message,
+        args: d.args.clone(),
+        message_chain: [c.in_file("") for c in d.message_chain], // as in Go, the text below an error has no place
+        related_information: [r.in_file(file) for r in d.related_information],
+        external: d.external.clone(),
+    }
+}
+
+/// `in_file` for a file of this `Ast`.
+pub fn Ast.file_diagnostic(a: Ast, file: FileInfo, d: Diagnostic) -> FileDiagnostic {
+    let result = d.in_file(a.file_name(file))
+    if a.span_map(file).is_some() { a.show_original_names(file, mut result) }
+    result
+}
+
+/// Go `displayMessageArgs`: shows a name as it is in the original text if the content mapper replaced all of it.
+pub fn Ast.show_original_names(a: Ast, file: FileInfo, mut d: FileDiagnostic) {
+    for related in mut d.related_information { a.show_original_names(file, mut related) }
+    if d.external.is_some() || d.loc == core.TextRange.UNDEFINED { return }
+    let .Some(map) = a.span_map(file) else { return }
+    let .Some(segment) = map.alias_for_virtual_span(d.loc) else { return }
+    let (text, original) = (a.source(file), a.original_text(file))
+    if segment.virtual_start < 0 || segment.virtual_end.to_i64() > text.len().to_i64() || segment.original_start < 0 || segment.original_end.to_i64() > original.len().to_i64() { return }
+    let name = core.display(text[segment.virtual_start.to_u64()..segment.virtual_end.to_u64()])
+    if !d.args.contains(name) { return }
+    let shown = core.display(original[segment.original_start.to_u64()..segment.original_end.to_u64()])
+    d.shown_args = .Some([if arg == name { shown.clone() } else { arg.clone() } for arg in d.args])
+}
+
+/// Go `NewExternalDiagnostic`: an error whose text comes from a content mapper.
+pub fn new_external_file_diagnostic(file: [u8], loc: core.TextRange, move source: Vec<u8>, code: i32, move message_text: str) -> FileDiagnostic {
+    let external = ExternalDiagnostic { source, code, category: .Error, message_text }
+    FileDiagnostic { file: file.to_vec(), loc, message: diagnostics.Message { ix: 0 }, external: .Some(Box.new(external)) }
+}
+
+pub fn FileDiagnostic.text(d: FileDiagnostic) -> str {
+    if d.external is .Some(e) { return e.view().message_text.clone() }
+    if d.shown_args is .Some(args) { diagnostics.format(d.message.text(), args) } else { diagnostics.format(d.message.text(), d.args) }
+}
+
+pub fn FileDiagnostic.code(d: FileDiagnostic) -> i32 { if d.external is .Some(e) { e.view().code } else { d.message.code().to_i32() } }
+
+pub fn FileDiagnostic.category(d: FileDiagnostic) -> diagnostics.Category { if d.external is .Some(e) { e.view().category } else { d.message.category() } }
+
+/// Go `CompareDiagnostics`. Two messages with the same code are the same, so nothing compares their keys.
+pub fn FileDiagnostic.compare(a: FileDiagnostic, b: FileDiagnostic) -> std.Ordering {
+    std.bytes.cmp(a.file, b.file)
+        .then(place(a.loc.pos).cmp(place(b.loc.pos)))
+        .then(place(a.loc.end).cmp(place(b.loc.end)))
+        .then(a.code().cmp(b.code()))
+        .then(a.category().cmp(b.category()))
+        .then_with() { compare_external(a.external, b.external) }
+        .then_with() { std.slice.cmp(a.args, b.args) }
+        .then_with() { compare_chain_size(a.message_chain, b.message_chain) }
+        .then_with() { compare_chain_content(a.message_chain, b.message_chain) }
+        .then_with() { compare_related(a.related_information, b.related_information) }
+}
+
+/// No place comes before all others.
+priv fn place(pos: u32) -> u32 { if pos == core.NO_POS { 0 } else { pos + 1 } }
+
+priv fn compare_external(a: Option<Box<ExternalDiagnostic>>, b: Option<Box<ExternalDiagnostic>>) -> std.Ordering {
+    match (a, b) {
+        (.Some(left), .Some(right)) => std.bytes.cmp(left.view().source, right.view().source).then(std.text.cmp(left.view().message_text, right.view().message_text))
+        (.Some(_), .None) => .Greater
+        (.None, .Some(_)) => .Less
+        (.None, .None) => .Equal
+    }
+}
+
+priv fn compare_chain_size(a: [FileDiagnostic], b: [FileDiagnostic]) -> std.Ordering {
+    if a.len() != b.len() { return b.len().cmp(a.len()) }
+    for i in 0..a.len() {
+        let order = compare_chain_size(a[i].message_chain, b[i].message_chain)
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+/// Both have the same size.
+priv fn compare_chain_content(a: [FileDiagnostic], b: [FileDiagnostic]) -> std.Ordering {
+    for i in 0..a.len() {
+        let order = std.slice.cmp(a[i].args, b[i].args).then_with() { compare_chain_content(a[i].message_chain, b[i].message_chain) }
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+priv fn compare_related(a: [FileDiagnostic], b: [FileDiagnostic]) -> std.Ordering {
+    if a.len() != b.len() { return b.len().cmp(a.len()) }
+    for i in 0..a.len() {
+        let order = a[i].compare(b[i])
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+/// Go `EqualDiagnosticsNoRelatedInfo`.
+priv fn FileDiagnostic.equals_without_related(a: FileDiagnostic, b: FileDiagnostic) -> bool {
+    a.file == b.file && a.loc == b.loc && a.code() == b.code() && a.category() == b.category() && compare_external(a.external, b.external) == .Equal && a.args == b.args
+        && equal_chains(a.message_chain, b.message_chain)
+}
+
+priv fn equal_chains(a: [FileDiagnostic], b: [FileDiagnostic]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].code() != b[i].code() || a[i].args != b[i].args || !equal_chains(a[i].message_chain, b[i].message_chain) { return false } }
+    true
+}
+
+/// Go `EqualDiagnostics`.
+pub fn FileDiagnostic.equals(a: FileDiagnostic, b: FileDiagnostic) -> bool {
+    if a.related_information.len() != b.related_information.len() || !a.equals_without_related(b) { return false }
+    for i in 0..a.related_information.len() { if !a.related_information[i].equals(b.related_information[i]) { return false } }
+    true
+}
+
+/// Go `SortAndDeduplicateDiagnostics`.
+pub fn sort_and_deduplicate_diagnostics(move diagnostics: Vec<FileDiagnostic>) -> Vec<FileDiagnostic> {
+    if diagnostics.len() < 2 { return diagnostics }
+    diagnostics.sort_by { a, b => a.compare(b) }
+    let result: Vec<FileDiagnostic> = []
+    let is_merged = false // whether the last one has the related information of several
+    for d in move diagnostics {
+        let last = result.len()
+        if last == 0 || !result[last - 1].equals_without_related(d) {
+            if is_merged { sort_and_compact_diagnostics(mut result[last - 1].related_information) }
+            is_merged = false
+            result.push(d)
+            continue
+        }
+        is_merged = true
+        result[last - 1].related_information.append_move(move d.related_information)
+    }
+    let last = result.len() - 1
+    if is_merged { sort_and_compact_diagnostics(mut result[last].related_information) }
+    result
+}
+
+/// Sorts the list and keeps each once.
+pub fn sort_and_compact_diagnostics(mut list: Vec<FileDiagnostic>) {
+    list.sort_by { a, b => a.compare(b) }
+    list.dedup_by { a, b => a.equals(b) }
+}

@@ -1,0 +1,603 @@
+/// The binder oracle: prints what the binder makes of a file in the format of `tools/oracle/binder/main.go`, which
+/// describes it.
+///
+///     tsrs-blood-binder dump FILE [FLAGS]      print the binder dump of FILE
+///     tsrs-blood-binder hash [THREADS] < list  print "hash path" for every "path[\tFLAGS]" line of stdin
+///     tsrs-blood-binder parse|both|load|bind|visit|climb|containers|resolve [ROUNDS] [THREADS] < list
+///                                              time parsing the files, parsing and binding them, reading them too,
+///                                              only binding them, visiting all nodes, the ancestors of all identifiers
+///                                              too, asking for the file and the containers of all identifiers, or
+///                                              resolving all identifiers
+namespace oracle.binder
+
+/// The files, for all threads. Each thread takes the next one that no thread has taken.
+priv struct Inputs {
+    priv paths: Vec<str>
+    priv flags: Vec<str>
+    priv texts: Vec<Vec<u8>> // empty if the threads read the files
+    priv bytes: u64
+    priv next: std.sync.Atomic<u64>
+    priv parsed: std.sync.Barrier
+    priv bind: bool
+    priv with_parser: bool // measure the parser too
+}
+
+priv linear struct Job {
+    priv inputs: std.sync.Shared<Inputs>
+    priv range: ast.IdRange
+}
+
+/// The files that one thread parsed.
+priv struct Work {
+    priv ast: ast.Ast
+    priv files: Vec<(u64, ast.NodeId)> // the number of the input, and the file
+    priv symbols: u64
+    priv us: u64
+}
+
+/// How many ids the files of one thread and the few symbols of a resolver may take. That is enough for 14 parser
+/// threads.
+priv const FILES_WORDS: u64 = 1 << 28
+
+priv const RESOLVER_WORDS: u64 = 1 << 22
+
+priv fn work(move job: Job) -> Work needs { std.sys.Fs } {
+    let Job { inputs, range } = move job
+    let result = inputs.with { i => parse_and_bind(i, range) }
+    std.sync.Shared.release(move inputs)
+    result
+}
+
+/// How much source a thread has room for when it does not know what it will read. Room that nothing uses costs no
+/// memory and no time.
+priv const UNKNOWN_SOURCE: u64 = 16 << 20
+
+priv fn parse_and_bind(i: Inputs, range: ast.IdRange) -> Work needs { std.sys.Fs } {
+    let p = parser.Parser.new_in(range)
+    let b = binder.Binder.new()
+    let files: Vec<(u64, ast.NodeId)> = Vec.with_capacity(i.paths.len())
+    p.ast.reserve(if i.texts.is_empty() { UNKNOWN_SOURCE } else { i.bytes / i.parsed.parties() })
+    let start = std.perf.now_ns()
+    loop {
+        let n = i.next.fetch_add(1, .Relaxed)
+        if n >= i.paths.len() { break }
+        if i.texts.is_empty() {
+            let text = read_source(mut p.ast, i.paths[n]) catch { std.sys.IoError { .. } => core.unreachable() }
+            files.push((n, oracle.parser.parse_added(mut p, i.paths[n], i.flags[n], text)))
+        } else {
+            files.push((n, oracle.parser.parse(mut p, i.paths[n], i.flags[n], i.texts[n])))
+        }
+    }
+    if i.bind {
+        let roots = [root for (_, root) in files]
+        if !i.with_parser {
+            i.parsed.wait()
+            start = std.perf.now_ns()
+        }
+        b.bind_source_files(mut p.ast, roots)
+    }
+    let us = (std.perf.now_ns() - start) / 1000
+    let symbols: u64 = 0
+    for (_, root) in files { symbols += p.ast.file(root).symbol_count.to_u64() }
+    Work { ast: std.mem.replace(mut p.ast, ast.Ast.new()), files, symbols, us }
+}
+
+/// What all threads made, which no thread changes any more.
+priv struct Program {
+    priv forest: ast.Forest
+    priv ranges: Vec<ast.IdRange> // for a resolver on each thread
+    priv files: Vec<Vec<(u64, ast.NodeId)>> // of each parser thread
+    priv roots: Vec<ast.NodeId> // of all of them
+    priv next: std.sync.Atomic<u64> // of `roots`, the first that no thread has read
+    priv what: Reading
+}
+
+/// What to measure.
+@derive(Copy)
+priv enum Reading { Visit, Climb, Containers, Resolve }
+
+priv fn Program.new(move works: Vec<Work>, move ranges: Vec<ast.IdRange>, what: Reading) -> Program {
+    let trees: Vec<ast.Ast> = []
+    let files: Vec<Vec<(u64, ast.NodeId)>> = []
+    let roots: Vec<ast.NodeId> = []
+    for work in mut works {
+        for (_, root) in work.files { roots.push(root) }
+        trees.push(std.mem.replace(mut work.ast, ast.Ast.new()))
+        files.push(std.mem.take(mut work.files))
+    }
+    Program { forest: ast.Forest.new(trees), ranges, files, roots, next: std.sync.Atomic.new(0u64), what }
+}
+
+priv linear struct DumpJob {
+    priv program: std.sync.Shared<Program>
+    priv index: u64
+}
+
+/// Dumps files that another thread bound, if there is one.
+priv fn dump_work(move job: DumpJob) -> Vec<(u64, u64)> {
+    let DumpJob { program, index } = move job
+    let hashes = program.with { p =>
+        let forest = p.forest.open()
+        [(n, std.hash.fnv1a(dump(forest, p.ranges[index], root).view_of())) for (n, root) in p.files[(index + 1) % p.files.len()]]
+    }
+    std.sync.Shared.release(move program)
+    hashes
+}
+
+/// The dump of the only file.
+priv fn dump_one(move job: DumpJob) -> Vec<u8> {
+    let DumpJob { program, index } = move job
+    let text = program.with { p => dump(p.forest.open(), p.ranges[index], p.roots[0]).into_vec() }
+    std.sync.Shared.release(move program)
+    text
+}
+
+/// Reads the files that any thread bound. Returns a count, to compare it with that of another program, and the time.
+priv fn resolve_work(move job: DumpJob) -> (u64, u64) {
+    let DumpJob { program, index } = move job
+    let result = program.with { p =>
+        let names = Names.new(p.ranges[index])
+        let forest = p.forest.open()
+        let count: u64 = 0
+        let start = std.perf.now_ns()
+        loop {
+            let i = p.next.fetch_add(1, .Relaxed)
+            if i >= p.roots.len() { break }
+            let root = p.roots[i]
+            names.start(forest.as_ast(), root)
+            count += match p.what {
+                .Visit => count_nodes(names.own.with_forest(forest), root),
+                .Climb => count_ancestors(names.own.with_forest(forest), root),
+                .Containers => count_containers(names.own.with_forest(forest), root),
+                .Resolve => names.count_resolved(forest, root)
+            }
+        }
+        (count, (std.perf.now_ns() - start) / 1000)
+    }
+    std.sync.Shared.release(move program)
+    result
+}
+
+pub struct Dumper {
+    pub out: std.bytes.Bytes
+    priv parser: parser.Parser // for the JSDoc comments, which it puts into `names.own`
+    priv root: ast.NodeId
+    priv flows: Vec<ast.FlowId> // in the order they were referred to
+    priv flow_numbers: Map<u32, u32>
+    priv symbols: core.LinkStore<ast.SymbolId> // also in that order: the place of a symbol is its number
+    priv name_ids: Map<str, u32>
+    pub names: Names
+    pub references: References
+}
+
+pub fn Dumper.escape(mut d: Dumper, bytes: [u8]) {
+    for b in bytes {
+        if b >= ' ' && b < 0x7F && b != '\\' && b != ' ' {
+            d.out.push_byte(b)
+        } else {
+            d.out.push_str("\\x")
+            d.out.push_hex(b.to_u64(), 2, .Lower)
+        }
+    }
+}
+
+priv fn Dumper.number(mut d: Dumper, n: u32) { d.out.push_u64(n.to_u64()) }
+
+priv fn Dumper.name_id(mut d: Dumper, id: [u8]) {
+    let shown = core.display(id)
+    let next = d.name_ids.len().to_u32() + 1
+    let n = d.name_ids.lookup(shown) ?? next
+    if n == next { d.name_ids.insert(shown, n) }
+    d.number(n)
+}
+
+priv fn Dumper.name<S: ast.TreeStore>(mut d: Dumper, a: ast.Ast<S>, name: ast.NameId) {
+    let bytes = a.bytes(name)
+    if bytes.len() == 0 || bytes[0] != ast.INTERNAL_SYMBOL_NAME_PREFIX { return d.escape(bytes) }
+    d.out.push_str("@@")
+    let rest = bytes[1..]
+    if rest.starts_with("#") {
+        let at = rest.find_byte(0, rest.len(), '@')
+        d.out.push_byte('#')
+        d.name_id(rest[..at])
+        return d.escape(rest[at..])
+    }
+    if rest.starts_with("\"") && std.bytes.rfind(rest, "\"pattern@") is .Some(at) {
+        let id = at + "\"pattern@".len()
+        d.escape(rest[..id])
+        return d.name_id(rest[id - 1..]) // with a character before it that is no `#`
+    }
+    d.escape(rest)
+}
+
+priv fn Dumper.flow_ref(mut d: Dumper, f: ast.FlowId) {
+    if f == ast.FlowId.NONE { return d.out.push_byte('-') }
+    let next = d.flows.len().to_u32() + 1
+    let n = d.flow_numbers.lookup(f.ix) ?? next
+    if n == next {
+        d.flow_numbers.insert(f.ix, n)
+        d.flows.push(f)
+    }
+    d.out.push_byte('#')
+    d.number(n)
+}
+
+priv fn Dumper.flow_list<S: ast.TreeStore>(mut d: Dumper, a: ast.Ast<S>, list: ast.FlowListId) {
+    d.out.push_byte('[')
+    let l = list
+    while l != ast.FlowListId.NONE {
+        if l != list { d.out.push_byte(',') }
+        d.flow_ref(a.flow_list_flow(l))
+        l = a.flow_list_next(l)
+    }
+    d.out.push_byte(']')
+}
+
+priv fn Dumper.flow_field(mut d: Dumper, tag: str, f: ast.FlowId) {
+    if f == ast.FlowId.NONE { return }
+    d.out.push_str(tag)
+    d.flow_ref(f)
+}
+
+pub fn Dumper.symbol_ref(mut d: Dumper, s: ast.SymbolId) {
+    if s == ast.SymbolId.NONE { return d.out.push_byte('-') }
+    let n = d.symbols.get(s.ix)
+    d.symbols.values[n] = s
+    d.out.push_byte('$')
+    d.out.push_u64(n)
+}
+
+priv fn Dumper.pos(mut d: Dumper, pos: u32) { if pos == core.NO_POS { d.out.push_str("-1") } else { d.number(pos) } }
+
+pub fn Dumper.node_ref<S: ast.TreeStore>(mut d: Dumper, a: ast.Ast<S>, n: Option<ast.NodeId>) {
+    let .Some(id) = n else { return d.out.push_byte('-') }
+    d.number(a.kind(id).to_u32())
+    d.out.push_byte('@')
+    d.pos(a.pos(id))
+    d.out.push_byte(':')
+    d.pos(a.end(id))
+}
+
+priv fn Dumper.table<S: ast.TreeStore>(mut d: Dumper, a: ast.Ast<S>, tag: str, t: ast.TableId) {
+    if t == ast.TableId.NONE { return }
+    d.out.push_byte(' ')
+    d.out.push_str(tag)
+    d.out.push_byte('{')
+    for i in 0..a.table_len(t) {
+        if i > 0 { d.out.push_byte(' ') }
+        d.name(a, a.table_name(t, i))
+        d.out.push_byte(':')
+        // As Go does, so that the lookup is checked too.
+        d.symbol_ref(a.table_get(t, a.name_at(a.table_name(t, i))))
+    }
+    d.out.push_byte('}')
+}
+
+priv fn Dumper.visit(mut d: Dumper, p: ast.ForestReader, n: ast.NodeId) {
+    let a = p.as_ast()
+    let top = a.find_ancestor(n) { _, kind => kind == .SourceFile }
+    assert(a.get_source_file_of_node(n) == top) // it looks into a table instead
+    d.out.push_str("N ")
+    d.number(a.kind(n).to_u32())
+    d.out.push_byte(' ')
+    d.pos(a.pos(n))
+    d.out.push_byte(' ')
+    d.pos(a.end(n))
+    d.out.push_byte(' ')
+    d.out.push_hex(a.flags(n).to_u64(), 1, .Lower)
+    if a.symbol(n) != ast.SymbolId.NONE {
+        d.out.push_str(" S=")
+        d.symbol_ref(a.symbol(n))
+        d.out.push_str(" m=")
+        d.node_ref(p.as_ast(), binder.get_referenced_member_value_declaration(mut d.references, p, n))
+    }
+    if a.local_symbol(n) != ast.SymbolId.NONE {
+        d.out.push_str(" LS=")
+        d.symbol_ref(a.local_symbol(n))
+    }
+    d.table(a, "L", a.locals(n))
+    if a.next_container(n) is .Some(next) {
+        d.out.push_str(" next=")
+        d.node_ref(a, .Some(next))
+    }
+    d.flow_field(" f=", a.node_flow(n))
+    d.flow_field(" e=", a.end_flow_node(n))
+    d.flow_field(" r=", a.return_flow_node(n))
+    d.flow_field(" t=", a.fallthrough_flow_node(n))
+    if a.kind(n) == .Identifier { d.resolve(p, n) }
+    d.out.push_byte('\n')
+    let comments = d.parser.jsdoc_of_shared(mut d.names.own, p.as_ast(), d.root, n)
+    for i in 0..comments.count { d.jsdoc(p, d.names.own.with_forest(p).at(comments, i)) }
+    let _ = p.as_ast().for_each_child(n) { child =>
+        d.visit(p, child)
+        false
+    }
+}
+
+priv fn Dumper.jsdoc(mut d: Dumper, p: ast.ForestReader, n: ast.NodeId) {
+    let a = d.names.own.with_forest(p)
+    d.out.push_str("J ${a.kind(n).to_u32()} ")
+    d.pos(a.pos(n))
+    d.out.push_byte(' ')
+    d.pos(a.end(n))
+    d.out.push_byte(' ')
+    d.out.push_hex(a.flags(n).to_u64(), 1, .Lower)
+    d.out.push_byte(' ')
+    if a.kind(n) == .Identifier { d.escape(a.bytes(a.text(n))) }
+    d.out.push_byte('\n')
+    let children: Vec<ast.NodeId> = []
+    d.names.own.with_forest(p).for_each_child(n) { child =>
+        children.push(child)
+        false
+    }
+    for child in children { d.jsdoc(p, child) }
+}
+
+priv fn Dumper.symbol<S: ast.TreeStore>(mut d: Dumper, a: ast.Ast<S>, n: u64, s: ast.SymbolId) {
+    d.out.push_str("S $$$n ")
+    d.name(a, a.symbol_name(s))
+    d.out.push_byte(' ')
+    d.out.push_hex(a.symbol_flags(s).to_u64(), 1, .Lower)
+    d.out.push_str(" d=[")
+    let declarations = a.declarations(s)
+    for i in 0..declarations.count {
+        if i > 0 { d.out.push_byte(',') }
+        d.node_ref(a, .Some(a.at(declarations, i)))
+    }
+    d.out.push_str("] v=")
+    d.node_ref(a, a.value_declaration(s))
+    d.out.push_str(" p=")
+    d.symbol_ref(a.symbol_parent(s))
+    d.out.push_str(" x=")
+    d.symbol_ref(a.export_symbol(s))
+    d.table(a, "X", a.symbol_exports(s))
+    d.table(a, "M", a.symbol_members(s))
+    d.out.push_byte('\n')
+}
+
+priv fn Dumper.flow_node<S: ast.TreeStore>(mut d: Dumper, a: ast.Ast<S>, n: u64, f: ast.FlowId) {
+    d.out.push_str("F #$n ")
+    let flags = a.flow_flags(f)
+    d.out.push_hex(flags.to_u64(), 1, .Lower)
+    d.out.push_byte(' ')
+    if flags & ast.FlowFlags.SwitchClause != 0 {
+        let data = a.flow_switch_clause_data(f)
+        d.out.push_str("SW(")
+        d.node_ref(a, .Some(data.switch_statement))
+        d.out.push_str(",${data.clause_start},${data.clause_end})")
+    } else if flags & ast.FlowFlags.ReduceLabel != 0 {
+        let data = a.flow_reduce_label_data(f)
+        d.out.push_str("RL(")
+        d.flow_ref(data.target)
+        d.out.push_byte(',')
+        d.flow_list(a, data.antecedents)
+        d.out.push_byte(')')
+    } else {
+        d.node_ref(a, a.flow_node(f))
+    }
+    d.out.push_byte(' ')
+    d.flow_ref(a.flow_antecedent(f))
+    d.out.push_byte(' ')
+    d.flow_list(a, a.flow_antecedents(f))
+    d.out.push_byte('\n')
+}
+
+priv fn Dumper.diagnostic(mut d: Dumper, tag: str, diagnostic: ast.Diagnostic) {
+    d.out.push_str("$tag ${diagnostic.message.code()} ")
+    d.pos(diagnostic.loc.pos)
+    d.out.push_byte(' ')
+    let (pos, end) = (diagnostic.loc.pos, diagnostic.loc.end)
+    if end < pos {
+        d.out.push_byte('-')
+        d.number(pos - end)
+    } else {
+        d.number(end - pos)
+    }
+    d.out.push_byte(' ')
+    d.escape(diagnostic.text())
+    d.out.push_byte('\n')
+}
+
+/// The dump of the file `root`. `range` is for the symbols of the resolvers.
+priv fn dump(program: ast.ForestReader, range: ast.IdRange, root: ast.NodeId) -> std.bytes.Bytes {
+    let d = Dumper {
+        parser: parser.Parser.new(),
+        root,
+        out: std.bytes.Bytes.new(),
+        flows: [],
+        flow_numbers: [],
+        symbols: core.LinkStore.new(ast.SymbolId.NONE),
+        name_ids: [],
+        names: Names.new(range),
+        references: References { names: Names.new(range) },
+    }
+    d.names.start_with_copy(program, root)
+    d.visit(program, root)
+    let own = std.mem.replace(mut d.names.own, ast.Ast.new())
+    let a = own.with_forest(program)
+    let file = a.file(root)
+    d.table(a, "G", file.global_exports)
+    d.out.push_byte('\n')
+    for p in file.pattern_ambient_modules.of(a.lists_of(file).pattern_ambient_modules) {
+        d.out.push_str("P ")
+        d.escape(a.bytes(p.text))
+        d.out.push_byte(' ')
+        if p.pattern.star_index is .Some(i) { d.number(i) } else { d.out.push_str("-1") }
+        d.out.push_byte(' ')
+        d.symbol_ref(p.symbol)
+        d.out.push_byte('\n')
+    }
+    let i: u64 = 1
+    while i < d.symbols.values.len() {
+        d.symbol(a, i, d.symbols.values[i])
+        i += 1
+    }
+    i = 0
+    while i < d.flows.len() {
+        d.flow_node(a, i + 1, d.flows[i])
+        i += 1
+    }
+    for diagnostic in file.bind_diagnostics.of(a.lists_of(file).bind_diagnostics) {
+        d.diagnostic("B", diagnostic)
+        for related in diagnostic.related_information { d.diagnostic("R", related) }
+    }
+    d.out.push_str("C ${file.symbol_count}\n")
+    d.out
+}
+
+/// Reads the file onto the end of the texts in `a`, so that it is in memory only once.
+priv fn read_source(mut a: ast.Ast, path: str) -> core.Text needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let size = std.sys.Fs.stat_fd(fd) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    let source = a.take_source(size.len + std.sys.READ_SPARE) // `read_some` wants this much room
+    let start = source.len()
+    let bytes = std.bytes.Bytes.from_vec(move source)
+    let failure: Option<std.sys.IoError> = try {
+        while std.sys.Fs.read_some(fd, mut bytes)? > 0 {}
+        .None
+    } catch { e => .Some(e) }
+    std.sys.Fs.close_quiet(move fd)
+    source = std.bytes.Bytes.into_vec(move bytes)
+    vfs.decode_from(mut source, start)
+    let text = a.put_source(move source, start)
+    if failure is .Some(e) { fail e }
+    text
+}
+
+@derive(Copy)
+priv struct InputOptions {
+    pub bind: bool = true
+    pub with_parser: bool = true
+    pub keep: bool = true // the texts, so that reading the files is not part of a round
+}
+
+priv fn new_inputs(move paths: Vec<str>, move flags: Vec<str>, threads: u64, options: InputOptions) -> Inputs needs { std.sys.Fs } fails { std.sys.IoError } {
+    let texts: Vec<Vec<u8>> = []
+    let bytes: u64 = 0
+    if options.keep {
+        for path in paths {
+            let text = vfs.decode_bytes(std.sys.Fs.read(path)?)[..].to_vec() // without the room that `read` leaves
+            bytes += text.len()
+            texts.push(text)
+        }
+    }
+    Inputs { paths, flags, texts, bytes, next: std.sync.Atomic.new(0u64), parsed: std.sync.Barrier.new(threads), bind: options.bind, with_parser: options.with_parser }
+}
+
+/// Drops the files too, so that the next round starts without them.
+priv fn read(move works: Vec<Work>, move ranges: Vec<ast.IdRange>, what: Reading, threads: u64) -> (u64, u64) needs { std.sys.Threads } {
+    let program = std.sync.Shared.new(Program.new(works, ranges, what))
+    let done = oracle.parser.on_threads(
+        threads, { index => DumpJob { program: program.share(), index } }, resolve_work, release_dump_job,
+    )
+    std.sync.Shared.release(move program)
+    let (count, us) = (0u64, 0u64)
+    for (n, t) in done {
+        count += n
+        us = std.num.max(us, t)
+    }
+    (count, us)
+}
+
+priv fn release_dump_job(move job: DumpJob) {
+    let DumpJob { program, index: _ } = move job
+    std.sync.Shared.release(move program)
+}
+
+priv fn ranges(ids: ast.IdSpace, words: u64, threads: u64) -> Vec<ast.IdRange> { [core.unwrap(ids.take(words)) for _ in 0..threads] }
+
+priv fn run(ids: ast.IdSpace, inputs: std.sync.Shared<Inputs>, threads: u64) -> Vec<Work> needs { std.sys.Fs, std.sys.Threads } {
+    let ranges = ranges(ids, FILES_WORDS, threads)
+    oracle.parser.on_threads(
+        threads, { index => Job { inputs: inputs.share(), range: ranges[index] } }, work,
+    ) { move job =>
+        let Job { inputs: files, range: _ } = move job
+        std.sync.Shared.release(move files)
+    }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { std.sys.IoError, std.Malformed, std.io.TooLong, std.Overflow } {
+    let args = std.os.args()
+    let mode = args.get(0) ?? ""
+    if mode == "dump" && args.len() >= 2 {
+        let inputs = std.sync.Shared.new(new_inputs([args[1].clone()], [args.get(2) ?? ""], 1, .{})?)
+        let ids = ast.IdSpace.new()
+        let works = run(ids, inputs, 1)
+        let program = std.sync.Shared.new(Program.new(works, ranges(ids, RESOLVER_WORDS, 1), .Resolve))
+        std.sync.Shared.release(move inputs)
+        // On a thread, because the tree may be deep.
+        let texts = oracle.parser.on_threads(
+            1, { index => DumpJob { program: program.share(), index } }, dump_one, release_dump_job,
+        )
+        std.sync.Shared.release(move program)
+        let w = std.io.StdoutWriter.new()
+        w.write_bytes(texts[0])?
+        return w.finish()?
+    }
+    let paths: Vec<str> = []
+    let flags: Vec<str> = []
+    let lines = std.io.StdinLineReader.new(std.io.Options.default())
+    while lines.next_line()? is .Some(line) {
+        let (path, file_flags) = oracle.parser.split_line(line)
+        paths.push(path)
+        flags.push(file_flags)
+    }
+    if mode == "hash" {
+        let threads = if args.len() > 1 { std.text.parse_u64(args[1])? } else { 1 }
+        let inputs = std.sync.Shared.new(new_inputs(paths.clone(), move flags, threads, .{})?)
+        let ids = ast.IdSpace.new()
+        let works = run(ids, inputs, threads)
+        let program = std.sync.Shared.new(Program.new(works, ranges(ids, RESOLVER_WORDS, threads), .Resolve))
+        std.sync.Shared.release(move inputs)
+        let results = oracle.parser.on_threads(
+            threads, { index => DumpJob { program: program.share(), index } }, dump_work, release_dump_job,
+        )
+        std.sync.Shared.release(move program)
+        let hashes: Vec<(u64, u64)> = []
+        for result in results { hashes.append_copy(result) }
+        hashes.sort_by_key { hash => hash.0 }
+        let w = std.io.StdoutWriter.new()
+        for (n, hash) in hashes { w.write_str("${std.text.fmt_hex_u64(hash, 16)} ${paths[n]}\n")? }
+        return w.finish()?
+    }
+    let reading: Option<Reading> = match mode {
+        "visit" => .Some(.Visit),
+        "climb" => .Some(.Climb),
+        "containers" => .Some(.Containers),
+        "resolve" => .Some(.Resolve),
+        _ => .None
+    }
+    if mode is "parse" | "both" | "load" | "bind" || reading.is_some() {
+        let rounds = if args.len() > 1 { std.text.parse_u64(args[1])? } else { 1 }
+        let threads = if args.len() > 2 { std.text.parse_u64(args[2])? } else { 1 }
+        let inputs = std.sync.Shared.new(new_inputs(move paths, move flags, threads, .{ bind: mode != "parse", with_parser: mode is "both" | "load", keep: mode != "load" })?)
+        let out = ""
+        for _ in 0..rounds {
+            let ids = ast.IdSpace.new()
+            let works = run(ids, inputs, threads)
+            let (files, bytes) = inputs.with { i =>
+                i.next.store(0, .Relaxed)
+                (i.paths.len(), i.bytes)
+            }
+            let (symbols, us) = (0u64, 0u64)
+            for w in works {
+                symbols += w.symbols
+                us = std.num.max(us, w.us)
+            }
+            if reading is .Some(what) {
+                let (count, time) = read(works, ranges(ids, RESOLVER_WORDS, threads), what, threads)
+                symbols = count
+                us = time
+            }
+            out.push("blood $mode: $files files, ${bytes / 1000} kB, $symbols symbols, $threads threads, $us us\n")
+        }
+        std.sync.Shared.release(move inputs)
+        return std.sys.Stdio.write_out(out)?
+    }
+    std.sys.Stdio.eprintln("usage: tsrs-blood-binder dump FILE [FLAGS] | hash [THREADS] | parse|both|load|bind|visit|climb|containers|resolve [ROUNDS] [THREADS]")
+}

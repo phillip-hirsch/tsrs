@@ -1,0 +1,576 @@
+/// The syntax trees of the files one parser read. Nodes and lists are runs of words in one flat vector and refer to
+/// each other by index, so trees are built and dropped without touching nodes one by one. See PORTING.md, "Tree".
+namespace ast
+
+@derive(Copy, Eq)
+pub struct NodeId { pub ix: u32 }
+
+/// A Go `NodeList` or `ModifierList`.
+@derive(Copy, Eq)
+pub struct ListId { pub ix: u32 }
+
+/// A Go `[]*Node`: a run of indexes in `Trees.words`.
+@derive(Copy, Eq)
+pub struct Nodes {
+    pub start: u32
+    pub count: u32
+}
+
+/// Go `core.Same`: all empty ones are the same.
+pub fn Nodes.is_same(a: Nodes, b: Nodes) -> bool { a.count == b.count && (a.count == 0 || a.start == b.start) }
+
+/// A Go `[]string`: a run of the two words that a `NameId` names.
+@derive(Copy, Eq)
+pub struct Texts {
+    pub start: u32
+    pub count: u32
+}
+
+/// As `Nodes.is_same`.
+pub fn Texts.is_same(a: Texts, b: Texts) -> bool { a.count == b.count && (a.count == 0 || a.start == b.start) }
+
+/// The ids that one `Ast` hands out: `base` is a multiple of `mask + 1`, a power of two. Id 0 is nil in every `Ast`.
+@derive(Copy, Eq)
+pub struct IdRange {
+    pub base: u32
+    pub mask: u32
+}
+
+/// For a program that needs one `Ast` only.
+pub const IdRange.ALL: IdRange = IdRange { base: 0, mask: 0xFFFF_FFFF }
+
+/// What an `Ast` reads its trees from: the one `Trees` that a parser fills, or the `Both` of a checker. Every function
+/// that only reads is generic over it, so the parser, the binder and the checker share them, and each gets its own copy
+/// without a decision at run time.
+pub trait TreeStore {
+    /// The `Trees` that handed out id `ix`.
+    fn holder(s: Self, ix: u32) -> view Trees
+    /// The word `offset` words after id `ix`.
+    fn word(s: Self, ix: u32, offset: u64) -> u32
+    /// The `count` words from id `ix` on.
+    fn view_words(s: Self, ix: u32, count: u64) -> [u32]
+    /// All words from id `ix` on, to read several of them with one search.
+    fn words_from(s: Self, ix: u32) -> [u32]
+}
+
+impl TreeStore for Trees {
+    @inline(always)
+    fn holder(s: Self, ix: u32) -> view Trees { s }
+
+    @inline(always)
+    @overflow(wrap)
+    fn word(s: Self, ix: u32, offset: u64) -> u32 { s.words[s.word_at(ix) + offset] }
+
+    @inline(always)
+    @overflow(wrap)
+    fn view_words(s: Self, ix: u32, count: u64) -> [u32] {
+        let start = s.word_at(ix)
+        s.words[start..start + count]
+    }
+
+    @inline(always)
+    @overflow(wrap)
+    fn words_from(s: Self, ix: u32) -> [u32] { s.words[s.word_at(ix)..s.words.len()] }
+}
+
+@inline(always)
+pub fn Ast.holder<S: TreeStore>(a: Ast<S>, ix: u32) -> view Trees { a.store.holder(ix) }
+
+/// Where id `ix` is in `words`.
+@inline(always)
+@overflow(wrap)
+pub fn Trees.word_at(t: Trees, ix: u32) -> u64 { (ix & t.mask).to_u64() }
+
+@inline(always)
+@overflow(wrap)
+pub fn Ast.word_at(a: Ast, ix: u32) -> u64 { a.store.word_at(ix) }
+
+@inline(always)
+pub fn Ast.word<S: TreeStore>(a: Ast<S>, ix: u32, offset: u64) -> u32 { a.store.word(ix, offset) }
+
+@inline(always)
+pub fn Ast.view_words<S: TreeStore>(a: Ast<S>, ix: u32, count: u64) -> [u32] { a.store.view_words(ix, count) }
+
+@inline(always)
+pub fn Ast.words_from<S: TreeStore>(a: Ast<S>, ix: u32) -> [u32] { a.store.words_from(ix) }
+
+/// The id of the next word that `take` hands out.
+@inline(always)
+@overflow(wrap)
+pub fn Ast.next_id(a: Ast) -> u32 { a.store.base + a.store.used }
+
+/// Go's nil. It can be read: it has the kind `Unknown`, no flags and none of the fields that only some kinds have.
+pub const NodeId.NONE: NodeId = NodeId { ix: 0 }
+
+pub const Nodes.EMPTY: Nodes = Nodes { start: 0, count: 0 }
+pub const Texts.EMPTY: Texts = Texts { start: 0, count: 0 }
+
+// Word 0 of `Trees.words` is never handed out: a stored 0 is Go's nil.
+
+pub fn NodeId.from_slot(ix: u32) -> Option<NodeId> {
+    if ix == 0 { .None } else { .Some(NodeId { ix }) }
+}
+
+pub fn ListId.from_slot(ix: u32) -> Option<ListId> {
+    if ix == 0 { .None } else { .Some(ListId { ix }) }
+}
+
+pub fn NodeId.to_slot(n: Option<NodeId>) -> u32 { if n is .Some(id) { id.ix } else { 0 } }
+
+pub fn ListId.to_slot(l: Option<ListId>) -> u32 { if l is .Some(id) { id.ix } else { 0 } }
+
+// The words every node starts with. The kind's `SLOT_COUNTS` slots follow, and then the `BINDER_SLOT_COUNTS` ones that
+// only the binder writes. The first word also holds the length of the node, from bit `LENGTH_SHIFT` on. If the length
+// needs more than `LENGTH_BITS`, `LONG` is there, and the end is in `FileLists.long_ends`.
+priv const KIND: u64 = 0
+
+priv const FLAGS: u64 = 1
+priv const POS: u64 = 2
+priv const PARENT: u64 = 3
+priv const HEADER: u64 = 4
+priv const LENGTH_SHIFT: u32 = 9
+priv const KIND_MASK: u32 = (1 << LENGTH_SHIFT) - 1
+priv const LENGTH_BITS: u32 = 21
+priv const LONG: u32 = (1 << 22) - 1
+
+// A list has three words before its nodes: their number, and its position and end. No node and no list says which list
+// it belongs to: the parent of a node is always a node, so that going up is one read.
+priv const LIST_COUNT: u64 = 0
+
+priv const LIST_POS: u64 = 1
+priv const LIST_END: u64 = 2
+priv const LIST_HEADER: u64 = 3
+
+/// Go's `missingListNodes`: the parser made this list up after an error.
+priv const MISSING_LIST: u32 = 1 << 30
+
+/// The modifier flags of the list are in one more word after its nodes.
+priv const MODIFIER_LIST: u32 = 1 << 29
+
+priv const COUNT_MASK: u32 = MODIFIER_LIST - 1
+
+/// Syntax trees with the symbols and flow nodes of the binder. `Ast` alone is one that can be changed.
+pub struct Ast<S = Trees> { pub store: S }
+
+pub struct Trees {
+    /// All nodes, lists and runs, in the order they were made. The words from `used` on are zero, so that a new node
+    /// needs one check for room and its empty slots no write.
+    pub words: Vec<u32>
+    pub used: u32
+    pub start: u32 = 0 // `used` when it was new
+    pub base: u32
+    pub mask: u32
+    priv adopt_mask: u32 // `mask`, or 0 if new nodes do not become the parent of their children
+    priv new_flags: u32 = 0 // see `Ast.set_new_flags`
+    pub node_count: u64 = 0 // with those that Go makes and drops and this parser can do without
+    pub source: Vec<u8> = []
+    priv is_library: bool = false // the source is `library`, and `source` stays empty
+    priv library: str = "" // `bundled.LIB_TEXT`, which nobody copies
+    pub pool: Vec<u8> = []
+    pub text_count: u64 = 0
+    pub lists: FileLists = FileLists {}
+    pub facts: Vec<u32> = [] // of the nodes from `facts_start` on, once `subtree_facts` was called
+    pub facts_start: u64 = 0
+    pub files: Vec<FileInfo> = []
+    pub parts: Vec<Part> = [] // see `Ast.end_part`
+    pub first_parts: Vec<u32> = []
+}
+
+/// The words of node, list, symbol and table 0, which stand for none. They stay zero except for the parent of node 0.
+priv const NONE_WORDS: u64 = SYMBOL_WORDS
+
+pub fn Ast.new() -> Ast { Ast.new_in(IdRange.ALL) }
+
+/// An `Ast` whose ids no other `Ast` hands out, to use them together. See `IdSpace`.
+pub fn Ast.new_in(range: IdRange) -> Ast {
+    let a = Ast { store: Trees {
+        words: Vec.filled(NONE_WORDS, 0u32),
+        used: NONE_WORDS.to_u32(),
+        base: range.base,
+        mask: range.mask,
+        adopt_mask: range.mask,
+    } }
+    a.add_internal_names()
+    a.store.start = a.store.used
+    a
+}
+
+/// Whether a new node or list becomes the parent of the nodes it is made with, as the parser needs it. The children of
+/// a node that a checker makes keep their parent, as in Go, and may belong to another `Ast`. Then the write goes to
+/// node 0, which costs no branch.
+pub fn Ast.set_adopts(mut a: Ast, adopts: bool) { a.store.adopt_mask = if adopts { a.store.mask } else { 0 } }
+
+/// Go's `NodeFactoryHooks.OnCreate`: the flags that every new node gets from now on. A parser needs none. Returns the
+/// ones before.
+pub fn Ast.set_new_flags(mut a: Ast, flags: u32) -> u32 { std.mem.replace(mut a.store.new_flags, flags) }
+
+/// Makes room for files with `count` bytes in total. The trees of the conformance tests need two words per byte and
+/// what the binder adds almost one; code full of short expressions or decorators needs more than six together. Pages
+/// that no node reaches cost no memory: the system hands out zero pages on first use. But a `grow` holds the old and
+/// the new words for a moment. The pool holds the file names.
+pub fn Ast.reserve(mut a: Ast, count: u64) {
+    let words = std.num.min(count * 8 + 64, a.max_words() - a.store.used.to_u64())
+    if a.store.used.to_u64() + words > a.store.words.len() { a.grow(words) }
+    a.store.source.reserve_u8(count * 2) // with room for `core.PADDING` after each file
+    a.store.pool.reserve_u8(count / 2)
+}
+
+/// Room for texts of `count` bytes in total, which costs nothing until it is used.
+pub fn Ast.reserve_source(mut a: Ast, count: u64) { a.store.source.reserve_u8(std.num.min(count, core.Text.POOLED.to_u64())) }
+
+/// Gives back the words that are left over, for a small tree that stays for long and does not change.
+pub fn Ast.trim(mut a: Ast) {
+    let words = a.store.words[..a.store.used.to_u64()].to_vec()
+    a.store.words = words
+}
+
+/// How long a file may be that still fits, as `reserve` counts, so that no words have to move. There are ids for the
+/// binder too if they are at least 12 for each byte.
+pub fn Ast.room_for_source(a: Ast) -> u64 {
+    let end = std.num.min(a.store.words.len(), a.max_words())
+    let used = a.store.used.to_u64() + 64
+    if end > used { (end - used) / 8 } else { 0 }
+}
+
+/// The ids that nobody else hands out. Once this `Ast` is gone, another can take them.
+pub fn Ast.id_range(a: Ast) -> IdRange { IdRange { base: a.store.base, mask: a.store.mask } }
+
+pub fn IdRange.len(r: IdRange) -> u64 { r.mask.to_u64() + 1 }
+
+pub fn Ast.file_count(a: Ast) -> u64 { a.store.files.len() }
+
+/// The words its ids can reach, at most 16 GB.
+priv fn Ast.max_words(a: Ast) -> u64 { a.store.mask.to_u64() }
+
+// The pages of so many new words take no memory until they are written.
+priv const LARGE_TREE: u64 = 1 << 16
+
+priv const HUGE_TREE: u64 = 1 << 22
+
+/// Makes `words` twice as long, or more if that has no room for `count` more. The old words stay in memory until they
+/// are copied, so a tree that is not small any more gets room for all that it will probably need.
+@cold
+pub fn Ast.grow(mut a: Ast, count: u64) {
+    let used = a.store.used.to_u64()
+    assert(used + count <= a.max_words())
+    let more = if used >= LARGE_TREE && used < HUGE_TREE { 15 * used } else { used }
+    let words = Vec.filled(std.num.min(used + std.num.max(more, count), a.max_words()), 0u32)
+    let copied = words.slice_mut(0, used)
+    copied.copy_from(a.store.words.view_of()[..used])
+    a.store.words = words
+}
+
+pub fn Ast.copy_words(mut a: Ast, from: u64, to: u64, count: u64) {
+    a.store.words.copy_within(to, from, count)
+}
+
+/// Hands out the next `count` words. They are zero.
+@inline(always)
+@overflow(wrap)
+pub fn Ast.take(mut a: Ast, count: u64) -> [u32] {
+    let start = a.store.used.to_u64()
+    let end = start + count
+    if end > a.store.words.len() {
+        a.grow(count)
+        a.store.used = end.to_u32()
+        return a.store.words.slice_mut(start, end)
+    }
+    // The branch above does not come here, so that the compiler needs no second check for room.
+    a.store.used = end.to_u32()
+    a.store.words.slice_mut(start, end)
+}
+
+/// Takes back everything that was made since `used` had this value. Nothing may refer to it any more.
+@inline
+pub fn Ast.drop_since(mut a: Ast, used: u32) {
+    if a.store.used == used { return }
+    let dropped = a.store.words.slice_mut(used.to_u64(), a.store.used.to_u64())
+    dropped.fill(0)
+    a.store.used = used
+}
+
+pub fn Ast.add_source(mut a: Ast, source: [u8]) -> core.Text {
+    if a.store.used == a.store.start { a.reserve(source.len()) }
+    let start = a.store.source.len()
+    a.store.source.push_bytes(source)
+    a.end_source(start)
+}
+
+/// The vector with the texts of all files, for a caller that reads a file of about `count` bytes onto its end, so that
+/// no text is in memory twice. `put_source` must get it back before anything else is done with this `Ast`.
+pub fn Ast.take_source(mut a: Ast, count: u64) -> Vec<u8> {
+    if a.store.used == a.store.start { a.reserve(count) }
+    let source = std.mem.take(mut a.store.source)
+    source.reserve_u8(count + core.PADDING.len())
+    source
+}
+
+/// Takes back the vector. What is in it after the first `start` bytes is the text of a new file.
+pub fn Ast.put_source(mut a: Ast, move source: Vec<u8>, start: u64) -> core.Text {
+    a.store.source = source
+    a.end_source(start)
+}
+
+/// The words that all library files together need. Most of them are for one file, `lib.dom.d.ts`.
+priv const LIBRARY_WORDS: u64 = 1 << 21
+
+priv const LARGE_LIBRARY_FILE: u64 = 1 << 19
+
+/// Makes a new `Ast` one for bundled library files. Their texts are in the program itself, so this one takes no copy of
+/// them, and no other files.
+pub fn Ast.hold_library(mut a: Ast) {
+    a.store.is_library = true
+    a.store.library = bundled.LIB_TEXT
+}
+
+/// Makes room for a library file of `count` bytes, so that the words move at most a few times. A thread that never gets
+/// a large file needs little memory.
+pub fn Ast.reserve_library_file(mut a: Ast, count: u64) {
+    let least = if count >= LARGE_LIBRARY_FILE { LIBRARY_WORDS } else { LIBRARY_WORDS / 16 }
+    if a.store.words.len() < least { a.grow(least - a.store.used.to_u64()) }
+}
+
+/// The text of all files, one after the other.
+@inline(always)
+pub fn Trees.source_bytes(t: Trees) -> [u8] { if t.is_library { t.library } else { t.source.view_of() } }
+
+priv fn Ast.end_source(mut a: Ast, start: u64) -> core.Text {
+    let end = a.store.source.len()
+    assert(end <= core.Text.POOLED.to_u64()) // an `Ast` holds 2 GB of source
+    a.store.source.push_bytes(core.PADDING)
+    core.Text { at: start.to_u32(), count: (end - start).to_u32() }
+}
+
+/// The text `text` of a file and `core.PADDING`, as the scanner reads it.
+@inline(always)
+pub fn Ast.padded_source(a: Ast, text: core.Text) -> [u8] { a.store.padded_source(text) }
+
+@inline(always)
+@overflow(wrap)
+pub fn Trees.padded_source(t: Trees, text: core.Text) -> [u8] {
+    let start = text.at.to_u64()
+    let end = start + text.count.to_u64() + core.PADDING.len()
+    // The parser asks for each token. With library files, `source` is empty, so the check of the bounds is the only
+    // one.
+    if end <= t.source.len() { return t.source.view_of()[start..end] }
+    let library: [u8] = t.library
+    library[start..end]
+}
+
+/// The text of a node, a name or a file.
+pub fn Ast.bytes<S: TreeStore>(a: Ast<S>, id: NameId) -> [u8] {
+    let t = a.holder(id.ix)
+    t.raw_bytes(t.raw_text(id))
+}
+
+pub fn Ast.text_len<S: TreeStore>(a: Ast<S>, id: NameId) -> u32 { a.word(id.ix, 1) }
+
+/// The handle that `id` stands for. It says nothing in another `Ast`.
+pub fn Ast.raw_text(a: Ast, id: NameId) -> core.Text { a.store.raw_text(id) }
+
+pub fn Ast.raw_bytes(a: Ast, text: core.Text) -> [u8] { a.store.raw_bytes(text) }
+
+pub fn Trees.raw_text(t: Trees, id: NameId) -> core.Text {
+    let at = t.word_at(id.ix)
+    core.Text { at: t.words[at], count: t.words[at + 1] }
+}
+
+pub fn Trees.raw_bytes(t: Trees, text: core.Text) -> [u8] { text.bytes_in(t.source_bytes(), t.pool) }
+pub fn Ast.intern(mut a: Ast, bytes: [u8]) -> core.Text { core.intern(mut a.store.pool, bytes) }
+
+pub fn Ast.new_texts(mut a: Ast, ts: [core.Text]) -> Texts {
+    let start = a.next_id()
+    let w = a.take(ts.len() * 2)
+    for i in 0..ts.len() {
+        w[i * 2] = ts[i].at
+        w[i * 2 + 1] = ts[i].count
+    }
+    Texts { start, count: ts.len().to_u32() }
+}
+
+pub fn Texts.at(ts: Texts, i: u32) -> NameId {
+    assert(i < ts.count)
+    NameId { ix: ts.start + i * 2 }
+}
+
+/// Adds a node of a kind that has the slots `slots`, and makes it the parent of the nodes `children` and of those in
+/// `lists`. `finish` gives it its range and flags.
+@inline(always)
+pub fn Ast.push_node(mut a: Ast, kind: Kind, slots: [u32], children: [u32], lists: [u32]) -> NodeId {
+    a.push_finished(kind, slots, children, lists, core.TextRange.UNDEFINED, a.store.new_flags)
+}
+
+/// Adds a node whose range and flags are known already, so that `finish` does not have to find it again. The parser
+/// uses it for the most frequent kinds. One view of the words serves for the node and its children.
+@inline(always)
+@overflow(wrap)
+pub fn Ast.push_finished(mut a: Ast, kind: Kind, slots: [u32], children: [u32], lists: [u32], loc: core.TextRange, flags: u32) -> NodeId {
+    let n = NodeId { ix: a.next_id() }
+    let start = a.word_at(n.ix)
+    let end = start + HEADER + slots.len() + BINDER_SLOT_COUNTS[kind.to_u32()].to_u64()
+    if end > a.store.words.len() { a.grow(end - start) }
+    a.store.node_count += 1
+    a.store.used = end.to_u32()
+    let length = loc.end - loc.pos
+    let mask = a.store.adopt_mask
+    let w = a.store.words.slice_mut(0, end)
+    w[start + KIND] = kind.to_u32() | length << LENGTH_SHIFT
+    w[start + FLAGS] = flags
+    w[start + POS] = loc.pos
+    for i in 0..slots.len() { w[start + HEADER + i] = slots[i] }
+    for child in children { w[(child & mask).to_u64() + PARENT] = n.ix }
+    for list in lists {
+        let nodes = (list & mask).to_u64() + LIST_HEADER
+        let last = (w[nodes - LIST_HEADER] & COUNT_MASK).to_u64() - 1
+        if last >= COUNT_MASK.to_u64() { continue } // -1 wraps
+        // One node or two: the last one is written again rather than decided about, since no history predicts the
+        // length.
+        for i in 0..2 { w[(w[nodes + if i < last { i } else { last }] & mask).to_u64() + PARENT] = n.ix }
+        for i in 2..last + 1 { w[(w[nodes + i] & mask).to_u64() + PARENT] = n.ix }
+    }
+    if length >> LENGTH_BITS != 0 { a.keep_long_end(n, loc.end) }
+    n
+}
+
+/// Adds a node whose `slots` slots are zero.
+pub fn Ast.push_empty_node(mut a: Ast, kind: Kind, slots: u64) -> NodeId {
+    let n = a.push_node(kind, [], [], [])
+    a.take(slots)
+    n
+}
+
+/// `new_string_literal`, `new_numeric_literal`, `new_big_int_literal` or `new_regular_expression_literal`, finished.
+/// They have the same slots.
+pub fn Ast.new_finished_literal(mut a: Ast, kind: Kind, text: core.Text, token_flags: u32, loc: core.TextRange, flags: u32) -> NodeId {
+    a.store.text_count += 1
+    let mask = match kind {
+        .StringLiteral => TokenFlags.StringLiteralFlags,
+        .NumericLiteral | .BigIntLiteral => TokenFlags.NumericLiteralFlags,
+        .RegularExpressionLiteral => TokenFlags.RegularExpressionLiteralFlags,
+        _ => core.unreachable()
+    }
+    a.push_finished(kind, [text.at, text.count, token_flags & mask], [], [], loc, flags)
+}
+
+/// Go `NodeFactory.NewToken`. A kind that has its own struct (`null`, `this`) gets that struct's empty slots.
+pub fn Ast.new_token(mut a: Ast, kind: Kind) -> NodeId {
+    assert(is_token_kind(kind))
+    a.push_empty_node(kind, SLOT_COUNTS[kind.to_u32()].to_u64())
+}
+
+/// `new_token` for a token that is complete.
+pub fn Ast.new_finished_token(mut a: Ast, kind: Kind, loc: core.TextRange, flags: u32) -> NodeId {
+    assert(is_token_kind(kind))
+    let n = a.push_finished(kind, [], [], [], loc, flags)
+    a.take(SLOT_COUNTS[kind.to_u32()].to_u64())
+    n
+}
+
+/// `new_identifier` for an identifier that is complete. `may_be_reserved` is false if its text is no reserved word in
+/// any context.
+pub fn Ast.new_finished_identifier(mut a: Ast, text: core.Text, loc: core.TextRange, flags: u32, may_be_reserved: bool) -> NodeId {
+    a.store.text_count += 1
+    let n = a.push_finished(.Identifier, [text.at, text.count, a.hash_of_text(text)], [], [], loc, flags)
+    if may_be_reserved { a.mark_identifier(n) }
+    n
+}
+
+/// Until the binder writes the flow node of an identifier outside JSDoc, its slot says whether the binder has to check
+/// the text for a reserved word. The scanner knows it for almost all identifiers, and a look at the text costs the
+/// binder a cache miss.
+@cold
+pub fn Ast.mark_identifier(mut a: Ast, n: NodeId) { a.set_binder_slot(n, FLOW_NODE_SLOT, 1) }
+
+/// `set_node_flow` for an identifier. Returns whether it is marked or has an error.
+@inline(always)
+pub fn Ast.set_identifier_flow(mut a: Ast, n: NodeId, f: FlowId) -> bool {
+    let at = a.word_at(n.ix)
+    let w = a.store.words.slice_mut(at, at + IDENTIFIER_FLOW + 1)
+    let special = w[IDENTIFIER_FLOW] == 1 || w[FLAGS] & NodeFlags.ThisNodeHasError != 0
+    w[IDENTIFIER_FLOW] = f.ix
+    special
+}
+
+priv const IDENTIFIER_FLOW: u64 = FLOW_NODE_SLOT[Kind.Identifier.to_u32()].to_u64()
+
+/// For a node whose length does not fit in its first word, or that ends before it starts. It is called when the node is
+/// written, so that the common way keeps nothing alive across the call.
+@cold
+pub fn Ast.keep_long_end(mut a: Ast, n: NodeId, end: u32) {
+    let h = a.header(n)
+    h[KIND] = h[KIND] & KIND_MASK | LONG << LENGTH_SHIFT
+    a.store.lists.long_ends.insert(n.ix, end)
+}
+
+/// For a node whose first words are a copy of another's: it has no parent yet. Returns whether `keep_long_end` must
+/// follow.
+pub fn Ast.start_copy(mut a: Ast, n: NodeId) -> bool {
+    let h = a.header(n)
+    h[PARENT] = 0
+    h[KIND] >> LENGTH_SHIFT == LONG
+}
+
+/// The first one of `start` and its ancestors that `stops` has a number other than 0 for. It is `NodeId.NONE` of the
+/// kind `Unknown`, which must stop it, when there is no more parent.
+@inline(always)
+pub fn Ast.climb<S: TreeStore>(a: Ast<S>, start: NodeId, stops: [u8; 512]) -> Climbed {
+    assert(stops[0] != 0) // or it never ends
+    let at = start.ix
+    let below: u32 = 0
+    loop {
+        // The ancestors of a node are mostly a little after it in the same tree, so one search serves for all of them.
+        let block = at & ~NEARBY
+        let words = a.words_from(block)
+        while at & ~NEARBY == block {
+            let i = (at & NEARBY).to_u64()
+            let header = words[i..i + HEADER]
+            let kind = header[KIND] & KIND_MASK
+            if stops[kind] != 0 {
+                return Climbed { node: NodeId { ix: at }, kind: Kind.from_u32(kind), below: NodeId { ix: below }, parent: NodeId { ix: header[PARENT] } }
+            }
+            below = at
+            at = header[PARENT]
+        }
+    }
+}
+
+/// Makes `n` the parent of the nodes in the slot values `children`. Node 0 takes the write for an absent one.
+@inline(always)
+priv fn Ast.adopt(mut a: Ast, n: NodeId, children: [u32]) {
+    let mask = a.store.adopt_mask
+    let w = a.store.words.view_of_mut()
+    for child in children { w[(child & mask).to_u64() + PARENT] = n.ix }
+}
+
+pub fn Ast.adopt_nodes(mut a: Ast, n: NodeId, children: Nodes) {
+    if a.store.adopt_mask == 0 { return } // the run may be in another `Ast`
+    for j in children.start..children.start + children.count { a.adopt(n, [a.word(j, 0)]) }
+}
+
+/// Makes `n` the parent of its children. The factory has done it for the ones a node was made with.
+pub fn Ast.set_parent_in_children(mut a: Ast, n: NodeId) {
+    assert(a.store.adopt_mask != 0)
+    let (start, end) = a.child_slots(n)
+    for i in start..end {
+        let c = CHILD_SLOTS[i].to_u32()
+        if c % 4 == NODE_CHILD { a.adopt(n, [a.any_slot(n, c / 4)]) } else { a.adopt_nodes(n, a.child_run(n, c)) }
+    }
+}
+
+/// Go `Node.IterChildren`.
+pub fn Ast.children_of<S: TreeStore>(a: Ast<S>, n: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    a.for_each_child(n, { c =>
+        out.push(c)
+        false
+    })
+    out
+}
+
+/// The bytes that a text which starts at `at` is in.
+@inline(always)
+pub fn Trees.text_store(t: Trees, at: u32) -> [u8] { if at & core.Text.POOLED != 0 { t.pool.view_of() } else { t.source_bytes() } }
+
+pub fn Ast.first<S: TreeStore>(a: Ast<S>, ns: Nodes) -> Option<NodeId> {
+    if ns.count == 0 { .None } else { .Some(a.at(ns, 0)) }
+}

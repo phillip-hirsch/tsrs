@@ -69,7 +69,7 @@ if (isMain(import.meta.url))
     main(() => {
         const options = args("Compare how Blood and Go read configs and command lines", { count: 3000, seed: 1, files: [], project: null });
         const go = buildGo("tsoptions", ["main.go"]);
-        const blood = buildBlood("tsrs-blood-tsoptions", "tsoptions_oracle");
+        const blood = buildBlood("tsrs-blood-tsoptions", "oracle.tsoptions");
         let different = 0;
         const check = (name, scenarios) => (different += compareScenarios(name, go, blood, scenarios));
         if (options.files.length) for (const file of options.files) check(path.basename(file, ".jsonl"), parse(fs.readFileSync(file, "utf8")));

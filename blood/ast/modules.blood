@@ -1,0 +1,265 @@
+namespace ast
+
+@derive(Copy, Eq, Ord)
+pub enum ModuleInstanceState {
+    Unknown
+    NonInstantiated
+    Instantiated
+    ConstEnumOnly
+}
+
+priv fn is_ambient_module_symbol_name(s: [u8]) -> bool { try_get_ambient_module_name_from_symbol_name(s).is_some() }
+
+/// The name of the module, as a range of `s`: the name without its quotes, or without the marks of a pattern.
+priv fn try_get_ambient_module_name_from_symbol_name(s: [u8]) -> Option<core.TextRange> {
+    let count = s.len()
+    if count >= 2 && s[0] == '"' && s[count - 1] == '"' { return .Some(core.new_text_range(1, count.to_u32() - 1)) }
+    if count < 2 || s[0] != INTERNAL_SYMBOL_NAME_PREFIX || s[1] != '"' { return .None }
+    let marker: [u8] = "\"pattern@"
+    let at = count
+    while at > 3 {
+        at -= 1
+        if s[at..].starts_with(marker) { return .Some(core.new_text_range(2, at.to_u32())) }
+    }
+    .None
+}
+
+priv fn Ast.is_external_module<S: TreeStore>(a: Ast<S>, file: NodeId) -> bool { a.file(file).external_module_indicator.is_some() }
+
+pub fn Ast.is_module_augmentation_external<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    // external module augmentation is a ambient module declaration that is either:
+    // - defined in the top level scope and source file is an external module
+    // - defined inside ambient module declaration located in the top level scope and source file not an external module
+    let parent = a.up(node)
+    match a.kind(parent) {
+        .SourceFile => a.is_external_module(parent),
+        .ModuleBlock => {
+            let grand_parent = a.up(parent)
+            a.is_ambient_module(grand_parent) && a.is_source_file(a.up(grand_parent)) && !a.is_external_module(a.up(grand_parent))
+        }
+        _ => false,
+    }
+}
+
+pub fn Ast.get_module_instance_state<S: TreeStore>(a: Ast<S>, node: NodeId) -> ModuleInstanceState {
+    let visited: Map<u32, ModuleInstanceState> = []
+    a.get_module_instance_state_ex(node, mut visited)
+}
+
+/// Go carries the ancestors along here, for trees without parents. This parser sets the parents itself.
+priv fn Ast.get_module_instance_state_ex<S: TreeStore>(a: Ast<S>, node: NodeId, mut visited: Map<u32, ModuleInstanceState>) -> ModuleInstanceState {
+    if a.body(node) is .Some(body) { a.get_module_instance_state_cached(body, mut visited) } else { .Instantiated }
+}
+
+priv fn Ast.get_module_instance_state_cached<S: TreeStore>(a: Ast<S>, node: NodeId, mut visited: Map<u32, ModuleInstanceState>) -> ModuleInstanceState {
+    // The state of any other kind does not depend on other nodes, and is quicker to find again than to look up.
+    if !(a.kind(node) is .ExportDeclaration | .ModuleBlock | .ModuleDeclaration) { return a.get_module_instance_state_worker(node, mut visited) }
+    if visited.lookup(node.ix) is .Some(cached) { return if cached != .Unknown { cached } else { .NonInstantiated } }
+    visited.insert(node.ix, .Unknown)
+    let result = a.get_module_instance_state_worker(node, mut visited)
+    visited.insert(node.ix, result)
+    result
+}
+
+priv fn Ast.get_module_instance_state_worker<S: TreeStore>(a: Ast<S>, node: NodeId, mut visited: Map<u32, ModuleInstanceState>) -> ModuleInstanceState {
+    // A module is uninstantiated if it contains only
+    match a.kind(node) {
+        // 1. interface declarations, type alias declarations
+        .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration => { return .NonInstantiated }
+        // 2. const enum declarations
+        .EnumDeclaration => { if a.is_enum_const(node) { return .ConstEnumOnly } }
+        // 3. non-exported import declarations
+        .ImportDeclaration | .JSImportDeclaration | .ImportEqualsDeclaration => {
+            if !a.has_syntactic_modifier(node, ModifierFlags.Export) { return .NonInstantiated }
+        }
+        // 4. Export alias declarations pointing at only uninstantiated modules or things uninstantiated modules contain
+        .ExportDeclaration => {
+            if a.module_specifier(node).is_some() { return .Instantiated }
+            let .Some(clause) = a.export_declaration_export_clause(node) else { return .Instantiated }
+            if a.kind(clause) != .NamedExports { return .Instantiated }
+            let state = ModuleInstanceState.NonInstantiated
+            for ix in a.view_list(a.element_list(clause)) {
+                let specifier_state = a.get_module_instance_state_for_alias_target(NodeId { ix }, mut visited)
+                if specifier_state > state { state = specifier_state }
+                if state == .Instantiated { break }
+            }
+            return state
+        }
+        // 5. other uninstantiated module declarations.
+        .ModuleBlock => {
+            let state = ModuleInstanceState.NonInstantiated
+            for ix in a.view_list(a.module_block_statements(node)) {
+                match a.get_module_instance_state_cached(NodeId { ix }, mut visited) {
+                    // child is non-instantiated - continue searching
+                    .Unknown | .NonInstantiated => ()
+                    // child is const enum only - record state and continue searching
+                    .ConstEnumOnly => { state = .ConstEnumOnly }
+                    // child is instantiated - record state and stop
+                    .Instantiated => { return .Instantiated }
+                }
+            }
+            return state
+        }
+        .ModuleDeclaration => { return a.get_module_instance_state_ex(node, mut visited) }
+        _ => ()
+    }
+    .Instantiated
+}
+
+priv fn Ast.get_module_instance_state_for_alias_target<S: TreeStore>(a: Ast<S>, node: NodeId, mut visited: Map<u32, ModuleInstanceState>) -> ModuleInstanceState {
+    let name = a.property_name_or_name(node)
+    // Skip for invalid syntax like this: export { "x" }
+    if a.kind(name) != .Identifier { return .Instantiated }
+    let p = a.up(node)
+    while p != NodeId.NONE {
+        if a.kind(p) is .Block | .ModuleBlock | .SourceFile {
+            let found = ModuleInstanceState.Unknown
+            for ix in a.view_nodes(a.nodes_of_optional(a.statement_list(p))) {
+                let statement = NodeId { ix }
+                if !a.node_has_name(statement, name) { continue }
+                let state = a.get_module_instance_state_cached(statement, mut visited)
+                if found == .Unknown || state > found { found = state }
+                if found == .Instantiated { return found }
+                // Treat re-exports of import aliases as instantiated since they're ambiguous. This is consistent
+                // with `export import x = mod.x` being treated as instantiated:
+                //   import x = mod.x;
+                //   export { x };
+                if a.kind(statement) == .ImportEqualsDeclaration { found = .Instantiated }
+            }
+            if found != .Unknown { return found }
+        }
+        p = a.up(p)
+    }
+    // Couldn't locate, assume could refer to a value
+    .Instantiated
+}
+
+pub fn Ast.is_global_source_file<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) == .SourceFile && !a.is_external_or_common_js_module(node)
+}
+
+pub fn Ast.module_export_name_is_default<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.text_is(a.text(node), "default") }
+
+/// Go `IsAliasSymbolDeclaration`: whether the symbol of the node is an alias that does not merge with a local
+/// declaration, or a JSContainer, which may merge an alias with one.
+pub fn Ast.is_alias_symbol_declaration<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    match a.kind(node) {
+        .ImportEqualsDeclaration
+        | .NamespaceExportDeclaration
+        | .NamespaceImport
+        | .NamespaceExport
+        | .ImportSpecifier
+        | .ExportSpecifier => true,
+        .ImportClause => a.import_clause_name(node).is_some(),
+        .ExportAssignment => a.expression_is_alias(core.unwrap(a.expression(node))),
+        .VariableDeclaration | .BindingElement => a.is_variable_declaration_initialized_to_require(node),
+        .BinaryExpression => {
+            a.get_assignment_declaration_kind(node) is .ModuleExports | .ExportsProperty
+                && a.expression_is_alias(a.binary_expression_right(node))
+        }
+        _ => false,
+    }
+}
+
+pub fn Ast.is_non_local_alias<S: TreeStore>(a: Ast<S>, symbol: SymbolId, excludes: u32) -> bool {
+    let flags = a.symbol_flags(symbol)
+    flags & (SymbolFlags.Alias | excludes) == SymbolFlags.Alias
+        || flags & SymbolFlags.Alias != 0 && flags & SymbolFlags.Assignment != 0
+}
+
+/// Go `IsVariableDeclarationInitializedToRequire`: whether the declaration is `const x = require("...")` in JavaScript.
+pub fn Ast.is_variable_declaration_initialized_to_require<S: TreeStore>(a: Ast<S>, declaration: NodeId) -> bool {
+    let node = if a.kind(declaration) == .BindingElement { a.up(a.up(declaration)) } else { declaration }
+    a.is_variable_declaration_initialized_with_require_helper(node, false)
+}
+
+priv fn Ast.is_variable_declaration_initialized_with_require_helper<S: TreeStore>(a: Ast<S>, node: NodeId, allow_accessed_require: bool) -> bool {
+    if !a.is_in_js_file(node) || a.kind(node) != .VariableDeclaration { return false }
+    let .Some(initializer) = a.initializer(node) else { return false }
+    if allow_accessed_require { initializer = a.get_leftmost_access_expression(initializer) }
+    a.modifier_flags(a.up(a.up(node))) & ModifierFlags.Export == 0
+        && a.type_node(node).is_none()
+        && a.is_require_call(initializer, true)
+}
+
+/// Whether the node is any import declaration, one reparsed from JSDoc included, or an export declaration.
+pub fn Ast.is_any_import_or_re_export<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) is .ImportDeclaration | .ImportEqualsDeclaration | .JSImportDeclaration | .ExportDeclaration
+}
+
+pub fn Ast.get_external_module_name<S: TreeStore>(a: Ast<S>, node: NodeId) -> Option<NodeId> {
+    match a.kind(node) {
+        .ImportDeclaration | .JSImportDeclaration | .ExportDeclaration => a.module_specifier(node)
+        .ImportEqualsDeclaration => {
+            let module_reference = a.import_equals_declaration_module_reference(node)
+            if a.kind(module_reference) != .ExternalModuleReference { return .None }
+            a.expression(module_reference)
+        }
+        .ImportType => a.get_import_type_node_literal(node)
+        .CallExpression => a.first(a.arguments(node))
+        .ModuleDeclaration => {
+            let name = core.unwrap(a.name(node))
+            if a.is_string_literal(name) { .Some(name) } else { .None }
+        }
+        _ => core.unreachable()
+    }
+}
+
+/// Returns true if the node is a CallExpression to the identifier 'require' with
+/// exactly one argument (of the form 'require("name")').
+/// This function does not test if the node is in a JavaScript file or not.
+pub fn Ast.is_require_call<S: TreeStore>(a: Ast<S>, node: NodeId, require_string_literal_like_argument: bool) -> bool {
+    if !a.is_call_expression(node) { return false }
+    let callee = a.call_expression_expression(node)
+    if !a.is_identifier(callee) || !a.text_is(a.text(callee), "require") { return false }
+    let arguments = a.nodes_of(a.call_expression_arguments(node))
+    arguments.count == 1 && (!require_string_literal_like_argument || a.is_string_literal_like(a.at(arguments, 0)))
+}
+
+pub fn Ast.is_import_phase_meta_property<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_import_defer_meta_property(node) || a.is_import_source_meta_property(node)
+}
+
+priv fn Ast.is_import_defer_meta_property<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_import_meta_property(node, "defer")
+}
+
+priv fn Ast.is_import_meta_property<S: TreeStore>(a: Ast<S>, node: NodeId, name: str) -> bool {
+    a.is_meta_property(node)
+        && a.meta_property_keyword_token(node) == .ImportKeyword
+        && a.text_is(a.text(a.meta_property_name(node)), name)
+}
+
+pub fn Ast.is_import_source_meta_property<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_import_meta_property(node, "source")
+}
+
+pub fn Ast.is_import_call<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    if !a.is_call_expression(node) { return false }
+    let e = core.unwrap(a.expression(node))
+    a.kind(e) == .ImportKeyword || a.is_import_phase_meta_property(e)
+}
+
+pub fn Ast.is_literal_import_type_node<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_import_type_node(node)
+        && a.is_literal_type_node(a.import_type_node_argument(node))
+        && a.is_string_literal(a.literal_type_node_literal(a.import_type_node_argument(node)))
+}
+
+priv fn Ast.get_import_type_node_literal<S: TreeStore>(a: Ast<S>, node: NodeId) -> Option<NodeId> {
+    if !a.is_literal_import_type_node(node) { return .None }
+    .Some(a.literal_type_node_literal(a.import_type_node_argument(node)))
+}
+
+pub fn Ast.is_ambient_module<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_module_declaration(node)
+        && (a.kind(core.unwrap(a.name(node))) == .StringLiteral
+            || a.is_global_scope_augmentation(node))
+}
+
+pub fn Ast.is_global_scope_augmentation<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.is_module_declaration(node) && a.module_declaration_keyword(node) == .GlobalKeyword
+}
+
+/// Whether the node is `import.meta`.
+pub fn Ast.is_import_meta<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.is_import_meta_property(node, "meta") }

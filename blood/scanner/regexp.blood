@@ -1,0 +1,665 @@
+/// The grammar check for regular expression literals.
+namespace scanner
+
+@derive(Copy)
+pub struct RegularExpressionFlags {}
+
+pub const RegularExpressionFlags.None: u32 = 0
+priv const RegularExpressionFlags.HasIndices: u32 = 1 << 0 // d
+priv const RegularExpressionFlags.Global: u32 = 1 << 1 // g
+priv const RegularExpressionFlags.IgnoreCase: u32 = 1 << 2 // i
+priv const RegularExpressionFlags.Multiline: u32 = 1 << 3 // m
+priv const RegularExpressionFlags.DotAll: u32 = 1 << 4 // s
+priv const RegularExpressionFlags.Unicode: u32 = 1 << 5 // u
+priv const RegularExpressionFlags.UnicodeSets: u32 = 1 << 6 // v
+priv const RegularExpressionFlags.Sticky: u32 = 1 << 7 // y
+pub const RegularExpressionFlags.AnyUnicodeMode: u32 = RegularExpressionFlags.Unicode | RegularExpressionFlags.UnicodeSets
+pub const RegularExpressionFlags.Modifiers: u32 = RegularExpressionFlags.IgnoreCase | RegularExpressionFlags.Multiline | RegularExpressionFlags.DotAll
+
+/// Go `charCodeToRegExpFlag[ch]` ("comma ok").
+priv fn char_code_to_reg_exp_flag(ch: u32) -> Option<u32> {
+    .Some(match ch {
+        'd' => RegularExpressionFlags.HasIndices,
+        'g' => RegularExpressionFlags.Global,
+        'i' => RegularExpressionFlags.IgnoreCase,
+        'm' => RegularExpressionFlags.Multiline,
+        's' => RegularExpressionFlags.DotAll,
+        'u' => RegularExpressionFlags.Unicode,
+        'v' => RegularExpressionFlags.UnicodeSets,
+        'y' => RegularExpressionFlags.Sticky,
+        _ => return .None,
+    })
+}
+
+priv fn reg_exp_flag_to_first_available_language_version(flag: u32) -> Option<core.ScriptTarget> {
+    if flag == RegularExpressionFlags.HasIndices {
+        .Some(core.ScriptTarget.ES2022)
+    } else if flag == RegularExpressionFlags.DotAll {
+        .Some(core.ScriptTarget.ES2018)
+    } else if flag == RegularExpressionFlags.UnicodeSets {
+        .Some(core.ScriptTarget.ES2024)
+    } else {
+        .None
+    }
+}
+
+pub fn Scanner.check_regular_expression_flag_availability(mut s: Scanner, flag: u32, pos: u32, size: u32) {
+    if reg_exp_flag_to_first_available_language_version(flag) is .Some(available_from)
+        && s.language_version() < available_from
+    {
+        let name = available_from.lower_name()
+        s.error_at(diagnostics.THIS_REGULAR_EXPRESSION_FLAG_IS_ONLY_AVAILABLE_WHEN_TARGETING_0_OR_LATER, pos, size, [name])
+    }
+}
+
+@derive(Copy)
+priv struct GroupNameReference {
+    priv pos: u32
+    priv end: u32
+    priv name: core.Text
+}
+
+@derive(Copy)
+priv struct DecimalEscapeValue {
+    priv pos: u32
+    priv end: u32
+    priv value: i64
+}
+
+pub struct RegExpParser {
+    pub scanner: Scanner
+    pub end: u32
+    pub any_unicode_mode: bool
+    pub unicode_sets_mode: bool
+    priv annex_b: bool = true
+
+    pub any_unicode_mode_or_non_annex_b: bool = false
+    priv named_capture_groups: bool
+
+    // See `scan_class_set_expression`.
+    pub may_contain_strings: bool = false
+    // The number of all (named and unnamed) capturing groups defined in the regex.
+    priv number_of_capturing_groups: u32 = 0
+    // All named capturing groups defined in the regex, in the order of their definitions.
+    priv group_specifiers: Vec<str> = []
+    // All references to named capturing groups in the regex.
+    priv group_name_references: Vec<GroupNameReference> = []
+    // All numeric backreferences within the regex.
+    priv decimal_escapes: Vec<DecimalEscapeValue> = []
+    // A stack of scopes for named capturing groups. See `scan_group_name`.
+    priv named_capturing_groups: Vec<Vec<str>> = []
+
+    // The low surrogate that the next `scan_source_character` returns. Without a Unicode flag, a character above U+FFFF
+    // counts as two UTF-16 code units.
+    pub pending_low_surrogate: Option<u32> = .None
+}
+
+/// Is the decimal number `a` larger than `b`?
+priv fn is_larger_decimal(a: [u8], b: [u8]) -> bool {
+    let left = trim_zeros(a)
+    let right = trim_zeros(b)
+    if left.len() != right.len() { return left.len() > right.len() }
+    std.slice.cmp(left, right) is .Greater
+}
+
+priv fn trim_zeros(s: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i < s.len() && s[i] == '0' { i += 1 }
+    s[i..]
+}
+
+priv fn add_unique(mut set: Vec<str>, name: str) { if !set.contains(name) { set.push(name.clone()) } }
+
+pub fn RegExpParser.pos(r: RegExpParser) -> u32 { r.scanner.state.pos }
+
+pub fn RegExpParser.inc_pos(mut r: RegExpParser, n: u32) { r.scanner.state.pos += n }
+
+pub fn RegExpParser.dec_pos(mut r: RegExpParser, n: u32) { r.scanner.state.pos -= n }
+
+pub fn RegExpParser.char(r: RegExpParser, src: [u8]) -> Option<u8> { r.scanner.char(src) }
+
+pub fn RegExpParser.char_at(r: RegExpParser, src: [u8], pos: u32) -> Option<u8> {
+    r.scanner.char_at(src, pos - r.pos())
+}
+
+pub fn RegExpParser.error(mut r: RegExpParser, msg: diagnostics.Message, pos: u32, length: u32, args: [str]) {
+    r.scanner.error_at(msg, pos, length, args)
+}
+
+/// Whether the byte before the current position is `ch`.
+pub fn RegExpParser.is_after(r: RegExpParser, src: [u8], ch: u8) -> bool {
+    r.pos() > 0 && src[(r.pos() - 1).to_u64()] == ch
+}
+
+// Disjunction ::= Alternative ('|' Alternative)*
+priv fn RegExpParser.scan_disjunction(mut r: RegExpParser, src: [u8], is_in_group: bool) {
+    // Names defined by any of this disjunction's alternatives. Since exactly one
+    // alternative is chosen at runtime, these names are unioned together (rather
+    // than intersected) and, when this disjunction is nested inside a group,
+    // bubbled up into the enclosing alternative's scope once the group closes.
+    // This ensures a name defined inside a nested group (e.g. `(?:(?<a>x))`) is
+    // still visible to a duplicate check for a sibling group later in the same
+    // enclosing alternative (e.g. `(?:(?<a>x))(?<a>z)`).
+    let disjunction_names: Vec<str> = []
+    loop {
+        r.named_capturing_groups.push([])
+        r.scan_alternative(src, is_in_group)
+        let alternative_names = core.unwrap(r.named_capturing_groups.try_pop())
+        for name in alternative_names { add_unique(mut disjunction_names, name) }
+        if !(r.char(src) is .Some('|')) { break }
+        r.inc_pos(1)
+    }
+    if is_in_group && !r.named_capturing_groups.is_empty() {
+        let parent = r.named_capturing_groups.len() - 1
+        for name in disjunction_names { add_unique(mut r.named_capturing_groups[parent], name) }
+    }
+}
+
+// Alternative ::= Term*
+// Term ::=
+//
+//	| Assertion
+//	| Atom Quantifier?
+//
+// Assertion ::=
+//
+//	| '^'
+//	| '$'
+//	| '\b'
+//	| '\B'
+//	| '(?=' Disjunction ')'
+//	| '(?!' Disjunction ')'
+//	| '(?<=' Disjunction ')'
+//	| '(?<!' Disjunction ')'
+//
+// Quantifier ::= QuantifierPrefix '?'?
+// QuantifierPrefix ::=
+//
+//	| '*'
+//	| '+'
+//	| '?'
+//	| '{' DecimalDigits (',' DecimalDigits?)? '}'
+//
+// Atom ::=
+//
+//	| PatternCharacter
+//	| '.'
+//	| '\' AtomEscape
+//	| CharacterClass
+//	| '(?<' RegExpIdentifierName '>' Disjunction ')'
+//	| '(?' RegularExpressionFlags ('-' RegularExpressionFlags)? ':' Disjunction ')'
+//
+// CharacterClass ::= unicodeMode
+//
+//	? '[' ClassRanges ']'
+//	: '[' ClassSetExpression ']'
+priv fn RegExpParser.scan_alternative(mut r: RegExpParser, src: [u8], is_in_group: bool) {
+    let is_previous_term_quantifiable = false
+    while r.pos() < r.end {
+        let start = r.pos()
+        let ch = core.unwrap(r.char(src))
+        match ch {
+            '^' | '$' => {
+                r.inc_pos(1)
+                is_previous_term_quantifiable = false
+            }
+            '\\' => {
+                r.inc_pos(1)
+                if r.char(src) is .Some('b' | 'B') {
+                    r.inc_pos(1)
+                    is_previous_term_quantifiable = false
+                } else {
+                    r.scan_atom_escape(src)
+                    is_previous_term_quantifiable = true
+                }
+            }
+            '(' => {
+                r.inc_pos(1)
+                if r.char(src) is .Some('?') {
+                    r.inc_pos(1)
+                    match r.char(src) {
+                        .Some('=' | '!') => {
+                            r.inc_pos(1)
+                            // In Annex B, `(?=Disjunction)` and `(?!Disjunction)` are quantifiable
+                            is_previous_term_quantifiable = !r.any_unicode_mode_or_non_annex_b
+                        }
+                        .Some('<') => {
+                            let group_name_start = r.pos()
+                            r.inc_pos(1)
+                            if r.char(src) is .Some('=' | '!') {
+                                r.inc_pos(1)
+                                is_previous_term_quantifiable = false
+                            } else {
+                                r.scan_group_name(src, false)
+                                r.scan_expected_char(src, '>')
+                                if r.scanner.language_version() < core.ScriptTarget.ES2018 {
+                                    r.error(
+                                        diagnostics.NAMED_CAPTURING_GROUPS_ARE_ONLY_AVAILABLE_WHEN_TARGETING_ES2018_OR_LATER,
+                                        group_name_start,
+                                        r.pos() - group_name_start,
+                                        [],
+                                    )
+                                }
+                                r.number_of_capturing_groups += 1
+                                is_previous_term_quantifiable = true
+                            }
+                        }
+                        _ => {
+                            let flags_start = r.pos()
+                            let set_flags = r.scan_pattern_modifiers(src, RegularExpressionFlags.None)
+                            if r.char(src) is .Some('-') {
+                                r.inc_pos(1)
+                                r.scan_pattern_modifiers(src, set_flags)
+                                if r.pos() == flags_start + 1 {
+                                    r.error(
+                                        diagnostics.SUBPATTERN_FLAGS_MUST_BE_PRESENT_WHEN_THERE_IS_A_MINUS_SIGN,
+                                        flags_start,
+                                        r.pos() - flags_start,
+                                        [],
+                                    )
+                                }
+                            }
+                            // Modifier characters were consumed, so this is `(?flags:` rather than a plain `(?:` group.
+                            if r.pos() != flags_start && r.scanner.language_version() < core.ScriptTarget.ES2025 {
+                                let name = core.ScriptTarget.ES2025.lower_name()
+                                r.error(
+                                    diagnostics.REGULAR_EXPRESSION_PATTERN_MODIFIERS_ARE_ONLY_AVAILABLE_WHEN_TARGETING_0_OR_LATER,
+                                    flags_start,
+                                    r.pos() - flags_start,
+                                    [name],
+                                )
+                            }
+                            r.scan_expected_char(src, ':')
+                            is_previous_term_quantifiable = true
+                        }
+                    }
+                } else {
+                    r.number_of_capturing_groups += 1
+                    is_previous_term_quantifiable = true
+                }
+                r.scan_disjunction(src, true)
+                r.scan_expected_char(src, ')')
+            }
+            '{' | '*' | '+' | '?' => {
+                if ch == '{' {
+                    r.inc_pos(1)
+                    let digits_start = r.pos()
+                    r.scan_digits(src)
+                    let min_str = r.scanner.state.token_value
+                    if !r.any_unicode_mode_or_non_annex_b && min_str.is_empty() {
+                        is_previous_term_quantifiable = true
+                        continue
+                    }
+                    if r.char(src) is .Some(',') {
+                        r.inc_pos(1)
+                        r.scan_digits(src)
+                        let max_str = r.scanner.state.token_value
+                        if min_str.is_empty() {
+                            if !max_str.is_empty() || r.char(src) is .Some('}') {
+                                r.error(diagnostics.INCOMPLETE_QUANTIFIER_DIGIT_EXPECTED, digits_start, 0, [])
+                            } else {
+                                r.error(diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, start, 1, ["{"])
+                                is_previous_term_quantifiable = true
+                                continue
+                            }
+                        } else if !max_str.is_empty()
+                            && is_larger_decimal(r.scanner.value(src, min_str), r.scanner.value(src, max_str))
+                            && (r.any_unicode_mode_or_non_annex_b || r.char(src) is .Some('}'))
+                        {
+                            r.error(diagnostics.NUMBERS_OUT_OF_ORDER_IN_QUANTIFIER, digits_start, r.pos() - digits_start, [])
+                        }
+                    } else if min_str.is_empty() {
+                        if r.any_unicode_mode_or_non_annex_b {
+                            r.error(diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, start, 1, ["{"])
+                        }
+                        is_previous_term_quantifiable = true
+                        continue
+                    }
+                    if !(r.char(src) is .Some('}')) {
+                        if r.any_unicode_mode_or_non_annex_b {
+                            r.error(diagnostics.X_0_EXPECTED, r.pos(), 0, ["}"])
+                            r.dec_pos(1)
+                        } else {
+                            is_previous_term_quantifiable = true
+                            continue
+                        }
+                    }
+                }
+                r.inc_pos(1)
+                if r.char(src) is .Some('?') {
+                    // Non-greedy
+                    r.inc_pos(1)
+                }
+                if !is_previous_term_quantifiable {
+                    r.error(diagnostics.THERE_IS_NOTHING_AVAILABLE_FOR_REPETITION, start, r.pos() - start, [])
+                }
+                is_previous_term_quantifiable = false
+            }
+            '.' => {
+                r.inc_pos(1)
+                is_previous_term_quantifiable = true
+            }
+            '[' => {
+                r.inc_pos(1)
+                if r.unicode_sets_mode {
+                    r.scan_class_set_expression(src)
+                } else {
+                    r.scan_class_ranges(src)
+                    r.pending_low_surrogate = .None
+                }
+                r.scan_expected_char(src, ']')
+                is_previous_term_quantifiable = true
+            }
+            ')' | ']' | '}' => {
+                if ch == ')' && is_in_group { return }
+                if r.any_unicode_mode_or_non_annex_b || ch == ')' {
+                    let s = std.text.from_scalar(ch.to_u32())
+                    r.error(diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, r.pos(), 1, [s])
+                }
+                r.inc_pos(1)
+                is_previous_term_quantifiable = true
+            }
+            '/' | '|' => { return }
+            _ => {
+                r.scan_source_character(src)
+                is_previous_term_quantifiable = true
+            }
+        }
+    }
+}
+
+priv fn RegExpParser.scan_pattern_modifiers(mut r: RegExpParser, src: [u8], move curr_flags: u32) -> u32 {
+    while r.pos() < r.end {
+        let (ch, size) = stringutil.decode_rune(r.scanner.text(src)[r.pos().to_u64()..])
+        let size = size.to_u32()
+        if ch == stringutil.RUNE_ERROR || !is_identifier_part(ch) { break }
+        match char_code_to_reg_exp_flag(ch) {
+            .None => r.error(diagnostics.UNKNOWN_REGULAR_EXPRESSION_FLAG, r.pos(), size, []),
+            .Some(flag) if curr_flags & flag != 0 => {
+                r.error(diagnostics.DUPLICATE_REGULAR_EXPRESSION_FLAG, r.pos(), size, [])
+            }
+            .Some(flag) if flag & RegularExpressionFlags.Modifiers == 0 => {
+                r.error(diagnostics.THIS_REGULAR_EXPRESSION_FLAG_CANNOT_BE_TOGGLED_WITHIN_A_SUBPATTERN, r.pos(), size, [])
+            }
+            .Some(flag) => {
+                // Modifier syntax itself requires ES2025, which is later than any flag that can appear
+                // here, so the group's own diagnostic already covers availability.
+                curr_flags |= flag
+            }
+        }
+        r.inc_pos(size)
+    }
+    curr_flags
+}
+
+// AtomEscape ::=
+//
+//	| DecimalEscape
+//	| CharacterClassEscape
+//	| CharacterEscape
+//	| 'k<' RegExpIdentifierName '>'
+priv fn RegExpParser.scan_atom_escape(mut r: RegExpParser, src: [u8]) {
+    assert(r.is_after(src, '\\'))
+    let ch = r.char(src)
+    if ch is .Some('k') {
+        r.inc_pos(1)
+        if r.char(src) is .Some('<') {
+            r.inc_pos(1)
+            r.scan_group_name(src, true)
+            r.scan_expected_char(src, '>')
+        } else if r.any_unicode_mode_or_non_annex_b || r.named_capture_groups {
+            r.error(
+                diagnostics.X_K_MUST_BE_FOLLOWED_BY_A_CAPTURING_GROUP_NAME_ENCLOSED_IN_ANGLE_BRACKETS,
+                r.pos() - 2,
+                2,
+                [],
+            )
+        }
+        return
+    }
+    if ch is .Some('q') && r.unicode_sets_mode {
+        r.inc_pos(1)
+        r.error(diagnostics.X_Q_IS_ONLY_AVAILABLE_INSIDE_CHARACTER_CLASS, r.pos() - 2, 2, [])
+        return
+    }
+    if !r.scan_character_class_escape(src) && !r.scan_decimal_escape(src) {
+        // Regex literals cannot contain line breaks here, so a character escape must consume something.
+        let escaped = r.scan_character_escape(src, true)
+        assert(!escaped.is_empty())
+    }
+}
+
+// DecimalEscape ::= [1-9] [0-9]*
+priv fn RegExpParser.scan_decimal_escape(mut r: RegExpParser, src: [u8]) -> bool {
+    assert(r.is_after(src, '\\'))
+    if r.char(src) is .Some(ch) && ch >= '1' && ch <= '9' {
+        let start = r.pos()
+        r.scan_digits(src)
+        let val = parse_int(r.scanner.value(src, r.scanner.state.token_value), 10, std.i64.MAX)
+        r.decimal_escapes.push(DecimalEscapeValue { pos: start, end: r.pos(), value: val })
+        return true
+    }
+    false
+}
+
+// CharacterEscape ::=
+//
+//	| `c` ControlLetter
+//	| IdentityEscape
+//	| (Other sequences handled by `scan_escape_sequence`)
+//
+// IdentityEscape ::=
+//
+//	| '^' | '$' | '/' | '\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+//	| [~AnyUnicodeMode] (any other non-identifier characters)
+pub fn RegExpParser.scan_character_escape(mut r: RegExpParser, src: [u8], atom_escape: bool) -> core.Text {
+    assert(r.is_after(src, '\\'))
+    match r.char(src) {
+        .None => {
+            r.error(diagnostics.UNDETERMINED_CHARACTER_ESCAPE, r.pos() - 1, 1, [])
+            r.scanner.keep("\\")
+        }
+        .Some('c') => {
+            r.inc_pos(1)
+            let ch = r.char(src)
+            if ch is .Some(ch) && std.text.is_ascii_alpha(ch) {
+                r.inc_pos(1)
+                return r.scanner.keep_rune((ch & 0x1F).to_u32())
+            }
+            if r.any_unicode_mode_or_non_annex_b {
+                r.error(diagnostics.X_C_MUST_BE_FOLLOWED_BY_AN_ASCII_LETTER, r.pos() - 2, 2, [])
+            } else if atom_escape {
+                r.dec_pos(1)
+                return r.scanner.keep("\\")
+            }
+            r.scanner.keep_rune(if ch is .Some(ch) { ch.to_u32() } else { stringutil.RUNE_ERROR })
+        }
+        .Some(ch) if ch is '^' | '$' | '/' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => {
+            r.inc_pos(1)
+            r.scanner.keep_rune(ch.to_u32())
+        }
+        _ => {
+            r.dec_pos(1) // back up to include the backslash for `scan_escape_sequence`
+            let flags = EscapeFlags.RegularExpression
+            if r.annex_b { flags |= EscapeFlags.AnnexB }
+            if r.any_unicode_mode { flags |= EscapeFlags.AnyUnicodeMode }
+            if atom_escape { flags |= EscapeFlags.AtomEscape }
+            r.scanner.scan_escape_sequence(src, flags)
+        }
+    }
+}
+
+priv fn RegExpParser.scan_group_name(mut r: RegExpParser, src: [u8], is_reference: bool) {
+    assert(r.is_after(src, '<'))
+    r.scanner.state.token_start = r.pos()
+    if !r.scanner.scan_identifier(src, 0, .RegExpGroupName) {
+        r.error(diagnostics.EXPECTED_A_CAPTURING_GROUP_NAME, r.pos(), 0, [])
+    } else if is_reference {
+        r.group_name_references.push(GroupNameReference {
+            pos: r.scanner.state.token_start,
+            end: r.pos(),
+            name: r.scanner.state.token_value,
+        })
+    } else if r.named_capturing_groups_contains(core.display(r.scanner.value(src, r.scanner.state.token_value))) {
+        r.error(
+            diagnostics.NAMED_CAPTURING_GROUPS_WITH_THE_SAME_NAME_MUST_BE_MUTUALLY_EXCLUSIVE_TO_EACH_OTHER,
+            r.scanner.state.token_start,
+            r.pos() - r.scanner.state.token_start,
+            [],
+        )
+    } else {
+        let token_value = core.display(r.scanner.value(src, r.scanner.state.token_value))
+        // A previous definition can only have come from a mutually exclusive alternative.
+        // Below ES2018 the group itself is already reported, so don't stack a second error on it.
+        if r.group_specifiers.contains(token_value)
+            && r.scanner.language_version() >= core.ScriptTarget.ES2018
+            && r.scanner.language_version() < core.ScriptTarget.ES2025
+        {
+            let name = core.ScriptTarget.ES2025.lower_name()
+            r.error(
+                diagnostics.DUPLICATE_NAMED_CAPTURING_GROUPS_ARE_ONLY_AVAILABLE_WHEN_TARGETING_0_OR_LATER,
+                r.scanner.state.token_start,
+                r.pos() - r.scanner.state.token_start,
+                [name],
+            )
+        }
+        let scope = r.named_capturing_groups.len()
+        if scope != 0 { add_unique(mut r.named_capturing_groups[scope - 1], token_value) }
+        add_unique(mut r.group_specifiers, token_value)
+    }
+}
+
+priv fn RegExpParser.named_capturing_groups_contains(r: RegExpParser, name: str) -> bool {
+    r.named_capturing_groups.any({ group => group.contains(name) })
+}
+
+pub fn RegExpParser.scan_word_characters(mut r: RegExpParser, src: [u8]) -> core.Text {
+    let start = r.pos()
+    while r.pos() < r.end {
+        let ch = core.unwrap(r.char(src))
+        if !is_word_character(ch.to_u32()) { break }
+        r.inc_pos(1)
+    }
+    r.scanner.slice(start, r.pos())
+}
+
+pub fn RegExpParser.scan_source_character(mut r: RegExpParser, src: [u8]) -> core.Text {
+    if r.pos() >= r.end { return core.Text.EMPTY }
+    let text = r.scanner.text(src)
+    if !r.any_unicode_mode {
+        if r.pending_low_surrogate is .Some(low) {
+            r.pending_low_surrogate = .None
+            // Second of two surrogate code units for the same non-BMP character.
+            // Now advance past the full UTF-8 sequence (the high surrogate call did not advance).
+            let (_, size) = stringutil.decode_rune(text[r.pos().to_u64()..])
+            r.inc_pos(size.to_u32())
+            return r.scanner.keep_rune(low)
+        }
+        let (ch, size) = stringutil.decode_rune(text[r.pos().to_u64()..])
+        // utf8.RuneError is U+FFFD. A real U+FFFD decodes with size 3; only size 1
+        // means the input byte was not valid UTF-8 (see utf8.DecodeRune).
+        if size == 0 { return core.Text.EMPTY }
+        if ch == stringutil.RUNE_ERROR && size == 1 {
+            // Not a valid rune; consume one raw byte.
+            r.inc_pos(1)
+            // Go `string(byte)`. The text has a byte here that is not valid UTF-8, or it ends inside a character.
+            return r.scanner.keep_rune(src[(r.pos() - 1).to_u64()].to_u32())
+        }
+        if ch >= 0x10000 {
+            // Non-BMP character: emit the high surrogate first WITHOUT advancing.
+            // The low surrogate will be emitted on the next call, which also advances.
+            let (high, low) = stringutil.code_point_to_surrogate_pair(ch)
+            r.pending_low_surrogate = .Some(low)
+            return r.scanner.keep_rune(high)
+        }
+        r.inc_pos(size.to_u32())
+        return r.scanner.slice(r.pos() - size.to_u32(), r.pos())
+    }
+    let (ch, size) = stringutil.decode_rune(text[r.pos().to_u64()..])
+    if size == 0 { return core.Text.EMPTY }
+    if ch == stringutil.RUNE_ERROR && size == 1 {
+        // Invalid UTF-8; consume the byte to avoid infinite loops.
+        r.inc_pos(1)
+        return core.Text.EMPTY
+    }
+    r.inc_pos(size.to_u32())
+    r.scanner.slice(r.pos() - size.to_u32(), r.pos())
+}
+
+pub fn RegExpParser.scan_expected_char(mut r: RegExpParser, src: [u8], ch: u8) {
+    if r.char(src) == .Some(ch) {
+        r.inc_pos(1)
+    } else {
+        let s = std.text.from_scalar(ch.to_u32())
+        r.error(diagnostics.X_0_EXPECTED, r.pos(), 0, [s])
+    }
+}
+
+pub fn RegExpParser.scan_digits(mut r: RegExpParser, src: [u8]) {
+    let start = r.pos()
+    while r.pos() < r.end && r.char(src) is .Some(ch) && std.text.is_ascii_digit(ch) { r.inc_pos(1) }
+    r.scanner.state.token_value = r.scanner.slice(start, r.pos())
+}
+
+pub fn RegExpParser.run(mut r: RegExpParser, src: [u8]) {
+    // Regular expressions are checked more strictly when either in 'u' or 'v' mode, or
+    // when not using the looser interpretation of the syntax from ECMA-262 Annex B.
+    r.any_unicode_mode_or_non_annex_b = r.any_unicode_mode || !r.annex_b
+
+    r.scan_disjunction(src, false)
+
+    let references = std.mem.take(mut r.group_name_references)
+    for reference in references {
+        let name = core.display(r.scanner.value(src, reference.name))
+        if r.group_specifiers.contains(name) { continue }
+        let length = reference.end - reference.pos
+        r.error(diagnostics.THERE_IS_NO_CAPTURING_GROUP_NAMED_0_IN_THIS_REGULAR_EXPRESSION, reference.pos, length, [name.clone()])
+        if core.get_spelling_suggestion_for_strings(name, r.group_specifiers) is .Some(suggestion) {
+            r.error(diagnostics.DID_YOU_MEAN_0, reference.pos, length, [suggestion])
+        }
+    }
+    let escapes = std.mem.take(mut r.decimal_escapes)
+    for escape in escapes {
+        // Although a DecimalEscape with a value greater than the number of capturing groups
+        // is treated as either a LegacyOctalEscapeSequence or an IdentityEscape in Annex B,
+        // an error is nevertheless reported since it's most likely a mistake.
+        if escape.value > r.number_of_capturing_groups.to_i64() {
+            if r.number_of_capturing_groups > 0 {
+                let n = r.number_of_capturing_groups
+                r.error(
+                    diagnostics.THIS_BACKREFERENCE_REFERS_TO_A_GROUP_THAT_DOES_NOT_EXIST_THERE_ARE_ONLY_0_CAPTURING_GROUPS_IN_THIS_REGULAR_EXPRESSION,
+                    escape.pos,
+                    escape.end - escape.pos,
+                    ["$n"],
+                )
+            } else {
+                r.error(
+                    diagnostics.THIS_BACKREFERENCE_REFERS_TO_A_GROUP_THAT_DOES_NOT_EXIST_THERE_ARE_NO_CAPTURING_GROUPS_IN_THIS_REGULAR_EXPRESSION,
+                    escape.pos,
+                    escape.end - escape.pos,
+                    [],
+                )
+            }
+        }
+    }
+}
+
+/// Checks the body of the regular expression literal that ends at `end`, from the current position.
+pub fn Scanner.check_reg_exp(mut s: Scanner, src: [u8], end: u32, flags: u32, named_capture_groups: bool) {
+    // The regexp parser owns a scanner of its own: it works on the same text and gives its errors back.
+    let inner = Scanner.new()
+    inner.reset(core.Text { at: s.base, count: s.text_end })
+    inner.script_target = s.script_target
+    inner.on_error = s.on_error
+    inner.state = s.state
+    inner.end = end
+    let parser = RegExpParser {
+        scanner: inner,
+        end,
+        any_unicode_mode: flags & RegularExpressionFlags.AnyUnicodeMode != 0,
+        unicode_sets_mode: flags & RegularExpressionFlags.UnicodeSets != 0,
+        named_capture_groups,
+    }
+    parser.run(src)
+    s.errors.append_move(move parser.scanner.errors)
+}

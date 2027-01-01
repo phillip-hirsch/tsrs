@@ -1,0 +1,346 @@
+/// What Go does with `RootedPath`, `RootedFilePath`, `RootedDirectoryPath` and `RelativePath`: paths that are rooted
+/// (or relative) and normalized. An empty path stands for none.
+namespace tspath
+
+/// Resolves `path` against `current_directory` and normalizes it.
+pub fn to_rooted_path(path: [u8], current_directory: [u8]) -> Vec<u8> {
+    assert path.len() > 0
+    assert !has_rooted_url_suffix(path) // no URL query or fragment
+    assert_no_url_suffix(current_directory, path)
+    let normalized = if current_directory.len() > 0 && get_root_length(path) == 0 {
+        let joined: Vec<u8> = Vec.with_capacity(current_directory.len() + path.len() + 2)
+        joined.push_bytes(current_directory)
+        if !has_trailing_directory_separator(current_directory) { joined.push('/') }
+        push_normalized_slashes(mut joined, path)
+        get_normalized_absolute_path_from_normalized_slashes(joined)
+    } else {
+        get_normalized_absolute_path(path, "")
+    }
+    assert get_encoded_root_length(normalized) != 0 && !has_rooted_url_suffix(normalized)
+    ensure_rooted_path_root_separator(mut normalized)
+    normalized
+}
+
+/// Stops the program if `path` is relative to a URL and has a query or a fragment, as Go does.
+@inline(always)
+priv fn assert_no_url_suffix(directory: [u8], path: [u8]) {
+    if directory.len() > 0 && directory[0] != '/' { assert !is_url_suffix(directory, path) }
+}
+
+priv fn is_url_suffix(directory: [u8], path: [u8]) -> bool {
+    get_encoded_root_length(path) == 0 && has_url_root(directory) && std.bytes.find_any2(path, '?', '#').is_some()
+}
+
+/// Normalizes an absolute path.
+pub fn rooted_path_from_absolute(path: [u8]) -> Vec<u8> { core.unwrap(try_rooted_path_from_absolute(path)) }
+
+pub fn try_rooted_path_from_absolute(path: [u8]) -> Option<Vec<u8>> {
+    if has_rooted_url_suffix(path) || !path_is_absolute(path) { return .None }
+    let normalized = get_normalized_absolute_path(path, "")
+    ensure_rooted_path_root_separator(mut normalized)
+    .Some(normalized)
+}
+
+priv fn ensure_rooted_path_root_separator(mut path: Vec<u8>) {
+    if get_root_length(path) == path.len() && !has_trailing_directory_separator(path) { path.push(DIRECTORY_SEPARATOR) }
+}
+
+/// Go `TryRootedPathFromNormalized`: whether `path` is rooted and normalized.
+priv fn is_rooted_and_normalized(path: [u8]) -> bool {
+    if has_rooted_url_suffix(path) { return false }
+    let root_length = get_root_length(path)
+    path.len() > 0 && root_length > 0
+        && path.find_byte_opt('\\').is_none()
+        && !(root_length < path.len() && path[root_length] == '/')
+        && !has_relative_path_segment(path[root_length..])
+        && (path.len() == root_length) == has_trailing_directory_separator(path)
+}
+
+priv fn has_rooted_url_suffix(path: [u8]) -> bool {
+    if path.len() == 0 || path[0] == '/' || !has_url_root(path) { return false }
+    let after_scheme = path.find(0, path.len(), URL_SCHEME_SEPARATOR) + URL_SCHEME_SEPARATOR.len()
+    std.bytes.find_any2(path[after_scheme..], '?', '#').is_some()
+}
+
+priv fn has_url_root(path: [u8]) -> bool {
+    get_encoded_root_length(path) < 0 && path.find(0, path.len(), URL_SCHEME_SEPARATOR) != path.len()
+}
+
+/// Go `Directory` and `getDirectoryPathFromNormalized`: the parent, or the path itself if it is a root.
+pub fn directory(path: [u8]) -> [u8] {
+    let root_length = get_root_length(path)
+    if root_length == path.len() { return path }
+    let trimmed = remove_trailing_directory_separator(path)
+    trimmed[..std.num.max(root_length, trimmed.rfind_byte('/') ?? 0)]
+}
+
+/// Go `BaseName` and `getBaseFileNameFromNormalized`: the last part, or nothing for a root.
+pub fn base_name(path: [u8]) -> [u8] {
+    let root_length = get_root_length(path)
+    if root_length == path.len() { return path[path.len()..] }
+    let trimmed = remove_trailing_directory_separator(path)
+    let root_length = if trimmed.len() == path.len() { root_length } else { get_root_length(trimmed) }
+    trimmed[if trimmed.rfind_byte('/') is .Some(slash) { std.num.max(root_length, slash + 1) } else { root_length }..]
+}
+
+pub fn root_and_relative_path(path: [u8]) -> ([u8], [u8]) {
+    let root_length = get_root_length(path)
+    (path[..root_length], path[root_length..])
+}
+
+/// Appends a suffix that has no separator to a file name, or to one whose extension was removed.
+pub fn append_suffix(path: [u8], suffix: [u8]) -> Vec<u8> {
+    let result: Vec<u8> = Vec.with_capacity(path.len() + suffix.len())
+    result.push_bytes(path)
+    result.push_bytes(suffix)
+    assert suffix.len() == 0 || path.len() > 0 && std.bytes.find_any2(suffix, '/', '\\').is_none()
+    // The path was normalized before, so only its last part can be wrong now.
+    let name = result[if path.rfind_byte('/') is .Some(slash) { slash + 1 } else { 0 }..]
+    assert !name.eq(".") && !name.eq("..")
+    result
+}
+
+/// Go `RelativeTo`.
+pub fn relative_to(path: [u8], directory: [u8]) -> Option<[u8]> { CaseSensitivity.CaseSensitive.trim_contained_path(directory, path) }
+
+/// The path before the first part `component` and the path up to its end.
+pub fn split_at_component(path: [u8], component: [u8]) -> Option<([u8], [u8])> {
+    assert is_path_component(component)
+    let root_length = get_root_length(path)
+    if root_length == 0 { return .None }
+    let at = root_length - 1
+    loop {
+        at = path.find_byte(at, path.len(), '/')
+        if at == path.len() { return .None }
+        if is_component_at(path, at + 1, component) { return .Some((path[..std.num.max(at, root_length)], path[..at + 1 + component.len()])) }
+        at += 1
+    }
+}
+
+/// Like `split_at_component` for the last such part.
+pub fn split_at_last_component(path: [u8], component: [u8]) -> Option<([u8], [u8])> {
+    assert is_path_component(component)
+    let root_length = get_root_length(path)
+    let end = path.len()
+    loop {
+        let .Some(at) = path[..end].rfind_byte('/') else { return .None }
+        if at + 1 >= root_length && is_component_at(path, at + 1, component) {
+            return .Some((path[..std.num.max(at, root_length)], path[..at + 1 + component.len()]))
+        }
+        end = at
+    }
+}
+
+@inline(always)
+priv fn is_component_at(path: [u8], at: u64, component: [u8]) -> bool {
+    let end = at + component.len()
+    end <= path.len() && (end == path.len() || path[end] == '/') && path[at..end].eq(component)
+}
+
+priv fn is_path_component(component: [u8]) -> bool {
+    component.len() > 0 && !component.eq(".") && !component.eq("..") && std.bytes.find_any2(component, '/', '\\').is_none()
+}
+
+/// Go `SplitFilePathAtComponent`.
+priv fn CaseSensitivity.split_file_path_at_component(c: CaseSensitivity, file_name: [u8], component: [u8]) -> Option<([u8], [u8])> {
+    assert is_path_component(component)
+    let effective = if is_encoded_dynamic_file_name(file_name) { CaseSensitivity.CaseSensitive } else { c }
+    let root_length = get_root_length(file_name)
+    let at = root_length
+    while at < file_name.len() {
+        let end = file_name.find_byte(at, file_name.len(), '/')
+        if effective.compare(file_name[at..end], component) == .Equal {
+            return .Some((file_name[..if at == root_length { at } else { at - 1 }], file_name[..end]))
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// Compares rooted and normalized paths.
+pub fn CaseSensitivity.compare_paths(c: CaseSensitivity, a: [u8], b: [u8]) -> std.Ordering {
+    if a.eq(b) { return .Equal }
+    if a.len() == 0 { return .Less }
+    if b.len() == 0 { return .Greater }
+    if is_encoded_dynamic_file_name(a) || is_encoded_dynamic_file_name(b) {
+        return std.bytes.cmp(canonical_dynamic_uri_path(a), canonical_dynamic_uri_path(b))
+    }
+    let (a_root, a_rest) = root_and_relative_path(a)
+    let (b_root, b_rest) = root_and_relative_path(b)
+    let result = stringutil.compare_strings_case_insensitive(a_root, b_root)
+    if result != .Equal { return result }
+    c.compare(a_rest, b_rest)
+}
+
+/// Whether `child` is `parent` or below it. Both are rooted and normalized.
+pub fn CaseSensitivity.contains_path(c: CaseSensitivity, parent: [u8], child: [u8]) -> bool { c.trim_contained_path(parent, child).is_some() }
+
+pub fn CaseSensitivity.starts_with_directory(c: CaseSensitivity, file_name: [u8], directory: [u8]) -> bool {
+    c.trim_contained_path(directory, file_name) is .Some(relative) && relative.len() > 0
+}
+
+/// Go `trimContainedPath`, `RelativeFilePathFromDirectory` and `RelativePathWithinDirectory`: the path from `parent` to
+/// `child`, if `child` is in it.
+pub fn CaseSensitivity.trim_contained_path(move c: CaseSensitivity, parent: [u8], child: [u8]) -> Option<[u8]> {
+    if parent.len() == 0 || child.len() == 0 { return .None }
+    let (parent_root, parent_rest) = root_and_relative_path(parent)
+    let (child_root, child_rest) = root_and_relative_path(child)
+    if is_encoded_dynamic_file_name(parent) || is_encoded_dynamic_file_name(child) {
+        if !without_slash(parent_root).eq(without_slash(child_root)) { return .None }
+        c = .CaseSensitive
+    } else if !stringutil.equal_fold(parent_root, child_root) {
+        return .None
+    }
+    let .Some(relative) = c.trim_prefix(child_rest, parent_rest) else { return .None }
+    if relative.len() == 0 { return .Some(relative) }
+    if relative[0] == '/' { return .Some(relative[1..]) }
+    if !has_trailing_directory_separator(parent) && parent_rest.len() > 0 { return .None }
+    .Some(relative)
+}
+
+priv fn without_slash(root: [u8]) -> [u8] { if root.ends_with("/") { root[..root.len() - 1] } else { root } }
+
+/// Go `RelativePathFromDirectory` and `RelativePathFromPath`: the path from `directory` to `path`, or `.None` if the
+/// roots differ.
+pub fn CaseSensitivity.relative_path_from_directory(c: CaseSensitivity, directory: [u8], path: [u8]) -> Option<Vec<u8>> {
+    let result = relative_path_from_normalized_paths(directory, path, c)
+    if get_encoded_root_length(result) != 0 { return .None }
+    .Some(result)
+}
+
+/// Go `RelativePathFromRelativeDirectory`.
+priv fn CaseSensitivity.relative_path_from_relative_directory(c: CaseSensitivity, directory: [u8], file_name: [u8]) -> Vec<u8> {
+    relative_path_from_normalized_paths(directory, file_name, c)
+}
+
+priv fn relative_path_from_normalized_paths(from: [u8], to: [u8], case_sensitivity: CaseSensitivity) -> Vec<u8> {
+    // Most paths are below the directory.
+    if from.starts_with("/") && !to.starts_with("//") && to.len() > from.len() && to.starts_with(from) && (from.ends_with("/") || to[from.len()] == '/') {
+        return without_slash(to[if from.ends_with("/") { from.len() } else { from.len() + 1 }..]).to_vec()
+    }
+    let from_components = path_components(from, get_root_length(from))
+    let to_components = path_components(to, get_root_length(to))
+    let c = case_sensitivity
+    if is_encoded_dynamic_file_name(from) || is_encoded_dynamic_file_name(to) {
+        from_components[0] = without_slash(from_components[0]).to_vec()
+        to_components[0] = without_slash(to_components[0]).to_vec()
+        if !from_components[0].view_of().eq(to_components[0]) { return to.to_vec() }
+        c = .CaseSensitive
+    }
+    get_path_from_path_components(relative_components(from_components, to_components, c))
+}
+
+/// The deepest directory that has all the files, in the spelling of the first.
+pub fn CaseSensitivity.common_directory_of_files(move c: CaseSensitivity, file_names: [Vec<u8>]) -> Vec<u8> {
+    let common: Vec<Vec<u8>> = []
+    for i in 0..file_names.len() {
+        let components = get_path_components(file_names[i])
+        core.drop_last(mut components)
+        if i == 0 {
+            common = components
+            continue
+        }
+        if is_encoded_dynamic_file_name(file_names[i]) || is_encoded_dynamic_file_name(get_path_from_path_components(common)) {
+            c = .CaseSensitive
+            common[0] = without_slash(common[0]).to_vec()
+            components[0] = without_slash(components[0]).to_vec()
+        }
+        let n = std.num.min(common.len(), components.len())
+        for j in 0..n {
+            if !c.canonicalize(common[j]).view_of().eq(c.canonicalize(components[j])) {
+                if j == 0 { return [] }
+                n = j
+                break
+            }
+        }
+        common.truncate(n)
+    }
+    get_path_from_path_components(common)
+}
+
+/// Go `ResolveFile` and `ResolveDirectory`: `path` from `directory`, rooted and normalized.
+pub fn resolve(directory: [u8], path: [u8]) -> Vec<u8> {
+    let result: Vec<u8> = Vec.with_capacity(directory.len() + path.len() + 1)
+    push_resolved(mut result, directory, path)
+    result
+}
+
+/// Like `resolve`, but appends to `result`.
+priv fn push_resolved(mut result: Vec<u8>, directory: [u8], path: [u8]) {
+    assert directory.len() > 0
+    if path.len() == 0 { return result.push_bytes(directory) }
+    assert_no_url_suffix(directory, path)
+    if !is_normalized_slashes_relative_path(path) { return result.push_bytes(to_rooted_path(path, directory)) }
+    // Walk up for `./` and `../` at the start, which most relative names have.
+    let up = directory
+    let rest = path
+    loop {
+        if rest.starts_with("./") {
+            rest = rest[2..]
+        } else if rest.starts_with("../") {
+            let parent = tspath.directory(up)
+            if parent.len() == up.len() { break }
+            up = parent
+            rest = rest[3..]
+        } else {
+            break
+        }
+    }
+    if can_append_path_without_normalization(rest) { return push_appended(mut result, up, rest) }
+    let resolved = get_normalized_absolute_path_from_normalized_slashes(append_path_to_directory(directory, path))
+    assert !has_rooted_url_suffix(resolved)
+    result.push_bytes(resolved)
+}
+
+/// Go `ResolveRelativeFile` and `ResolveRelativeDirectory`: like `resolve` for a path that is relative and normalized.
+pub fn resolve_relative(directory: [u8], path: [u8]) -> Vec<u8> {
+    assert directory.len() > 0
+    if path.len() == 0 { return directory.to_vec() }
+    assert_no_url_suffix(directory, path)
+    if is_parent_relative(path) || has_trailing_directory_separator(path) { return to_rooted_path(path, directory) }
+    append_path_to_directory(directory, path)
+}
+
+/// Go `TryResolveDirectory`: `.None` instead of a stop if the result would be a URL with a query or fragment.
+pub fn try_resolve_directory(directory: [u8], path: [u8]) -> Option<Vec<u8>> {
+    if has_rooted_url_suffix(path) || is_url_suffix(directory, path) { return .None }
+    .Some(resolve(directory, path))
+}
+
+priv fn can_append_path_without_normalization(path: [u8]) -> bool {
+    is_normalized_slashes_relative_path(path) && !has_relative_path_segment(path) && !has_trailing_directory_separator(path)
+}
+
+priv fn is_normalized_slashes_relative_path(path: [u8]) -> bool {
+    // `find_byte_opt` in this place takes up to 0.7% more instructions for a resolution.
+    path.len() > 0 && get_encoded_root_length(path) == 0 && path.find_byte(0, path.len(), '\\') == path.len()
+}
+
+priv fn append_path_to_directory(directory: [u8], path: [u8]) -> Vec<u8> {
+    let result: Vec<u8> = Vec.with_capacity(directory.len() + path.len() + 1)
+    push_appended(mut result, directory, path)
+    result
+}
+
+priv fn push_appended(mut result: Vec<u8>, directory: [u8], path: [u8]) {
+    result.push_bytes(directory)
+    if !has_trailing_directory_separator(directory) { result.push('/') }
+    result.push_bytes(path)
+}
+
+/// Go `ToRelativePath`.
+pub fn to_relative_path(path: [u8]) -> Vec<u8> {
+    assert get_encoded_root_length(path) == 0
+    normalize_path(path)
+}
+
+/// Go `RelativePath.IsParentRelative`.
+priv fn is_parent_relative(path: [u8]) -> bool { path.starts_with("..") && (path.len() == 2 || path[2] == '/') }
+
+/// The next directory on the way to the root, as in Go `ForEachAncestorDirectory`: `.None` after the root, and after
+/// `global_cache` if that is not empty.
+pub fn next_ancestor(directory: [u8], global_cache: [u8]) -> Option<[u8]> {
+    if global_cache.len() > 0 && directory.eq(global_cache) { return .None }
+    let parent = tspath.directory(directory)
+    if parent.len() == directory.len() { .None } else { .Some(parent) }
+}

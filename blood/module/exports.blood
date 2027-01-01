@@ -1,0 +1,274 @@
+namespace module
+
+pub fn Request.load_module_from_self_name_reference(r: Request, mut s: State) -> Option<Resolved> needs { std.os.Libc } {
+    let (scope, length) = r.get_package_scope_for_path(mut s, r.containing_directory)
+    let result = if scope.contents is .Some(p) { std.sync.Shared.with(p, { json => r.load_module_from_own_exports(mut s, json, r.containing_directory[..length]) }) } else { .None }
+    scope.release()
+    result
+}
+
+/// The rest of Go's `loadModuleFromSelfNameReference`.
+priv fn Request.load_module_from_own_exports(r: Request, mut s: State, json: packagejson.PackageJson, directory: [u8]) -> Option<Resolved> needs { std.os.Libc } {
+    if json.fields.exports.is_falsy() || !json.fields.name.valid { return .None }
+    let .Some(subpath) = subpath_of(r.name, json.fields.text(json.fields.name.value)) else { return .None }
+    // With `allowJs` and `declaration`, a package that imports itself should find its own JavaScript before the
+    // declarations made from it. Otherwise the lookup has two passes, as in `node_modules`, where types higher up win
+    // over untyped packages.
+    if r.options.get_allow_js() && !tspath.is_in_node_modules(r.containing_directory) { return r.load_module_from_exports(mut s, json, directory, s.extensions, subpath) }
+    let extensions = s.extensions
+    let found = r.load_module_from_exports(mut s, json, directory, extensions & (TYPE_SCRIPT | DECLARATION), subpath)
+    if found.is_some() { return found }
+    r.load_module_from_exports(mut s, json, directory, extensions & (JAVA_SCRIPT | JSON), subpath)
+}
+
+/// What follows the package name in a module name, after a `.`. `.None` if the module name doesn't start with the parts
+/// of the package name.
+priv fn subpath_of(name: [u8], package_name: [u8]) -> Option<Vec<u8>> {
+    let parts = tspath.get_path_components(name)
+    let name_parts = tspath.get_path_components(package_name)
+    if parts.len() < name_parts.len() { return .None }
+    for i in 0..name_parts.len() { if parts[i] != name_parts[i] { return .None } }
+    let subpath = b".".to_vec()
+    for i in name_parts.len()..parts.len() { subpath = tspath.combine_paths(subpath, parts[i]) }
+    .Some(subpath)
+}
+
+pub fn Request.load_module_from_imports(r: Request, mut s: State) -> Option<Resolved> needs { std.os.Libc } {
+    if r.name.eq("#") || r.name.starts_with("#/") && s.features & FEATURE_IMPORTS_PATTERN_ROOT == 0 {
+        s.tracer.write1(diagnostics.INVALID_IMPORT_SPECIFIER_0_HAS_NO_POSSIBLE_RESOLUTIONS, r.name)
+        return .None
+    }
+    let (scope, length) = r.get_package_scope_for_path(mut s, r.containing_directory)
+    let result: Option<Resolved> = .None
+    if scope.contents is .Some(p) {
+        let directory = r.containing_directory[..length]
+        result = std.sync.Shared.with(p, { json =>
+            if json.fields.imports.kind != .Object {
+                s.tracer.write1(diagnostics.X_PACKAGE_JSON_SCOPE_0_HAS_NO_IMPORTS_DEFINED, directory)
+                return .None
+            }
+            let found = r.load_module_from_exports_or_imports(mut s, s.extensions, r.name, json.fields.imports, json, directory, true)
+            if found.is_none() { s.tracer.write2(diagnostics.IMPORT_SPECIFIER_0_DOES_NOT_EXIST_IN_PACKAGE_JSON_SCOPE_AT_PATH_1, r.name, directory) }
+            found
+        })
+    } else {
+        s.tracer.write1(diagnostics.DIRECTORY_0_HAS_NO_CONTAINING_PACKAGE_JSON_SCOPE_IMPORTS_WILL_NOT_RESOLVE, r.containing_directory)
+    }
+    scope.release()
+    result
+}
+
+pub fn Request.load_module_from_exports(r: Request, mut s: State, json: packagejson.PackageJson, directory: [u8], extensions: u32, subpath: [u8]) -> Option<Resolved> needs { std.os.Libc } {
+    let exports = json.fields.exports
+    if exports.is_falsy() { return .None }
+    let kind = json.fields.object_kind(exports)
+    if subpath.eq(".") {
+        let main_export = packagejson.JsonValue.new_missing()
+        if exports.kind == .String || exports.kind == .Array || kind == .Conditions {
+            main_export = exports
+        } else if exports.kind == .Object {
+            if json.fields.get(exports, ".") is .Some(dot) { main_export = dot }
+        }
+        if main_export.is_present() {
+            let target = Target { value: main_export, is_imports: false, module_name: subpath, subpath: "", is_pattern: false, key: "." }
+            return r.load_module_from_target_export_or_import(mut s, extensions, json, directory, target)
+        }
+    } else if kind == .Subpaths {
+        let found = r.load_module_from_exports_or_imports(mut s, extensions, subpath, exports, json, directory, false)
+        if found.is_some() { return found }
+    }
+    s.tracer.write2(diagnostics.EXPORT_SPECIFIER_0_DOES_NOT_EXIST_IN_PACKAGE_JSON_SCOPE_AT_PATH_1, subpath, directory)
+    .None
+}
+
+/// A part of `exports` or `imports`, and how the module name led to it.
+@derive(Copy)
+priv struct Target {
+    priv value: packagejson.JsonValue
+    priv is_imports: bool
+    priv module_name: [u8]
+    priv subpath: [u8] // what takes the place of `*`, or is put at the end
+    priv is_pattern: bool
+    priv key: [u8]
+}
+
+priv fn Request.load_module_from_exports_or_imports(
+    r: Request,
+    mut s: State,
+    extensions: u32,
+    module_name: [u8],
+    table: packagejson.JsonValue,
+    json: packagejson.PackageJson,
+    directory: [u8],
+    is_imports: bool,
+) -> Option<Resolved> needs { std.os.Libc } {
+    if !module_name.ends_with("/") && module_name.count_byte('*') == 0 {
+        if json.fields.get(table, module_name) is .Some(value) {
+            let target = Target { value, is_imports, module_name, subpath: "", is_pattern: false, key: module_name }
+            return r.load_module_from_target_export_or_import(mut s, extensions, json, directory, target)
+        }
+    }
+    // Go sorts the keys and takes the first one that matches. No two keys that match are equal in that order.
+    let best: Option<u64> = .None
+    let trailers = s.features & FEATURE_EXPORTS_PATTERN_TRAILERS != 0
+    for i in 0..table.len() {
+        let key = json.fields.key_of(table, i)
+        if match_pattern_key(key, module_name, trailers).is_none() { continue }
+        if best is .Some(b) && compare_pattern_keys(json.fields.key_of(table, b), key) != .Greater { continue }
+        best = .Some(i)
+    }
+    let .Some(index) = best else { return .None }
+    let key = json.fields.key_of(table, index)
+    let (start, end, is_pattern) = core.unwrap(match_pattern_key(key, module_name, trailers))
+    let target = Target { value: json.fields.element(table, index), is_imports, module_name, subpath: module_name[start..end], is_pattern, key }
+    r.load_module_from_target_export_or_import(mut s, extensions, json, directory, target)
+}
+
+/// Where in `name` the part is that a key with a `*`, or with a `/` at its end, leaves open, and whether it is a
+/// pattern.
+priv fn match_pattern_key(key: [u8], name: [u8], trailers: bool) -> Option<(u64, u64, bool)> {
+    let stars = key.count_byte('*')
+    if stars != 1 && !key.ends_with("/") { return .None }
+    let star = key.find_byte(0, key.len(), '*')
+    // Go stops with an error if the parts around the star overlap in the name, as in `./a*a` for `./a`.
+    if trailers && star + 1 < key.len() && name.len() + 1 >= key.len() && name.starts_with(key[..star]) && name.ends_with(key[star + 1..]) {
+        return .Some((star, name.len() + star + 1 - key.len(), true))
+    }
+    if key.ends_with("*") && name.starts_with(key[..key.len() - 1]) { return .Some((key.len() - 1, name.len(), true)) }
+    if name.starts_with(key) { return .Some((key.len(), name.len(), false)) }
+    .None
+}
+
+priv fn trace_invalid_target(mut s: State, directory: [u8], target: Target) {
+    s.tracer.write2(diagnostics.X_PACKAGE_JSON_SCOPE_0_HAS_INVALID_TYPE_FOR_TARGET_OF_SPECIFIER_1, directory, target.module_name)
+}
+
+priv fn Request.load_module_from_target_export_or_import(r: Request, mut s: State, extensions: u32, json: packagejson.PackageJson, directory: [u8], target: Target) -> Option<Resolved> needs { std.os.Libc } {
+    let value = target.value
+    match value.kind {
+        .String => return r.load_module_from_target_string(mut s, extensions, json, directory, target),
+        .Object => {
+            s.tracer.write(diagnostics.ENTERING_CONDITIONAL_EXPORTS)
+            for i in 0..value.len() {
+                let condition = json.fields.key_of(value, i)
+                if !r.condition_matches(condition) {
+                    s.tracer.write1(diagnostics.SAW_NON_MATCHING_CONDITION_0, condition)
+                    continue
+                }
+                s.tracer.write2(diagnostics.MATCHED_0_CONDITION_1, if target.is_imports { "imports" } else { "exports" }, condition)
+                let inner = Target { value: json.fields.element(value, i), ..target }
+                let found = r.load_module_from_target_export_or_import(mut s, extensions, json, directory, inner)
+                if found.is_some() {
+                    if is_resolved(found) { s.tracer.write1(diagnostics.RESOLVED_UNDER_CONDITION_0, condition) }
+                    s.tracer.write(diagnostics.EXITING_CONDITIONAL_EXPORTS)
+                    return found
+                }
+                s.tracer.write1(diagnostics.FAILED_TO_RESOLVE_UNDER_CONDITION_0, condition)
+            }
+            s.tracer.write(diagnostics.EXITING_CONDITIONAL_EXPORTS)
+            return .None
+        }
+        .Array => {
+            if value.len() == 0 {
+                trace_invalid_target(mut s, directory, target)
+                return .None
+            }
+            for i in 0..value.len() {
+                let inner = Target { value: json.fields.element(value, i), ..target }
+                let found = r.load_module_from_target_export_or_import(mut s, extensions, json, directory, inner)
+                if found.is_some() { return found }
+            }
+        }
+        .Null => {
+            s.tracer.write2(diagnostics.X_PACKAGE_JSON_SCOPE_0_EXPLICITLY_MAPS_SPECIFIER_1_TO_NULL, directory, target.module_name)
+            return .Some(Resolved {})
+        }
+        _ => ()
+    }
+    trace_invalid_target(mut s, directory, target)
+    .None
+}
+
+/// The first case of Go's `loadModuleFromTargetExportOrImport`.
+priv fn Request.load_module_from_target_string(r: Request, mut s: State, extensions: u32, json: packagejson.PackageJson, directory: [u8], target: Target) -> Option<Resolved> needs { std.os.Libc } {
+    let text = json.fields.string_of(target.value)
+    if !target.is_pattern && target.subpath.len() > 0 && !text.ends_with("/") {
+        trace_invalid_target(mut s, directory, target)
+        return .None
+    }
+    let kind = if target.is_imports { "imports" } else { "exports" }
+    if !text.starts_with("./") {
+        if !target.is_imports || text.starts_with("../") || text.starts_with("/") || tspath.is_rooted_disk_path(text) {
+            trace_invalid_target(mut s, directory, target)
+            return .None
+        }
+        // An import may lead to another package.
+        let name = target.fill(text)
+        if s.tracer.on {
+            s.tracer.write3(diagnostics.USING_0_SUBPATH_1_WITH_TARGET_2, kind, target.key, name)
+            s.tracer.write2(diagnostics.RESOLVING_MODULE_0_FROM_1, name, tspath.ensure_trailing_directory_separator(directory))
+        }
+        let inner = Request { name: name.view_of(), containing_directory: directory, containing_directory_has_trailing_separator: true, ..r }
+        let found = inner.resolve_node_like(mut s)
+        if !found.is_resolved() { return .None }
+        return .Some(Resolved {
+            path: move found.resolved_file_name,
+            extension: move found.extension,
+            package_id: move found.package_id,
+            original_path: move found.original_path,
+            resolved_using_ts_extension: found.resolved_using_ts_extension,
+        })
+    }
+    if has_forbidden_part(text, true) || has_forbidden_part(target.subpath, false) {
+        trace_invalid_target(mut s, directory, target)
+        return .None
+    }
+    let target_path = target.fill(text)
+    s.tracer.write3(diagnostics.USING_0_SUBPATH_1_WITH_TARGET_2, kind, target.key, target_path)
+    let final_path = resolution_candidate_from_directory_path(directory, target_path)
+    let found = r.try_load_input_file_for_path(mut s, final_path, target.subpath, directory, target.is_imports)
+    if found.is_none() { found = r.load_file_name_from_package_json_field(mut s, extensions, final_path, text) }
+    let .Some(f) = move found else { return .None }
+    f.package_id = r.get_package_id(mut s, f.path, json, directory)
+    .Some(f)
+}
+
+/// The target with the open part of the module name in its place.
+priv fn Target.fill(t: Target, text: [u8]) -> Vec<u8> {
+    if !t.is_pattern {
+        let result = text.to_vec()
+        result.push_bytes(t.subpath)
+        return result
+    }
+    let result: Vec<u8> = []
+    push_replaced(mut result, text, t.subpath, text.len())
+    result
+}
+
+/// Go `strings.Replace` of `*`, at most `count` times.
+priv fn push_replaced(mut result: Vec<u8>, text: [u8], replacement: [u8], count: u64) {
+    let start: u64 = 0
+    for _ in 0..count {
+        let star = text.find_byte(start, text.len(), '*')
+        if star == text.len() { break }
+        result.push_bytes(text[start..star])
+        result.push_bytes(replacement)
+        start = star + 1
+    }
+    result.push_bytes(text[start..])
+}
+
+/// Whether a path has a part `.`, `..` or `node_modules` after its root. `skip_first` leaves out the first part, which
+/// is the `.` of a target.
+priv fn has_forbidden_part(path: [u8], skip_first: bool) -> bool {
+    if path.count_byte('\\') > 0 { return has_forbidden_part(tspath.normalize_slashes(path), skip_first) }
+    let start = tspath.get_root_length(path) // even `./x://host/` is one
+    if skip_first { start = std.num.min(path.find_byte(start, path.len(), '/') + 1, path.len()) }
+    loop {
+        let end = path.find_byte(start, path.len(), '/')
+        let part = path[start..end]
+        if part.eq(".") || part.eq("..") || part.eq("node_modules") { return true }
+        if end == path.len() { return false }
+        start = end + 1
+    }
+}

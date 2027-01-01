@@ -1,0 +1,341 @@
+/// Go `program.go`: loads the files of a project and answers questions about them.
+namespace program
+
+/// Go `ProgramOptions`. The program takes the handles.
+pub struct Options {
+    pub host: CompilerHost
+    pub config: std.sync.Shared<tsoptions.ParsedCommandLine>
+    /// Loads the sources of referenced projects instead of their declaration files, as editors do.
+    pub use_source_of_project_reference: bool = false
+    pub single_threaded: core.Tristate = .Unknown // before the option of the config
+    pub threads: u32 = 4 // that load files, with the one that calls
+    pub typings_location: Vec<u8> = []
+    pub project_name: Vec<u8> = []
+    /// Resolves no names, but collects what emit needs of the imports.
+    pub skip_module_resolution: bool = false
+}
+
+/// Go `Program`, with Go's `processedFiles`. A program can be read on any number of threads.
+pub struct Program {
+    pub host: CompilerHost
+    pub config: std.sync.Shared<tsoptions.ParsedCommandLine>
+    pub mapper: std.sync.Shared<ProjectReferenceFileMapper>
+    pub resolution_fs: std.sync.Shared<vfs.FS> // what the resolver reads
+    pub resolver: module.Resolver
+    pub ids: ast.IdSpace // for the `Ast`s of checkers
+    pub spare_ids: Vec<ast.IdRange> = [] // of trees that an update replaced
+    pub case_sensitivity: tspath.CaseSensitivity
+    pub single_threaded: bool
+    pub threads: u32
+    pub skip_module_resolution: bool
+
+    pub names: Names
+    pub trees: Vec<ast.Ast>
+    pub made: Vec<Made> // the lists of each thread that loaded files, without its trees
+    /// The library files and then the others, in the order of Go.
+    pub files: Vec<File>
+    pub lib_file_count: u64
+    pub paths: Vec<PathInfo>
+    pub redirects: Vec<RedirectsFile>
+    pub reasons: Vec<IncludeReason>
+    pub processing_diagnostics: Vec<ProcessingDiagnostic>
+    pub traces: Vec<diagnostics.Trace>
+    pub type_directives: ast.Run // the resolutions of the automatic ones in `made[directives_worker]`
+    pub directives_worker: Option<std.NonMaxU32>
+    pub libs: Vec<Option<LibFile>> // for each of `bundled.LIB_NAMES` that something asked for
+    priv program_diagnostics: Vec<ast.FileDiagnostic> = [] // from the checks of the options
+    pub include_diagnostics: Vec<ast.FileDiagnostic> = [] // from loading the files, each once and in their order
+    pub content_mapper_projects: ContentMapperProjects
+    priv content_mapper_diagnostics: Vec<ast.FileDiagnostic> // mappers that can't be used
+    priv content_mapper_option_diagnostics: Vec<ast.FileDiagnostic> = []
+    /// Go `getContentMapperModuleFormatDiagnostic` for each file
+    pub content_mapper_format_diagnostics: Vec<ast.FileDiagnostic> = []
+    pub has_emit_blocking_diagnostics: core.ByteMap<()> = core.ByteMap.new<()>() // path keys of outputs
+}
+
+/// Go `NewProgram` with `processAllProgramFiles`. Call it on a thread with `STACK_BYTES`.
+pub fn Program.new(move options: Options) -> Program needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads, std.tasks.Tasks } {
+    let Options { host, config, use_source_of_project_reference, single_threaded, threads, typings_location, project_name, skip_module_resolution } = move options
+    let case_sensitivity = std.sync.Shared.with(host.fs, { fs => fs.case_sensitivity() })
+    let one_thread = std.sync.Shared.with(config, { c => single_threaded.default_if_unknown(c.compiler_options.single_threaded) }) == .True
+    let thread_count = if one_thread { 1 } else { std.num.max(threads, 1) }
+    let mapper = std.sync.Shared.with(config, { c =>
+        let use_source = use_source_of_project_reference && c.compiler_options.disable_source_of_project_reference_redirect != .True
+        std.sync.Shared.new(ProjectReferenceFileMapper.new(c, use_source, host, thread_count))
+    })
+    let fakes = std.sync.Shared.with(mapper, { m => m.fakes_declaration_files() })
+    let resolution_fs = if fakes { std.sync.Shared.new(ProjectReferenceDtsFakingFS.new(host.fs, mapper).cached()) } else { std.sync.Shared.share(host.fs) }
+    let loader = std.sync.Shared.with(config, { c => std.sync.Shared.with(mapper, { m =>
+        let o = c.compiler_options
+        // Only editors load the sources of referenced projects.
+        let projects = ContentMapperProjects.new(host.content_mapper_host, c, m, use_source_of_project_reference)
+        Loader {
+            host: host.share(),
+            config: std.sync.Shared.share(config),
+            mapper: std.sync.Shared.share(mapper),
+            resolution_fs: std.sync.Shared.share(resolution_fs),
+            resolver: new_resolver(c, m, typings_location, project_name, thread_count),
+            ids: ast.IdSpace.new(),
+            board: std.sync.Mutex.new(Board { busy: 1 }),
+            wake: std.sync.Semaphore.new(0),
+            skip_module_resolution,
+            // A trace shows what is in a cache, so its order matters.
+            loads_ahead: thread_count > 1 && o.trace_resolution != .True,
+            max_depth: if o.max_node_module_js_depth is .Some(depth) { std.num.max(depth, 0).to_u32() } else { 0 },
+            case_sensitivity,
+            supported_extensions: tsoptions.get_supported_extensions(o, c.content_mapper_extensions()),
+            supported_extensions_with_json: all_extensions(o, c.content_mapper_extensions()),
+            mappers: loader_mappers(c, m, projects),
+            projects: move projects,
+            reference_extensions: [m.with_config(i.to_u32(), { r => all_extensions(r.compiler_options, r.content_mapper_extensions()) }) ?? [] for i in 0..m.configs.len()],
+        }
+    }) })
+    host.release()
+    std.sync.Shared.release(move config)
+    std.sync.Shared.release_with(move mapper, { move m => m.release() })
+    std.sync.Shared.release_with(move resolution_fs, { move f => f.release() })
+    load(std.sync.Shared.new(move loader), thread_count, one_thread)
+}
+
+priv fn new_resolver(c: tsoptions.ParsedCommandLine, m: ProjectReferenceFileMapper, typings_location: [u8], project_name: [u8], threads: u32) -> module.Resolver {
+    let (project_reference_sources, project_reference_extensions) = m.content_mapped_sources()
+    module.Resolver.new(module.ResolverOptions {
+        options: module.ResolutionOptions.new(c.compiler_options.clone()),
+        base_directory: c.base_directory().to_vec(),
+        typings_location: typings_location.to_vec(),
+        project_name: project_name.to_vec(),
+        content_mappers: module.ContentMapperResolution {
+            extensions: c.content_mapper_extensions(),
+            file_matcher: if c.content_mappers().is_empty() { .None } else { .Some(c.content_mapper_file_matcher().to_owned()) },
+            project_reference_sources,
+            project_reference_extensions,
+        },
+        project_references: m.resolved_project_references(),
+        threads,
+    })
+}
+
+priv fn load(move shared: std.sync.Shared<Loader>, thread_count: u32, single_threaded: bool) -> Program needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } {
+    let made: Vec<Made> = []
+    let assembly = Assembly {}
+    let processed = ProcessedFiles {}
+
+    std.sync.Shared.with(shared, { l => l.with_session({ s =>
+        std.sync.Mutex.with(l.board, { mut b => b.mapper_failures = Vec.filled(l.mappers.len(), 0u32) })
+        assembly.mappers.failures = Vec.filled(l.mappers.len(), 0u32)
+        let w = Worker.new(l, 0)
+        let roots = assembly.add_root_tasks(s, mut w)
+        let others: Vec<Made> = []
+        if l.loads_ahead && roots.count > 0 {
+            let threads: Vec<std.sys.Thread<Made>> = Vec.new_linear()
+            let has_helpers = false
+            loop {
+                if !has_helpers && l.has_several_waiting() {
+                    has_helpers = true
+                    start_helpers(shared, thread_count - 1, mut threads)
+                }
+                if assembly.needs_directives() {
+                    let loaded = w.out.resolve_automatic_type_directives(s)
+                    assembly.directives = .Some(assembly.add_loaded(loaded.clone()))
+                    l.claim_references(loaded.references.of(w.out.made.references), .None)
+                    continue
+                }
+                let .Some(request) = l.next_request() else { break }
+                w.load_request(s, request)
+            }
+            others = join_helpers(move threads)
+            let own = std.mem.take(mut w.out.made.results)
+            assembly.add_results(own)
+            for other in others { assembly.add_results(other.results) }
+        }
+        w.is_ahead = false
+        assembly.start(s, roots, 0)
+        assembly.run(s, mut w, others)
+        w.put_away_trees()
+        let names = std.sync.Mutex.with(l.board, { mut b => std.mem.replace(mut b.names, Names.new()) })
+        processed = assembly.collect_files(s, names, mut w.out.reader, w.out.made, others, roots)
+        sort_libs(mut processed.lib_files, names, l.host.default_library_path)
+        // Go prints them after those of all files.
+        w.out.lib_traces.sort_by { a, b => std.bytes.cmp(a.importer, b.importer) }
+        for lib in w.out.lib_traces { processed.traces.append_cloned(lib.traces) }
+        std.sync.Mutex.with(l.board, { mut b => std.mem.swap(mut b.names, mut names) })
+
+        made.push(w.finish())
+        made.append_move(others)
+    }) })
+
+    let loader = match std.sync.Shared.try_unwrap(move shared) {
+        .Ok(l) => move l
+        .Err(still_shared) => {
+            std.sync.Shared.release_with(move still_shared, { move l => l.release() })
+            return core.unreachable() // all helpers are done
+        }
+    }
+    let Loader { host, config, mapper, resolution_fs, resolver, board, ids, case_sensitivity, skip_module_resolution, projects, .. } = move loader
+    let Board { names, .. } = std.sync.Mutex.into_inner(move board)
+    let ProcessedFiles { files, lib_files, paths, redirects, processing_diagnostics, traces, type_directives, directives_worker, .. } = processed
+
+    // The trees of all threads in one list.
+    let trees: Vec<ast.Ast> = []
+    let first_tree: Vec<u32> = []
+    let libs: Vec<Option<LibFile>> = std.mem.take(mut made[0].libs)
+    for k in 0..made.len() {
+        for i in 0..made[k].libs.len() { if libs[i].is_none() { libs[i] = made[k].libs[i] } }
+        first_tree.push(trees.len().to_u32())
+        trees.append_move(std.mem.take(mut made[k].trees))
+        made[k].libs = []
+        made[k].references = []
+        made[k].diagnostics = []
+        made[k].traces = []
+        made[k].results = []
+        made[k].supplementals = []
+        made[k].failures = []
+    }
+    let lib_file_count = lib_files.len()
+    let all = lib_files
+    all.append_cloned(files)
+    for i in 0..all.len() {
+        all[i].tree += first_tree[all[i].worker.to_u64()]
+        paths[all[i].path.to_u64()].file = std.NonMaxU32.new(i.to_u32())
+    }
+    for r in mut redirects {
+        r.index += lib_file_count.to_u32()
+        paths[r.path.to_u64()].file = paths[r.target.to_u64()].file
+    }
+    let p = Program {
+        host, config, mapper, resolution_fs, resolver, ids, case_sensitivity, single_threaded, threads: thread_count, skip_module_resolution,
+        names, trees, made, files: all, lib_file_count, paths, redirects, reasons: assembly.reasons, processing_diagnostics, traces, type_directives, directives_worker, libs,
+        content_mapper_projects: move projects, content_mapper_diagnostics: assembly.mappers.diagnostics,
+    }
+    let checks = OptionChecks {}
+    let (include_diagnostics, option_diagnostics, format_diagnostics) = p.open({ o =>
+        checks.verify_compiler_options(o)
+        checks.processing.append_cloned(p.processing_diagnostics)
+        (o.include_diagnostics(checks.processing), o.content_mapper_option_diagnostics(), o.content_mapper_format_diagnostics())
+    })
+    p.content_mapper_option_diagnostics = option_diagnostics
+    p.content_mapper_format_diagnostics = format_diagnostics
+    let OptionChecks { diagnostics: found, processing, blocked, .. } = checks
+    p.program_diagnostics = found
+    p.processing_diagnostics = processing
+    p.has_emit_blocking_diagnostics = blocked
+    p.include_diagnostics = include_diagnostics
+    move p
+}
+
+/// The tasks for the root files, the library files of the options and the automatic type directives.
+priv fn Assembly.add_root_tasks(mut a: Assembly, s: Session, mut w: Worker) -> ast.Run needs { std.os.Libc } {
+    let root_files = s.config.file_names
+    let options = s.config.compiler_options
+    for index in 0..root_files.len() {
+        let reason = a.add_reason(IncludeReason { kind: .RootFile, index: index.to_u32() })
+        match s.get_source_file_from_reference(root_files[index].clone(), s.config.root_file_name_for_diagnostic(index)) {
+            .File(found) => a.tasks.push(Task { file: s.intern_name(found), reason: .Some(reason) })
+            .Refused(explanation) => {
+                a.failed_lookups.push((a.tasks.len().to_u32(), explanation))
+                a.tasks.push(Task { file: s.intern_name(root_files[index]), reason: .Some(reason), failed_lookup: true })
+            }
+        }
+    }
+    if root_files.len() > 0 && options.no_lib != .True {
+        if options.lib is .Some(libs) {
+            for index in 0..libs.len() {
+                if tsoptions.get_lib_file_name(libs[index]) is .Some(name) { a.add_lib_task(s, mut w, name, IncludeReason { kind: .LibFile, index: index.to_u32() }) }
+            }
+        } else {
+            a.add_lib_task(s, mut w, tsoptions.get_default_lib_file_name(options), IncludeReason { kind: .LibFile, is_default_lib: true })
+        }
+    }
+    if root_files.len() > 0 && !s.loader.skip_module_resolution {
+        let file = s.intern_name(tspath.resolve(s.config.base_directory(), module.INFERRED_TYPES_CONTAINING_FILE))
+        a.tasks.push(Task { file, reason: .None, is_for_automatic_type_directive: true })
+    }
+    if s.loader.loads_ahead {
+        std.sync.Mutex.with(s.loader.board, { mut b =>
+            for task in a.tasks {
+                if !task.failed_lookup && !task.is_for_automatic_type_directive { b.claim(task.file, task.lib.is_some(), 0) }
+            }
+        })
+    }
+    ast.Run { start: 0, count: a.tasks.len().to_u32() }
+}
+
+priv fn Assembly.add_lib_task(mut a: Assembly, s: Session, mut w: Worker, name: str, reason: IncludeReason) needs { std.os.Libc } {
+    let lib = lib_number(name)
+    let reason_number = a.add_reason(reason)
+    let file = w.out.path_for_lib_file(s, lib).file
+    a.tasks.push(Task { file, reason: .Some(reason_number), lib: std.NonMaxU32.new(lib) })
+}
+
+/// Whether there is a task for automatic type directives and nobody has done its work.
+priv fn Assembly.needs_directives(a: Assembly) -> bool {
+    a.directives.is_none() && a.tasks[a.tasks.len() - 1].is_for_automatic_type_directive
+}
+
+pub fn Program.path_key_of(p: Program, file: File) -> [u8] { p.names.paths.key_at(file.path.to_u64()) }
+
+/// The path key that decides which project a file belongs to: for a supplemental file of a content mapper that of the
+/// file it was made from.
+pub fn Program.owner_path_of(p: Program, file: File) -> [u8] {
+    let path: u32 = file.owner ?? file.path
+    p.names.paths.key_at(path.to_u64())
+}
+
+/// Go `getModuleFormatFileName`.
+pub fn Program.format_name_of(p: Program, file: File) -> [u8] {
+    let a = p.tree_of(file)
+    format_name(a, a.file(file.root), p.name_of(file.file))
+}
+
+/// The number of a path, if the program has heard of it.
+pub fn Program.path_number(p: Program, path_key: [u8]) -> Option<u32> {
+    let number = p.names.paths.find(path_key)?
+    .Some(number.to_u32())
+}
+
+/// Whether Go's `GetSourceFileByPath` finds a file.
+pub fn Program.has_file(p: Program, path_key: [u8]) -> bool {
+    p.path_number(path_key) is .Some(path) && p.paths[path.to_u64()].file.is_some()
+}
+
+/// Go `IsSourceFileFromExternalLibrary`.
+pub fn Program.is_source_file_from_external_library(p: Program, file: File) -> bool { p.paths[file.path.to_u64()].was_found_searching_node_modules }
+
+/// Go `GetImpliedNodeFormatForEmit`.
+pub fn OpenProgram.get_implied_node_format_for_emit(o: OpenProgram, file: File) -> core.ModuleKind {
+    let kind = o.config.compiler_options.get_emit_module_kind()
+    if o.mapper.get_redirect_for_resolution(o.program.owner_path_of(file)) is .Some(source) {
+        kind = o.mapper.with_config(o.mapper.sources[source.to_u64()].config, { c => c.compiler_options.get_emit_module_kind() }) ?? kind
+    }
+    ast.get_implied_node_format_for_emit(o.program.format_name_of(file), kind, file.meta)
+}
+
+/// Go `GetProgramDiagnostics`.
+pub fn Program.get_program_diagnostics(p: Program) -> Vec<ast.FileDiagnostic> {
+    let result = p.program_diagnostics.clone()
+    result.append_cloned(p.content_mapper_diagnostics)
+    result.append_cloned(p.content_mapper_option_diagnostics)
+    for d in p.include_diagnostics { if d.file.is_empty() { result.push(d.clone()) } }
+    ast.sort_and_deduplicate_diagnostics(result)
+}
+
+/// Go `GetOptionsDiagnostics`: all errors without a place, and those in a config file.
+pub fn OpenProgram.get_options_diagnostics(o: OpenProgram) -> Vec<ast.FileDiagnostic> {
+    let names: Vec<Vec<u8>> = [o.config.config_name().to_vec()]
+    for step in o.mapper.resolved_references() { let _ = o.mapper.with_config(step.config, { c => names.push(c.config_name().to_vec()) }) }
+    names.retain { name => name.len() > 0 }
+    let result = o.program.get_program_diagnostics()
+    result.retain { d => d.file.is_empty() || names.contains(d.file) }
+    for d in o.program.include_diagnostics { if d.file.len() > 0 && names.contains(d.file) { result.push(d.clone()) } }
+    ast.sort_and_deduplicate_diagnostics(result)
+}
+
+pub fn Program.release(move p: Program) needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
+    let Program { host, config, mapper, resolution_fs, resolver, content_mapper_projects, .. } = move p
+    content_mapper_projects.release()
+    host.release()
+    std.sync.Shared.release(move config)
+    std.sync.Shared.release_with(move mapper, { move m => m.release() })
+    std.sync.Shared.release_with(move resolution_fs, { move f => f.release() })
+    resolver.release()
+}

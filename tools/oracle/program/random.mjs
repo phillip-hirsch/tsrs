@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { random } from "../../lib/cli.mjs";
+import { withMarks } from "../blood.mjs";
 
 const ROOT = "/w";
 const NAMES = ["a", "b", "index", "util", "Main", "types"];
@@ -257,8 +258,10 @@ function edits(r, files, projects) {
 /// `inMemory` is false for projects that go on a disk. Their links can lead in circles, and there are no edits.
 export function randomScenarios(seed, count, inMemory = true) {
     const r = random(seed);
-    return Array.from({ length: count }, (_, i) => {
-        const { files, projects } = project(r, inMemory);
+    // A fifth of them comes on top and has files with a byte order mark.
+    return Array.from({ length: Math.ceil(count * 1.25) }, (_, i) => {
+        const { files: plain, projects } = project(r, inMemory);
+        const files = i < count ? plain : withMarks(plain, r);
         const caseSensitive = inMemory && some(r, 0.5);
         const given = { name: `random ${seed} ${i}`, cwd: `${ROOT}/p0`, caseSensitive, smallLibs: true, files: caseSensitive ? files : once(files), args: [], useSource: some(r, 0.4) };
         const changes = inMemory && some(r, 0.3) ? edits(r, given.files, projects) : [];

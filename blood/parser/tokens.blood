@@ -1,0 +1,208 @@
+namespace parser
+
+priv fn token_is_identifier_or_keyword(token: ast.Kind) -> bool { token >= .Identifier }
+
+priv fn token_is_identifier_or_keyword_or_greater_than(token: ast.Kind) -> bool {
+    token == .GreaterThanToken || token_is_identifier_or_keyword(token)
+}
+
+priv fn is_keyword_or_punctuation(token: ast.Kind) -> bool { ast.is_keyword_kind(token) || ast.is_punctuation_kind(token) }
+
+@cold
+pub fn Parser.parse_error_at(mut p: Parser, pos: u32, end: u32, message: diagnostics.Message, args: [str]) {
+    p.parse_error_at_range(core.new_text_range(pos, end), message, args)
+}
+
+@cold
+pub fn Parser.parse_error_at_current_token(mut p: Parser, message: diagnostics.Message, args: [str]) {
+    let loc = p.scanner.token_range()
+    p.parse_error_at_range(loc, message, args)
+}
+
+pub fn Parser.next_token(mut p: Parser) -> ast.Kind {
+    // if the keyword had an escape
+    if (p.scanner.has_unicode_escape() || p.scanner.has_extended_unicode_escape()) && ast.is_keyword(p.token) {
+        p.report_keyword_with_escape()
+    }
+    p.token = p.scanner.scan(p.ast.padded_source(p.file_text))
+    p.report_scan_errors()
+    p.token
+}
+
+// Out of line so that next_token stays small (it runs once per token).
+@cold
+priv fn Parser.report_keyword_with_escape(mut p: Parser) {
+    // issue a parse error for the escape
+    p.parse_error_at_current_token(diagnostics.KEYWORDS_CANNOT_CONTAIN_ESCAPE_CHARACTERS, [])
+}
+
+pub fn Parser.next_token_without_check(mut p: Parser) {
+    p.token = p.scanner.scan(p.ast.padded_source(p.file_text))
+    p.report_scan_errors()
+}
+
+pub fn Parser.next_token_jsdoc(mut p: Parser) -> ast.Kind {
+    p.token = p.scanner.scan_jsdoc_token(p.ast.padded_source(p.file_text))
+    p.report_scan_errors()
+    p.token
+}
+
+pub fn Parser.next_jsdoc_comment_text_token(mut p: Parser, in_backticks: bool) -> ast.Kind {
+    p.token = p.scanner.scan_jsdoc_comment_text_token(p.ast.padded_source(p.file_text), in_backticks)
+    p.report_scan_errors()
+    p.token
+}
+
+pub fn Parser.has_preceding_line_break(p: Parser) -> bool { p.scanner.has_preceding_line_break() }
+
+pub fn Parser.parse_expected_jsdoc(mut p: Parser, kind: ast.Kind) {
+    if p.token == kind {
+        p.next_token_jsdoc()
+        return
+    }
+    assert(is_keyword_or_punctuation(kind))
+    p.parse_error_at_current_token(diagnostics.X_0_EXPECTED, [scanner.token_to_string(kind)])
+}
+
+pub fn Parser.parse_expected_matching_brackets(
+    mut p: Parser,
+    open_kind: ast.Kind,
+    close_kind: ast.Kind,
+    open_parsed: bool,
+    open_position: u32
+) {
+    if p.token == close_kind {
+        p.next_token()
+        return
+    }
+    p.report_unmatched_bracket(open_kind, close_kind, open_parsed, open_position)
+}
+
+@cold
+priv fn Parser.report_unmatched_bracket(
+    mut p: Parser,
+    open_kind: ast.Kind,
+    close_kind: ast.Kind,
+    open_parsed: bool,
+    open_position: u32
+) {
+    let n = p.diagnostics.len()
+    p.parse_error_at_current_token(diagnostics.X_0_EXPECTED, [scanner.token_to_string(close_kind)])
+    if !open_parsed { return }
+    if p.diagnostics.len() > n {
+        let related = ast.new_diagnostic(core.new_text_range(open_position, open_position),
+            diagnostics.THE_PARSER_EXPECTED_TO_FIND_A_1_TO_MATCH_THE_0_TOKEN_HERE,
+            [scanner.token_to_string(open_kind), scanner.token_to_string(close_kind)],
+        )
+        p.add_related_info(related)
+    }
+}
+
+pub fn Parser.parse_optional(mut p: Parser, token: ast.Kind) -> bool {
+    if p.token == token {
+        p.next_token()
+        return true
+    }
+    false
+}
+
+pub fn Parser.parse_expected(mut p: Parser, kind: ast.Kind) -> bool {
+    p.parse_expected_with_diagnostic(kind, .None, true)
+}
+
+pub fn Parser.parse_expected_without_advancing(mut p: Parser, kind: ast.Kind) -> bool {
+    p.parse_expected_with_diagnostic(kind, .None, false)
+}
+
+pub fn Parser.parse_expected_with_diagnostic(
+    mut p: Parser,
+    kind: ast.Kind,
+    message: Option<diagnostics.Message>,
+    should_advance: bool
+) -> bool {
+    if p.token == kind {
+        if should_advance { p.next_token() }
+        return true
+    }
+    p.report_expected(kind, message)
+}
+
+@cold
+priv fn Parser.report_expected(mut p: Parser, kind: ast.Kind, message: Option<diagnostics.Message>) -> bool {
+    // Report specific message if provided with one.  Otherwise, report generic fallback message.
+    if message is .Some(given) {
+        p.parse_error_at_current_token(given, [])
+    } else {
+        p.parse_error_at_current_token(diagnostics.X_0_EXPECTED, [scanner.token_to_string(kind)])
+    }
+    false
+}
+
+pub fn Parser.parse_token_node(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let kind = p.token
+    p.next_token()
+    let loc = core.new_text_range(pos, p.node_pos())
+    p.ast.new_finished_token(kind, loc, p.take_node_flags())
+}
+
+pub fn Parser.parse_expected_token(mut p: Parser, kind: ast.Kind) -> ast.NodeId {
+    if p.parse_optional_token(kind) is .Some(token) {
+        token
+    } else {
+        p.parse_error_at_current_token(diagnostics.X_0_EXPECTED, [scanner.token_to_string(kind)])
+        let token = p.ast.new_token(kind)
+        let pos = p.node_pos()
+        p.finish_node(token, pos)
+    }
+}
+
+pub fn Parser.parse_optional_token(mut p: Parser, kind: ast.Kind) -> Option<ast.NodeId> {
+    if p.token == kind { return .Some(p.parse_token_node()) }
+    .None
+}
+
+pub fn Parser.parse_expected_token_jsdoc(mut p: Parser, kind: ast.Kind) -> ast.NodeId {
+    if p.parse_optional_token_jsdoc(kind) is .Some(optional) {
+        optional
+    } else {
+        assert(is_keyword_or_punctuation(kind))
+        p.parse_error_at_current_token(diagnostics.X_0_EXPECTED, [scanner.token_to_string(kind)])
+        let token = p.ast.new_token(kind)
+        let pos = p.node_pos()
+        p.finish_node(token, pos)
+    }
+}
+
+priv fn Parser.parse_optional_token_jsdoc(mut p: Parser, kind: ast.Kind) -> Option<ast.NodeId> {
+    if p.token == kind { return .Some(p.parse_token_node()) }
+    .None
+}
+
+@inline
+pub fn Parser.re_scan_less_than_token(mut p: Parser) -> ast.Kind {
+    p.token = p.scanner.re_scan_less_than_token()
+    p.report_scan_errors()
+    p.token
+}
+
+@inline
+pub fn Parser.re_scan_greater_than_token(mut p: Parser) -> ast.Kind {
+    p.take_over_token()
+    if p.token != .GreaterThanToken { return p.token }
+    p.token = p.scanner.re_scan_greater_than_token(p.ast.padded_source(p.file_text))
+    p.report_scan_errors()
+    p.token
+}
+
+pub fn Parser.re_scan_slash_token(mut p: Parser) -> ast.Kind {
+    p.token = p.scanner.re_scan_slash_token(p.ast.padded_source(p.file_text), false)
+    p.report_scan_errors()
+    p.token
+}
+
+pub fn Parser.re_scan_template_token(mut p: Parser, is_tagged_template: bool) -> ast.Kind {
+    p.token = p.scanner.re_scan_template_token(p.ast.padded_source(p.file_text), is_tagged_template)
+    p.report_scan_errors()
+    p.token
+}

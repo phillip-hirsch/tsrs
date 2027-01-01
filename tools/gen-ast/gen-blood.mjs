@@ -4,13 +4,14 @@
 //
 // Usage: node tools/gen-ast/gen-blood.mjs [--check]     --check fails when a file would change
 //
-// A Blood node is a fixed header plus a run of `u32` slots in `Ast.words` (blood/PORTING.md, "Tree"). This file
+// A Blood node is a fixed header plus a run of `u32` slots in `Trees.words` (blood/PORTING.md, "Tree"). This file
 // decides the slot order; everything that walks nodes generically (children, clones, the oracle's field dump)
 // reads the tables written here.
 import fs from "node:fs";
 import path from "node:path";
 import { CELL_EXPLICIT, FORCE_OPTION, OBSERVED_NIL, snake } from "./field-policy.mts";
 import { api, kindGuardName } from "./schema.ts";
+import { bloodText } from "../lib/blood-text.mjs";
 import { constantNames, screamingSnakeCase } from "../lib/rust-names.mjs";
 
 const root = path.resolve(import.meta.dirname, "../..");
@@ -24,8 +25,8 @@ let stale = 0;
 const INLINE = "@inline(always)";
 
 function write(file, lines) {
-    const full = path.join(root, "blood/src", file);
-    const text = [HEADER, ...lines].join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
+    const full = path.join(root, "blood", file);
+    const text = bloodText(HEADER, lines);
     if (fs.existsSync(full) && fs.readFileSync(full, "utf8") === text) return;
     if (check) {
         console.error(`stale: ${path.relative(root, full)}`);
@@ -52,7 +53,7 @@ function wrap(items, indent = "    ") {
     return lines;
 }
 
-const table = (name, type, values) => [`pub const ${name}: [${type}; ${values.length}] = [`, ...wrap(values.map(String)), "];", ""];
+const table = (name, type, values) => [`pub const ${name}: [${type}; ${values.length}] = [`, ...wrap(values.map(String)), "]", ""];
 
 // ── Kinds ─────────────────────────────────────────────────────────────────────
 
@@ -82,8 +83,8 @@ const TABLE_GUARDS = new Set(["is_modifier_kind"]);
 
 function genKinds() {
     const markers = constantNames(kindMarkers.map(([n]) => n));
-    const out = ["namespace ast;", "", "@repr(u16)", "@derive(Copy, Eq, Ord, Show)", "pub enum Kind {", ...kindLines, "}", ""];
-    for (const [n, v] of kindMarkers) out.push(`pub const Kind.${markers.get(n)}: Kind = ${markers.has(v) ? `Kind.${markers.get(v)}` : `.${v}`};`);
+    const out = ["namespace ast", "", "@repr(u16)", "@derive(Copy, Eq, Ord, Show)", "pub enum Kind {", ...kindLines, "}", ""];
+    for (const [n, v] of kindMarkers) out.push(`pub const Kind.${markers.get(n)}: Kind = ${markers.has(v) ? `Kind.${markers.get(v)}` : `.${v}`}`);
     out.push("");
     out.push("/// The discriminant. The match is the identity, so it compiles to a widening move.");
     out.push("pub fn Kind.to_u32(k: Kind) -> u32 {", "    match k {", ...kindNames.map((n, i) => `        .${n} => ${i},`), "    }", "}", "");
@@ -91,7 +92,7 @@ function genKinds() {
     out.push("pub fn Kind.from_u32(v: u32) -> Kind {", "    match v {", ...kindNames.map((n, i) => `        ${i} => .${n},`), "        _ => core.unreachable()", "    }", "}", "");
     out.push("/// What `f` returns for each kind, for a constant. A lookup has no branch, where a `match` over kinds that are far apart is", "/// an indirect jump that the processor often predicts wrong. It has a place for each number that fits in the bits of a kind in a node, so", "/// that a lookup with those bits needs no check.");
     out.push(`pub fn kind_table<T: std.Copy>(first: T, f: Kind -> T) -> [T; 512] {`);
-    out.push("    let t: [T; 512] = [first; 512];", `    for i in 0..${kindNames.length} { t[i] = f(Kind.from_u32(i.to_u32())); }`, "    t", "}", "");
+    out.push("    let t: [T; 512] = [first; 512]", `    for i in 0..${kindNames.length} { t[i] = f(Kind.from_u32(i.to_u32())) }`, "    t", "}", "");
     out.push("/// The name without its enum, as Go's `Kind.String` prints it.");
     out.push("pub fn Kind.name(k: Kind) -> str { KIND_NAMES[k.to_u32()].clone() }", "");
     out.push(...table("KIND_NAMES", "str", kindNames.map((n) => `"${n}"`)));
@@ -108,7 +109,7 @@ function genKinds() {
         }
         const table = fn.toUpperCase();
         out.push(`pub fn ${fn}(k: Kind) -> bool { ${table}[k.to_u32()] }`, "");
-        out.push(`priv const ${table}: [bool; 512] = kind_table(false, ${fn}_slow);`, "");
+        out.push(`priv const ${table}: [bool; 512] = kind_table(false, ${fn}_slow)`, "");
         out.push(...oneLine(`priv fn ${fn}_slow(k: Kind) -> bool`, body), "");
     }
     write("ast/kind.blood", out);
@@ -134,7 +135,7 @@ function oneLine(head, body) {
 // ── Flags ─────────────────────────────────────────────────────────────────────
 
 function genFlags() {
-    const out = ["namespace ast;", "", "// Flag sets are plain `u32`s: test with `f & NodeFlags.X != 0`, combine with `|`.", ""];
+    const out = ["namespace ast", "", "// Flag sets are plain `u32`s: test with `f & NodeFlags.X != 0`, combine with `|`.", ""];
     const sources = [["nodeflags", "NodeFlags"], ["tokenflags", "TokenFlags"], ["modifierflags", "ModifierFlags"], ["symbolflags", "SymbolFlags"], ["checkflags", "CheckFlags"], ["flow", "FlowFlags"]];
     for (const [file, type] of sources) {
         out.push(`/// Go \`ast.${type}\`.`, "@derive(Copy)", `pub struct ${type} {}`, "");
@@ -147,7 +148,7 @@ function genFlags() {
             const m = new RegExp(`^${type}(\\w+)(?:\\s+${type})?\\s*=\\s*(.*)$`).exec(code);
             if (!m) throw new Error(`bad flag line: ${line}`);
             const value = m[2].replace(new RegExp(`\\b${type}(\\w+)`, "g"), `${type}.$1`).replace(/&? ?\^/g, (m) => (m.includes("&") ? "& ~" : "~")).replace(/1<<30 - 1/, "(1 << 30) - 1");
-            out.push(`pub const ${type}.${m[1]}: u32 = ${value};${comment ? ` ${comment}` : ""}`);
+            out.push(`pub const ${type}.${m[1]}: u32 = ${value}${comment ? ` ${comment}` : ""}`);
         }
         out.push("");
     }
@@ -286,7 +287,7 @@ function writeSlots(f, v) {
 // Bases whose fields are read on any node that has them (Go's `FunctionLikeData()`, `BodyData()`, ...).
 const BASE_ACCESSORS = ["BodyBase", "CaseOrDefaultClauseBase", "ClassLikeBase", "FunctionLikeBase", "JSDocTagBase", "LiteralLikeNodeBase", "TemplateLiteralLikeNodeBase"];
 const NO_SLOT = 255;
-const HEADER_WORDS = 4; // `HEADER` in ast.blood
+const HEADER_WORDS = 4; // `HEADER` in ast/tree.blood
 
 const emitted = new Set();
 function fn(out, name, lines) {
@@ -303,7 +304,7 @@ function genAccessors(out, n) {
         fn(out, name, oneLine(`pub fn Ast.${name}<S: TreeStore>(a: Ast<S>, n: NodeId) -> ${readType(f)}`, readSlot(f, at, `a.slot_text(n, .${n.name}, ${f.slot})`)));
         if (!f.mutable) continue;
         const [value] = writeSlots(f, "v");
-        fn(out, `set_${name}`, oneLine(`pub fn Ast.set_${name}(mut a: Ast, n: NodeId, v: ${fieldType(f)})`, `a.set_slot(n, .${n.name}, ${f.slot}, ${value});`));
+        fn(out, `set_${name}`, oneLine(`pub fn Ast.set_${name}(mut a: Ast, n: NodeId, v: ${fieldType(f)})`, `a.set_slot(n, .${n.name}, ${f.slot}, ${value})`));
     }
 }
 
@@ -313,50 +314,60 @@ const FINISHED = new Set(["TypeReferenceNode", "BinaryExpression", "VariableDecl
     "ExpressionStatement", "ParameterDeclaration", "Block", "PropertyAccessExpression", "CallExpression", "LiteralTypeNode",
     "TypeParameterDeclaration", "FunctionDeclaration", "ElementAccessExpression", "ReturnStatement"]);
 
+// A factory function takes the booleans of a node with several of them as one struct with names.
+const flagsOf = (n) => { const f = n.members.filter((m) => !m.noFactory && isStored(m) && storageOf(m) === "bool").map((m) => ident(m.goParamName())); return f.length > 1 ? f : []; };
+
 const textKinds = []; // kinds whose factory counts a text (Go `NodeFactory.textCount`)
 
 function genFactory(out, n) {
     if (n.name === "Token" || n.name === "SourceFile") return;
     const l = layouts.get(n.name);
     const members = n.members.filter((m) => !m.noFactory && !isAny(m));
-    const params = [], values = new Map(), before = [], after = [];
+    const params = [], values = new Map(), before = [], after = [], flags = flagsOf(n);
+    if (flags.length) out.push("@derive(Copy)", `pub struct ${n.name}Flags {`, ...flags.map((p) => `    pub ${p}: bool = false`), "}", "");
     let kind;
     for (const m of members) {
         const p = ident(m.goParamName());
         if (m.isKindParam()) {
             params.push("kind: Kind");
             kind = "kind";
-            before.push(`    assert(tag_of(kind) == .${n.name});`);
+            before.push(`    assert(tag_of(kind) == .${n.name})`);
         } else if (isNodeFlags(m)) {
             params.push(`${p}: u32`);
-            after.push(m.bitmask ? `    a.add_flags(n, ${p} & ${m.bitmask.replace("NodeFlags", "NodeFlags.")});` : `    a.set_flags(n, ${p});`);
+            after.push(m.bitmask ? `    a.add_flags(n, ${p} & ${m.bitmask.replace("NodeFlags", "NodeFlags.")})` : `    a.set_flags(n, ${p})`);
         } else {
             const f = l.byName.get(m.name);
+            if (flags.includes(p)) {
+                if (p === flags[0]) params.push(`flags: ${n.name}Flags`);
+                values.set(f, `flags.${p}`);
+                continue;
+            }
             params.push(`${p}: ${fieldType(f)}`);
             values.set(f, m.bitmask ? `(${p} & ${m.bitmask.replace("TokenFlags", "TokenFlags.")})` : p);
         }
     }
     if (n.name === "ArrowFunction") {
-        before.push("    let equals_greater_than_token = Option.Some(equals_greater_than_token ?? a.new_token(.EqualsGreaterThanToken));");
+        values.set(l.byName.get("EqualsGreaterThanToken") ?? l.byName.get("equalsGreaterThanToken"), "arrow");
+        before.push("    let arrow: Option<NodeId> = .Some(equals_greater_than_token ?? a.new_token(.EqualsGreaterThanToken))");
     }
     if (members.some((m) => isStored(m) && ["string", "strings"].includes(storageOf(m)))) {
-        before.push("    a.store.text_count += 1;");
+        before.push("    a.store.text_count += 1");
         textKinds.push(...n.kindTypes().map((k) => k.name));
     }
     // A new node becomes the parent of its children here, where their slots are known.
     const children = members.filter((m) => m.isChild() && isStored(m)).map((m) => l.byName.get(m.name)).filter((f) => f.child);
-    const adopts = children.filter((f) => f.storage === "nodes").map((f) => `    a.adopt_nodes(n, ${values.get(f)});`);
+    const adopts = children.filter((f) => f.storage === "nodes").map((f) => `    a.adopt_nodes(n, ${values.get(f)})`);
     const slotsOf = (storage) => children.filter((f) => f.storage === storage).map((f) => writeSlots(f, values.get(f))[0]).join(", ");
     const adopted = `[${slotsOf("node")}], [${slotsOf("list")}]`;
     const pushes = l.fields.flatMap((f) => (values.has(f) ? writeSlots(f, values.get(f)) : Array(STORAGE[f.storage].slots).fill("0")));
     if (n.name === "Identifier") {
-        before.push("    let hash = a.hash_of_text(text);");
+        before.push("    let hash = a.hash_of_text(text)");
         pushes.push("hash");
     }
     for (const name of kind ? [n.name] : [n.syntaxKindName, ...n.kindAliases]) {
         const fnName = `new_${snake(name === n.syntaxKindName ? n.name : name)}`;
         const create = `a.push_node(${kind ?? `.${name}`}, [${pushes.join(", ")}], ${adopted})`;
-        const body = [...before, `    let n = ${create};`];
+        const body = [...before, `    let n = ${create}`];
         body.push(...adopts, ...after, "    n");
         if (FINISHED.has(n.name)) {
             const own = members.filter(isNodeFlags).map((m) => ` | ${ident(m.goParamName())}${m.bitmask ? ` & ${m.bitmask.replace("NodeFlags", "NodeFlags.")}` : ""}`);
@@ -375,11 +386,12 @@ const goUpdates = new Set([...(read("ast/ast_generated.go")).matchAll(/^func \(f
 function genUpdate(out, n) {
     if (!goUpdates.has(n.name)) return;
     const l = layouts.get(n.name), prefix = snake(n.name);
-    const params = [], args = [], same = [];
+    const params = [], args = [], same = [], flags = flagsOf(n);
     for (const m of n.members.filter((m) => !m.noFactory && !isAny(m))) {
         if (m.isKindParam()) { args.push("a.kind(n)"); continue; }
         const p = ident(m.goParamName());
-        args.push(p);
+        if (!flags.includes(p)) args.push(p);
+        else if (p === flags[0]) args.push("flags");
         if (isNodeFlags(m)) {
             params.push(`${p}: u32`);
             same.push(`${p} == a.flags(n)`);
@@ -387,9 +399,10 @@ function genUpdate(out, n) {
         }
         const f = l.byName.get(m.name);
         if (f.storage === "string") throw new Error(`Update${n.name} has a text`);
-        params.push(`${p}: ${fieldType(f)}`);
+        if (!flags.includes(p)) params.push(`${p}: ${fieldType(f)}`);
+        else if (p === flags[0]) params.push(`flags: ast.${n.name}Flags`);
         const old = `a.${prefix}_${f.blood}(n)`;
-        same.push(["nodes", "strings"].includes(f.storage) ? `${p}.is_same(${old})` : `${p} == ${old}`);
+        same.push(["nodes", "strings"].includes(f.storage) ? `${p}.is_same(${old})` : `${flags.includes(p) ? "flags." : ""}${p} == ${old}`);
     }
     const kind = args.includes("a.kind(n)");
     const create = (name) => `e.own.new_${name}(${args.join(", ").replace("a.kind(n)", "kind")})`;
@@ -397,10 +410,10 @@ function genUpdate(out, n) {
     const created = kind ? create(prefix) : n.kindAliases.reduceRight((other, k) => `if kind == .${k} { ${create(snake(k))} } else { ${other} }`, create(prefix));
     fn(out, `update_${prefix}`, [
         `pub fn EmitContext.update_${prefix}(mut e: EmitContext, f: ast.ForestReader, n: ast.NodeId, ${params.join(", ").replace(/\b(NodeId|ListId|Nodes|Texts|Kind)\b/g, "ast.$1")}) -> ast.NodeId {`,
-        "    let a = e.at(f);",
-        `    if ${same.join(" && ")} { return n; }`,
-        ...(kind || n.kindAliases.length ? ["    let kind = a.kind(n);"] : []),
-        `    let updated = ${created};`,
+        "    let a = e.at(f)",
+        `    if ${same.join(" && ")} { return n }`,
+        ...(kind || n.kindAliases.length ? ["    let kind = a.kind(n)"] : []),
+        `    let updated = ${created}`,
         "    e.update_node(f, updated, n)",
         "}",
     ]);
@@ -414,7 +427,7 @@ function genPredicates(out, n) {
     else for (const k of [n.syntaxKindName, ...n.kindAliases]) one(snake(k === n.syntaxKindName ? n.name : k), `a.kind(n) == .${k}`);
 }
 
-const CHILD = { node: 0, list: 1, nodes: 2 };
+const CHILD = { node: 0, list: 1, nodes: 2 }, CHILD_NAMES = { node: "NODE_CHILD", list: "LIST_CHILD", nodes: "RUN_CHILD" };
 
 // Go's visitor has a hook for some children. The generated Go code says which one a field uses.
 const VISITOR_HOOKS = { visitNode: "Node", visitNodes: "Nodes", visitModifiers: "Modifiers", visitParameters: "Parameters", visitToken: "Token",
@@ -430,11 +443,11 @@ for (const m of (read("ast/ast_generated.go") + read("ast/ast.go")).matchAll(/^f
 goVisitors.set("JSDocParameterOrPropertyTag", [["TagName", "Node", true], ["name", "Node", true], ["TypeExpression", "Node", false], ["Comment", "Nodes", false]].map(([field, hook, required]) => ({ required, hook, field })));
 
 function genNodes() {
-    const out = ["namespace ast;", ""];
+    const out = ["namespace ast", ""];
     out.push("/// The struct a node's slots follow (Go: the type `node.AsX()` casts to).");
-    out.push("@repr(u8)", "@derive(Copy, Eq, Ord, Show)", "pub enum Tag {", ...nodes.map((n) => `    ${n.name}`), "    None // a kind no node has", "}", "");
+    out.push("@repr(u8)", "@derive(Copy, Eq, Ord, Show)", "pub enum Tag {", ...nodes.map((n) => `    ${n.name}`), "    Absent // a kind no node has", "}", "");
     const tagIndex = new Map(nodes.map((n, i) => [n.name, i]));
-    out.push(...table("TAGS", "Tag", kindNames.map((k) => `.${byKind.get(k)?.name ?? "None"}`)));
+    out.push(...table("TAGS", "Tag", kindNames.map((k) => `.${byKind.get(k)?.name ?? "Absent"}`)));
     out.push("pub fn tag_of(k: Kind) -> Tag { TAGS[k.to_u32()] }", "");
     const perKind = (value) => kindNames.map((k) => (byKind.has(k) ? value(byKind.get(k)) : value()));
     out.push("/// How many slots each kind's nodes have.");
@@ -479,7 +492,8 @@ function genNodes() {
     const range = (n) => (n ? [starts[tagIndex.get(n.name)], starts[tagIndex.get(n.name) + 1]] : [0, 0]);
     out.push("/// Each kind's run in `CHILD_SLOTS`: the child fields in Go's `ForEachChild` order. A JSDoc parameter tag has two", "/// runs of four, the second for `IsNameFirst`.");
     out.push(...table("CHILD_START", "u16", perKind((n) => range(n)[0])), ...table("CHILD_END", "u16", perKind((n) => range(n)[1])));
-    out.push("/// `slot * 4 + what`, where `what` is 0 for a node, 1 for a list and 2 for a run of nodes.");
+    out.push("// What `% 4` of a value of `CHILD_SLOTS` says about the child.", ...Object.entries(CHILD).map(([k, v]) => `pub const ${CHILD_NAMES[k]}: u32 = ${v}`), "");
+    out.push("/// `slot * 4 + what`, where `what` is `NODE_CHILD`, `LIST_CHILD` or `RUN_CHILD`.");
     out.push(...table("CHILD_SLOTS", "u8", childs));
     out.push("/// How Go's `VisitEachChild` visits a child.", "@derive(Copy, Eq)", "pub enum ChildHook {", ...Object.values(VISITOR_HOOKS).map((h) => `    ${h}`), "    Run // nodes that are not in a list", "}", "");
     out.push("@derive(Copy)", "pub struct ChildVisit {", "    pub slot: u8 // from the start of the node", "    pub hook: ChildHook", "    pub is_required: bool // a visitor may not take the child away", "}", "");
@@ -492,16 +506,17 @@ function genNodes() {
     genForEachChild(kindNames.map((k) => (byKind.has(k) ? childs.slice(...range(byKind.get(k))) : [])));
 
     const offsetTable = (value) => perKind((n) => (n ? value(n) ?? NO_SLOT : NO_SLOT));
-    out.push(`/// The slot of the \`name\` and \`modifiers\` fields, ${NO_SLOT} in a kind without one.`);
+    out.push("/// Stands in a table of slots for a kind that has none.", `pub const NO_SLOT: u8 = ${NO_SLOT}`, "");
+    out.push(`/// The slot of the \`name\` and \`modifiers\` fields, \`NO_SLOT\` in a kind without one.`);
     for (const [name, field] of [["NAME_SLOT", "name"], ["MODIFIERS_SLOT", "modifiers"]]) {
         out.push(...table(name, "u8", offsetTable((n) => (n.name === "SourceFile" ? undefined : layouts.get(n.name).byName.get(field)?.slot))));
     }
     for (const key of BASE_ACCESSORS) {
         const base = layoutOf(key, api.getBase(key).fields.filter((m) => isStored(m)), api.getBase(key).extendsKeys);
         const prefix = snake(key).replace(/_base$/, ""), upper = screamingSnakeCase(key);
-        out.push(`/// The first slot of Go's \`${key}\`, ${NO_SLOT} in a kind that does not embed it.`);
+        out.push(`/// The first slot of Go's \`${key}\`, \`NO_SLOT\` in a kind that does not embed it.`);
         out.push(...table(`${upper}_SLOT`, "u8", offsetTable((n) => layouts.get(n.name).offsets.get(key))));
-        fn(out, `has_${prefix}`, oneLine(`pub fn Ast.has_${prefix}<S: TreeStore>(a: Ast<S>, n: NodeId) -> bool`, `${upper}_SLOT[a.kind(n).to_u32()] != ${NO_SLOT}`));
+        fn(out, `has_${prefix}`, oneLine(`pub fn Ast.has_${prefix}<S: TreeStore>(a: Ast<S>, n: NodeId) -> bool`, `${upper}_SLOT[a.kind(n).to_u32()] != NO_SLOT`));
         let at = 0;
         const seen = new Set();
         for (const f of base.fields) {
@@ -511,22 +526,22 @@ function genNodes() {
             seen.add(f.name);
             fn(out, `any_${prefix}_${f.blood}`, oneLine(`pub fn Ast.any_${prefix}_${f.blood}<S: TreeStore>(a: Ast<S>, n: NodeId) -> ${readType(f)}`, readSlot(f, (i) => `a.base_slot(n, ${upper}_SLOT, ${slot + i})`, `a.base_slot_text(n, ${upper}_SLOT, ${slot})`)));
             if (!f.mutable) continue;
-            fn(out, `set_any_${prefix}_${f.blood}`, oneLine(`pub fn Ast.set_any_${prefix}_${f.blood}(mut a: Ast, n: NodeId, v: ${fieldType(f)})`, `a.set_base_slot(n, ${upper}_SLOT, ${slot}, ${writeSlots(f, "v")[0]});`));
+            fn(out, `set_any_${prefix}_${f.blood}`, oneLine(`pub fn Ast.set_any_${prefix}_${f.blood}(mut a: Ast, n: NodeId, v: ${fieldType(f)})`, `a.set_base_slot(n, ${upper}_SLOT, ${slot}, ${writeSlots(f, "v")[0]})`));
         }
     }
     for (const n of nodes) genAccessors(out, n);
     write("ast/generated.blood", out);
 
-    const make = ["namespace ast;", "", "// Go `NodeFactory.NewX`. `push_node` takes the slots in slot order.", ""];
+    const make = ["namespace ast", "", "// Go `NodeFactory.NewX`. `push_node` takes the slots in slot order.", ""];
     for (const n of nodes) genFactory(make, n);
     make.push("/// Whether Go's factory counts the text of a new node of this kind.", "pub fn counts_text(k: Kind) -> bool {", `    k is ${textKinds.map((k) => `.${k}`).join("\n        | ")}`, "}", "");
     write("ast/factory.blood", make);
 
-    const update = ["namespace printer;", ""];
+    const update = ["namespace printer", ""];
     for (const n of nodes) genUpdate(update, n);
     write("printer/update_generated.blood", update);
 
-    const is = ["namespace ast;", ""];
+    const is = ["namespace ast", ""];
     for (const n of nodes) genPredicates(is, n);
     write("ast/predicates.blood", is);
 }
@@ -541,8 +556,8 @@ function genForEachChild(children) {
     });
     const visit = [(at) => `f(NodeId { ix: words[${at}] })`, (at) => `a.visit_list(words[${at}], f)`, (at) => `a.visit_run(words[${at}], words[${at + 1}], f)`];
     const arm = (names, result) => `        ${names.map((k) => `.${k}`).join("\n        | ")} => ${result}`;
-    const out = ["namespace ast;", "", "/// Go `Node.ForEachChild`: calls `f` on each child until it returns true, and says whether it did. After the jump to the code for a kind the", "/// processor predicts the branches there well, so this is faster than a loop over `CHILD_SLOTS`."];
-    out.push("pub fn Ast.for_each_child<S: TreeStore>(a: Ast<S>, n: NodeId, f: NodeId -> bool) -> bool {", "    let words = a.words_from(n.ix);", "    match a.kind(n) {");
+    const out = ["namespace ast", "", "/// Go `Node.ForEachChild`: calls `f` on each child until it returns true, and says whether it did. After the jump to the code for a kind the", "/// processor predicts the branches there well, so this is faster than a loop over `CHILD_SLOTS`."];
+    out.push("pub fn Ast.for_each_child<S: TreeStore>(a: Ast<S>, n: NodeId, f: NodeId -> bool) -> bool {", "    let words = a.words_from(n.ix)", "    match a.kind(n) {");
     for (const [key, names] of kinds) {
         const calls = key.split(",").map((c) => `words[${HEADER_WORDS + (c >> 2)}] != 0 && ${visit[c % 4](HEADER_WORDS + (c >> 2))}`);
         out.push(arm(names, calls.join("\n            || ")));
@@ -555,7 +570,7 @@ function genForEachChild(children) {
 
 // The same fields in the same order as tools/oracle/ast/gen-fields.ts gives the Go and Rust dumpers.
 function genOracleFields() {
-    const out = ["namespace oracle;", "", "/// Prints the fields of `n` that are not single child nodes.", "pub fn Dumper.fields(mut d: Dumper, n: ast.NodeId) {", "    match ast.tag_of(d.p.ast.kind(n)) {"];
+    const out = ["namespace oracle.parser", "", "/// Prints the fields of `n` that are not single child nodes.", "pub fn Dumper.fields(mut d: Dumper, n: ast.NodeId) {", "    match ast.tag_of(d.p.ast.kind(n)) {"];
     for (const n of nodes) {
         const calls = [];
         for (const m of n.members) {
@@ -565,12 +580,12 @@ function genOracleFields() {
             let what = f.modifiers ? "modlist" : f.storage;
             if (f.storage === "u32") what = m.type.name === "TokenFlags" ? "tokenflags" : "int";
             if (f.storage === "list" && !f.optional) value = `.Some(${value})`;
-            calls.push(`            d.field_${what}("${m.name}", ${value});`);
+            calls.push(`            d.field_${what}("${m.name}", ${value})`);
         }
         if (calls.length) out.push(`        .${n.name} => {`, ...calls, "        }");
     }
-    out.push("        _ => {}", "    }", "}");
-    write("oracle/fields.blood", out);
+    out.push("        _ => ()", "    }", "}");
+    write("oracle/parser/fields.blood", out);
 }
 
 // ── Diagnostic messages ───────────────────────────────────────────────────────
@@ -586,10 +601,10 @@ function genDiagnostics() {
         if (name.length > 128) names.set(m.name, `${name.slice(0, 110).replace(/_+$/, "")}_${m.code}`);
     }
     const quote = (s) => `"${s.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("$", "$$$$").replaceAll("\n", "\\n")}"`;
-    const out = ["namespace diagnostics;", ""];
+    const out = ["namespace diagnostics", ""];
     out.push(...table("CODES", "u32", messages.map((m) => m.code)), ...table("CATEGORIES", "Category", messages.map((m) => `.${m.category}`)));
-    out.push(`pub const TEXTS: [str; ${messages.length}] = [`, ...messages.map((m) => `    ${quote(m.text)},`), "];", "");
-    out.push(...messages.map((m, i) => `pub const ${names.get(m.name)}: Message = Message { ix: ${i} };`));
+    out.push(`pub const TEXTS: [str; ${messages.length}] = [`, ...messages.map((m) => `    ${quote(m.text)},`), "]", "");
+    out.push(...messages.map((m, i) => `pub const ${names.get(m.name)}: Message = Message { ix: ${i} }`));
     write("diagnostics/generated.blood", out);
 }
 
@@ -607,7 +622,7 @@ function genScannerTables() {
     const scanner = read("scanner/scanner.go");
     const entries = (name) => [...goBody(scanner, name).matchAll(/"([^"]+)":\s*ast\.Kind(\w+),/g)].map(([, text, kind]) => ({ text, kind }));
     const keywords = entries("textToKeyword"), tokens = [...entries("textToToken"), ...keywords];
-    const out = ["namespace scanner;", ""];
+    const out = ["namespace scanner", ""];
 
     // A keyword is two little-endian words, and its place is the top byte of their sum times the multiplier, which gives
     // no collisions over the keywords. If this throws, search for a new odd multiplier (a random one fits about once in
@@ -624,7 +639,7 @@ function genScannerTables() {
         kinds[h] = kind;
     }
     const hex = (x) => `0x${x.toString(16).toUpperCase()}`;
-    out.push(`priv const KEYWORD_HASH_MULTIPLIER: u64 = ${hex(multiplier)};`, "");
+    out.push(`priv const KEYWORD_HASH_MULTIPLIER: u64 = ${hex(multiplier)}`, "");
     out.push("/// A perfect hash of the keywords, see `keyword_or_identifier`. An empty place is an `.Identifier`.");
     out.push(...table("KEYWORD_LOW", "u64", lows.map(hex)), ...table("KEYWORD_HIGH", "u64", highs.map(hex)), ...table("KEYWORD_KINDS", "ast.Kind", kinds.map((k) => `.${k}`)));
     out.push("/// Go `getViableKeywordSuggestions`: the ones of three letters and more.", ...table("KEYWORD_SUGGESTIONS", "str", keywords.filter((k) => k.text.length > 2).map((k) => str(k.text))));
@@ -667,7 +682,7 @@ function genScannerTables() {
 
 function genUnicode() {
     const src = read("stringutil/identifier_parts_generated.go");
-    const out = ["namespace stringutil;", "", "// Each range is three numbers: first, last and stride, as in Go's `unicode.RangeTable`.", ""];
+    const out = ["namespace stringutil", "", "// Each range is three numbers: first, last and stride, as in Go's `unicode.RangeTable`.", ""];
     for (const [name, go] of [["IDENTIFIER_START", "unicodeESNextIdentifierStart"], ["IDENTIFIER_PART", "unicodeESNextIdentifierPart"]]) {
         const body = src.slice(src.indexOf(`var ${go} = `)).split("\n}\n")[0];
         out.push(...table(name, "u32", [...body.matchAll(/\{(0x\w+), (0x\w+), (\d+)\}/g)].flatMap((m) => [m[1], m[2], m[3]])));
@@ -677,11 +692,11 @@ function genUnicode() {
 
 function genNodeModules() {
     const src = read("core/nodemodules.go");
-    const out = ["namespace core;", ""];
+    const out = ["namespace core", ""];
     for (const [name, go] of [["UNPREFIXED_NODE_CORE_MODULES", "UnprefixedNodeCoreModules"], ["EXCLUSIVELY_PREFIXED_NODE_CORE_MODULES", "ExclusivelyPrefixedNodeCoreModules"]]) {
         out.push(...table(name, "str", goStrings(src, go).map(str)));
     }
-    write("core/nodemodules.blood", out);
+    write("core/node_modules.blood", out);
 }
 
 genKinds();

@@ -1,0 +1,602 @@
+namespace scanner
+
+@derive(Copy, Eq)
+priv enum ClassSetExpressionType {
+    ClassIntersection
+    ClassSubtraction
+}
+
+priv fn RegExpParser.is_class_content_exit(r: RegExpParser, ch: Option<u8>) -> bool {
+    ch is .Some(']') || r.pos() >= r.end
+}
+
+// ClassRanges ::= '^'? (ClassAtom ('-' ClassAtom)?)*
+pub fn RegExpParser.scan_class_ranges(mut r: RegExpParser, src: [u8]) {
+    assert(r.is_after(src, '['))
+    r.pending_low_surrogate = .None
+    if r.char(src) is .Some('^') { r.inc_pos(1) }
+    while r.pos() < r.end {
+        let ch = r.char(src)
+        if r.is_class_content_exit(ch) { return }
+        let min_start = r.pos()
+        let min_character = r.scan_class_atom(src)
+        if r.char(src) is .Some('-') {
+            r.inc_pos(1)
+            ch = r.char(src)
+            if r.is_class_content_exit(ch) { return }
+            if min_character.is_empty() && r.any_unicode_mode_or_non_annex_b {
+                r.error(
+                    diagnostics.A_CHARACTER_CLASS_RANGE_MUST_NOT_BE_BOUNDED_BY_ANOTHER_CHARACTER_CLASS,
+                    min_start,
+                    r.pos() - 1 - min_start,
+                    [],
+                )
+            }
+            let max_start = r.pos()
+            let max_character = r.scan_class_atom(src)
+            if max_character.is_empty() && r.any_unicode_mode_or_non_annex_b {
+                r.error(
+                    diagnostics.A_CHARACTER_CLASS_RANGE_MUST_NOT_BE_BOUNDED_BY_ANOTHER_CHARACTER_CLASS,
+                    max_start,
+                    r.pos() - max_start,
+                    [],
+                )
+                continue
+            }
+            if min_character.is_empty() { continue }
+            let (min_character_value, min_size) = stringutil.decode_js_string_rune(r.scanner.value(src, min_character))
+            let (max_character_value, max_size) = stringutil.decode_js_string_rune(r.scanner.value(src, max_character))
+            if min_character.count.to_u64() == min_size
+                && max_character.count.to_u64() == max_size
+                && min_character_value > max_character_value
+            {
+                r.error(diagnostics.RANGE_OUT_OF_ORDER_IN_CHARACTER_CLASS, min_start, r.pos() - min_start, [])
+            }
+        }
+    }
+}
+
+// Static Semantics: MayContainStrings
+//     ClassUnion: ClassSetOperands.some(ClassSetOperand => ClassSetOperand.MayContainStrings)
+//     ClassIntersection: ClassSetOperands.every(ClassSetOperand => ClassSetOperand.MayContainStrings)
+//     ClassSubtraction: ClassSetOperands[0].MayContainStrings
+//     ClassSetOperand:
+//         || ClassStringDisjunctionContents.MayContainStrings
+//         || CharacterClassEscape.UnicodePropertyValueExpression.LoneUnicodePropertyNameOrValue.MayContainStrings
+//     ClassStringDisjunctionContents: ClassStrings.some(ClassString => ClassString.ClassSetCharacters.length !== 1)
+//     LoneUnicodePropertyNameOrValue: isBinaryUnicodePropertyOfStrings(LoneUnicodePropertyNameOrValue)
+
+// ClassSetExpression ::= '^'? (ClassUnion | ClassIntersection | ClassSubtraction)
+// ClassUnion ::= (ClassSetRange | ClassSetOperand)*
+// ClassIntersection ::= ClassSetOperand ('&&' ClassSetOperand)+
+// ClassSubtraction ::= ClassSetOperand ('--' ClassSetOperand)+
+// ClassSetRange ::= ClassSetCharacter '-' ClassSetCharacter
+pub fn RegExpParser.scan_class_set_expression(mut r: RegExpParser, src: [u8]) {
+    assert(r.is_after(src, '['))
+    let is_character_complement = false
+    if r.char(src) is .Some('^') {
+        r.inc_pos(1)
+        is_character_complement = true
+    }
+    let expression_may_contain_strings = false
+    let ch = r.char(src)
+    if r.is_class_content_exit(ch) { return }
+    let start = r.pos()
+    let operand = core.Text.EMPTY
+    if r.at_double_operator(src) {
+        r.error(diagnostics.EXPECTED_A_CLASS_SET_OPERAND, r.pos(), 0, [])
+        r.may_contain_strings = false
+    } else {
+        operand = r.scan_class_set_operand(src)
+    }
+    match r.char(src) {
+        .Some('-') => {
+            if r.pos() + 1 < r.end && r.char_at(src, r.pos() + 1) is .Some('-') {
+                if is_character_complement && r.may_contain_strings {
+                    r.error(
+                        diagnostics.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                        start,
+                        r.pos() - start,
+                        [],
+                    )
+                }
+                expression_may_contain_strings = r.may_contain_strings
+                r.scan_class_set_sub_expression(src, .ClassSubtraction)
+                r.may_contain_strings = !is_character_complement && expression_may_contain_strings
+                return
+            }
+        }
+        .Some('&') => {
+            if r.pos() + 1 < r.end && r.char_at(src, r.pos() + 1) is .Some('&') {
+                r.scan_class_set_sub_expression(src, .ClassIntersection)
+                if is_character_complement && r.may_contain_strings {
+                    r.error(
+                        diagnostics.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                        start,
+                        r.pos() - start,
+                        [],
+                    )
+                }
+                expression_may_contain_strings = r.may_contain_strings
+                r.may_contain_strings = !is_character_complement && expression_may_contain_strings
+                return
+            }
+        }
+        _ => {
+            if is_character_complement && r.may_contain_strings {
+                r.error(
+                    diagnostics.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                    start,
+                    r.pos() - start,
+                    [],
+                )
+            }
+            expression_may_contain_strings = r.may_contain_strings
+        }
+    }
+    while r.pos() < r.end {
+        ch = r.char(src)
+        if ch is .Some('-') {
+            r.inc_pos(1)
+            ch = r.char(src)
+            if r.is_class_content_exit(ch) {
+                r.may_contain_strings = !is_character_complement && expression_may_contain_strings
+                return
+            }
+            if ch is .Some('-') {
+                r.inc_pos(1)
+                r.error(
+                    diagnostics.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                    r.pos() - 2,
+                    2,
+                    [],
+                )
+                start = r.pos() - 2
+                operand = r.scanner.slice(start, r.pos())
+                continue
+            }
+            if operand.is_empty() {
+                r.error(
+                    diagnostics.A_CHARACTER_CLASS_RANGE_MUST_NOT_BE_BOUNDED_BY_ANOTHER_CHARACTER_CLASS,
+                    start,
+                    r.pos() - 1 - start,
+                    [],
+                )
+            }
+            let second_start = r.pos()
+            let second_operand = r.scan_class_set_operand(src)
+            if is_character_complement && r.may_contain_strings {
+                r.error(
+                    diagnostics.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                    second_start,
+                    r.pos() - second_start,
+                    [],
+                )
+            }
+            expression_may_contain_strings = expression_may_contain_strings || r.may_contain_strings
+            if second_operand.is_empty() {
+                r.error(
+                    diagnostics.A_CHARACTER_CLASS_RANGE_MUST_NOT_BE_BOUNDED_BY_ANOTHER_CHARACTER_CLASS,
+                    second_start,
+                    r.pos() - second_start,
+                    [],
+                )
+            } else if !operand.is_empty() {
+                let (min_character_value, min_size) = stringutil.decode_js_string_rune(r.scanner.value(src, operand))
+                let (max_character_value, max_size) =
+                    stringutil.decode_js_string_rune(r.scanner.value(src, second_operand))
+                if operand.count.to_u64() == min_size
+                    && second_operand.count.to_u64() == max_size
+                    && min_character_value > max_character_value
+                {
+                    r.error(diagnostics.RANGE_OUT_OF_ORDER_IN_CHARACTER_CLASS, start, r.pos() - start, [])
+                }
+            }
+        } else if ch is .Some('&') && r.pos() + 1 < r.end && r.char_at(src, r.pos() + 1) is .Some('&') {
+            start = r.pos()
+            r.inc_pos(2)
+            r.error(
+                diagnostics.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                r.pos() - 2,
+                2,
+                [],
+            )
+            if r.char(src) is .Some('&') {
+                r.error(diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, r.pos(), 1, ["&"])
+                r.inc_pos(1)
+            }
+            operand = r.scanner.slice(start, r.pos())
+            continue
+        }
+        if r.is_class_content_exit(r.char(src)) { break }
+        start = r.pos()
+        if r.at_double_operator(src) {
+            r.error(
+                diagnostics.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                r.pos(),
+                2,
+                [],
+            )
+            r.inc_pos(2)
+            operand = r.scanner.slice(start, r.pos())
+        } else {
+            operand = r.scan_class_set_operand(src)
+            if is_character_complement && r.may_contain_strings {
+                r.error(
+                    diagnostics.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                    start,
+                    r.pos() - start,
+                    [],
+                )
+            }
+            expression_may_contain_strings = expression_may_contain_strings || r.may_contain_strings
+        }
+    }
+    r.may_contain_strings = !is_character_complement && expression_may_contain_strings
+}
+
+/// Is `--` or `&&` next?
+priv fn RegExpParser.at_double_operator(r: RegExpParser, src: [u8]) -> bool {
+    r.pos() + 1 < r.end && r.char(src) is .Some('-' | '&') && r.char_at(src, r.pos() + 1) == r.char(src)
+}
+
+priv fn RegExpParser.scan_class_set_sub_expression(
+    mut r: RegExpParser, src: [u8],
+    expression_type: ClassSetExpressionType
+) {
+    let expression_may_contain_strings = r.may_contain_strings
+    while r.pos() < r.end {
+        let ch = r.char(src)
+        if r.is_class_content_exit(ch) { break }
+        match ch {
+            .Some('-') => {
+                r.inc_pos(1)
+                if r.char(src) is .Some('-') {
+                    r.inc_pos(1)
+                    if expression_type != .ClassSubtraction {
+                        r.error(
+                            diagnostics.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                            r.pos() - 2,
+                            2,
+                            [],
+                        )
+                    }
+                } else {
+                    r.error(
+                        diagnostics.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                        r.pos() - 1,
+                        1,
+                        [],
+                    )
+                }
+            }
+            .Some('&') => {
+                r.inc_pos(1)
+                if r.char(src) is .Some('&') {
+                    r.inc_pos(1)
+                    if expression_type != .ClassIntersection {
+                        r.error(
+                            diagnostics.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD,
+                            r.pos() - 2,
+                            2,
+                            [],
+                        )
+                    }
+                    if r.char(src) is .Some('&') {
+                        r.error(diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, r.pos(), 1, ["&"])
+                        r.inc_pos(1)
+                    }
+                } else {
+                    r.error(diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, r.pos() - 1, 1, ["&"])
+                }
+            }
+            _ => match expression_type {
+                .ClassSubtraction => r.error(diagnostics.X_0_EXPECTED, r.pos(), 0, ["--"]),
+                .ClassIntersection => r.error(diagnostics.X_0_EXPECTED, r.pos(), 0, ["&&"]),
+            },
+        }
+        ch = r.char(src)
+        if r.is_class_content_exit(ch) {
+            r.error(diagnostics.EXPECTED_A_CLASS_SET_OPERAND, r.pos(), 0, [])
+            break
+        }
+        r.scan_class_set_operand(src)
+        if expression_type == .ClassIntersection {
+            expression_may_contain_strings = expression_may_contain_strings && r.may_contain_strings
+        }
+    }
+    r.may_contain_strings = expression_may_contain_strings
+}
+
+// ClassSetOperand ::=
+//
+//	| '[' ClassSetExpression ']'
+//	| '\' CharacterClassEscape
+//	| '\q{' ClassStringDisjunctionContents '}'
+//	| ClassSetCharacter
+priv fn RegExpParser.scan_class_set_operand(mut r: RegExpParser, src: [u8]) -> core.Text {
+    r.may_contain_strings = false
+    match r.char(src) {
+        .Some('[') => {
+            r.inc_pos(1)
+            r.scan_class_set_expression(src)
+            r.scan_expected_char(src, ']')
+            core.Text.EMPTY
+        }
+        .Some('\\') => {
+            r.inc_pos(1)
+            if r.scan_character_class_escape(src) {
+                return core.Text.EMPTY
+            } else if r.char(src) is .Some('q') {
+                r.inc_pos(1)
+                if r.char(src) is .Some('{') {
+                    r.inc_pos(1)
+                    r.scan_class_string_disjunction_contents(src)
+                    r.scan_expected_char(src, '}')
+                    return core.Text.EMPTY
+                }
+                r.error(diagnostics.X_Q_MUST_BE_FOLLOWED_BY_STRING_ALTERNATIVES_ENCLOSED_IN_BRACES, r.pos() - 2, 2, [])
+                return r.scanner.keep("q")
+            }
+            r.dec_pos(1)
+            r.scan_class_set_character(src)
+        }
+        _ => r.scan_class_set_character(src),
+    }
+}
+
+// ClassStringDisjunctionContents ::= ClassSetCharacter* ('|' ClassSetCharacter*)*
+priv fn RegExpParser.scan_class_string_disjunction_contents(mut r: RegExpParser, src: [u8]) {
+    assert(r.is_after(src, '{'))
+    let character_count: u32 = 0
+    while r.pos() < r.end {
+        match core.unwrap(r.char(src)) {
+            '}' => {
+                if character_count != 1 { r.may_contain_strings = true }
+                return
+            }
+            '|' => {
+                if character_count != 1 { r.may_contain_strings = true }
+                r.inc_pos(1)
+                character_count = 0
+            }
+            _ => {
+                r.scan_class_set_character(src)
+                character_count += 1
+            }
+        }
+    }
+}
+
+// ClassSetCharacter ::=
+//
+//	| SourceCharacter -- ClassSetSyntaxCharacter -- ClassSetReservedDoublePunctuator
+//	| '\' (CharacterEscape | ClassSetReservedPunctuator | 'b')
+priv fn RegExpParser.scan_class_set_character(mut r: RegExpParser, src: [u8]) -> core.Text {
+    let ch = r.char(src)
+    if ch is .Some('\\') {
+        r.inc_pos(1)
+        match r.char(src) {
+            .Some('b') => {
+                r.inc_pos(1)
+                return r.scanner.keep_rune(0x08)
+            }
+            .Some(inner_ch) if inner_ch is '&' | '-' | '!' | '#' | '%' | ',' | ':' | ';' | '<' | '=' | '>' | '@' | '`' | '~' => {
+                r.inc_pos(1)
+                return r.scanner.keep_rune(inner_ch.to_u32())
+            }
+            _ => return r.scan_character_escape(src, false),
+        }
+    } else if r.pos() + 1 < r.end
+        && r.char_at(src, r.pos() + 1) == ch
+        && ch is .Some('&' | '!' | '#' | '%' | '*' | '+' | ',' | '.' | ':' | ';' | '<' | '='
+            | '>' | '?' | '@' | '`' | '~')
+    {
+        r.error(
+            diagnostics.A_CHARACTER_CLASS_MUST_NOT_CONTAIN_A_RESERVED_DOUBLE_PUNCTUATOR_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH,
+            r.pos(),
+            2,
+            [],
+        )
+        r.inc_pos(2)
+        return r.scanner.slice(r.pos() - 2, r.pos())
+    }
+    if ch is .Some(ch) && ch is '/' | '(' | ')' | '[' | ']' | '{' | '}' | '-' | '|' {
+        let s = std.text.from_scalar(ch.to_u32())
+        r.error(diagnostics.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, r.pos(), 1, [s])
+        r.inc_pos(1)
+        return r.scanner.keep_rune(ch.to_u32())
+    }
+    r.scan_source_character(src)
+}
+
+// ClassAtom ::=
+//
+//	| SourceCharacter but not one of '\' or ']'
+//	| '\' ClassEscape
+//
+// ClassEscape ::=
+//
+//	| 'b'
+//	| '-'
+//	| CharacterClassEscape
+//	| CharacterEscape
+priv fn RegExpParser.scan_class_atom(mut r: RegExpParser, src: [u8]) -> core.Text {
+    if r.char(src) is .Some('\\') {
+        r.inc_pos(1)
+        match core.unwrap(r.char(src)) {
+            'b' => {
+                r.inc_pos(1)
+                r.scanner.keep_rune(0x08)
+            }
+            '-' => {
+                r.inc_pos(1)
+                r.scanner.keep_rune('-')
+            }
+            _ => {
+                if r.scan_character_class_escape(src) { return core.Text.EMPTY }
+                r.scan_character_escape(src, false)
+            }
+        }
+    } else {
+        r.scan_source_character(src)
+    }
+}
+
+// CharacterClassEscape ::=
+//
+//	| 'd' | 'D' | 's' | 'S' | 'w' | 'W'
+//	| [+AnyUnicodeMode] ('P' | 'p') '{' UnicodePropertyValueExpression '}'
+pub fn RegExpParser.scan_character_class_escape(mut r: RegExpParser, src: [u8]) -> bool {
+    assert(r.is_after(src, '\\'))
+    let is_character_complement = false
+    let start = r.pos() - 1
+    match r.char(src) {
+        .Some('d' | 'D' | 's' | 'S' | 'w' | 'W') => {
+            r.inc_pos(1)
+            true
+        }
+        .Some(ch) if ch is 'P' | 'p' => {
+            if ch == 'P' { is_character_complement = true }
+            r.inc_pos(1)
+            if r.char(src) is .Some('{') {
+                r.inc_pos(1)
+                let property_name_or_value_start = r.pos()
+                let property_name_or_value = r.scan_word_characters(src)
+                if r.char(src) is .Some('=') {
+                    let property_name = non_binary_unicode_property(r.scanner.value(src, property_name_or_value))
+                    if r.pos() == property_name_or_value_start {
+                        r.error(diagnostics.EXPECTED_A_UNICODE_PROPERTY_NAME, r.pos(), 0, [])
+                    } else if property_name.is_none() {
+                        r.error(
+                            diagnostics.UNKNOWN_UNICODE_PROPERTY_NAME,
+                            property_name_or_value_start,
+                            r.pos() - property_name_or_value_start,
+                            [],
+                        )
+                        let suggestion = core.get_spelling_suggestion_for_strings(r.scanner.value(src, property_name_or_value), NON_BINARY_UNICODE_PROPERTIES)
+                        if suggestion is .Some(suggestion) {
+                            r.error(
+                                diagnostics.DID_YOU_MEAN_0,
+                                property_name_or_value_start,
+                                r.pos() - property_name_or_value_start,
+                                [suggestion],
+                            )
+                        }
+                    }
+                    r.inc_pos(1)
+                    let property_value_start = r.pos()
+                    let property_value = r.scan_word_characters(src)
+                    if r.pos() == property_value_start {
+                        r.error(diagnostics.EXPECTED_A_UNICODE_PROPERTY_VALUE, r.pos(), 0, [])
+                    } else if property_name is .Some(property_name)
+                        && !is_value_of_non_binary_unicode_property(property_name, r.scanner.value(src, property_value))
+                    {
+                        r.error(
+                            diagnostics.UNKNOWN_UNICODE_PROPERTY_VALUE,
+                            property_value_start,
+                            r.pos() - property_value_start,
+                            [],
+                        )
+                        let value = r.scanner.value(src, property_value)
+                        let suggestion = if property_name == "General_Category" {
+                            core.get_spelling_suggestion_for_strings(value, GENERAL_CATEGORY_VALUES)
+                        } else {
+                            core.get_spelling_suggestion_for_strings(value, SCRIPT_VALUES)
+                        }
+                        if suggestion is .Some(suggestion) {
+                            r.error(
+                                diagnostics.DID_YOU_MEAN_0,
+                                property_value_start,
+                                r.pos() - property_value_start,
+                                [suggestion],
+                            )
+                        }
+                    }
+                } else if r.pos() == property_name_or_value_start {
+                    r.error(diagnostics.EXPECTED_A_UNICODE_PROPERTY_NAME_OR_VALUE, r.pos(), 0, [])
+                } else if contains(BINARY_UNICODE_PROPERTIES_OF_STRINGS, r.scanner.value(src, property_name_or_value)) {
+                    if !r.unicode_sets_mode {
+                        r.error(
+                            diagnostics.ANY_UNICODE_PROPERTY_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_ONLY_AVAILABLE_WHEN_THE_UNICODE_1528,
+                            property_name_or_value_start,
+                            r.pos() - property_name_or_value_start,
+                            [],
+                        )
+                    } else if is_character_complement {
+                        r.error(
+                            diagnostics.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS,
+                            property_name_or_value_start,
+                            r.pos() - property_name_or_value_start,
+                            [],
+                        )
+                    } else {
+                        r.may_contain_strings = true
+                    }
+                } else if !contains(GENERAL_CATEGORY_VALUES, r.scanner.value(src, property_name_or_value)) && !contains(BINARY_UNICODE_PROPERTIES, r.scanner.value(src, property_name_or_value)) {
+                    r.error(
+                        diagnostics.UNKNOWN_UNICODE_PROPERTY_NAME_OR_VALUE,
+                        property_name_or_value_start,
+                        r.pos() - property_name_or_value_start,
+                        [],
+                    )
+                    let candidates = GENERAL_CATEGORY_VALUES.to_vec()
+                    candidates.append_move(BINARY_UNICODE_PROPERTIES.to_vec())
+                    candidates.append_move(BINARY_UNICODE_PROPERTIES_OF_STRINGS.to_vec())
+                    let suggestion = core.get_spelling_suggestion_for_strings(r.scanner.value(src, property_name_or_value), candidates)
+                    if suggestion is .Some(suggestion) {
+                        r.error(
+                            diagnostics.DID_YOU_MEAN_0,
+                            property_name_or_value_start,
+                            r.pos() - property_name_or_value_start,
+                            [suggestion],
+                        )
+                    }
+                }
+                r.scan_expected_char(src, '}')
+                if !r.any_unicode_mode {
+                    r.error(
+                        diagnostics.UNICODE_PROPERTY_VALUE_EXPRESSIONS_ARE_ONLY_AVAILABLE_WHEN_THE_UNICODE_U_FLAG_OR_THE_UNICODE_SETS_V_FLAG_IS_SET,
+                        start,
+                        r.pos() - start,
+                        [],
+                    )
+                }
+            } else if r.any_unicode_mode_or_non_annex_b {
+                let s = std.text.from_scalar(ch.to_u32())
+                r.error(
+                    diagnostics.X_0_MUST_BE_FOLLOWED_BY_A_UNICODE_PROPERTY_VALUE_EXPRESSION_ENCLOSED_IN_BRACES,
+                    r.pos() - 2,
+                    2,
+                    [s],
+                )
+            } else {
+                r.dec_pos(1)
+                return false
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+// Table 66: Non-binary Unicode property aliases and their canonical property names
+// https://tc39.es/ecma262/#table-nonbinary-unicode-properties
+priv const NON_BINARY_UNICODE_PROPERTIES: [str; 6] = ["General_Category", "gc", "Script", "sc", "Script_Extensions", "scx"]
+
+/// Go `nonBinaryUnicodeProperties[name]`: the canonical name, or `.None` if there is none.
+priv fn non_binary_unicode_property(name: [u8]) -> Option<str> {
+    if name.eq("General_Category") || name.eq("gc") { return .Some("General_Category") }
+    if name.eq("Script") || name.eq("sc") { return .Some("Script") }
+    if name.eq("Script_Extensions") || name.eq("scx") { return .Some("Script_Extensions") }
+    .None
+}
+
+/// Whether Go's `valuesOfNonBinaryUnicodeProperties[name]` has `value`. The Script_Extensions property of a character
+/// contains one or more Script values, but a property value expression only allows one, so its values are those of
+/// Script. See https://www.unicode.org/reports/tr24/#Script_Extensions
+priv fn is_value_of_non_binary_unicode_property(name: str, value: [u8]) -> bool {
+    if name == "General_Category" { contains(GENERAL_CATEGORY_VALUES, value) } else { contains(SCRIPT_VALUES, value) }
+}
+
+priv fn contains(names: [str], name: [u8]) -> bool { names.any({ n => name.eq(n) }) }

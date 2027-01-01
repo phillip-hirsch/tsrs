@@ -1,4 +1,4 @@
-// The modes that only the Blood version (blood/src/printer_oracle) has. They do what the transformers, the node builder and the change tracker
+// The modes that only the Blood version (blood/oracle/printer) has. They do what the transformers, the node builder and the change tracker
 // do with a printer: source maps, trees changed by code, generated names, emit flags, comments and helpers made by code. All of them print
 // files with parse errors too.
 //

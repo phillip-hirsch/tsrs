@@ -1,0 +1,143 @@
+/// The functions of Go's `scanner` that find a range or a text in a file that is parsed.
+namespace scanner
+
+/// A scanner that goes back to a file for one token at a time. Go makes a new one for each token. This one stays for
+/// the whole file: a file can have thousands of errors.
+pub struct FileScanner {
+    priv scanner: Scanner
+    priv root: Option<ast.NodeId> = .None // of the file that is loaded
+}
+
+pub fn FileScanner.new() -> FileScanner { FileScanner { scanner: Scanner.new() } }
+
+/// Forgets the file. Ids of two `Ast`s can be the same.
+pub fn FileScanner.reset(mut f: FileScanner) { f.root = .None }
+
+/// Go `GetScannerForSourceFile`.
+priv fn FileScanner.scan_at<S: ast.TreeStore>(mut f: FileScanner, a: ast.Ast<S>, file: ast.FileInfo, pos: u32) {
+    if f.root != .Some(file.root) {
+        f.scanner.reset(file.text)
+        f.scanner.set_language_variant(file.language_variant)
+        f.root = .Some(file.root)
+    }
+    f.scanner.reset_pos(pos)
+    let _ = f.scanner.scan(a.padded_source_of(file))
+}
+
+pub fn FileScanner.get_range_of_token_at_position<S: ast.TreeStore>(mut f: FileScanner, a: ast.Ast<S>, file: ast.FileInfo, pos: u32) -> core.TextRange {
+    f.scan_at(a, file, pos)
+    core.new_text_range(f.scanner.token_start(), f.scanner.token_end())
+}
+
+priv fn get_error_range_for_arrow_function<S: ast.TreeStore>(a: ast.Ast<S>, text: [u8], node: ast.NodeId) -> core.TextRange {
+    let pos = skip_trivia(text, a.pos(node))
+    if a.body(node) is .Some(body) && a.kind(body) == .Block {
+        // Go asks the line map for the lines of the body. The first line break after its start tells the same.
+        let i = a.pos(body).to_u64()
+        while i < text.len() {
+            let (ch, size) = stringutil.decode_rune(text[i..])
+            if stringutil.is_line_break(ch) {
+                let next = if ch == '\r' && i + 1 < text.len() && text[i + 1] == '\n' { i + 2 } else { i + size }
+                // The arrow function spans multiple lines, make the error span be the first line, inclusive.
+                if next <= a.end(body).to_u64() { return core.new_text_range(pos, i.to_u32()) }
+                break
+            }
+            i += size
+        }
+    }
+    core.new_text_range(pos, a.end(node))
+}
+
+priv fn find_originating_jsdoc_satisfies_tag<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> Option<ast.NodeId> {
+    let target_type = a.satisfies_expression_type(node)
+    if a.flags(target_type) & ast.NodeFlags.Reparsed == 0 { return .None }
+    let current = a.up(node)
+    while current != ast.NodeId.NONE && a.flags(current) & ast.NodeFlags.HasJSDoc == 0 { current = a.up(current) }
+    if current == ast.NodeId.NONE { return .None }
+    let first_satisfies_tag: Option<ast.NodeId> = .None
+    for js_doc in a.view_nodes(a.jsdoc(current)) {
+        for ix in a.view_nodes(a.nodes_of_optional(a.jsdoc_tags(ast.NodeId { ix: js_doc }))) {
+            let tag = ast.NodeId { ix }
+            if !a.is_jsdoc_satisfies_tag(tag) { continue }
+            if first_satisfies_tag.is_none() { first_satisfies_tag = .Some(tag) }
+            if a.type_node(a.jsdoc_satisfies_tag_type_expression(tag)) is .Some(t) && a.loc(t) == a.loc(target_type) { return .Some(tag) }
+        }
+    }
+    first_satisfies_tag
+}
+
+pub fn FileScanner.get_error_range_for_node<S: ast.TreeStore>(mut f: FileScanner, a: ast.Ast<S>, file: ast.FileInfo, node: ast.NodeId) -> core.TextRange {
+    let text = a.source(file)
+    let error_node: Option<ast.NodeId> = .Some(node)
+    let reparsed = a.flags(node) & ast.NodeFlags.Reparsed != 0
+    match a.kind(node) {
+        .SourceFile => {
+            let pos = skip_trivia(text, 0)
+            if pos.to_u64() == text.len() { return core.new_text_range(0, 0) }
+            return f.get_range_of_token_at_position(a, file, pos)
+        }
+        // This list is a work in progress. Add missing node kinds to improve their error spans
+        .FunctionDeclaration | .MethodDeclaration => { if !reparsed { error_node = a.get_name_of_declaration(node) } }
+        .VariableDeclaration
+        | .BindingElement
+        | .ClassDeclaration
+        | .InterfaceDeclaration
+        | .ModuleDeclaration
+        | .EnumDeclaration
+        | .EnumMember
+        | .FunctionExpression
+        | .GetAccessor
+        | .SetAccessor
+        | .TypeAliasDeclaration
+        | .JSTypeAliasDeclaration
+        | .PropertyDeclaration
+        | .PropertySignature
+        | .NamespaceImport => { error_node = a.get_name_of_declaration(node) }
+        .ClassExpression => { error_node = a.name(node) }
+        .ArrowFunction => { return get_error_range_for_arrow_function(a, text, node) }
+        .CaseClause | .DefaultClause => {
+            let statements = a.nodes_of(a.any_case_or_default_clause_statements(node))
+            let end = if statements.is_empty() { a.end(node) } else { a.pos(a.at(statements, 0)) }
+            return core.new_text_range(skip_trivia(text, a.pos(node)), end)
+        }
+        .ReturnStatement | .YieldExpression => {
+            return f.get_range_of_token_at_position(a, file, skip_trivia(text, a.pos(node)))
+        }
+        .SatisfiesExpression => {
+            let pos = if find_originating_jsdoc_satisfies_tag(a, node) is .Some(tag) {
+                a.pos(a.tag_name(tag))
+            } else {
+                a.end(a.satisfies_expression_expression(node))
+            }
+            return f.get_range_of_token_at_position(a, file, skip_trivia(text, pos))
+        }
+        .Constructor => {
+            if !reparsed {
+                f.scan_at(a, file, a.pos(node))
+                let start = f.scanner.token_start()
+                while !(f.scanner.token() is .ConstructorKeyword | .StringLiteral | .EndOfFile) { let _ = f.scanner.scan(a.padded_source_of(file)) }
+                return core.new_text_range(start, f.scanner.token_end())
+            }
+        }
+        _ => ()
+    }
+    // If we don't have a better node, then just set the error on the first token of
+    // construct.
+    let .Some(error_node) = error_node else { return f.get_range_of_token_at_position(a, file, a.pos(node)) }
+    let pos = a.pos(error_node)
+    if !a.node_is_missing(error_node) && !a.is_jsx_text(error_node) { pos = skip_trivia(text, pos) }
+    core.new_text_range(pos, a.end(error_node))
+}
+
+pub fn get_source_text_of_node_from_source_file<S: ast.TreeStore>(a: ast.Ast<S>, source_file: ast.NodeId, node: ast.NodeId, include_trivia: bool) -> Vec<u8> {
+    get_text_of_node_from_source_text(a, a.source(a.file(source_file)), node, include_trivia)
+}
+
+priv fn get_text_of_node<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> Vec<u8> {
+    get_source_text_of_node_from_source_file(a, core.unwrap(a.get_source_file_of_node(node)), node, false)
+}
+
+pub fn declaration_name_to_string<S: ast.TreeStore>(a: ast.Ast<S>, name: ast.NodeId) -> Vec<u8> {
+    if a.pos(name) == a.end(name) { return std.bytes.of_str("(Missing)") }
+    get_text_of_node(a, name)
+}

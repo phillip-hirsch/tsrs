@@ -1,0 +1,375 @@
+namespace binder
+
+@derive(Copy)
+pub struct ContainerFlags {}
+
+/// The current node is not a container, and no container manipulation should happen before
+/// recursing into it.
+pub const ContainerFlags.None: u32 = 0
+
+/// The current node is a container.  It should be set as the current container (and block-
+/// container) before recursing into it.  The current node does not have locals.  Examples:
+///
+///      Classes, ObjectLiterals, TypeLiterals, Interfaces...
+priv const ContainerFlags.IsContainer: u32 = 1 << 0
+
+/// The current node is a block-scoped-container.  It should be set as the current block-
+/// container before recursing into it.  Examples:
+///
+///      Blocks (when not parented by functions), Catch clauses, For/For-in/For-of statements...
+pub const ContainerFlags.IsBlockScopedContainer: u32 = 1 << 1
+
+/// The current node is the container of a control flow path. The current control flow should
+/// be saved and restored, and a new control flow initialized within the container.
+priv const ContainerFlags.IsControlFlowContainer: u32 = 1 << 2
+
+priv const ContainerFlags.IsFunctionLike: u32 = 1 << 3
+priv const ContainerFlags.IsFunctionExpression: u32 = 1 << 4
+pub const ContainerFlags.HasLocals: u32 = 1 << 5
+priv const ContainerFlags.IsInterface: u32 = 1 << 6
+priv const ContainerFlags.IsObjectLiteralOrClassExpressionMethodOrAccessor: u32 = 1 << 7
+priv const ContainerFlags.IsThisContainer: u32 = 1 << 8
+priv const ContainerFlags.PropagatesThisKeyword: u32 = 1 << 9
+
+// All container nodes are kept on a linked list in declaration order. This list is used by
+// the getLocalNameOfContainer function in the type checker to validate that the local name
+// used for a container is unique.
+// Containers that are only block-containers do not come here: `bind_node` and `bind_block` handle them.
+@inline(never)
+pub fn Binder.bind_container(mut b: Binder, node: ast.NodeId, kind: ast.Kind, container_flags: u32) {
+    // Before we recurse into a node's children, we first save the existing parent, container
+    // and block-container.  Then after we pop out of processing the children, we restore
+    // these saved values.
+    let save_container = b.container
+    let save_this_container = b.this_container
+    let saved_block_scope_container = b.block_scope_container
+    // Depending on what kind of node this is, we may have to adjust the current container
+    // and block-container.   If the current node is a container, then it is automatically
+    // considered the current block-container as well.  Also, for containers that we know
+    // may contain locals, we eagerly initialize the .locals field. We do this because
+    // it's highly likely that the .locals will be needed to place some child in (for example,
+    // a parameter, or variable declaration).
+    //
+    // However, we do not proactively create the .locals for block-containers because it's
+    // totally normal and common for block-containers to never actually have a block-scoped
+    // variable in them.  We don't want to end up allocating an object for every 'block' we
+    // run into when most of them won't be necessary.
+    //
+    // Finally, if this is a block-container, then we clear out any existing .locals object
+    // it may contain within it.  This happens in incremental scenarios.  Because we can be
+    // reusing a node from a previous compilation, that node may have had 'locals' created
+    // for it.  We must clear this so we don't accidentally move any stale data forward from
+    // a previous compilation.
+    if container_flags & ContainerFlags.IsContainer != 0 {
+        b.container = node
+        b.block_scope_container = node
+        if container_flags & ContainerFlags.HasLocals != 0 { b.add_to_container_chain(node) }
+    }
+    if container_flags & ContainerFlags.IsThisContainer != 0 { b.this_container = node }
+    if container_flags & ContainerFlags.IsControlFlowContainer != 0 {
+        b.bind_control_flow_container(node, kind, container_flags)
+    } else if container_flags & ContainerFlags.IsInterface != 0 {
+        let save_seen_this_keyword = b.seen_this_keyword
+        b.seen_this_keyword = false
+        b.bind_container_children(node, kind)
+        // ContainsThis cannot overlap with HasExtendedUnicodeEscape on Identifier
+        let flags = b.ast.flags(node) & ~ast.NodeFlags.ContainsThis
+        b.ast.set_flags(node, if b.seen_this_keyword { flags | ast.NodeFlags.ContainsThis } else { flags })
+        b.seen_this_keyword = save_seen_this_keyword
+    } else {
+        b.bind_container_children(node, kind)
+    }
+    if kind == .SourceFile {
+        if b.ast.is_in_js_file(node) { b.finish_js_source_file(node) }
+        if b.is_external_or_common_js_module() { b.bind_common_js_type_exports(b.ast.symbol(node)) }
+    } else if kind == .ModuleDeclaration && b.ast.is_ambient_module(node) {
+        b.bind_common_js_type_exports(b.ast.symbol(node))
+    }
+    b.container = save_container
+    b.this_container = save_this_container
+    b.block_scope_container = saved_block_scope_container
+}
+
+// The part of Go's `bindContainer` for a container with a control flow of its own.
+@inline(always)
+priv fn Binder.bind_control_flow_container(mut b: Binder, node: ast.NodeId, kind: ast.Kind, container_flags: u32) {
+    let save_current_flow = b.current_flow
+    let save_break_target = b.current_break_target
+    let save_continue_target = b.current_continue_target
+    let save_return_target = b.current_return_target
+    let save_exception_target = b.current_exception_target
+    let save_first_active_label = b.first_active_label
+    let save_has_explicit_return = b.has_explicit_return
+    let save_seen_this_keyword = b.seen_this_keyword
+    let is_immediately_invoked = container_flags & ContainerFlags.IsFunctionExpression != 0
+            && b.ast.get_immediately_invoked_function_expression(node).is_some()
+            && !b.ast.has_syntactic_modifier(node, ast.ModifierFlags.Async)
+            && !is_generator_function_expression(b.ast, node)
+        || kind == .ClassStaticBlockDeclaration
+    // A non-async, non-generator IIFE is considered part of the containing control flow. Return statements behave
+    // similarly to break statements that exit to a label just past the statement body.
+    if !is_immediately_invoked {
+        let has_node = container_flags & (ContainerFlags.IsFunctionExpression | ContainerFlags.IsObjectLiteralOrClassExpressionMethodOrAccessor) != 0
+        b.current_flow = b.ast.new_flow_node(ast.FlowFlags.Start, if has_node { node.ix } else { 0 }, ast.FlowId.NONE)
+    }
+    // We create a return control flow graph for IIFEs and constructors. For constructors
+    // we use the return control flow graph in strict property initialization checks.
+    let return_target = if is_immediately_invoked || kind == .Constructor { b.create_branch_label() } else { NO_LABEL }
+    b.current_return_target = return_target
+    b.current_exception_target = NO_LABEL
+    b.current_break_target = NO_LABEL
+    b.current_continue_target = NO_LABEL
+    b.first_active_label = b.active_labels.len()
+    b.has_explicit_return = false
+    b.seen_this_keyword = false
+    b.bind_container_children(node, kind)
+    // Reset flags (for incremental scenarios)
+    let flags = b.ast.flags(node) & ~(ast.NodeFlags.ReachabilityAndEmitFlags | ast.NodeFlags.ContainsThis)
+    if container_flags & ContainerFlags.IsFunctionLike != 0
+        && b.ast.flow_flags(b.current_flow) & ast.FlowFlags.Unreachable == 0
+        && b.ast.node_is_present(b.ast.body(node))
+    {
+        flags |= ast.NodeFlags.HasImplicitReturn
+        if b.has_explicit_return { flags |= ast.NodeFlags.HasExplicitReturn }
+        b.ast.set_end_flow_node(node, b.current_flow)
+    }
+    if b.seen_this_keyword { flags |= ast.NodeFlags.ContainsThis }
+    if kind == .SourceFile { flags |= b.emit_flags }
+    b.ast.set_flags(node, flags)
+    if return_target != NO_LABEL {
+        b.add_antecedent(return_target, b.current_flow)
+        b.current_flow = b.finish_flow_label(return_target)
+        if kind is .Constructor | .ClassStaticBlockDeclaration { b.ast.set_return_flow_node(node, b.current_flow) }
+        b.drop_labels(return_target)
+    }
+    if !is_immediately_invoked { b.current_flow = save_current_flow }
+    b.current_break_target = save_break_target
+    b.current_continue_target = save_continue_target
+    b.current_return_target = save_return_target
+    b.current_exception_target = save_exception_target
+    b.first_active_label = save_first_active_label
+    b.has_explicit_return = save_has_explicit_return
+    b.seen_this_keyword = save_seen_this_keyword || container_flags & ContainerFlags.PropagatesThisKeyword != 0 && b.seen_this_keyword
+}
+
+// `bind_children` as one function, to keep the frame of `bind_container` small.
+@inline(never)
+priv fn Binder.bind_container_children(mut b: Binder, node: ast.NodeId, kind: ast.Kind) { b.bind_children(node, kind) }
+
+@inline(always)
+pub fn Binder.bind_children(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
+    let plan = PLANS[kind.to_u32()]
+    let save_in_assignment_pattern = b.in_assignment_pattern
+    // Most nodes aren't valid in an assignment pattern, so we clear the value here
+    // and set it before we descend into nodes that could actually be part of an assignment pattern.
+    b.in_assignment_pattern = false
+    if b.current_flow == b.unreachable_flow {
+        b.ast.set_node_flow(node, ast.FlowId.NONE)
+        if b.ast.is_potentially_executable_node(node) { b.ast.add_flags(node, ast.NodeFlags.Unreachable) }
+        b.bind_each_child(node)
+    } else {
+        let is_done = false
+        if plan & VISITS != 0 {
+            if plan & IS_STATEMENT != 0 { b.ast.set_node_flow_of(node, kind, b.current_flow) }
+            is_done = plan & HAS_FLOW != 0
+            if kind == .ExpressionStatement {
+                b.bind_expression_statement(node)
+            } else if is_done {
+                b.bind_flow(node, kind, save_in_assignment_pattern)
+            } else if plan & IS_CHAIN != 0 && b.ast.is_optional_chain(node) {
+                b.bind_optional_chain_flow(node)
+                is_done = true
+            } else if plan & KEEPS_PATTERN != 0 {
+                b.in_assignment_pattern = save_in_assignment_pattern
+            }
+        }
+        if !is_done { b.bind_each_child_inline(node, kind) }
+    }
+    b.in_assignment_pattern = save_in_assignment_pattern
+}
+
+// The part of Go's `bindChildren` for the kinds that change the control flow or visit their children in another order.
+@inline(never)
+priv fn Binder.bind_flow(mut b: Binder, node: ast.NodeId, kind: ast.Kind, save_in_assignment_pattern: bool) {
+    match kind {
+        .WhileStatement => b.bind_while_statement(node),
+        .DoStatement => b.bind_do_statement(node),
+        .ForStatement => b.bind_for_statement(node),
+        .ForInStatement | .ForOfStatement => b.bind_for_in_or_for_of_statement(node),
+        .IfStatement => b.bind_if_statement(node),
+        .ReturnStatement => b.bind_return_statement(node),
+        .ThrowStatement => b.bind_throw_statement(node),
+        .BreakStatement => b.bind_break_statement(node),
+        .ContinueStatement => b.bind_continue_statement(node),
+        .TryStatement => b.bind_try_statement(node),
+        .SwitchStatement => b.bind_switch_statement(node),
+        .CaseBlock => b.bind_case_block(node),
+        .CaseClause | .DefaultClause => b.bind_case_or_default_clause(node),
+        .LabeledStatement => b.bind_labeled_statement(node),
+        .PrefixUnaryExpression => b.bind_prefix_unary_expression_flow(node),
+        .PostfixUnaryExpression => b.bind_postfix_unary_expression_flow(node),
+        .BinaryExpression => {
+            if b.ast.is_destructuring_assignment(node) {
+                // Carry over whether we are in an assignment pattern to
+                // binary expressions that could actually be an initializer
+                b.in_assignment_pattern = save_in_assignment_pattern
+                return b.bind_destructuring_assignment_flow(node)
+            }
+            b.bind_binary_expression_flow(node)
+        }
+        .DeleteExpression => b.bind_delete_expression_flow(node),
+        .ConditionalExpression => b.bind_conditional_expression_flow(node),
+        .VariableDeclaration => b.bind_variable_declaration_flow(node),
+        .CallExpression => b.bind_call_expression_flow(node),
+        .SourceFile => b.bind_source_file_children(node),
+        .ModuleBlock => b.bind_each_statement_functions_first(b.ast.module_block_statements(node)),
+        .BindingElement => b.bind_binding_element_flow(node),
+        .Parameter => b.bind_parameter_flow(node),
+        _ => core.unreachable(),
+    }
+}
+
+@inline(never)
+priv fn Binder.bind_source_file_children(mut b: Binder, node: ast.NodeId) {
+    b.bind_each_statement_functions_first(b.ast.source_file_statements(node))
+    b.bind(b.ast.source_file_end_of_file_token(node))
+}
+
+@inline(never)
+pub fn Binder.bind_each_child(mut b: Binder, node: ast.NodeId) { b.bind_each_child_inline(node, b.ast.kind(node)) }
+
+/// Most nodes are the child of another one, and most of those are identifiers and other tokens. This keeps the calls
+/// for them few.
+@inline(always)
+@overflow(wrap)
+priv fn Binder.bind_each_child_inline(mut b: Binder, node: ast.NodeId, kind: ast.Kind) {
+    let children = ast.ChildSlots.from_node(b.ast, node, kind)
+    while children.next() is .Some(c) {
+        let value = b.ast.child_value(node, c)
+        if value == 0 { continue }
+        if c % 4 == ast.NODE_CHILD {
+            b.bind_inline(ast.NodeId { ix: value })
+            continue
+        }
+        let (place, end) = b.ast.child_places(node, c, value)
+        while place < end {
+            b.bind_inline(b.ast.node_in(place))
+            place += 1
+        }
+    }
+}
+
+pub fn Binder.bind_each(mut b: Binder, nodes: ast.Nodes) { b.bind_each_inline(nodes) }
+
+@inline(always)
+@overflow(wrap)
+priv fn Binder.bind_each_inline(mut b: Binder, nodes: ast.Nodes) { for i in 0..nodes.count { b.bind_inline(b.ast.at(nodes, i)) } }
+
+@inline(always)
+pub fn Binder.bind_inline(mut b: Binder, node: ast.NodeId) { b.bind_of_kind(node, b.ast.kind_number(node)) }
+
+/// `bind` for a node whose kind has this number.
+@inline(always)
+pub fn Binder.bind_of_kind(mut b: Binder, node: ast.NodeId, number: u32) {
+    if number == ast.Kind.Identifier.to_u32() {
+        if b.ast.set_identifier_flow(node, b.current_flow) { b.bind_special_identifier(node) }
+        return
+    }
+    let kind = ast.Kind.from_u32(number)
+    if kind == .Block { return b.bind_block(node) }
+    if kind > ast.Kind.LAST_TOKEN { return b.bind_node(node, kind) }
+    if kind is .ThisKeyword | .SuperKeyword | .PrivateIdentifier || b.ast.flags(node) & ast.NodeFlags.ThisNodeHasError != 0 { b.bind_token(node, kind) }
+}
+
+pub fn Binder.bind_node_list(mut b: Binder, node_list: Option<ast.ListId>) { b.bind_each(b.ast.nodes_of_optional(node_list)) }
+
+@inline(never)
+priv fn Binder.bind_each_statement_functions_first(mut b: Binder, statements: ast.ListId) { b.bind_statements_functions_first(statements) }
+
+@inline(always)
+pub fn Binder.bind_statements_functions_first(mut b: Binder, statements: ast.ListId) {
+    let (start, end) = b.ast.list_places(statements)
+    let functions = b.bind_statements(start, end, true)
+    if functions != end - start { let _ = b.bind_statements(start, end, false) }
+}
+
+/// Binds the function declarations from `start` to `end` or the other statements, and returns how many there were.
+/// Statements can be nested deeply, so this keeps its frame small.
+@inline(always)
+@overflow(wrap)
+priv fn Binder.bind_statements(mut b: Binder, start: u64, end: u64, declarations: bool) -> u64 {
+    let count: u64 = 0
+    let place = start
+    while place < end {
+        let node = b.ast.node_in(place)
+        place += 1
+        let number = b.ast.kind_number(node)
+        if (number == ast.Kind.FunctionDeclaration.to_u32()) != declarations { continue }
+        count += 1
+        let kind = if declarations { ast.Kind.FunctionDeclaration } else { ast.Kind.from_u32(number) }
+        if kind <= ast.Kind.LAST_TOKEN || kind == .Block { b.bind(node) } else { b.bind_node(node, kind) }
+    }
+    count
+}
+
+pub fn Binder.add_to_container_chain(mut b: Binder, next: ast.NodeId) {
+    if b.last_container != ast.NodeId.NONE { b.ast.set_next_container(b.last_container, next) }
+    b.last_container = next
+}
+
+/// The flags for a node of a kind, with `DEPENDS_ON_NODE` where the kind does not decide alone.
+priv fn container_flags_of(kind: ast.Kind) -> u32 {
+    let function = ContainerFlags.IsContainer
+        | ContainerFlags.IsControlFlowContainer
+        | ContainerFlags.HasLocals
+        | ContainerFlags.IsFunctionLike
+    match kind {
+        .ClassExpression | .ClassDeclaration | .EnumDeclaration | .ObjectLiteralExpression | .TypeLiteral | .JsxAttributes => {
+            ContainerFlags.IsContainer
+        }
+        .InterfaceDeclaration => ContainerFlags.IsContainer | ContainerFlags.IsInterface,
+        .ModuleDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .MappedType | .IndexSignature => {
+            ContainerFlags.IsContainer | ContainerFlags.HasLocals
+        }
+        .SourceFile => ContainerFlags.IsContainer | ContainerFlags.IsControlFlowContainer | ContainerFlags.HasLocals,
+        .GetAccessor | .SetAccessor | .MethodDeclaration => function | ContainerFlags.IsThisContainer | DEPENDS_ON_NODE,
+        .Constructor | .FunctionDeclaration | .ClassStaticBlockDeclaration => function | ContainerFlags.IsThisContainer,
+        .MethodSignature | .CallSignature | .FunctionType | .ConstructSignature | .ConstructorType => {
+            function | ContainerFlags.PropagatesThisKeyword
+        }
+        .FunctionExpression => function | ContainerFlags.IsFunctionExpression | ContainerFlags.IsThisContainer,
+        .ArrowFunction => function | ContainerFlags.IsFunctionExpression | ContainerFlags.PropagatesThisKeyword,
+        .ModuleBlock => ContainerFlags.IsControlFlowContainer,
+        .PropertyDeclaration => ContainerFlags.IsControlFlowContainer | ContainerFlags.IsThisContainer | DEPENDS_ON_NODE,
+        .CatchClause | .ForStatement | .ForInStatement | .ForOfStatement | .CaseBlock => {
+            ContainerFlags.IsBlockScopedContainer | ContainerFlags.HasLocals
+        }
+        .Block => ContainerFlags.IsBlockScopedContainer | ContainerFlags.HasLocals | DEPENDS_ON_NODE,
+        _ => ContainerFlags.None,
+    }
+}
+
+priv fn get_container_flags<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> u32 {
+    let kind = a.kind(node)
+    container_flags_in(a, node, kind, PLANS[kind.to_u32()])
+}
+
+@inline(always)
+priv fn container_flags_in<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId, kind: ast.Kind, plan: u32) -> u32 {
+    let flags = plan & ~PLAN_BITS
+    if plan & DEPENDS_ON_NODE == 0 { return flags }
+    if kind == .Block { return if PLANS[a.kind(a.up(node)).to_u32()] & OWNS_BLOCK != 0 { ContainerFlags.None } else { flags } }
+    get_container_flags_of_node(a, node, flags)
+}
+
+@inline(never)
+priv fn get_container_flags_of_node<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId, flags: u32) -> u32 {
+    if a.kind(node) == .PropertyDeclaration {
+        return if a.initializer(node).is_some() { flags } else { ContainerFlags.None }
+    }
+    if a.is_object_literal_or_class_expression_method_or_accessor(node) {
+        flags | ContainerFlags.IsObjectLiteralOrClassExpressionMethodOrAccessor
+    } else {
+        flags
+    }
+}

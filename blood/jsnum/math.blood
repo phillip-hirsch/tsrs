@@ -1,0 +1,221 @@
+/// Go's `math.Pow` and what it calls, which decide the last bits of `**`. Go fuses `x*y + z` on arm64 and not on amd64,
+/// so the results of Go differ between the two. These are the ones of arm64, on every processor.
+namespace jsnum
+
+priv const SHIFT: u64 = 52
+priv const EXPONENT_MASK: u64 = 0x7FF
+priv const BIAS: i64 = 1023
+
+priv fn fma(a: f64, b: f64, c: f64) -> f64 { std.f64.fma(a, b, c) }
+
+/// Go's `archExp` for arm64. The caller never passes a NaN.
+priv fn exp(x: f64) -> f64 {
+    let ln2_hi = 6.93147180369123816490e-01
+    let ln2_lo = 1.90821492927058770002e-10
+    let log2_e = 1.44269504088896338700e+00
+    let p1 = 1.66666666666666657415e-01 // 0x3FC55555; 0x55555555
+    let p2 = -2.77777777770155933842e-03 // 0xBF66C16C; 0x16BEBD93
+    let p3 = 6.61375632143793436117e-05 // 0x3F11566A; 0xAF25DE2C
+    let p4 = -1.65339022054652515390e-06 // 0xBEBBBD41; 0xC5D26BF1
+    let p5 = 4.13813679705723846039e-08 // 0x3E663769; 0x72BEA4D0
+
+    if x > 7.09782712893383973096e+02 { return std.f64.INFINITY }
+    if x < -7.45133219101941108420e+02 { return 0.0 }
+    if x.abs() < std.f64.from_bits(0x3e30_0000_0000_0000) { return 1.0 + x } // 2**-28
+
+    // argument reduction, x = k*ln2 + r,  |r| <= 0.5*ln2
+    // computed as r = hi - lo for extra precision.
+    let k_int = fma(log2_e, x, if x < 0.0 { -0.5 } else { 0.5 }).to_i64()
+    let k = k_int.to_f64()
+    let hi = fma(-k, ln2_hi, x)
+    let lo = k * ln2_lo
+    let r = hi - lo
+    let t = r * r
+    let c = fma(-t, fma(t, fma(t, fma(t, fma(t, p5, p4), p3), p2), p1), r)
+    let y = 1.0 - ((lo - (r * c) / (2.0 - c)) - hi)
+
+    // inline Ldexp(y, k)
+    let bits = y.to_bits()
+    let exponent = (bits >> SHIFT).to_i64() + k_int
+    let scale: f64 = 1.0
+    if exponent < 1 {
+        exponent += 52
+        scale = std.f64.from_bits(0x3cb0_0000_0000_0000) // 2**-52
+    }
+    scale * std.f64.from_bits(exponent.to_u64() << SHIFT | bits & 0x000f_ffff_ffff_ffff)
+}
+
+/// Go `math.Log`.
+priv fn log(x: f64) -> f64 {
+    let ln2_hi = 6.93147180369123816490e-01 // 3fe62e42 fee00000
+    let ln2_lo = 1.90821492927058770002e-10 // 3dea39ef 35793c76
+    let l1 = 6.666666666666735130e-01 // 3FE55555 55555593
+    let l2 = 3.999999999940941908e-01 // 3FD99999 9997FA04
+    let l3 = 2.857142874366239149e-01 // 3FD24924 94229359
+    let l4 = 2.222219843214978396e-01 // 3FCC71C5 1D8E78AF
+    let l5 = 1.818357216161805012e-01 // 3FC74664 96CB03DE
+    let l6 = 1.531383769920937332e-01 // 3FC39A09 D078C69F
+    let l7 = 1.479819860511658591e-01 // 3FC2F112 DF3E5244
+
+    // special cases
+    if x.is_nan() || x == std.f64.INFINITY { return x }
+    if x < 0.0 { return std.f64.NAN }
+    if x == 0.0 { return std.f64.NEG_INFINITY }
+
+    // reduce
+    let (f1, ki) = frexp(x)
+    if f1 < 0.70710678118654752440 {
+        f1 *= 2.0
+        ki -= 1
+    }
+    let f = f1 - 1.0
+    let k = ki.to_f64()
+
+    // compute, with the operations fused as Go's compiler does it
+    // t1 := s2 * (L1 + s4*(L3+s4*(L5+s4*L7)))
+    // t2 := s4 * (L2 + s4*(L4+s4*L6))
+    // R := t1 + t2
+    // hfsq := 0.5 * f * f
+    // return k*Ln2Hi - ((hfsq - (s*(hfsq+R) + k*Ln2Lo)) - f)
+    let s = f / (2.0 + f)
+    let s2 = s * s
+    let s4 = s2 * s2
+    let t2 = s4 * fma(s4, fma(s4, l6, l4), l2)
+    let r = fma(s2, fma(s4, fma(s4, fma(s4, l7, l5), l3), l1), t2)
+    let half_f = 0.5 * f
+    let a = fma(half_f, f, r)
+    let b = fma(s, a, k * ln2_lo)
+    let d = fma(half_f, f, -b) - f
+    fma(k, ln2_hi, -d)
+}
+
+/// Go `math.normalize`: a normal number and the exponent that makes it `x` again.
+priv fn normalize(x: f64) -> (f64, i64) {
+    if x.abs() < 2.2250738585072014e-308 { return (x * 4503599627370496.0, -52) }
+    (x, 0)
+}
+
+/// Go `math.Frexp`.
+priv fn frexp(f: f64) -> (f64, i64) {
+    if f == 0.0 || !f.is_finite() { return (f, 0) }
+    let (normal, exponent) = normalize(f)
+    let x = normal.to_bits()
+    exponent += (x >> SHIFT & EXPONENT_MASK).to_i64() - BIAS + 1
+    (std.f64.from_bits(x & ~(EXPONENT_MASK << SHIFT) | (BIAS - 1).to_u64() << SHIFT), exponent)
+}
+
+/// Go `math.Ldexp`.
+priv fn ldexp(frac: f64, exponent: i64) -> f64 {
+    if frac == 0.0 || !frac.is_finite() { return frac }
+    let (normal, e) = normalize(frac)
+    let x = normal.to_bits()
+    let scaled = exponent + e + (x >> SHIFT & EXPONENT_MASK).to_i64() - BIAS
+    if scaled < -1075 { return 0.0f64.copysign(frac) } // underflow
+    if scaled > 1023 { return if frac < 0.0 { std.f64.NEG_INFINITY } else { std.f64.INFINITY } } // overflow
+    let scale: f64 = 1.0
+    if scaled < -1022 { // denormal
+        scaled += 53
+        scale = 1.1102230246251565e-16 // 2**-53
+    }
+    scale * std.f64.from_bits(x & ~(EXPONENT_MASK << SHIFT) | (scaled + BIAS).to_u64() << SHIFT)
+}
+
+/// Go `math.Log2`.
+priv fn log2(x: f64) -> f64 {
+    let (frac, exponent) = frexp(x)
+    // Make sure exact powers of two give an exact answer.
+    // Don't depend on Log(0.5)*(1/Ln2)+exp being exactly exp-1.
+    if frac == 0.5 { return (exponent - 1).to_f64() }
+    fma(log(frac), 1.0 / 0.693147180559945309417232121458176568, exponent.to_f64())
+}
+
+priv fn is_odd_int(x: f64) -> bool {
+    // 1 << 53 is the largest exact integer in the float64 format.
+    // Any number outside this range will be truncated before the decimal point and therefore will always be
+    // an even integer.
+    if x.abs() >= 9007199254740992.0 { return false }
+    x == x.trunc() && x.to_i64() & 1 == 1
+}
+
+/// Go `math.Pow`.
+priv fn pow(x: f64, y: f64) -> f64 {
+    if y == 0.0 || x == 1.0 { return 1.0 }
+    if y == 1.0 { return x }
+    if x.is_nan() || y.is_nan() { return std.f64.NAN }
+    if x == 0.0 {
+        let keeps_sign = x.to_bits() & std.f64.SIGN != 0 && is_odd_int(y)
+        if y < 0.0 { return if keeps_sign { std.f64.NEG_INFINITY } else { std.f64.INFINITY } }
+        return if keeps_sign { x } else { 0.0 }
+    }
+    if y.is_infinite() {
+        if x == -1.0 { return 1.0 }
+        return if (x.abs() < 1.0) == (y > 0.0) { 0.0 } else { std.f64.INFINITY }
+    }
+    if x.is_infinite() {
+        if x < 0.0 { return pow(1.0 / x, -y) } // Pow(-0, -y)
+        return if y < 0.0 { 0.0 } else { std.f64.INFINITY }
+    }
+    if y == 0.5 { return x.sqrt() }
+    if y == -0.5 { return 1.0 / x.sqrt() }
+
+    let yi = y.abs().trunc()
+    let yf = y.abs() - yi
+    if yf != 0.0 && x < 0.0 { return std.f64.NAN }
+    if yi >= 9223372036854775808.0 {
+        // yi is a large even int that will lead to overflow (or underflow to 0)
+        // for all x except -1 (x == 1 was handled earlier)
+        if x == -1.0 { return 1.0 }
+        return if (x.abs() < 1.0) == (y > 0.0) { 0.0 } else { std.f64.INFINITY }
+    }
+
+    // ans = a1 * 2**ae (= 1 for now).
+    let a1 = 1.0
+    let ae: i64 = 0
+
+    // ans *= x**yf
+    if yf != 0.0 {
+        if yf > 0.5 {
+            yf -= 1.0
+            yi += 1.0
+        }
+        a1 = exp(yf * log(x))
+    }
+
+    // ans *= x**yi
+    // by multiplying in successive squarings
+    // of x according to bits of yi.
+    // accumulate powers of two into exp.
+    let (x1, xe) = frexp(x)
+    let i = yi.to_i64()
+    while i != 0 {
+        if xe < -4096 || 4096 < xe {
+            // catch xe before it overflows the left shift below
+            // Since i !=0 it has at least one bit still set, so ae will accumulate xe
+            // on at least one more iteration, ae += xe is a lower bound on ae
+            // the lower bound on ae exceeds the size of a float64 exp
+            // so the final call to Ldexp will produce under/overflow (0/Inf)
+            ae += xe
+            break
+        }
+        if i & 1 == 1 {
+            a1 *= x1
+            ae += xe
+        }
+        x1 *= x1
+        xe *= 2
+        if x1 < 0.5 {
+            x1 += x1
+            xe -= 1
+        }
+        i = i >> 1
+    }
+
+    // ans = a1*2**ae
+    // if y < 0 { ans = 1 / ans }
+    // but in the opposite order
+    if y < 0.0 {
+        a1 = 1.0 / a1
+        ae = -ae
+    }
+    ldexp(a1, ae)
+}

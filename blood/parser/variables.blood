@@ -1,0 +1,182 @@
+namespace parser
+
+@inline(never)
+pub fn Parser.parse_variable_statement(
+    mut p: Parser,
+    pos: u32,
+    jsdoc: u32,
+    modifiers: Option<ast.ListId>
+) -> ast.NodeId {
+    let declaration_list = p.parse_variable_declaration_list(false)
+    p.parse_semicolon()
+    let result = p.ast.new_finished_variable_statement(modifiers, declaration_list, p.range_from(pos), p.take_node_flags())
+    p.with_jsdoc(result, jsdoc)
+    p.check_js_syntax(result)
+    result
+}
+
+pub fn Parser.parse_variable_declaration_list(mut p: Parser, in_for_statement_initializer: bool) -> ast.NodeId {
+    let pos = p.node_pos()
+    let flags = match p.token {
+        .VarKeyword => ast.NodeFlags.None
+        .LetKeyword => ast.NodeFlags.Let
+        .ConstKeyword => ast.NodeFlags.Const
+        .UsingKeyword => ast.NodeFlags.Using
+        .AwaitKeyword => {
+            if p.is_await_using_declaration() {
+                p.next_token()
+                ast.NodeFlags.AwaitUsing
+            } else {
+                ast.NodeFlags.None
+            }
+        }
+        _ => core.unreachable()
+    }
+    p.next_token()
+    // The user may have written the following:
+    //
+    //    for (let of X) { }
+    //
+    // In this case, we want to parse an empty declaration list, and then parse 'of'
+    // as a keyword. The reason this is not automatic is that 'of' is a valid identifier.
+    // So we need to look ahead to determine if 'of' should be treated as a keyword in
+    // this context.
+    // The checker will then give an error that there is an empty declaration list.
+    let declarations = if p.token == .OfKeyword
+        && p.look_ahead(Parser.next_is_identifier_and_close_paren)
+    {
+        p.create_missing_list()
+    } else {
+        let save_context_flags = p.context_flags
+        p.set_context_flags(ast.NodeFlags.DisallowInContext, in_for_statement_initializer)
+        let list = core.unwrap(if in_for_statement_initializer {
+            p.parse_delimited_list(.VariableDeclarations, { mut p => .Some(p.parse_variable_declaration()) })
+        } else {
+            p.parse_delimited_list(.VariableDeclarations, { mut p => .Some(p.parse_variable_declaration_allow_exclamation()) })
+        })
+        p.context_flags = save_context_flags
+        list
+    }
+    p.ast.new_finished_variable_declaration_list(declarations, flags, p.range_from(pos), p.take_node_flags())
+}
+
+priv fn Parser.next_is_identifier_and_close_paren(mut p: Parser) -> bool {
+    p.next_token_is_identifier() && p.next_token() == .CloseParenToken
+}
+
+pub fn Parser.next_token_is_identifier(mut p: Parser) -> bool {
+    p.next_token()
+    p.is_identifier()
+}
+
+pub fn Parser.parse_variable_declaration(mut p: Parser) -> ast.NodeId { p.parse_variable_declaration_worker(false) }
+
+priv fn Parser.parse_variable_declaration_allow_exclamation(mut p: Parser) -> ast.NodeId {
+    p.parse_variable_declaration_worker(true)
+}
+
+priv fn Parser.parse_variable_declaration_worker(mut p: Parser, allow_exclamation: bool) -> ast.NodeId {
+    let pos = p.node_pos()
+    let jsdoc = p.jsdoc_scanner_info()
+    let name = p.parse_identifier_or_pattern_with_diagnostic(.Some(diagnostics.PRIVATE_IDENTIFIERS_ARE_NOT_ALLOWED_IN_VARIABLE_DECLARATIONS))
+    let exclamation_token: Option<ast.NodeId> = .None
+    if allow_exclamation
+        && p.ast.kind(name) == .Identifier
+        && p.token == .ExclamationToken
+        && !p.has_preceding_line_break()
+    {
+        exclamation_token = .Some(p.parse_token_node())
+    }
+    let type_node = p.parse_type_annotation()
+    let initializer: Option<ast.NodeId> = .None
+    if !(p.token is .InKeyword | .OfKeyword) { initializer = p.parse_initializer() }
+    let result = p.ast.new_finished_variable_declaration(name, exclamation_token, type_node, initializer, p.range_from(pos), p.take_node_flags())
+    p.with_jsdoc(result, jsdoc)
+    p.check_js_syntax(result)
+    result
+}
+
+pub fn Parser.parse_identifier_or_pattern(mut p: Parser) -> ast.NodeId {
+    p.parse_identifier_or_pattern_with_diagnostic(.None)
+}
+
+pub fn Parser.parse_identifier_or_pattern_with_diagnostic(
+    mut p: Parser,
+    private_identifier_diagnostic_message: Option<diagnostics.Message>
+) -> ast.NodeId {
+    if p.token == .OpenBracketToken { return p.parse_array_binding_pattern() }
+    if p.token == .OpenBraceToken { return p.parse_object_binding_pattern() }
+    p.parse_binding_identifier_with_diagnostic(private_identifier_diagnostic_message)
+}
+
+priv fn Parser.parse_array_binding_pattern(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    p.parse_expected(.OpenBracketToken)
+    let save_context_flags = p.context_flags
+    p.set_context_flags(ast.NodeFlags.DisallowInContext, false)
+    let elements = core.unwrap(p.parse_delimited_list(
+            .ArrayBindingElements,
+            { mut p => .Some(p.parse_array_binding_element()) },
+        ))
+    p.context_flags = save_context_flags
+    p.parse_expected(.CloseBracketToken)
+    let result = p.ast.new_binding_pattern(.ArrayBindingPattern, elements)
+    p.finish_node(result, pos)
+}
+
+priv fn Parser.parse_array_binding_element(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let dot_dot_dot_token: Option<ast.NodeId> = .None
+    let name: Option<ast.NodeId> = .None
+    let initializer: Option<ast.NodeId> = .None
+    if p.token != .CommaToken {
+        // These are all nil for a missing element
+        dot_dot_dot_token = p.parse_optional_token(.DotDotDotToken)
+        name = .Some(p.parse_identifier_or_pattern())
+        initializer = p.parse_initializer()
+    }
+    let result = p.ast.new_binding_element(dot_dot_dot_token, .None, name, initializer)
+    p.finish_node(result, pos)
+}
+
+priv fn Parser.parse_object_binding_pattern(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    p.parse_expected(.OpenBraceToken)
+    let save_context_flags = p.context_flags
+    p.set_context_flags(ast.NodeFlags.DisallowInContext, false)
+    let elements = core.unwrap(p.parse_delimited_list(
+            .ObjectBindingElements,
+            { mut p => .Some(p.parse_object_binding_element()) },
+        ))
+    p.context_flags = save_context_flags
+    p.parse_expected(.CloseBraceToken)
+    let result = p.ast.new_binding_pattern(.ObjectBindingPattern, elements)
+    p.finish_node(result, pos)
+}
+
+priv fn Parser.parse_object_binding_element(mut p: Parser) -> ast.NodeId {
+    let pos = p.node_pos()
+    let dot_dot_dot_token = p.parse_optional_token(.DotDotDotToken)
+    let token_is_identifier = p.is_binding_identifier()
+    let property_name: Option<ast.NodeId> = .Some(p.parse_property_name())
+    let name = property_name
+    if token_is_identifier && p.token != .ColonToken {
+        property_name = .None
+    } else {
+        p.parse_expected(.ColonToken)
+        name = .Some(p.parse_identifier_or_pattern())
+    }
+    let initializer = p.parse_initializer()
+    let result = p.ast.new_binding_element(dot_dot_dot_token, property_name, name, initializer)
+    p.finish_node(result, pos)
+}
+
+pub fn Parser.parse_initializer(mut p: Parser) -> Option<ast.NodeId> {
+    if p.parse_optional(.EqualsToken) { return .Some(p.parse_assignment_expression_or_higher()) }
+    .None
+}
+
+pub fn Parser.parse_type_annotation(mut p: Parser) -> Option<ast.NodeId> {
+    if p.parse_optional(.ColonToken) { return .Some(p.parse_type()) }
+    .None
+}

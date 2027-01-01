@@ -1,0 +1,299 @@
+/// Scenarios with real mappers.
+namespace oracle.contentmapper
+
+priv struct Runner {
+    priv host: contentmapper.Host
+    priv mappers: Vec<contentmapper.Mapper>
+    priv specs: Vec<contentmapper.ProjectSpec>
+    priv projects: Vec<Slot>
+    priv leases: Vec<Lease>
+    priv logger: ipc.Logger
+    priv threads: u64
+}
+
+priv struct Slot {
+    priv number: u64
+    priv spec: u64
+    priv project: contentmapper.Project
+}
+
+priv struct Lease {
+    priv number: u64
+    priv lease: contentmapper.Acquisition
+}
+
+priv fn run_host(n: std.json.DocNode, mut out: Lines, threads: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads, std.tasks.Tasks } {
+    let mappers = mappers_of(n)
+    let specs: Vec<contentmapper.ProjectSpec> = []
+    let all = core.unwrap(n.get("projects"))
+    let items = all.elems()
+    while items.next(all) is .Some(p) {
+        specs.push(contentmapper.ProjectSpec.new(text(p, "config"), [mappers[i.to_u64()].clone() for i in numbers(p, "mappers")], compiler_options(text(p, "compilerOptions"))))
+    }
+    let logger = if flag(n, "logger") { ipc.Logger.keeping() } else { ipc.Logger.Silent }
+    let host = contentmapper.Host.new(text(n, "locale"), contentmapper.HostOptions { logger: logger.share() })
+    let r = Runner { host, mappers, specs, projects: Vec.new_linear(), leases: Vec.new_linear(), logger, threads }
+    let steps = core.unwrap(n.get("steps"))
+    let each = steps.elems()
+    while each.next(steps) is .Some(step) { r.change(step, mut out) }
+    let Runner { host, projects, leases, logger, .. } = move r
+    host.release()
+    projects.drain_with { move slot =>
+        let Slot { project, .. } = move slot
+        project.discard()
+    }
+    leases.drain_with { move lease =>
+        let Lease { lease, .. } = move lease
+        lease.release()
+    }
+    logger.release()
+}
+
+/// Steps that make or end something. No other step runs at the same time.
+priv fn Runner.change(mut r: Runner, s: std.json.DocNode, mut out: Lines) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads, std.tasks.Tasks } {
+    let op = core.display(text(s, "op"))
+    let slot = number(s, "slot")
+    match op {
+        "project" => {
+            let spec = number(s, "spec")
+            let project = r.host.project(r.specs[spec])
+            out.add("project", [yes(project.is_some())])
+            if move project is .Some(project) {
+                if r.place_of(slot) is .Some(i) {
+                    if move r.projects.try_remove(i) is .Some(old) {
+                        let Slot { project, .. } = move old
+                        project.discard()
+                    }
+                }
+                r.projects.push_linear(Slot { number: slot, spec, project })
+            }
+        }
+        "acquire" => r.leases.push_linear(Lease { number: slot, lease: r.host.acquire([r.mappers[i.to_u64()].clone() for i in numbers(s, "mappers")]) })
+        "release" => {
+            let i = core.unwrap(r.leases.find_index { l => l.number == slot })
+            if move r.leases.try_remove(i) is .Some(lease) {
+                let Lease { lease, .. } = move lease
+                lease.release()
+            }
+        }
+        "parallel" => r.together(s, r.threads, mut out)
+        "during" => r.together(s, 0, mut out)
+        _ => r.step(op, s, mut out)
+    }
+}
+
+/// Runs the steps on some threads and prints them in their order. Then it prints what the `then` steps said, which ran
+/// at the same time.
+priv fn Runner.together(r: Runner, s: std.json.DocNode, threads: u64, mut out: Lines) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads, std.tasks.Tasks } {
+    let steps = core.unwrap(s.get("steps"))
+    let count = steps.len() + if s.get("then").is_some() { 1 } else { 0 }
+    let outputs = std.tasks.for_n_bounded(count, if threads == 0 { count } else { threads }) { i =>
+        let lines = Lines {}
+        if i < steps.len() {
+            let step = core.unwrap(steps.at(i))
+            r.step(core.display(text(step, "op")), step, mut lines)
+        } else if s.get("then") is .Some(then) {
+            sleep(number(s, "ms"))
+            let items = then.elems()
+            while items.next(then) is .Some(step) { r.step(core.display(text(step, "op")), step, mut lines) }
+        }
+        lines.list
+    }
+    for lines in outputs { out.list.append_cloned(lines) }
+}
+
+/// Where the project of a slot is in `projects`.
+priv fn Runner.place_of(r: Runner, slot: u64) -> Option<u64> {
+    r.projects.view_linear().find_index { p => p.number == slot }
+}
+
+priv fn sleep(milliseconds: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(milliseconds.to_i64())) }
+
+priv fn Runner.step(r: Runner, op: str, s: std.json.DocNode, mut out: Lines) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } {
+    let content = if flag(s, "bytes") { latin1(text(s, "content")) } else { text(s, "content") }
+    let once = content.clone()
+    for _ in 1..std.num.max(number(s, "repeat"), 1) { content.push_bytes(once) }
+    let file = text(s, "file")
+    let mapper = number(s, "mapper")
+    let request = contentmapper.Request { file_name: file, content }
+    if op == "sleep" {
+        sleep(number(s, "ms"))
+        return
+    }
+    if op == "direct" {
+        try { out.result("direct", r.host.transform(r.mappers[mapper], request)?) } catch { error => out.error("direct", error) }
+        return
+    }
+    if op == "locale" {
+        r.host.set_locale(text(s, "locale"))
+        return
+    }
+    if op == "closeHost" {
+        r.host.close()
+        return
+    }
+    if op == "timings" {
+        let t = r.host.timings()
+        let lines = ["${show(name)}|${m.spawn.count}|${m.initialize.count}|${m.open_project.count}|${m.close_project.count}|${m.transform.count}" for (name, m) in t.mappers]
+        lines.sort()
+        for line in lines { out.add("timings", [line.clone()]) }
+        return
+    }
+    if op == "log" {
+        let lines = r.logger.take_lines()
+        for is_error in [false, true] { for line in lines { if (std.bytes.find(line, 0, line.len(), "] stderr: ") < line.len()) == is_error { out.add("log", [short(line)]) } } }
+        return
+    }
+    let slot = number(s, "slot")
+    let i = core.unwrap(r.place_of(slot))
+    match op {
+        "transform" => try {
+            out.result("transform", r.projects[i].project.transform(.Some(mapper), request)?)
+        } catch { error => out.error("transform", error) }
+        "parse" => {
+            let identity = if mapper < r.specs[r.projects[i].spec].mappers.len() { r.specs[r.projects[i].spec].mappers[mapper].identity() } else { [] }
+            out.parse(r.projects[i].project, mapper, identity, s, content)
+        }
+        "identity" => try {
+            out.add("identity", [show(r.projects[i].project.identity(.Some(mapper))?)])
+        } catch { error => out.error("identity", error) }
+        "identities" => try { out.add("identities", [std.text.join([show(v) for v in r.projects[i].project.identities()?], ",")]) } catch { error => out.error("identities", error) }
+        "watched" => try { out.add("watched", ["[${std.text.join([show(v) for v in r.projects[i].project.watched_files()?], " ")}]"]) } catch { error => out.error("watched", error) }
+        "diagnostics" => {
+            for d in r.projects[i].project.diagnostics() {
+                let path = std.text.join([match segment { .Property(name) => json.quoted(name), .Index(at) => "$at" } for segment in d.path], ".")
+                out.add("option diagnostic", ["${d.mapper}", path, show(d.source), "${d.code}", show(d.message_text)])
+            }
+        }
+        "refresh" => try {
+            r.projects[i].project.refresh()?
+            out.add("refresh", [])
+        } catch { error => out.error("refresh", error) }
+        _ => {
+            assert(op == "close")
+            try {
+                r.projects[i].project.close()?
+                out.add("close", [])
+            } catch { error => out.error("close", error) }
+        }
+    }
+}
+
+/// `Request` for `TransformErrorKind.Request`.
+priv fn short_name(name: str) -> str { name[std.bytes.find_byte(name, 0, name.len(), '.') + 1..].clone() }
+
+priv fn Lines.error(mut out: Lines, name: str, error: contentmapper.Error) {
+    out.add("$name error", [error.message()])
+    if error.as_transform() is .Some(kind) { out.add("  transform", [short_name("$kind")]) }
+    if error.to_initialize() is .Some(e) {
+        let (kind, command, detail, code, seconds, encoding, source): (str, str, str, i32, u32, str, str) = match e.kind {
+            .ProcessStart { command, detail } => ("ProcessStart", show(command), detail.clone(), 0, 0, "", "")
+            .ProcessExit { exit_code } => ("ProcessExit", "", "", exit_code, 0, "", "")
+            .NoResponse { timeout_seconds } => ("NoResponse", "", "", 0, timeout_seconds, "", "")
+            .InvalidResponse { detail } => ("InvalidResponse", "", detail.clone(), 0, 0, "", "")
+            .Request { detail } => ("Request", "", detail.clone(), 0, 0, "", "")
+            .PositionEncoding { position_encoding } => ("PositionEncoding", "", "", 0, 0, show(position_encoding), "")
+            .EmptyDiagnosticSource => ("EmptyDiagnosticSource", "", "", 0, 0, "", "")
+            .ReservedDiagnosticSource { diagnostic_source } => ("ReservedDiagnosticSource", "", "", 0, 0, "", show(diagnostic_source))
+        }
+        out.add("  initialize", [kind, show(e.mapper_name), command, detail, "$code", "$seconds", encoding, source])
+    }
+    if error.as_project() is .Some(kind) { out.add("  project", [short_name("$kind")]) }
+    if error.as_diagnostic_directive() is .Some(e) {
+        let (kind, policy): (str, u8) = if e.kind is .InvalidPolicy(policy) { ("InvalidPolicy", policy) } else { (short_name("${e.kind}"), 0) }
+        out.add("  directive", [kind, "${e.index}", if e.supplemental_index is .Some(i) { "$i" } else { "-1" }, "$policy"])
+    }
+    if error.to_invalid_virtual_extension() is .Some(extension) { out.add("  extension", [show(extension)]) }
+    match error {
+        .SupplementalFileCollision(file) => out.add("  collision", [show(file)])
+        .Mapping(e) => out.add("  mapping", [e.message()])
+        _ => ()
+    }
+}
+
+priv fn directives_text(directives: [ast.MappedDiagnosticDirective]) -> str {
+    let line = ""
+    for d in directives {
+        let policy: u32 = if d.policy == .Expect { 1 } else { 0 }
+        line.push("[${d.original_range.pos} ${d.original_range.end} ${d.virtual_range.pos} ${d.virtual_range.end} $policy ${d.unused_code} ${show(d.unused_message_text)} ${show(d.source)}]")
+    }
+    line
+}
+
+priv fn Lines.diagnostic(mut out: Lines, name: str, d: ast.Diagnostic) {
+    let category = match d.category() { .Warning => "warning", .Error => "error", .Suggestion => "suggestion", .Message => "message" }
+    out.add(name, ["${d.loc.pos}", "${d.loc.end}", show(d.source()), category, "${d.code()}", d.text()])
+}
+
+priv fn Lines.mapped(mut out: Lines, name: str, r: contentmapper.MappedResult) {
+    out.add(name, [show(r.virtual_extension), short(r.text)])
+    out.add("  mappings", [short(tuples_text(r.mappings))])
+    if r.diagnostic_directives.len() > 0 { out.add("  directives", [directives_text(r.diagnostic_directives)]) }
+}
+
+priv fn Lines.result(mut out: Lines, name: str, r: contentmapper.Result) {
+    out.mapped(name, r.canonical)
+    for d in r.diagnostics { out.diagnostic("  diagnostic", d) }
+    for s in r.supplemental { out.mapped("  supplemental", s) }
+}
+
+priv fn Lines.file(mut out: Lines, name: str, a: ast.Ast, root: ast.NodeId) {
+    let f = a.file(root).to_owned()
+    let options = a.content_mapper_parse_options(f)
+    out.add(name, [
+        show(a.file_name(f)), show(a.original_file_name(f)), show(a.virtual_file_name(f)), show(a.raw_bytes(options.file_name)),
+        yes(options.external_module_indicator_options.jsx), yes(options.external_module_indicator_options.force),
+    ])
+    let kind = f.script_kind.to_u32()
+    let statements = a.view_nodes(a.nodes_of(a.source_file_statements(root))).len()
+    out.add("  file", ["$kind", "$statements", "${f.node_count}", yes(f.is_declaration_file), yes(f.external_module_indicator.is_some()), yes(f.common_js_module_indicator.is_some())])
+    out.add("  text", [short(a.source(f)), short(a.original_text(f))])
+    let supplemental = if a.supplemental_source_files(f) is .Some(files) { files.len() } else { 0 }
+    out.add("  mapper", [yes(f.is_content_mapped()), show(a.content_mapper(f)), yes(a.is_content_mapper_failure_stub(f)), show(a.content_mapper_transform_identity(f)), yes(a.is_content_mapper_supplemental(f)), "$supplemental"])
+    out.add("  mappings", [if a.span_map(f) is .Some(m) { short(tuples_text(m)) } else { "nil" }])
+    out.add("  directives", [if a.diagnostic_directives(f) is .Some(list) { directives_text(list[..]) } else { "" }])
+    for d in f.diagnostics.of(a.store.lists.diagnostics) { out.diagnostic("  diagnostic", d) }
+}
+
+priv fn Lines.parse(mut out: Lines, project: contentmapper.Project, mapper: u64, identity: [u8], s: std.json.DocNode, content: [u8]) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads } {
+    let p = parser.Parser.new()
+    let name = text(s, "file")
+    let source = p.ast.add_source(content)
+    let options = ast.ExternalModuleIndicatorOptions { jsx: flag(s, "jsx"), force: flag(s, "force") }
+    let files = try { contentmapper.transform_and_parse(mut p, name, options, source, project, .Some(mapper), identity)? } catch { error => {
+        out.error("parse", error)
+        return
+    } }
+    out.file("canonical", p.ast, files.canonical)
+    for file in files.supplemental {
+        out.file("supplemental", p.ast, file.root)
+        assert(file.file_name.view_of().eq(p.ast.file_name(p.ast.file(file.root))))
+        out.add("  canonical", [yes(p.ast.canonical_source_file(p.ast.file(file.root)) == .Some(files.canonical)), show(file.suffix)])
+    }
+    try { contentmapper.check_supplemental_file_name_collisions(files) { name => name.ends_with(".1.ts") }? } catch { error => out.error("collisions", error) }
+}
+
+priv fn once(project: contentmapper.Project, content: [u8]) -> u64 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads } {
+    try { project.transform(.Some(0), contentmapper.Request { file_name: "/a.vue", content })?.canonical.text.len() } catch { error => {
+        std.sys.Stdio.eprintln(error.message())
+        0
+    } }
+}
+
+/// Prints how long a file takes on average. The mapper has started before.
+priv fn bench(rounds: u64, threads: u64, bytes: u64, command: [str]) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks } {
+    let line: Vec<u8> = b"export const value = \"text\"; // \xc3\xa9\n".to_vec()
+    let content: Vec<u8> = []
+    while content.len() + line.len() <= bytes { content.push_bytes(line) }
+    let host = contentmapper.Host.new([])
+    let mapper = contentmapper.Mapper { package: b"bench".to_vec(), manifest: contentmapper.Manifest { name: b"bench".to_vec(), exec: [std.bytes.of_str(c) for c in command] } }
+    let project = core.unwrap(host.project(contentmapper.ProjectSpec.new([], [mapper], core.CompilerOptions {})))
+    once(project, content)
+    let start = std.sys.Clock.now()
+    let total: u64 = 0
+    for length in std.tasks.for_n_bounded(rounds, threads, { _ => once(project, content) }) { total += length }
+    let time = std.sys.Clock.now() - start
+    std.sys.Stdio.eprintln("$rounds files of ${content.len()} bytes on $threads threads: ${time / rounds / 1000} us each, $total bytes back")
+    project.discard()
+    host.release()
+}
