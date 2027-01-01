@@ -111,7 +111,7 @@ speed, then style. Before you write a helper, search the standard library: `bloo
 - **Ids have public numbers, and 0 is nil.** `NodeId`, `ListId`, `SymbolId` and the others are places in a vector of words (["Tree"](#tree)), and Go's nil is word 0. Blood's guide would hide the number
   and wrap the id in an `Option`. Here a list of nodes is read as the plain words that it is, and maps use the number as their key, so other namespaces need it. Write `Option<NodeId>` where Go's pointer may be nil, and
   `NodeId.NONE` only where the answer goes back into a word.
-- **Numbers that stay special:** `core.NO_POS` is Go's position -1, the `MISSING_*` of source maps are Go's constants, and `std.u64.MAX` is a real upper limit for "read as much as there is". `spanmap.Place.segment` is -1 before the first segment, as in Go, for speed (below). Two are bounds
+- **Numbers that stay special:** `core.NO_POS` is Go's position -1, the `MISSING_*` of source maps are Go's constants, and `std.u64.MAX` is a real upper limit for "read as much as there is". `spanmap.Place.segment` is -1 before the first segment, as in Go, for speed (below). `MAX_INDENTATION` in the printer is Go's limit, where a text counts as not indented. Two are bounds
   inside one calculation and no missing values: `PathState.lowest_depth` starts above every depth, and the walk of `vfsmatch` counts down from a number that it never gets through. A `core.SyncMap` stores plain
   `u32`, so a missing value is written there as `std.u32.MAX` and read back with `std.NonMaxU32.new`.
 - **Two reserved values in hot tables.** `ast.NO_SLOT` is 255 in tables with one byte for each kind of node, where an `Option<u8>` takes two. `scanner.Glance.UNKNOWN` is two words that

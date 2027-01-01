@@ -265,7 +265,7 @@ const asBytes = (t, text) => {
     return t.chance(0.7) ? bytes.slice(0, at) + t.pick(["\xff", "\xc3\xa9", "\xe2\x80", "\xc0\x80", "\xed\xa0\x80", "\x80\x80", "\xf0\x9f\x98\x80"]) + bytes.slice(at) : bytes;
 };
 
-function config(seed, mappers = false) {
+function config(seed, mappers = false, marks = false) {
     const t = tools(seed);
     const files = { ...PACKAGES };
     if (mappers) files["/w/node_modules/any/package.json"] = anyMapper(t);
@@ -290,7 +290,7 @@ function config(seed, mappers = false) {
     if (t.chance(0.3)) for (let i = 0; i < 3; i++) add(later, some(), "");
     const names = [...Object.keys(files).filter((f) => !f.includes("node_modules") || t.chance(0.1)), ...Object.keys(later)];
     const probes = [...names.slice(0, 25), ...FOLDERS.slice(0, 8), some(), "/w/src/new.ts", "/w/x.vue", "/w/src/n.x.vue", "/w/SRC/a.TS", "/"];
-    const marked = withMarks(files, t.next, latin1 ? "\xef\xbb\xbf" : undefined);
+    const marked = marks ? withMarks(files, t.next, latin1 ? "\xef\xbb\xbf" : undefined) : files;
     const scenario = { name: `config ${seed}`, kind: "config", cwd: "/w", caseSensitive, latin1, files: marked, configs: configs.filter((f) => f in files), probes };
     if (Object.keys(later).length) scenario.later = later;
     if (t.chance(0.25)) scenario.args = argumentsOf(t, compilerOptions, 4).map((arg) => (latin1 ? Buffer.from(arg, "utf8").toString("latin1") : arg));
@@ -387,8 +387,9 @@ export function randomGroups(seed, count) {
     const make = (one, share, offset) => Array.from({ length: Math.ceil(count * share) }, (_, i) => one(seed * 1_000_000 + offset + i));
     return {
         "command lines": make(commandLine, 1, 0),
-        configs: make(config, 1, 100_000),
+        configs: make((s) => config(s), 1, 100_000),
         "configs with content mappers": make((s) => config(s, true), 0.5, 200_000),
+        "configs with byte order marks": make((s) => config(s, s % 2 === 0, true), 0.5, 900_000),
         "chains of configs": make(chains, 1, 600_000),
         "wide trees": make(wide, 0.3, 800_000),
         "edited configs": make(edits, 0.5, 700_000),

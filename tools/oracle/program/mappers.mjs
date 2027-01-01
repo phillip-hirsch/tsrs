@@ -145,7 +145,7 @@ function references(go) {
     return list;
 }
 
-function randomProject(r, go, name) {
+function randomProject(r, go, name, marks) {
     const names = ["a", "b", "c", "d", "e"];
     const extensions = [".box", ".box", ".crate", ".ts", ".tsx", ".js"];
     const known = [];
@@ -189,12 +189,12 @@ function randomProject(r, go, name) {
     if (some(r, 0.15)) files["lib/node_modules/mapper/package.json"] = manifest(go, plans(), {}, "near");
     if (some(r, 0.4)) files["package.json"] = JSON.stringify({ name: "p", type: r.choice(["module", "commonjs", undefined]) });
     const edits = some(r, 0.5) ? Array.from({ length: r.int(1, 3) }, () => { const name = r.choice(known); return [name, some(r, 0.5) ? `${files[name]}var added = 1;\n` : content(name)]; }) : undefined;
-    return scenario(name, withMarks(files, r), { useSource: some(r, 0.4), edits });
+    return scenario(name, marks ? withMarks(files, r) : files, { useSource: some(r, 0.4), edits });
 }
 
 /// Projects whose mappers the program `go` serves.
 export function mapperScenarios(go, seed, count) {
     for (const folder of Object.values(PACKAGES)) fs.mkdirSync(folder, { recursive: true });
     const r = random(seed);
-    return { mappers: [...basics(go), ...references(go)], randomMappers: Array.from({ length: count }, (_, i) => randomProject(r, go, `random mappers ${seed} ${i}`)) };
+    return { mappers: [...basics(go), ...references(go)], randomMappers: Array.from({ length: Math.ceil(count * 1.25) }, (_, i) => randomProject(r, go, `random mappers ${seed} ${i}`, i >= count)) };
 }

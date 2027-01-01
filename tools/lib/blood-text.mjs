@@ -13,7 +13,12 @@ function wrapComments(lines) {
         const [, indent, mark, text] = /^(\s*)(\/\/\/?) (.*)$/.exec(line) ?? [];
         if (mark) {
             const room = WIDTH - indent.length - mark.length - 1;
-            const end = text.lastIndexOf(" ", room);
+            // A word that is longer than a line, such as a link, stays in one piece.
+            const end = [text.lastIndexOf(" ", room), text.indexOf(" ", room)].find((at) => at > 0);
+            if (end === undefined) {
+                out.push(line);
+                continue;
+            }
             out.push(`${indent}${mark} ${text.slice(0, end)}`);
             // The rest joins the next line if that one goes on with the sentence.
             const rest = text.slice(end + 1);
