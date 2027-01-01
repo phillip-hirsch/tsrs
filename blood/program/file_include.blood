@@ -19,7 +19,7 @@ priv struct ReferenceLocation {
     pub file: File
     pub loc: core.TextRange // without the spaces before a node; no place for an import that the program made up
     pub node: ast.NodeId = ast.NodeId.NONE // of an import
-    pub result: u32 = LOCAL_MODULE // the resolution of an import
+    pub result: Option<std.NonMaxU32> = .None // the resolution of an import, as in a `ResolutionEntry`
 }
 
 priv fn ReferenceLocation.is_synthetic(l: ReferenceLocation) -> bool { l.loc == core.TextRange.UNDEFINED }
@@ -34,11 +34,11 @@ pub fn Program.resolutions_of(p: Program, file: File) -> [ResolutionEntry] { fil
 pub fn Program.type_resolutions_of(p: Program, file: File) -> [ResolutionEntry] { file.type_resolutions.of(p.made[file.worker.to_u64()].type_resolutions) }
 
 /// The file at a path number. It may be the one that this path is redirected to.
-pub fn Program.file_at(p: Program, path: u32) -> File { p.files[p.paths[path.to_u64()].file.to_u64()] }
+pub fn Program.file_at(p: Program, path: u32) -> File { p.files[core.unwrap(p.paths[path.to_u64()].file).to_u64()] }
 
 /// Go `getReferencedLocation`.
 pub fn Program.reference_location(p: Program, r: IncludeReason) -> ReferenceLocation {
-    let file = p.file_at(r.file)
+    let file = p.file_at(core.unwrap<std.NonMaxU32>(r.file))
     let a = p.tree_of(file)
     let info: view ast.FileInfo = a.file(file.root)
     let index = r.index.to_u64()
@@ -51,8 +51,8 @@ pub fn Program.reference_location(p: Program, r: IncludeReason) -> ReferenceLoca
         } }
     }
     let node = match r.synthetic {
-        .Helpers => file.import_helpers
-        .JSXRuntime => file.jsx_runtime
+        .Some(.Helpers) => file.import_helpers
+        .Some(.JSXRuntime) => file.jsx_runtime
         .None => {
             let lists: view ast.FileLists = a.lists_of(info)
             let imports = info.imports.of(lists.imports)
@@ -65,9 +65,13 @@ pub fn Program.reference_location(p: Program, r: IncludeReason) -> ReferenceLoca
             }
         }
     }
-    let result = LOCAL_MODULE
+    let result: Option<std.NonMaxU32> = .None
     for entry in p.resolutions_of(file) { if entry.specifier == node { result = entry.result } }
-    let loc = if r.synthetic == .None { core.new_text_range(scanner.skip_trivia(a.source(info), a.pos(node)), a.end(node)) } else { core.TextRange.UNDEFINED }
+    let loc = if r.synthetic.is_none() {
+        core.new_text_range(scanner.skip_trivia(a.source(info), a.pos(node)), a.end(node))
+    } else {
+        core.TextRange.UNDEFINED
+    }
     ReferenceLocation { file, loc, node, result }
 }
 
@@ -86,9 +90,11 @@ pub fn Program.diagnostic_at(p: Program, l: ReferenceLocation, message: diagnost
 }
 
 /// Go `PackageId.String`. Empty if the resolution leads to no package.
-pub fn Program.package_id_of(p: Program, result: u32) -> str {
-    if result == LOCAL_MODULE { return "" }
-    p.resolver.with_result(result, { r => if r.package_name().is_empty() { "" } else { core.display(r.package_id().to_bytes()) } })
+pub fn Program.package_id_of(p: Program, result: Option<std.NonMaxU32>) -> str {
+    let .Some(number) = result else { return "" }
+    p.resolver.with_result(number, { r =>
+        if r.package_name().is_empty() { "" } else { core.display(r.package_id().to_bytes()) }
+    })
 }
 
 /// A file name as the user sees it: below or beside `relative_to`, if there is one.
@@ -125,7 +131,11 @@ pub fn OpenProgram.explain_reason(o: OpenProgram, r: IncludeReason, relative_to:
             if id.len() > 0 { args.push(id) }
             ast.new_compiler_diagnostic(message, args)
         }
-        .ContentMapperSupplemental => ast.new_compiler_diagnostic(diagnostics.SUPPLEMENTAL_VIRTUAL_FILE_PRODUCED_BY_THE_CONTENT_MAPPER_FOR_FILE_0, [p.shown_name(p.name_of(p.file_at(r.file).file), relative_to)])
+        .ContentMapperSupplemental => {
+            let owner = p.file_at(core.unwrap<std.NonMaxU32>(r.file))
+            let message = diagnostics.SUPPLEMENTAL_VIRTUAL_FILE_PRODUCED_BY_THE_CONTENT_MAPPER_FOR_FILE_0
+            ast.new_compiler_diagnostic(message, [p.shown_name(p.name_of(owner.file), relative_to)])
+        }
         .LibFile => if !r.is_default_lib && options.lib is .Some(libs) {
             ast.new_compiler_diagnostic(diagnostics.LIBRARY_0_SPECIFIED_IN_COMPILER_OPTIONS, [core.display(libs[r.index.to_u64()])])
         } else {
@@ -135,12 +145,12 @@ pub fn OpenProgram.explain_reason(o: OpenProgram, r: IncludeReason, relative_to:
 }
 
 /// The name of an automatic type directive and its resolution.
-priv fn Program.automatic_type_directive(p: Program, index: u32) -> ([u8], u32) {
-    let made: view Made = p.made[p.directives_worker.to_u64()]
+priv fn Program.automatic_type_directive(p: Program, index: u32) -> ([u8], Option<std.NonMaxU32>) {
+    let made: view Made = p.made_with_directives()
     (made.directives[index.to_u64()], p.type_directives.of(made.type_resolutions)[index.to_u64()].result)
 }
 
-pub fn Program.has_automatic_type_directives(p: Program) -> bool { p.directives_worker != NONE }
+pub fn Program.has_automatic_type_directives(p: Program) -> bool { p.directives_worker.is_some() }
 
 /// The names of the automatic type directives, and their resolutions in the same order.
 pub fn Program.automatic_type_directive_names(p: Program) -> [Vec<u8>] {
@@ -148,7 +158,7 @@ pub fn Program.automatic_type_directive_names(p: Program) -> [Vec<u8>] {
     made.directives[..if p.has_automatic_type_directives() { made.directives.len() } else { 0 }]
 }
 
-priv fn Program.made_with_directives(p: Program) -> view Made { p.made[if p.has_automatic_type_directives() { p.directives_worker.to_u64() } else { 0 }] }
+priv fn Program.made_with_directives(p: Program) -> view Made { p.made[(p.directives_worker ?? 0).to_u64()] }
 
 pub fn Program.automatic_type_directive_resolutions(p: Program) -> [ResolutionEntry] { p.type_directives.of(p.made_with_directives().type_resolutions) }
 
@@ -167,8 +177,16 @@ priv fn Program.explain_reference(p: Program, r: IncludeReason, relative_to: Opt
             if has_id { args.push(id) }
             match r.synthetic {
                 .None => if has_id { diagnostics.IMPORTED_VIA_0_FROM_FILE_1_WITH_PACKAGE_ID_2 } else { diagnostics.IMPORTED_VIA_0_FROM_FILE_1 }
-                .Helpers => if has_id { diagnostics.IMPORTED_VIA_0_FROM_FILE_1_WITH_PACKAGE_ID_2_TO_IMPORT_IMPORT_HELPERS_AS_SPECIFIED_IN_COMPILER_OPTIONS } else { diagnostics.IMPORTED_VIA_0_FROM_FILE_1_TO_IMPORT_IMPORT_HELPERS_AS_SPECIFIED_IN_COMPILER_OPTIONS }
-                .JSXRuntime => if has_id { diagnostics.IMPORTED_VIA_0_FROM_FILE_1_WITH_PACKAGE_ID_2_TO_IMPORT_JSX_AND_JSXS_FACTORY_FUNCTIONS } else { diagnostics.IMPORTED_VIA_0_FROM_FILE_1_TO_IMPORT_JSX_AND_JSXS_FACTORY_FUNCTIONS }
+                .Some(.Helpers) => if has_id {
+                    diagnostics.IMPORTED_VIA_0_FROM_FILE_1_WITH_PACKAGE_ID_2_TO_IMPORT_IMPORT_HELPERS_AS_SPECIFIED_IN_COMPILER_OPTIONS
+                } else {
+                    diagnostics.IMPORTED_VIA_0_FROM_FILE_1_TO_IMPORT_IMPORT_HELPERS_AS_SPECIFIED_IN_COMPILER_OPTIONS
+                }
+                .Some(.JSXRuntime) => if has_id {
+                    diagnostics.IMPORTED_VIA_0_FROM_FILE_1_WITH_PACKAGE_ID_2_TO_IMPORT_JSX_AND_JSXS_FACTORY_FUNCTIONS
+                } else {
+                    diagnostics.IMPORTED_VIA_0_FROM_FILE_1_TO_IMPORT_JSX_AND_JSXS_FACTORY_FUNCTIONS
+                }
             }
         }
     }

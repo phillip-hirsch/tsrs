@@ -37,8 +37,8 @@ pub fn Program.package_json_directory(p: Program, file: File) -> [u8] { p.name_o
 
 /// Go `GetSourceFileByPath`: the file with this path key. A file that is the same as one of another copy of its package gives that one.
 pub fn Program.get_source_file_by_path(p: Program, path_key: [u8]) -> Option<File> {
-    let file = p.paths[p.path_number(path_key)?.to_u64()].file
-    if file == NONE { .None } else { .Some(p.files[file.to_u64()]) }
+    let file = p.paths[p.path_number(path_key)?.to_u64()].file?
+    .Some(p.files[file.to_u64()])
 }
 
 /// Go `GetSourceFile`.
@@ -71,40 +71,42 @@ pub fn OpenProgram.get_source_file_from_reference(o: OpenProgram, origin: File, 
 /// Go `GetLibFileFromReference`: the file that `/// <reference lib>` means.
 pub fn Program.get_lib_file_from_reference(p: Program, reference: ast.FileReference) -> Option<File> {
     let lib = lib_number(tsoptions.get_lib_file_name(reference.file_name)?)
-    for file in p.files[..p.lib_file_count] { if file.lib == lib { return .Some(file) } }
+    for file in p.files[..p.lib_file_count] { if file.lib is .Some(own) && own == lib { return .Some(file) } }
     .None
 }
 
 /// Go `IsSourceFileDefaultLibrary` and `IsLibFile`.
-pub fn File.is_default_library(f: File) -> bool { f.lib != NONE }
+pub fn File.is_default_library(f: File) -> bool { f.lib.is_some() }
 
 /// Go `GetRedirectTargets`: the names of the files of other copies of the package that this file stands for.
 pub fn Program.get_redirect_targets(p: Program, file: File) -> Vec<[u8]> from { p } { [p.name_of(r.file) for r in p.redirects if r.target == file.path] }
 
-/// The resolution for the string literal `specifier` with the name of a module. `LOCAL_MODULE` is a module that the file declares, and `.None` a name that nobody resolved.
-/// Go `GetResolvedModuleFromModuleSpecifier`.
-priv fn Program.get_resolved_module_from_module_specifier(p: Program, file: File, specifier: ast.NodeId) -> Option<u32> {
-    for entry in p.resolutions_of(file) { if entry.specifier == specifier { return .Some(entry.result) } }
+/// Go `GetResolvedModuleFromModuleSpecifier`: what the string literal `specifier` with the name of a module resolves to. `.None` is a name that nobody resolved.
+priv fn Program.get_resolved_module_from_module_specifier(p: Program, file: File, specifier: ast.NodeId) -> Option<ResolutionEntry> {
+    for entry in p.resolutions_of(file) { if entry.specifier == specifier { return .Some(entry) } }
     .None
 }
 
 /// Go `GetResolvedModule`.
-priv fn Program.get_resolved_module(p: Program, file: File, name: [u8], mode: core.ModuleKind) -> Option<u32> {
+priv fn Program.get_resolved_module(p: Program, file: File, name: [u8], mode: core.ModuleKind) -> Option<ResolutionEntry> {
     let a = p.tree_of(file)
-    for entry in p.resolutions_of(file) { if entry.mode == mode && a.bytes(a.text(entry.specifier)).eq(name) { return .Some(entry.result) } }
+    for entry in p.resolutions_of(file) {
+        if entry.mode == mode && a.bytes(a.text(entry.specifier)).eq(name) { return .Some(entry) }
+    }
     .None
 }
 
-/// Go `GetResolvedTypeReferenceDirectiveFromTypeReferenceDirective`: the resolution for the directive at this place in the list of the file.
-priv fn Program.get_resolved_type_reference_directive(p: Program, file: File, index: u64) -> Option<u32> {
+/// Go `GetResolvedTypeReferenceDirectiveFromTypeReferenceDirective`: what the directive at this place in the list of the file resolves to.
+priv fn Program.get_resolved_type_reference_directive(p: Program, file: File, index: u64) -> Option<ResolutionEntry> {
     let entries = p.type_resolutions_of(file)
-    if index < entries.len() { .Some(entries[index].result) } else { .None }
+    if index < entries.len() { .Some(entries[index]) } else { .None }
 }
 
 /// Go `GetSourceFileForResolvedModule`: the file that a resolution leads to, if the program has it.
-priv fn OpenProgram.get_source_file_for_resolution(o: OpenProgram, result: u32) -> Option<File> {
-    if result == LOCAL_MODULE { return .None }
-    o.program.resolver.with_result(result, { r => if r.is_resolved() { o.get_source_file_with_redirect(r.resolved_file_name()) } else { .None } })
+priv fn OpenProgram.get_source_file_for_resolution(o: OpenProgram, entry: ResolutionEntry) -> Option<File> {
+    o.program.resolver.with_result(entry.result?, { r =>
+        if r.is_resolved() { o.get_source_file_with_redirect(r.resolved_file_name()) } else { .None }
+    })
 }
 
 /// Go `GetUnresolvedImports`: the names of packages that lead to no TypeScript, each once and sorted.
@@ -115,7 +117,9 @@ pub fn Program.get_unresolved_imports(p: Program) -> Vec<Vec<u8>> {
         for entry in p.resolutions_of(file) {
             let name = a.bytes(a.text(entry.specifier))
             if tspath.is_external_module_name_relative(name) || names.contains(name) { continue }
-            let is_resolved = entry.result != LOCAL_MODULE && p.resolver.with_result(entry.result, { r => r.is_resolved() && tspath.is_one_of(r.extension(), tspath.SUPPORTED_TS_EXTENSIONS_WITH_JSON_FLAT) })
+            let is_resolved = entry.result is .Some(result) && p.resolver.with_result(result, { r =>
+                r.is_resolved() && tspath.is_one_of(r.extension(), tspath.SUPPORTED_TS_EXTENSIONS_WITH_JSON_FLAT)
+            })
             if !is_resolved { names.insert(name, ()) }
         }
     }
@@ -127,13 +131,14 @@ pub fn Program.get_unresolved_imports(p: Program) -> Vec<Vec<u8>> {
 /// Go `GetPackagesMap`: the packages that names lead to, and whether they have declaration files.
 pub fn Program.get_packages_map(p: Program) -> core.ByteMap<bool> {
     let packages: core.ByteMap<bool> = core.ByteMap.new()
-    for file in p.files { for entry in p.resolutions_of(file) { p.add_package(mut packages, entry.result) } }
-    for lib in p.libs { if lib is .Some(l) && l.resolution != NONE { p.add_package(mut packages, l.resolution) } }
+    for file in p.files {
+        for entry in p.resolutions_of(file) { if entry.result is .Some(result) { p.add_package(mut packages, result) } }
+    }
+    for lib in p.libs { if lib is .Some(l) && l.resolution is .Some(result) { p.add_package(mut packages, result) } }
     packages
 }
 
 priv fn Program.add_package(p: Program, mut packages: core.ByteMap<bool>, result: u32) {
-    if result == LOCAL_MODULE { return }
     p.resolver.with_result(result, { r =>
         let name = r.package_name()
         if name.is_empty() { return }
@@ -353,8 +358,9 @@ priv fn Program.has_same_file_names(p: Program, other: Program) -> bool {
     }
     for r in p.redirects {
         let .Some(path) = other.path_number(p.names.paths.key_at(r.path.to_u64())) else { return false }
-        let same = other.paths[path.to_u64()].redirect
-        if same == NONE || !p.name_of(r.file).eq(other.name_of(other.redirects[same.to_u64()].file)) || !p.name_of(p.file_at(r.path).file).eq(other.name_of(other.file_at(path).file)) { return false }
+        let .Some(same) = other.paths[path.to_u64()].redirect else { return false }
+        if !p.name_of(r.file).eq(other.name_of(other.redirects[same.to_u64()].file))
+            || !p.name_of(p.file_at(r.path).file).eq(other.name_of(other.file_at(path).file)) { return false }
     }
     true
 }

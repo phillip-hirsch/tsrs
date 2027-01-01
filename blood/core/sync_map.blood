@@ -206,10 +206,6 @@ pub fn SyncMap.store_bits(m: SyncMap, generation: u32, hash: u64, key: [u8], val
     }
 }
 
-// In a map of byte strings: the values that are not the place of the bytes.
-priv const SAME_AS_KEY: u32 = 0
-priv const NO_VALUE: u32 = 0xffff_ffff
-
 /// For a map whose values are byte strings that are often equal to the key. `.Some(.None)` is a key without a value.
 pub fn SyncMap.load_bytes(m: SyncMap, hash: u64, key: [u8]) -> Option<Option<Vec<u8>>> {
     let shards = m.shards.view_linear()
@@ -229,32 +225,29 @@ pub fn SyncMap.store_bytes(m: SyncMap, generation: u32, hash: u64, key: [u8], va
     }
 }
 
-/// The bytes of a value are among those of the keys, after four with their count. The number of the entry is their place, and one more.
+// The bytes of a value are among those of the keys, after four with their count. The number of the entry is an `Option<std.NonMaxU32>`, written as the u32 with the
+// same bits: their place and one more, or zero if they are those of the key, or `.None` for a key without a value.
+
 priv fn Shard.load_bytes(shard: Shard, hash: u64, key: [u8]) -> Option<Option<Vec<u8>>> {
-    match shard.load(hash, key) {
-        .None => .None
-        .Some(SAME_AS_KEY) => .Some(.Some(key.to_vec()))
-        .Some(NO_VALUE) => .Some(.None)
-        .Some(at) => {
-            let count = std.bytes.load_u32_le(shard.bytes(at.to_u64() - 1, 4), 0).to_u64()
-            .Some(.Some(shard.bytes(at.to_u64() - 1, 4 + count)[4..].to_vec()))
-        }
-    }
+    let .Some(place) = std.NonMaxU32.new(shard.load(hash, key)?) else { return .Some(.None) }
+    if place == 0 { return .Some(.Some(key.to_vec())) }
+    let at = place.to_u64() - 1
+    let count = std.bytes.load_u32_le(shard.bytes(at, 4), 0).to_u64()
+    .Some(.Some(shard.bytes(at, 4 + count)[4..].to_vec()))
 }
 
 priv fn Shard.store_bytes(mut shard: Shard, hash: u64, key: [u8], value: Option<[u8]>) {
-    let at = NO_VALUE
+    let place: Option<u32> = .None
     if value is .Some(bytes) {
-        if bytes.eq(key) {
-            at = SAME_AS_KEY
-        } else {
-            at = (shard.place(4 + bytes.len()) + 1).to_u32()
+        place = .Some(0)
+        if !bytes.eq(key) {
+            place = .Some((shard.place(4 + bytes.len()) + 1).to_u32())
             let last = shard.chunks.len() - 1
             shard.chunks[last].push_u32_le(bytes.len().to_u32())
             shard.append(bytes)
         }
     }
-    shard.store(hash, key, at, ALL_BITS)
+    shard.store(hash, key, place ?? std.u32.MAX, ALL_BITS)
 }
 
 /// Forgets everything at once, and then frees the memory, so that a cache can be dropped while its owner lives on.

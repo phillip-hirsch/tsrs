@@ -31,14 +31,19 @@ pub struct InfoCache {
 }
 
 priv struct Shard {
-    pub numbers: core.ByteMap<u32> // the number of a file in `files`, or one of the two below
+    pub entries: core.ByteMap<Entry>
     priv spellings: Vec<u8> // for each entry how the first caller wrote the directory: see `push_spelling`
     pub ends: Vec<u32> // of these
     pub files: Vec<std.sync.Shared<PackageJson>>
 }
 
-priv const NO_FILE: u32 = 0xffff_ffff
-priv const NO_DIRECTORY: u32 = 0xffff_fffe
+/// What a shard keeps for a directory. The two numbers that no file has make it as small as a u32.
+@derive(Copy)
+priv enum Entry { NoDirectory, NoFile, File { number: FileNumber } }
+
+/// A place in `Shard.files`.
+priv type FileNumber = u32 where self < 0xffff_fffe
+
 priv const SHARD_COUNT: u64 = 64
 
 // `ByteMap` uses the low bits and the high half of the hash, so this takes bits in between.
@@ -47,7 +52,10 @@ priv fn shard_of(hash: u64) -> u64 { hash >> 26 & SHARD_COUNT - 1 }
 
 pub fn InfoCache.new(case_sensitivity: tspath.CaseSensitivity) -> InfoCache {
     let shards: Vec<std.sync.CachePadded<std.sync.Mutex<Shard>>> = Vec.new_linear()
-    for _ in 0..SHARD_COUNT { shards.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(Shard { numbers: core.ByteMap.new<u32>(), spellings: [], ends: [], files: Vec.new_linear() }))) }
+    for _ in 0..SHARD_COUNT {
+        let shard = Shard { entries: core.ByteMap.new<Entry>(), spellings: [], ends: [], files: Vec.new_linear() }
+        shards.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(move shard)))
+    }
     InfoCache { case_sensitivity, shards }
 }
 
@@ -74,7 +82,7 @@ priv fn InfoCache.share_entries(c: InfoCache) -> InfoCache {
 priv fn Shard.copy_of(shard: Shard) -> Shard {
     let files: Vec<std.sync.Shared<PackageJson>> = Vec.new_linear()
     for i in 0..shard.files.len() { files.push_linear(std.sync.Shared.share(shard.files.view_linear()[i])) }
-    Shard { numbers: shard.numbers.clone(), spellings: shard.spellings.clone(), ends: shard.ends.clone(), files }
+    Shard { entries: shard.entries.clone(), spellings: shard.spellings.clone(), ends: shard.ends.clone(), files }
 }
 
 priv fn Shard.release(move shard: Shard) {
@@ -82,16 +90,22 @@ priv fn Shard.release(move shard: Shard) {
     files.drain_with({ move file => std.sync.Shared.release(move file) })
 }
 
-priv fn Shard.info(shard: Shard, number: u32) -> Info {
-    if number >= NO_DIRECTORY { return Info { directory_exists: number == NO_FILE, contents: .None } }
-    Info { directory_exists: true, contents: .Some(std.sync.Shared.share(shard.files.view_linear()[number.to_u64()])) }
+priv fn Shard.info(shard: Shard, entry: Entry) -> Info {
+    match entry {
+        .NoDirectory => Info { directory_exists: false, contents: .None }
+        .NoFile => Info { directory_exists: true, contents: .None }
+        .File(number) => {
+            let file = std.sync.Shared.share(shard.files.view_linear()[number.to_u64()])
+            Info { directory_exists: true, contents: .Some(move file) }
+        }
+    }
 }
 
 pub fn InfoCache.get(c: InfoCache, key: [u8]) -> Option<Info> {
     let hash = core.hash_bytes(key)
     let shards = c.shards.view_linear()
     std.sync.Mutex.with(shards[shard_of(hash)].value, { mut shard =>
-        if shard.numbers.get_hashed(hash, key) is .Some(number) { Option<Info>.Some(shard.info(number)) } else { Option<Info>.None }
+        if shard.entries.get_hashed(hash, key) is .Some(entry) { Option<Info>.Some(shard.info(entry)) } else { Option<Info>.None }
     })
 }
 
@@ -117,11 +131,17 @@ pub fn InfoCache.list_entries(c: InfoCache) -> Vec<InfoCacheEntry> {
 priv fn Shard.list_entries(shard: Shard) -> Vec<InfoCacheEntry> {
     let result: Vec<InfoCacheEntry> = []
     let start: u64 = 0
-    for i in 0..shard.numbers.len() {
-        let number: u32 = shard.numbers.value_at(i)
+    for i in 0..shard.entries.len() {
+        let entry: Entry = shard.entries.value_at(i)
         let end = shard.ends[i].to_u64()
-        let key = shard.numbers.key_at(i)
-        result.push(InfoCacheEntry { key: key.to_vec(), directory: read_spelling(shard.spellings[start..end], key), directory_exists: number != NO_DIRECTORY, has_file: number < NO_DIRECTORY })
+        let key = shard.entries.key_at(i)
+        let directory = read_spelling(shard.spellings[start..end], key)
+        result.push(InfoCacheEntry {
+            key: key.to_vec(),
+            directory,
+            directory_exists: !(entry is .NoDirectory),
+            has_file: entry is .File(_),
+        })
         start = end
     }
     result
@@ -173,18 +193,18 @@ pub fn InfoCache.set(c: InfoCache, key: [u8], directory: [u8], move info: Info) 
 }
 
 priv fn Shard.set(mut shard: Shard, hash: u64, key: [u8], directory: [u8], move info: Info) -> Info {
-    if shard.numbers.get_hashed(hash, key) is .Some(number) {
+    if shard.entries.get_hashed(hash, key) is .Some(known) {
         info.release()
-        return shard.info(number)
+        return shard.info(known)
     }
     let Info { directory_exists, contents } = move info
-    let number = if directory_exists { NO_FILE } else { NO_DIRECTORY }
+    let entry: Entry = if directory_exists { .NoFile } else { .NoDirectory }
     if move contents is .Some(p) {
-        number = shard.files.len().to_u32()
+        entry = .File(FileNumber(shard.files.len().to_u32()))
         shard.files.push_linear(move p)
     }
-    let _ = shard.numbers.insert_new_hashed(hash, key, number)
+    let _ = shard.entries.insert_new_hashed(hash, key, entry)
     push_spelling(mut shard.spellings, directory, key)
     shard.ends.push(shard.spellings.len().to_u32())
-    shard.info(number)
+    shard.info(entry)
 }

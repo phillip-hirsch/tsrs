@@ -9,29 +9,39 @@ pub fn OpenProgram.include_diagnostics(o: OpenProgram, processing: [ProcessingDi
     let numbers: Vec<u32> = [] // of the resolutions with an error
     for made in p.made { numbers.append_cloned(made.with_diagnostics) }
     if numbers.len() > 0 {
-        let used: Vec<u32> = []
+        let used: Vec<std.NonMaxU32> = []
         for file in p.files {
             add_used(mut used, numbers, p.resolutions_of(file))
             add_used(mut used, numbers, p.type_resolutions_of(file))
         }
         add_used(mut used, numbers, p.automatic_type_directive_resolutions())
-        for lib in p.libs { if lib is .Some(l) && numbers.contains(l.resolution) { used.push(l.resolution) } }
+        for lib in p.libs {
+            if lib is .Some(l) && l.resolution is .Some(result) && numbers.any({ n => n == result }) { used.push(result) }
+        }
         for number in used { p.resolver.with_result(number, { r => for d in r.resolution_diagnostics { result.push(d.in_file("")) } }) }
     }
     ast.sort_and_compact_diagnostics(mut result)
     result
 }
 
-priv fn add_used(mut used: Vec<u32>, numbers: [u32], entries: [ResolutionEntry]) { for entry in entries { if numbers.any({ n => n == entry.result }) && !used.contains(entry.result) { used.push(entry.result) } } }
+priv fn add_used(mut used: Vec<std.NonMaxU32>, numbers: [u32], entries: [ResolutionEntry]) {
+    for entry in entries {
+        let .Some(result) = entry.result else { continue }
+        if numbers.any({ n => n == result }) && !used.any({ n => n == result }) { used.push(result) }
+    }
+}
 
 /// Go `explainRedirectAndImpliedFormat`.
 priv fn OpenProgram.explain_redirect_and_implied_format(o: OpenProgram, path: u32, relative_to: Option<[u8]>) -> Vec<ast.FileDiagnostic> {
     let p = o.program
     let info = p.paths[path.to_u64()]
     let result: Vec<ast.FileDiagnostic> = []
-    if info.file == NONE && info.redirect == NONE { return result }
-    if info.source_of_output != NONE { result.push(ast.new_compiler_diagnostic(diagnostics.FILE_IS_OUTPUT_OF_PROJECT_REFERENCE_SOURCE_0, [p.shown_name(p.name_of(info.source_of_output), relative_to)])) }
-    if info.redirect != NONE {
+    if info.file.is_none() && info.redirect.is_none() { return result }
+    if info.source_of_output is .Some(source) {
+        let args = [p.shown_name(p.name_of(source), relative_to)]
+        result.push(ast.new_compiler_diagnostic(diagnostics.FILE_IS_OUTPUT_OF_PROJECT_REFERENCE_SOURCE_0, args))
+    }
+    if info.redirect.is_some() {
         result.push(ast.new_compiler_diagnostic(diagnostics.FILE_REDIRECTS_TO_FILE_0, [p.shown_name(p.name_of(p.file_at(path).file), relative_to)]))
         return result
     }
@@ -59,7 +69,7 @@ priv fn OpenProgram.explain_redirect_and_implied_format(o: OpenProgram, path: u3
 priv fn OpenProgram.processing_diagnostic(o: OpenProgram, d: ProcessingDiagnostic) -> ast.FileDiagnostic {
     if d.explanation is .Some(explanation) { return o.explain_file(d, explanation) }
     let p = o.program
-    let r = p.reasons[d.reason.to_u64()]
+    let r = p.reasons[core.unwrap(d.reason).to_u64()]
     let l = p.reference_location(r)
     let a = p.tree_of(l.file)
     let info: view ast.FileInfo = a.file(l.file.root)
@@ -80,16 +90,18 @@ priv fn OpenProgram.processing_diagnostic(o: OpenProgram, d: ProcessingDiagnosti
 /// Go `createDiagnosticExplainingFile`: the error, with all reasons for the file below it and remarks at the places that they come from.
 priv fn OpenProgram.explain_file(o: OpenProgram, d: ProcessingDiagnostic, explanation: Explanation) -> ast.FileDiagnostic {
     let p = o.program
-    let reasons: Vec<u32> = if d.file == NONE { [] } else { p.reasons_of(d.file) }
-    if d.reason != NONE && !reasons.contains(d.reason) { reasons.push(d.reason) }
+    let reasons: Vec<std.NonMaxU32> = if d.file is .Some(path) { p.reasons_of(path) } else { [] }
     // The error goes to an import or directive: the one that caused it, or else the first.
-    let place: Option<u32> = .None
+    let place: Option<std.NonMaxU32> = .None
     let related: Vec<ast.FileDiagnostic> = []
-    if d.reason != NONE && p.has_place(d.reason) { place = .Some(d.reason) }
+    if d.reason is .Some(own) {
+        if !reasons.any({ r => r == own }) { reasons.push(own) }
+        if p.has_place(own) { place = .Some(own) }
+    }
     for reason in reasons {
         if place.is_none() && p.has_place(reason) {
             place = .Some(reason)
-        } else if place != .Some(reason) && o.related_info(p.reasons[reason.to_u64()]) is .Some(info) {
+        } else if !(place is .Some(at) && at == reason) && o.related_info(p.reasons[reason.to_u64()]) is .Some(info) {
             related.push(info)
         }
     }
@@ -99,7 +111,7 @@ priv fn OpenProgram.explain_file(o: OpenProgram, d: ProcessingDiagnostic, explan
         because.message_chain = [o.explain_reason(p.reasons[reason.to_u64()], .None) for reason in reasons]
         chain.push(because)
     }
-    if d.file != NONE { chain.append_move(o.explain_redirect_and_implied_format(d.file, .None)) }
+    if d.file is .Some(path) { chain.append_move(o.explain_redirect_and_implied_format(path, .None)) }
     let result = if place is .Some(reason) {
         p.diagnostic_at(p.reference_location(p.reasons[reason.to_u64()]), explanation.message, explanation.args)
     } else {
@@ -113,16 +125,16 @@ priv fn OpenProgram.explain_file(o: OpenProgram, d: ProcessingDiagnostic, explan
 /// Whether the reason is an import or directive in the text of a file.
 priv fn Program.has_place(p: Program, reason: u32) -> bool {
     let r = p.reasons[reason.to_u64()]
-    r.is_referenced_file() && r.synthetic == .None
+    r.is_referenced_file() && r.synthetic.is_none()
 }
 
 /// The reasons why the file at a path number is in the program, in their order.
-priv fn Program.reasons_of(p: Program, path: u32) -> Vec<u32> {
-    let result: Vec<u32> = []
+priv fn Program.reasons_of(p: Program, path: u32) -> Vec<std.NonMaxU32> {
+    let result: Vec<std.NonMaxU32> = []
     let next = p.paths[path.to_u64()].first_reason
-    while next != NONE {
-        result.push(next)
-        next = p.reasons[next.to_u64()].next
+    while next is .Some(reason) {
+        result.push(reason)
+        next = p.reasons[reason.to_u64()].next
     }
     result
 }
@@ -154,7 +166,7 @@ priv fn OpenProgram.push_explanation(o: OpenProgram, mut out: Vec<u8>, path: u32
     out.push('\n')
     for reason in p.reasons_of(path) { push_line(mut out, o.explain_reason(p.reasons[reason.to_u64()], relative_to)) }
     // Go keeps the lines that an error about the casing of this file already has, and those have full names.
-    let is_known = p.processing_diagnostics.any({ d => d.file == path })
+    let is_known = p.processing_diagnostics.any({ d => d.file is .Some(other) && other == path })
     for d in o.explain_redirect_and_implied_format(path, if is_known { .None } else { relative_to }) { push_line(mut out, d) }
 }
 

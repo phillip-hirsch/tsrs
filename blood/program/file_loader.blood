@@ -7,19 +7,17 @@ priv enum FileIncludeKind { Import, ReferenceFile, TypeReferenceDirective, LibRe
 
 /// Go `syntheticImportKind`: an import that no file contains, but the options ask for.
 @derive(Copy, Eq)
-priv enum SyntheticImportKind { None, Helpers, JSXRuntime }
-
-pub const NONE: u32 = 0xffff_ffff
+priv enum SyntheticImportKind { Helpers, JSXRuntime }
 
 /// Go `resolvedRef`: a file that another one brings in.
 @derive(Copy)
 priv struct Reference {
     pub file: u32 // its number in `Names`
     pub index: u32 // of the import or directive in the file
-    pub package: u32 = NONE // the resolution that has the id of its package
-    pub lib: u32 = NONE // the place in `bundled.LIB_NAMES`
+    pub package: Option<std.NonMaxU32> = .None // the resolution that has the id of its package
+    pub lib: Option<std.NonMaxU32> = .None // the place in `bundled.LIB_NAMES`
     pub kind: FileIncludeKind
-    priv synthetic: SyntheticImportKind = .None
+    priv synthetic: Option<SyntheticImportKind> = .None
     priv increase_depth: bool = false
     priv elide_on_depth: bool = false
 }
@@ -38,9 +36,9 @@ priv enum Outcome {
 priv struct Loaded {
     priv outcome: Outcome
     priv worker: u32
-    pub tree: u32 = 0
+    pub tree: Option<std.NonMaxU32> = .None // in `Made.trees`. `.None` is the one with the bundled library files
     pub root: ast.NodeId = ast.NodeId.NONE
-    pub redirect: u32 = NONE // its number in `Names`
+    pub redirect: Option<std.NonMaxU32> = .None // its number in `Names`
     pub meta: ast.SourceFileMetaData = ast.SourceFileMetaData {}
     // Each is a part of the vector with this name in `Made`.
     pub references: ast.Run
@@ -48,10 +46,10 @@ priv struct Loaded {
     priv type_resolutions: ast.Run
     pub diagnostics: ast.Run
     pub traces: ast.Run
-    pub mapper: u32 = NONE // the content mapper that made it, in `Loader.mappers`
-    priv failure: u32 = NONE // of the mapper, in `Made.failures`
+    pub mapper: Option<std.NonMaxU32> = .None // the content mapper that made it, in `Loader.mappers`
+    priv failure: Option<std.NonMaxU32> = .None // of the mapper, in `Made.failures`
     priv is_unasked: bool = false // the file is empty since the mapper can't be used any more
-    priv owner: u32 = NONE // for a supplemental file of a content mapper: the number of the name of the file that it was made from
+    priv owner: Option<std.NonMaxU32> = .None // for a supplemental file of a content mapper: the number of the name of the file that it was made from
     priv supplementals: ast.Run = ast.Run.EMPTY
     pub import_helpers: ast.NodeId = ast.NodeId.NONE // the made-up specifier of `tslib`
     pub jsx_runtime: ast.NodeId = ast.NodeId.NONE
@@ -62,11 +60,9 @@ priv struct Loaded {
 priv struct ResolutionEntry {
     pub specifier: ast.NodeId // of a type reference directive: its place in the list of the file
     pub mode: core.ModuleKind
-    pub result: u32 // for `Resolver.with_result`, or `LOCAL_MODULE`
+    /// For `Resolver.with_result`. `.None` for a module that the file itself declares: Go's empty `ResolvedModule`.
+    pub result: Option<std.NonMaxU32>
 }
-
-/// The result for a module that the file itself declares: Go's empty `ResolvedModule`.
-pub const LOCAL_MODULE: u32 = 0xffff_ffff
 
 /// Go `processingDiagnostic` before the file has a place in the program. The reason is the one of the file itself, or an import or directive in it.
 priv struct LoadDiagnostic {
@@ -106,7 +102,8 @@ pub fn Names.path_of(n: Names, file: u32) -> u32 {
 /// What the threads share while they load ahead. Everything in it is behind one lock, which a thread takes a few times for each file.
 pub struct Board {
     pub names: Names = Names.new()
-    priv claimed: Vec<u32> = [] // two for each name, as a file and as a library file: the lowest depth of an import of it, or `NONE`
+    /// Two for each name, as a file and as a library file: the lowest depth of an import of it.
+    priv claimed: Vec<Option<std.NonMaxU32>> = []
     pub waiting: Vec<Request> = []
     pub next: u64 = 0 // of `waiting`
     priv busy: u32 // threads that may still add to `waiting`
@@ -118,9 +115,10 @@ priv struct Request { pub file: u32, priv is_lib: bool, pub name: Vec<u8> }
 
 pub fn Board.claim(mut b: Board, file: u32, is_lib: bool, depth: u32) {
     let at = claim_place(file, is_lib)
-    core.pad_to(mut b.claimed, at + 1, NONE)
-    let is_new = b.claimed[at] == NONE
-    b.claimed[at] = std.num.min(b.claimed[at], depth)
+    core.pad_to(mut b.claimed, at + 1, .None)
+    let is_new = b.claimed[at].is_none()
+    let lowest: u32 = b.claimed[at] ?? depth
+    b.claimed[at] = std.NonMaxU32.new(std.num.min(lowest, depth))
     if is_new { b.waiting.push(Request { file, is_lib, name: b.names.files.key_at(file.to_u64()).to_vec() }) }
 }
 
@@ -176,12 +174,11 @@ pub fn Loader.with_session(l: Loader, body: Session -> ()) {
 @derive(Copy)
 priv struct Learned {
     priv is_known: bool = false
-    pub is_resolved: bool = false
     priv is_external: bool = false
     priv is_js: bool = false // without a look at referenced projects
     priv is_in_node_modules: bool = false
     priv has_package: bool = false
-    pub file: u32 = 0
+    pub file: Option<std.NonMaxU32> = .None // `.None` if nothing was found
     // Whether Go's `GetResolutionDiagnostic` says something, with the options of the root, for an import in a declaration file and in another one.
     priv is_refused: [bool; 2] = [false, false]
 }
@@ -190,7 +187,7 @@ priv struct Learned {
 priv struct LibFile {
     pub file: u32 // the number of its name
     priv replaced: bool = false
-    pub resolution: u32 = NONE // with `libReplacement`
+    pub resolution: Option<std.NonMaxU32> = .None // with `libReplacement`
 }
 
 /// What `traceResolution` says about the search for the package that replaces a library file.
@@ -270,9 +267,6 @@ priv fn new_ast(space: ast.IdSpace, ids: u64, source_bytes: u64) -> ast.Ast {
     }
 }
 
-/// The `tree` of a file in the `Ast` for bundled library files.
-priv const LIBRARY_TREE: u32 = NONE
-
 priv const LIBRARY_IDS: u64 = 1 << 23 // four times as many as all the library files take
 
 priv fn new_library_ast(space: ast.IdSpace) -> ast.Ast {
@@ -294,15 +288,19 @@ pub fn Worker.new(l: Loader, number: u32) -> Worker {
     }
 }
 
+/// Puts the last trees with the others. Call it when everything is loaded.
+pub fn Worker.put_away_trees(mut w: Worker) {
+    w.out.made.trees.push(std.mem.replace(mut w.parser.ast, ast.Ast.new()))
+    if w.has_library {
+        w.out.made.library_tree = w.out.made.trees.len().to_u32()
+        w.out.made.trees.push(std.mem.replace(mut w.library, ast.Ast.new()))
+    }
+}
+
 pub fn Worker.finish(move w: Worker) -> Made {
-    let Worker { parser: p, library, has_library, out, .. } = move w
+    let Worker { out, .. } = move w
     let Output { made, reader, .. } = move out
     reader.release()
-    made.trees.push(std.mem.replace(mut p.ast, ast.Ast.new()))
-    if has_library {
-        made.library_tree = made.trees.len().to_u32()
-        made.trees.push(library)
-    }
     made
 }
 
@@ -336,7 +334,7 @@ pub fn Worker.load(mut w: Worker, s: Session, file_name: [u8], is_lib: bool) -> 
     w.parser.ast.reserve_library_file(place.count.to_u64())
     let loaded = w.load_file(s, file_name, is_lib, .Some(place))
     std.mem.swap(mut w.parser.ast, mut w.library)
-    loaded.tree = LIBRARY_TREE
+    loaded.tree = .None
     loaded
 }
 
@@ -348,7 +346,7 @@ priv fn Worker.load_file(mut w: Worker, s: Session, file_name: [u8], is_lib: boo
     s.mapper.resolve_symlink(s.config.compiler_options, s.host.fs, w.out.path, file_name)
     if s.mapper.get_parse_file_redirect(w.out.path) is .Some(redirect) {
         loaded.outcome = .Redirected
-        loaded.redirect = s.intern_name(redirect)
+        loaded.redirect = std.NonMaxU32.new(s.intern_name(redirect))
         return loaded
     }
     if tspath.has_extension(file_name) && s.refusal(file_name, w.out.path) is .Some(explanation) {
@@ -361,7 +359,7 @@ priv fn Worker.load_file(mut w: Worker, s: Session, file_name: [u8], is_lib: boo
     loaded.meta = if is_lib { ast.SourceFileMetaData { implied_node_format: core.ModuleKind.COMMON_JS } } else { w.out.load_source_file_meta_data(s, file_name) }
     let .Some(root) = w.parse_source_file(s, file_name, place, mut loaded) else { return loaded }
     w.resolve_file(s, file_name, root, mut loaded)
-    if loaded.mapper != NONE { w.add_supplemental_files(s, file_name, root, mut loaded) }
+    if loaded.mapper.is_some() { w.add_supplemental_files(s, file_name, root, mut loaded) }
     loaded
 }
 
@@ -369,7 +367,7 @@ priv fn Worker.load_file(mut w: Worker, s: Session, file_name: [u8], is_lib: boo
 priv fn Worker.resolve_file(mut w: Worker, s: Session, file_name: [u8], root: ast.NodeId, mut loaded: Loaded) needs { std.os.Libc } {
     loaded.outcome = .File
     loaded.root = root
-    loaded.tree = w.out.made.trees.len().to_u32()
+    loaded.tree = std.NonMaxU32.new(w.out.made.trees.len().to_u32())
     let options = s.config.compiler_options
     let info = w.parser.ast.file(root).to_owned()
     if info.is_content_mapped() { loaded.meta.implied_node_format = ast.get_implied_node_format_for_file(w.parser.ast.virtual_file_name(info), loaded.meta.package_json_type) }
@@ -394,7 +392,7 @@ priv fn Worker.add_supplemental_files(mut w: Worker, s: Session, file_name: [u8]
         let name = w.parser.ast.file_name(w.parser.ast.file(tree)).to_vec()
 
         let extra = w.out.made.begin()
-        extra.owner = owner
+        extra.owner = std.NonMaxU32.new(owner)
         extra.meta = w.out.load_source_file_meta_data(s, name)
         w.resolve_file(s, name, tree, mut extra)
         made.push((s.intern_name(name), extra))
@@ -604,7 +602,11 @@ priv fn Output.resolve_type_reference_directives(mut o: Output, s: Session, a: a
     for i in 0..references.len() {
         let mode = get_mode_for_type_reference_directive_in_file(references[i], format_name(a, info, file_name), loaded.meta, options)
         let result = s.loader.resolver.resolve_type_reference_directive(s.host, importer, references[i].file_name, mode, mut o.made.traces)
-        o.made.type_resolutions.push(ResolutionEntry { specifier: ast.NodeId { ix: i.to_u32() }, mode, result })
+        o.made.type_resolutions.push(ResolutionEntry {
+            specifier: ast.NodeId { ix: i.to_u32() },
+            mode,
+            result: std.NonMaxU32.new(result),
+        })
         o.add_type_reference(s, result, .TypeReferenceDirective, i.to_u32())
     }
     loaded.type_resolutions.close(o.made.type_resolutions)
@@ -613,12 +615,18 @@ priv fn Output.resolve_type_reference_directives(mut o: Output, s: Session, a: a
 /// Returns false if the directive was not resolved.
 priv fn Output.add_type_reference(mut o: Output, s: Session, result: u32, kind: FileIncludeKind, index: u32) -> bool {
     let known = o.learn(s, result)
-    if known.is_resolved {
-        o.made.references.push(Reference { file: known.file, index, package: if known.has_package { result } else { NONE }, kind, increase_depth: known.is_external })
+    if known.file is .Some(file) {
+        let package = known.package(result)
+        o.made.references.push(Reference { file, index, package, kind, increase_depth: known.is_external })
     } else if kind == .TypeReferenceDirective {
         o.made.diagnostics.push(LoadDiagnostic { kind, index, explanation: .None })
     }
-    known.is_resolved
+    known.file.is_some()
+}
+
+/// The package of the resolution `result`, for a `Reference`.
+priv fn Learned.package(l: Learned, result: u32) -> Option<std.NonMaxU32> {
+    if l.has_package { std.NonMaxU32.new(result) } else { .None }
 }
 
 /// What this thread needs of the resolution `result`.
@@ -632,12 +640,11 @@ priv fn Output.learn(mut o: Output, s: Session, result: u32) -> Learned {
         has_diagnostics = r.resolution_diagnostics.len() > 0
         Learned {
             is_known: true,
-            is_resolved: r.is_resolved(),
             is_external: r.is_external_library_import(),
             is_js: !r.resolved_using_extra_extensions() && !tspath.file_extension_is_one_of(file, tspath.SUPPORTED_TS_EXTENSIONS_WITH_JSON_FLAT),
             is_in_node_modules: tspath.is_in_node_modules(file),
             has_package: r.package_name().len() > 0,
-            file: if r.is_resolved() { s.intern_name(file) } else { NONE },
+            file: if r.is_resolved() { std.NonMaxU32.new(s.intern_name(file)) } else { .None },
             is_refused: [module.get_resolution_diagnostic(root, r, false).is_some(), module.get_resolution_diagnostic(root, r, true).is_some()],
         }
     })
@@ -652,7 +659,12 @@ priv fn Output.resolve_lib_reference_directives(mut o: Output, s: Session, a: as
     for i in 0..info.lib_reference_directives.count.to_u64() {
         if tsoptions.get_lib_file_name(info.lib_reference_directives.of(lists.lib_reference_directives)[i].file_name) is .Some(name) {
             let lib = lib_number(name)
-            o.made.references.push(Reference { file: o.path_for_lib_file(s, lib).file, index: i.to_u32(), lib, kind: .LibReferenceDirective })
+            o.made.references.push(Reference {
+                file: o.path_for_lib_file(s, lib).file,
+                index: i.to_u32(),
+                lib: std.NonMaxU32.new(lib),
+                kind: .LibReferenceDirective,
+            })
         } else {
             o.made.diagnostics.push(LoadDiagnostic { kind: .LibReferenceDirective, index: i.to_u32(), explanation: .None })
         }
@@ -728,13 +740,14 @@ priv fn Output.resolve_imports_and_module_augmentations(mut o: Output, s: Sessio
             if options.trace_resolution == .True {
                 o.made.traces.push(diagnostics.Trace { message: diagnostics.MODULE_0_WAS_RESOLVED_AS_LOCALLY_DECLARED_AMBIENT_MODULE_IN_FILE_1, args: [name.to_vec(), file_name.to_vec()] })
             }
-            o.made.resolutions.push(ResolutionEntry { specifier, mode, result: LOCAL_MODULE })
+            o.made.resolutions.push(ResolutionEntry { specifier, mode, result: .None })
             continue
         }
         let result = s.loader.resolver.resolve_module_name(s.host, importer, name, mode, mut o.made.traces)
-        o.made.resolutions.push(ResolutionEntry { specifier, mode, result })
+        o.made.resolutions.push(ResolutionEntry { specifier, mode, result: std.NonMaxU32.new(result) })
         let known = o.learn(s, result)
-        if !known.is_resolved || !adds_files { continue }
+        let .Some(file) = known.file else { continue }
+        if !adds_files { continue }
         // A file joins the program if its name comes from an import, and if it isn't JavaScript that is too deep in `node_modules`.
         if i >= made_up + imports.len() || i >= made_up && !a.is_in_js_file(specifier) && a.flags(specifier) & ast.NodeFlags.JSDoc != 0 { continue }
         // JavaScript of a referenced project counts as its source.
@@ -747,12 +760,13 @@ priv fn Output.resolve_imports_and_module_augmentations(mut o: Output, s: Sessio
         }
         if is_refused { continue }
         let is_made_up = i < made_up
+        let synthetic: SyntheticImportKind = if specifier == loaded.import_helpers { .Helpers } else { .JSXRuntime }
         o.made.references.push(Reference {
-            file: known.file,
+            file,
             index: if is_made_up { 0 } else { (i - made_up).to_u32() },
-            package: if known.has_package { result } else { NONE },
+            package: known.package(result),
             kind: .Import,
-            synthetic: if !is_made_up { .None } else if specifier == loaded.import_helpers { .Helpers } else { .JSXRuntime },
+            synthetic: if is_made_up { .Some(synthetic) } else { .None },
             increase_depth: known.is_external,
             elide_on_depth: known.is_external && is_js_file && known.is_in_node_modules,
         })
@@ -786,12 +800,15 @@ pub fn Output.path_for_lib_file(mut o: Output, s: Session, lib: u32) -> LibFile 
     if !s.loader.skip_module_resolution && s.config.compiler_options.lib_replacement == .True && name != "lib.d.ts" {
         let importer_name = get_inferred_library_name_resolve_from(s.config.base_directory(), name)
         let traces: Vec<diagnostics.Trace> = []
-        result.resolution = s.loader.resolver.resolve_module_name(s.host, module.Importer.new(importer_name, .None), get_library_name_from_lib_file_name(name), core.ModuleKind.COMMON_JS, mut traces)
+        let importer = module.Importer.new(importer_name, .None)
+        let library = get_library_name_from_lib_file_name(name)
+        let resolution = s.loader.resolver.resolve_module_name(s.host, importer, library, core.ModuleKind.COMMON_JS, mut traces)
         if traces.len() > 0 { o.lib_traces.push(LibTrace { importer: s.path_key(importer_name), traces }) }
-        let known = o.learn(s, result.resolution)
-        if known.is_resolved {
-            result.file = known.file
-            result.replaced = true
+        let replacement = o.learn(s, resolution).file
+        result = LibFile {
+            file: replacement ?? result.file,
+            replaced: replacement.is_some(),
+            resolution: std.NonMaxU32.new(resolution),
         }
     }
     o.made.libs[lib.to_u64()] = .Some(result)
@@ -837,7 +854,11 @@ pub fn Output.resolve_automatic_type_directives(mut o: Output, s: Session) -> Lo
         // Under node16/nodenext module resolution, load `types`/ata include names as cjs resolution results by passing no mode.
         // Under bundler module resolution, this also triggers the "import" condition to be used.
         let result = s.loader.resolver.resolve_type_reference_directive(s.host, importer, names[i], core.ModuleKind.NONE, mut o.made.traces)
-        o.made.type_resolutions.push(ResolutionEntry { specifier: ast.NodeId { ix: i.to_u32() }, mode: core.ModuleKind.NONE, result })
+        o.made.type_resolutions.push(ResolutionEntry {
+            specifier: ast.NodeId { ix: i.to_u32() },
+            mode: core.ModuleKind.NONE,
+            result: std.NonMaxU32.new(result),
+        })
         if !o.add_type_reference(s, result, .AutomaticTypeDirectiveFile, i.to_u32()) {
             let explanation = Explanation { message: diagnostics.CANNOT_FIND_TYPE_DEFINITION_FILE_FOR_0, args: [core.display(names[i])] }
             o.made.diagnostics.push(LoadDiagnostic { kind: .AutomaticTypeDirectiveFile, index: i.to_u32(), explanation: .Some(explanation) })
