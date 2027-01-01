@@ -101,7 +101,7 @@ speed, then style. Before you write a helper, search the standard library: `bloo
   `Option<std.NonMaxU32>`, which is as small as a `u32` (0.0.28 can't derive `Eq` for a struct with one); elsewhere `Option<u32>` or `Option<u64>` is fine.
 - A struct of more than 64 bytes isn't `Copy`. Copies of one are visible as `.clone()`.
 - A byte that stands for a character is written as one: `'{'` where a `u8` is expected, and not `0x7b`.
-- Don't write `let _ =` for a result that nobody needs, except at the end of a block. A function whose result no caller reads returns nothing, unless Go's returns it and a later part needs it.
+- Don't write `let _ =` for a result that nobody needs, except at the end of a block or where the lint asks for it. A function whose result no caller reads returns nothing, unless Go's returns it and a later part needs it.
 - `///` says what the signature doesn't. `//` says why.
 - A test has a sentence as its title and checks one thing.
 
@@ -118,7 +118,11 @@ speed, then style. Before you write a helper, search the standard library: `bloo
 - **0 in the words of a tree, in `core.IdMap` and for the default of a `core.LinkStore`.** The first two are vectors of plain words where most places are empty, and a new one is all zeros. `IdMap.get` gives the 0 to its caller, and
   the accessors of a tree return an `Option` where Go has a pointer. A `LinkStore` keeps the value that new links start with in its first place. `find` gives that place, 0, for an id without links, so that a caller reads the
   default without a test, as Go reads the zero value of a map. It is a place to read and never one to write. An `ast.NodeId` in a record of links is a word like those of a tree. A number that says where
-  something else is, such as `NodeLinks.extra` in the printer, is an `Option<std.NonZeroU32>`, which is as small as a `u32` too.
+  something else is, such as `NodeLinks.extra` in the printer, is an `Option<std.NonZeroU32>`, which is as small as a `u32` too. `TextWriter.range_of`
+  and `range_of_list` give the range 0 to 0 for what was never written, which Go reads from its maps.
+- **An empty text, an empty list, `Kind.Unknown` and `core.Text.EMPTY` where Go has them for "none".** Go has no options for strings, and paths, names and options go through the code as its empty string. The port keeps that, and the
+  comment of a function or field says what empty means there. Something that Go has as a nil pointer is an `Option`. So is a number, unless it is in this list, and a text if empty is a real answer beside "none".
+- **A flag beside the value that it belongs to** stays where Go has both, or where the value is memory that is used again, such as `printer.Printer.has_generator` or `has_cached`.
 - **Generated code has members that nobody calls yet.** The generators write the accessors, factories and tables of all of Go's nodes, and some of Go's functions wait for a later part. `blood lint --dead` lists
   them. Don't delete them. Delete what isn't from Go and isn't used.
 - **Files with the same first word stay in one folder**, such as `printer/emit_*.blood` and `tsoptions/tsconfig_*.blood`. Blood's guide folds three or more into a
@@ -147,7 +151,7 @@ code in the program changes. The cause is not known. That is why instructions de
 | `tspath.is_normalized_slashes_relative_path` | `find_byte_opt` | up to +0.67% in the resolver |
 | `tsoptions.find_name` | `std.slice.binary_search_by` | +1.8% on command lines |
 | `program.Loaded.redirect` | `Outcome.Redirected(u32)` | +1% memory for a program of 3,000 files |
-| `spanmap.Place.segment`, -1 before the first segment | an enum with `Inside`, `After` and `BeforeAll`, or an `Option` | +0.6% to +1.9% on spans. The enum took 12% more time than this form, in the same program |
+| `spanmap.Place.segment`, -1 before the first segment | an enum with `Inside`, `After` and `BeforeAll`, or an `Option` | +0.6% to +1.9% on spans. The enum took 12% more time than this form, and 19% more than the code before this rule, which the form here trails by 6% |
 | `jsnum.is_canonical` and `sourcemap/mapping_url.blood` | `is_empty()` for `len() == 0`, in both | +0.37% in `oracle.sourcemap bench evaluate`; the functions around them are inlined in another way |
 
 ## Tree
