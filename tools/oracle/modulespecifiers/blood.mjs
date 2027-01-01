@@ -39,8 +39,8 @@ async function askGo(go, file, scenarios) {
 /// projects where Blood gives none of the answers that Go gives in 200 runs.
 async function withoutUnstable(go, file, pairs) {
     // Without links the answer is the same each time, and the project with the patterns is long.
-    const haveLinks = pairs.some(({ scenario }) => Object.keys(scenario.symlinks ?? {}).length);
-    if (!haveLinks) return pairs;
+    const fixed = pairs.filter(({ scenario }) => !Object.keys(scenario.symlinks ?? {}).length);
+    if (fixed.length) return [...fixed, ...pairs.filter((pair) => !fixed.includes(pair))];
     for (let at = 0; at < pairs.length; at += 100) {
         const some = pairs.slice(at, at + 100);
         const { kept } = await askGo(go, file, some.flatMap(({ scenario }) => Array(200).fill(scenario)));
