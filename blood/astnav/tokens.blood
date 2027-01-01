@@ -1,0 +1,233 @@
+/// Finds the token or node at a position of a file, for the language service and the API. Go has each search as a
+/// function that calls itself for the child it has found; here it is a loop, so deep trees need no stack.
+namespace astnav
+
+@derive(Copy, Eq)
+priv enum Search {
+    TouchingPropertyName // the name that ends at the position counts too
+    TouchingToken
+    TokenAtPosition // white space and comments before a token belong to it
+}
+
+/// What is asked about a file.
+@derive(Copy)
+priv struct Query {
+    search: Search
+    file: ast.NodeId
+    position: u32
+    end_of_file: u32
+}
+
+/// What `get_token_at_position` has found among the children of a node.
+@derive(Copy)
+priv struct Level {
+    next: Option<ast.NodeId> = .None // the child that has the position
+    answer: Option<ast.NodeId> = .None
+    previous: Option<ast.NodeId> = .None // ends at the position, so its last token may be the answer
+    left: u32 // where the token that is looked for can start, and later where the scanner does
+    after_left: Option<ast.NodeId> = .None // the first node after `left`. The scanner must stop at its start.
+}
+
+pub fn Navigator.get_touching_property_name(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, position: u32) -> ast.NodeId {
+    n.search_token(mut own, files, file, position, .TouchingPropertyName)
+}
+
+pub fn Navigator.get_touching_token(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, position: u32) -> ast.NodeId {
+    n.search_token(mut own, files, file, position, .TouchingToken)
+}
+
+pub fn Navigator.get_token_at_position(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, position: u32) -> ast.NodeId {
+    n.search_token(mut own, files, file, position, .TokenAtPosition)
+}
+
+pub fn Navigator.get_possible_symbol_reference_nodes(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, symbol_name: [u8], container: ast.NodeId) -> Vec<ast.NodeId> {
+    let nodes: Vec<ast.NodeId> = []
+    for position in get_possible_symbol_reference_positions(own.with_forest(files), file, symbol_name, container) {
+        let node = n.get_touching_property_name(mut own, files, file, position)
+        if node != file { nodes.push(node) }
+    }
+    nodes
+}
+
+/// Where `symbol_name` is a whole word in `container`. Go's nil for the container is `file`.
+pub fn get_possible_symbol_reference_positions<S: ast.TreeStore>(a: ast.Ast<S>, file: ast.NodeId, symbol_name: [u8], container: ast.NodeId) -> Vec<u32> {
+    let positions: Vec<u32> = []
+    // TODO: Cache symbol existence for files to save text search
+    // Also, need to make this work for unicode escapes.
+
+    // Be resilient in the face of a symbol with no name or zero length name
+    if symbol_name.is_empty() { return positions }
+    let text = a.source(a.file(file))
+    let end = a.end(container).to_u64()
+    let from = a.pos(container).to_u64()
+    while from <= text.len() {
+        let position = std.bytes.find(text, from, text.len(), symbol_name)
+        if position >= end { break }
+        // We found a match. Make sure the runes before and after it are not identifier parts.
+        let end_position = position + symbol_name.len()
+        let (before, _) = stringutil.decode_last_rune(text[..position])
+        let (after, _) = stringutil.decode_rune(text[end_position..])
+        if (position == 0 || !scanner.is_identifier_part(before)) && (end_position == text.len() || !scanner.is_identifier_part(after)) { positions.push(position.to_u32()) }
+        from = end_position + 1
+    }
+    positions
+}
+
+/// Go `getTokenAtPosition`: the token at the position, which is a node of the tree or a new one made with what the
+/// scanner finds between the nodes. The same question always gives the same node. If no token is there, which can only
+/// be if white space and comments don't belong to a token, the answer is the lowest node around the position.
+priv fn Navigator.search_token(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, position: u32, search: Search) -> ast.NodeId {
+    let end_of_file = files.as_ast().end(files.as_ast().source_file_end_of_file_token(file))
+    let q = Query { search, file, position, end_of_file }
+    let current = file
+    let left: u32 = 0
+    loop {
+        let level = n.search_children(mut own, files, q, current, left)
+        if level.answer is .Some(answer) { return answer }
+        // `previous` ends at the position. See if its last token is a name.
+        if level.previous is .Some(previous) && n.get_included_preceding_token(mut own, files, q, previous) is .Some(name) { return name }
+        let .Some(next) = level.next else { return n.scan_for_token(mut own, files, q, current, level) }
+        current = next
+        left = own.with_forest(files).pos(next)
+    }
+}
+
+/// Visits the children of `node` and its JSDoc, until one has the position. Nodes are looked at in order, and lists with
+/// a binary search.
+priv fn Navigator.search_children(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, q: Query, node: ast.NodeId, left: u32) -> Level {
+    let level = Level { left }
+    let children = n.visit_each_child_and_jsdoc(mut own, files, q.file, node)
+    while level.next.is_none() && level.answer.is_none() && children.next(own.with_forest(files)) is .Some(child) {
+        match child {
+            .Node(c) => n.search_node(mut own, files, q, mut level, c)
+            .List(list) => n.search_list(mut own, files, q, mut level, list)
+        }
+    }
+    level
+}
+
+priv fn Navigator.search_node(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, q: Query, mut level: Level, node: ast.NodeId) {
+    if is_reparsed(own.with_forest(files), node) { return }
+    if level.after_left.is_none() { level.after_left = .Some(node) }
+    match n.test_node(mut own, files, q, mut level, node) {
+        .Less => {
+            let a = own.with_forest(files)
+            // We can't move the left boundary into or beyond JSDoc, because we may end up returning the token after
+            // this JSDoc, constructing it with the scanner, and we need to include all its leading trivia in its
+            // position.
+            if !ast.is_jsdoc_node_kind(a.kind(node)) { level.left = a.end(node) }
+            level.after_left = .None
+        }
+        .Equal => { level.next = .Some(node) }
+        .Greater => ()
+    }
+}
+
+priv fn Navigator.search_list(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, q: Query, mut level: Level, list: ast.ListId) {
+    let a = own.with_forest(files)
+    let nodes = a.nodes_of(list)
+    if nodes.is_empty() { return }
+    if level.after_left.is_none() { level.after_left = first_visible(a, nodes, 0) }
+    let end = a.list_end(list)
+    if end <= q.position {
+        level.left = end
+        level.after_left = .None
+        if end == q.position && q.search == .TouchingPropertyName && last_visible(a, nodes) is .Some(last) { level.previous = .Some(last) }
+        return
+    }
+    if a.list_pos(list) > q.position { return }
+    let (low, high) = (0u32, nodes.count)
+    let filtered: Vec<ast.NodeId> = []
+    while low < high {
+        let middle = low + (high - low - 1) / 2
+        let a = own.with_forest(files)
+        let node = if filtered.is_empty() { a.at(nodes, middle) } else { filtered[middle.to_u64()] }
+        if is_reparsed(a, node) {
+            // filter and search again
+            filtered = [ast.NodeId { ix } for ix in a.view_nodes(nodes) if !is_reparsed(a, ast.NodeId { ix })]
+            low = 0
+            high = filtered.len().to_u32()
+            continue
+        }
+        match n.test_node(mut own, files, q, mut level, node) {
+            .Less => {
+                low = middle + 1
+                let a = own.with_forest(files)
+                level.left = a.end(node)
+                level.after_left = if filtered.is_empty() { first_visible(a, nodes, low) } else { filtered.get_cloned(low.to_u64()) }
+            }
+            .Equal => {
+                level.next = .Some(node)
+                return
+            }
+            .Greater => { high = middle }
+        }
+    }
+}
+
+/// Whether `node` ends before the position, has it, or starts after it.
+priv fn Navigator.test_node(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, q: Query, mut level: Level, node: ast.NodeId) -> std.Ordering {
+    let a = own.with_forest(files)
+    let (kind, end) = (a.kind(node), a.end(node))
+    if end == q.position && q.search == .TouchingPropertyName && kind != .EndOfFile {
+        if level.previous is .Some(previous) {
+            level.answer = n.get_included_preceding_token(mut own, files, q, previous)
+            if level.answer.is_some() { return .Equal }
+        }
+        level.previous = .Some(node)
+    }
+    // A node "contains" the position if position < end, except nodes at the file end treat end as inclusive (there's
+    // nowhere else to look). This applies to the EOF token itself, and to JSDoc nodes reaching EOF (e.g. unterminated
+    // JSDoc comments).
+    if end < q.position || end == q.position && kind != .EndOfFile && (!ast.is_jsdoc_node_kind(kind) || end != q.end_of_file) { return .Less }
+    let start = if q.search == .TokenAtPosition { own.with_forest(files).pos(node) } else { n.get_start_of_node(mut own, files, q.file, node, true) }
+    if start > q.position { .Greater } else { .Equal }
+}
+
+/// The last token of `subtree` if it is a name or a keyword and ends at the position.
+priv fn Navigator.get_included_preceding_token(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, q: Query, subtree: ast.NodeId) -> Option<ast.NodeId> {
+    let .Some(token) = n.find_preceding_token_ex(mut own, files, q.file, q.position, subtree, .{}) else { return .None }
+    let a = own.with_forest(files)
+    if a.end(token) == q.position && is_property_name(a, token) { .Some(token) } else { .None }
+}
+
+priv fn is_property_name<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> bool {
+    a.is_property_name_literal(node) || ast.is_keyword_kind(a.kind(node)) || a.is_private_identifier(node)
+}
+
+/// No child of `node` has the position, so the scanner looks for a token that isn't in the tree. It goes only to the
+/// start of the next node. That matters if the position is in white space or a comment that belongs to no token, and
+/// inside JSDoc, where the position `$` here is between an asterisk and a name:
+/// ```
+/// /**
+///  * @type {{
+///  */*$*/ identifier: boolean;
+///  * }}
+///  */
+/// ```
+priv fn Navigator.scan_for_token(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, q: Query, node: ast.NodeId, level: Level) -> ast.NodeId {
+    let a = own.with_forest(files)
+    let kind = a.kind(node)
+    if ast.is_token_kind(kind) || should_skip_child(kind) { return node }
+    let end = if level.after_left is .Some(after) { a.pos(after) } else { a.end(node) }
+    if level.left >= end { return node }
+    let file = a.file(q.file)
+    let in_jsx = a.is_jsx_child(node)
+    n.scanner.scan_at(a, file, level.left)
+    loop {
+        let token = navigation_token(mut n.scanner, files.as_ast(), q.file, in_jsx)
+        if token.end > end { return node }
+        let start = if q.search == .TokenAtPosition { token.start } else { n.scanner.scanner.token_start() }
+        if start <= q.position && q.position < token.end {
+            if token.kind != .Identifier && ast.is_token_kind(token.kind) { return n.get_or_create_token(mut own, files, q.file, node, token) }
+            assert(ast.is_jsdoc_node_kind(kind)) // Go: did not expect %s to have %s in its trivia
+            return node
+        }
+        if q.search == .TouchingPropertyName && token.end == q.position {
+            let previous = n.get_or_create_token(mut own, files, q.file, node, token)
+            if is_property_name(own.with_forest(files), previous) { return previous }
+        }
+        if token.end >= end { return node }
+        n.scanner.scan(files.as_ast(), files.as_ast().file(q.file))
+    }
+}

@@ -1,0 +1,90 @@
+/// Names of ambient modules need a checker. This one only looks up names and follows `import a = b`, and knows no merged
+/// symbols.
+namespace oracle.modulespecifiers
+
+priv struct SmallChecker {
+    priv own: ast.Ast
+    priv arguments_symbol: ast.SymbolId
+}
+
+priv fn SmallChecker.new(range: ast.IdRange) -> SmallChecker {
+    let own = ast.Ast.new_in(range)
+    own.set_adopts(false)
+    let name = own.new_name("arguments")
+    SmallChecker { arguments_symbol: own.new_symbol(ast.SymbolFlags.Property, name.id), own }
+}
+
+impl binder.NameResolver<ast.ForestReader> for SmallChecker {
+    fn at(r: Self, p: ast.ForestReader) -> ast.Ast<ast.Both> { r.own.with_forest(p) }
+    fn compiler_options(r: Self, p: ast.ForestReader) -> binder.NameResolverOptions { binder.NameResolverOptions { emit_script_target: core.ScriptTarget.ES2015 } }
+    fn globals(r: Self, p: ast.ForestReader) -> ast.TableId { ast.TableId.NONE }
+    fn arguments_symbol(mut r: Self, p: ast.ForestReader) -> ast.SymbolId { r.arguments_symbol }
+}
+
+impl modulespecifiers.CheckerShape<ast.ForestReader> for SmallChecker {
+    fn at(c: Self, p: ast.ForestReader) -> ast.Ast<ast.Both> { c.own.with_forest(p) }
+
+    fn get_symbol_at_location(mut c: Self, p: ast.ForestReader, node: ast.NodeId) -> ast.SymbolId {
+        let a = p.as_ast()
+        if !a.is_identifier(node) { return ast.SymbolId.NONE }
+        binder.resolve(mut c, p, node, a.identifier_name(node), ast.SymbolFlags.Value | ast.SymbolFlags.Type | ast.SymbolFlags.Namespace | ast.SymbolFlags.Alias, .None, .{})
+    }
+
+    fn get_aliased_symbol(mut c: Self, p: ast.ForestReader, symbol: ast.SymbolId) -> ast.SymbolId {
+        let a = p.as_ast()
+        let declarations = a.declarations(symbol)
+        for i in 0..declarations.count {
+            let declaration = a.at(declarations, i)
+            if a.kind(declaration) == .ImportEqualsDeclaration { return c.get_symbol_at_location(p, a.import_equals_declaration_module_reference(declaration)) }
+        }
+        ast.SymbolId.NONE
+    }
+}
+
+/// A file of the program, with what is asked about it while a checker has the trees.
+priv struct Asked {
+    priv root: ast.NodeId
+    priv imported: modulespecifiers.ImportedFile
+}
+
+/// Asks for the specifiers of every namespace, ambient module and external module of the program.
+priv fn ask_for_modules(mut p: program.Program, data: std.sync.Shared<program.ModuleSpecifierData>, r: std.json.DocNode) -> Answer needs { std.os.Libc } {
+    let .Some(file) = p.get_source_file_by_path(p.case_sensitivity.path_key(text(r, "from"))) else { return Answer { error: "no importing file" } }
+    let (importing, files) = p.open { o => (o.importing_file(file), [Asked { root: f.root, imported: o.imported_file(f) } for f in p.files if !f.is_default_library()]) }
+    let checker = SmallChecker.new(core.unwrap(p.ids.take(1 << 16)))
+    let forest = ast.Forest.new(move p.trees)
+    p.trees = []
+    let reader = forest.open()
+    let a = reader.as_ast()
+    let user = preferences_of(r)
+    let mode = core.ModuleKind { value: number(r, "mode").to_i32() }
+    let symbols: Vec<ast.SymbolId> = []
+    for f in files {
+        if a.symbol(f.root) != ast.SymbolId.NONE { symbols.push(a.symbol(f.root)) }
+        find_modules(a, f.root, mut symbols)
+    }
+    let specifiers = p.open { o => std.sync.Shared.with(data, { d => o.with_module_specifier_host(d, { host =>
+        let lines: Vec<str> = []
+        for symbol in symbols {
+            let found = modulespecifiers.get_module_specifiers(symbol, mut checker, reader, importing, { root =>
+                let i = core.unwrap(files.find_index({ f => f.root == root }))
+                modulespecifiers.ImportedFile { file_name: files[i].imported.file_name.clone(), output_dts: files[i].imported.output_dts.clone(), redirect_targets: files[i].imported.redirect_targets.clone() }
+            }, host, user, mode, oracle.tsoptions.flag(r, "auto"))
+            let ambient = if found.ambient_module_symbol == ast.SymbolId.NONE { "" } else { name_of(a, found.ambient_module_symbol) }
+            let list = ""
+            for specifier in found.specifiers { list.push("${show(specifier)},") }
+            lines.push("${name_of(a, symbol)}|$list|${found.kind}|$ambient")
+        }
+        lines
+    }) }) }
+    Answer { specifiers }
+}
+
+priv fn name_of<S: ast.TreeStore>(a: ast.Ast<S>, symbol: ast.SymbolId) -> str { show(a.bytes(a.symbol_name(symbol))) }
+
+priv fn find_modules<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId, mut symbols: Vec<ast.SymbolId>) {
+    for child in a.children_of(node) {
+        if a.is_module_declaration(child) && a.symbol(child) != ast.SymbolId.NONE { symbols.push(a.symbol(child)) }
+        find_modules(a, child, mut symbols)
+    }
+}

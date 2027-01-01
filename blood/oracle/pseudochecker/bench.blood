@@ -1,0 +1,123 @@
+/// Measures the pseudochecker. Parsing and binding are not part of the time.
+namespace oracle.pseudochecker
+
+priv struct Bench {
+    priv forest: ast.Forest
+    priv files: Vec<Vec<ast.NodeId>> // the nodes to ask about
+    priv threads: u64
+}
+
+priv linear struct BenchJob {
+    priv bench: std.sync.Shared<Bench>
+    priv thread: u64
+    priv rounds: u64
+}
+
+/// Asks for the types of all declarations and signatures, as for a declaration file without type annotations. Returns a
+/// sum of the answers, to compare it with that of another program.
+priv fn Bench.ask(b: Bench, thread: u64, rounds: u64) -> u64 {
+    let f = b.forest.open()
+    let ch = pseudochecker.PseudoChecker.new(true)
+    let start = ch.parts.mark()
+    let sum: u64 = 0
+    for _ in 0..rounds {
+        let i = thread
+        while i < b.files.len() {
+            for node in b.files[i] {
+                let a = f.as_ast()
+                let t = if is_declaration(a.kind(node)) { ch.get_type_of_declaration(a, node) } else { ch.get_return_type_of_signature(a, node) }
+                sum += number_of_kind(t) * 2
+                if ch.could_already_refer_to_undefined_type(a, t) { sum += 1 }
+                ch.parts.reset_to(start)
+            }
+            i += b.threads
+        }
+    }
+    sum
+}
+
+priv fn number_of_kind(t: pseudochecker.Type) -> u64 {
+    match t {
+        .Direct(_) => 0
+        .Inferred(_) => 1
+        .NoResult(_) => 2
+        .MaybeConstLocation(_) => 3
+        .Union(_) => 4
+        .Undefined => 5
+        .Null => 6
+        .Any => 7
+        .String => 8
+        .Number => 9
+        .BigInt => 10
+        .Boolean => 11
+        .False => 12
+        .True => 13
+        .SingleCallSignature(_) => 14
+        .Tuple(_) => 15
+        .ObjectLiteral(_) => 16
+        .StringLiteral(_) => 17
+        .NumericLiteral(_) => 18
+        .BigIntLiteral(_) => 19
+    }
+}
+
+priv fn is_declaration(kind: ast.Kind) -> bool {
+    kind is .Parameter | .VariableDeclaration | .PropertySignature | .PropertyDeclaration | .BindingElement | .ExportAssignment | .PropertyAssignment | .ShorthandPropertyAssignment
+}
+
+priv fn is_signature(kind: ast.Kind) -> bool {
+    kind is .GetAccessor
+        | .SetAccessor
+        | .MethodDeclaration
+        | .FunctionDeclaration
+        | .Constructor
+        | .MethodSignature
+        | .CallSignature
+        | .ConstructSignature
+        | .IndexSignature
+        | .FunctionType
+        | .ConstructorType
+        | .FunctionExpression
+        | .ArrowFunction
+}
+
+priv fn collect<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId, mut nodes: Vec<ast.NodeId>) {
+    let kind = a.kind(node)
+    if is_declaration(kind) || is_signature(kind) { nodes.push(node) }
+    for child in a.children_of(node) { collect(a, child, mut nodes) }
+}
+
+priv fn BenchJob.run(move job: BenchJob) -> u64 {
+    let BenchJob { bench, thread, rounds } = move job
+    let sum = bench.with { b => b.ask(thread, rounds) }
+    std.sync.Shared.release(move bench)
+    sum
+}
+
+priv fn bench(job: Job, threads: u64, rounds: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
+    let p = parser.Parser.new()
+    let roots = oracle.parser.parse_all(mut p, job.paths, job.flags)
+    let b = binder.Binder.new()
+    b.bind_source_files(mut p.ast, roots)
+    let files: Vec<Vec<ast.NodeId>> = []
+    let count: u64 = 0
+    for root in roots {
+        let nodes: Vec<ast.NodeId> = []
+        collect(p.ast, root, mut nodes)
+        count += nodes.len()
+        files.push(nodes)
+    }
+    let shared = std.sync.Shared.new(Bench { forest: ast.Forest.new([std.mem.replace(mut p.ast, ast.Ast.new())]), files, threads })
+    let begin = std.sys.Clock.now()
+    let sums = oracle.parser.on_threads(
+        threads, { thread => BenchJob { bench: shared.share(), thread, rounds } }, BenchJob.run,
+    ) { move job =>
+        let BenchJob { bench, thread: _, rounds: _ } = move job
+        std.sync.Shared.release(move bench)
+    }
+    let took = std.sys.Clock.now() - begin
+    std.sync.Shared.release(move shared)
+    let sum: u64 = 0
+    for s in sums { sum += s }
+    std.sys.Stdio.eprintln("$count asked, sum $sum, ${took / std.num.max(rounds, 1)} ns per round")
+}

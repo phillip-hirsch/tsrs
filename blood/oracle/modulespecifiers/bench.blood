@@ -1,0 +1,90 @@
+/// Measures module specifiers. Loading the programs is not part of the time, but what a program makes at the first
+/// question is.
+namespace oracle.modulespecifiers
+
+priv struct BenchRequest {
+    priv from: Vec<u8>
+    priv to: Vec<u8>
+    priv user: modulespecifiers.UserPreferences
+    priv mode: core.ModuleKind
+}
+
+priv linear struct BenchJob {
+    priv program: std.sync.Shared<program.Program>
+    priv requests: std.sync.Shared<Vec<BenchRequest>>
+    priv thread: u64
+    priv threads: u64
+    priv rounds: u64
+}
+
+priv fn read_requests(p: program.Program, n: std.json.DocNode) -> Vec<BenchRequest> {
+    let requests = core.unwrap(n.get("requests"))
+    let result: Vec<BenchRequest> = []
+    for i in 0..requests.len() {
+        let r = core.unwrap(requests.at(i))
+        if !text(r, "op").is_empty() || p.get_source_file_by_path(p.case_sensitivity.path_key(text(r, "from"))).is_none() { continue }
+        result.push(BenchRequest { from: text(r, "from"), to: text(r, "to"), user: preferences_of(r), mode: core.ModuleKind { value: number(r, "mode").to_i32() } })
+    }
+    result
+}
+
+/// Asks every `threads`th request, and returns the length of all names. A file that asks several times in a row is
+/// prepared once, as the checker does it.
+priv fn BenchJob.run(move job: BenchJob) -> u64 needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
+    let BenchJob { program, requests, thread, threads, rounds } = move job
+    let length = program.with { p => requests.with { requests => p.open { o =>
+        let length: u64 = 0
+        for _ in 0..rounds {
+            let data = o.module_specifier_data()
+            length += std.sync.Shared.with(data, { d => o.with_module_specifier_host(d, { host => ask_all(o, host, requests, thread, threads) }) })
+            std.sync.Shared.release(move data)
+        }
+        length
+    } } }
+    release(move program)
+    std.sync.Shared.release(move requests)
+    length
+}
+
+priv fn release(move p: std.sync.Shared<program.Program>) needs { std.os.Libc, std.sys.Clock, std.sys.Process } { std.sync.Shared.release_with(move p) { move p => p.release() } }
+
+priv fn ask_all(o: program.OpenProgram, host: modulespecifiers.Host, requests: [BenchRequest], thread: u64, threads: u64) -> u64 needs { std.os.Libc } {
+    let length: u64 = 0
+    let importing: Option<modulespecifiers.ImportingFile> = .None
+    let i = thread
+    while i < requests.len() {
+        let r = requests[i]
+        let is_same = importing is .Some(last) && last.file_name == r.from
+        if !is_same { importing = .Some(o.importing_file(core.unwrap(o.program.get_source_file_by_path(host.case_sensitivity().path_key(r.from))))) }
+        if importing is .Some(file) { for s in modulespecifiers.get_module_specifiers_for_file(file, o.imported_file_named(r.to), host, r.user, r.mode, false).specifiers { length += s.len() } }
+        i += threads
+    }
+    length
+}
+
+priv fn bench(file: str, threads: u64, rounds: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let input = std.sys.Fs.read(file)?
+    let (count, length, took, at): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    while at < input.len() {
+        let end = input.view_of().find_byte(at, input.len(), '\n')
+        let doc = std.json.Doc.parse_bytes(input[at..end])?
+        at = end + 1
+        let .Some(p) = move load(doc.root()) else { continue }
+        let requests = read_requests(p, doc.root())
+        count += requests.len()
+        let (shared, shared_requests) = (std.sync.Shared.new(move p), std.sync.Shared.new(requests))
+        let begin = std.sys.Clock.now()
+        let lengths = oracle.parser.on_threads(
+            threads, { thread => BenchJob { program: shared.share(), requests: shared_requests.share(), thread, threads, rounds } }, BenchJob.run,
+        ) { move job =>
+            let BenchJob { program, requests, .. } = move job
+            release(move program)
+            std.sync.Shared.release(move requests)
+        }
+        took += std.sys.Clock.now() - begin
+        for l in lengths { length += l }
+        release(move shared)
+        std.sync.Shared.release(move shared_requests)
+    }
+    std.sys.Stdio.eprintln("$count asked, sum $length, ${took / std.num.max(rounds, 1)} ns per round")
+}

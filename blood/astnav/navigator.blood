@@ -1,0 +1,139 @@
+/// What Go keeps with a source file and makes when it is first asked for: tokens that the tree lacks, such as brackets
+/// and commas, and the JSDoc of TypeScript files. Here each thread makes its own, because all threads share the trees.
+namespace astnav
+
+/// The new nodes go into `own`, a parameter of each function: the `Ast` of the caller, such as the one of a checker, and
+/// always the same one. It needs a range of ids of its own and `set_adopts(false)`. `files` has the trees of the program,
+/// and `file` is the root of the file that is asked about.
+pub struct Navigator {
+    pub parser: parser.Parser // of the JSDoc, for all that the caller asks about it
+    priv scanner: scanner.FileScanner
+    priv tokens: Map<TokenKey, ast.NodeId> // Go `SourceFile.tokenCache`
+    priv passed: Vec<ast.NodeId> // used by `find_rightmost_valid_token` and empty outside
+}
+
+@derive(Copy, Eq, Hash)
+priv struct TokenKey {
+    parent: u32
+    pos: u32
+    end: u32
+}
+
+/// A token that the scanner is at. `start` is where its white space and comments start.
+@derive(Copy)
+priv struct Token {
+    kind: ast.Kind
+    start: u32
+    end: u32
+    flags: u32
+}
+
+/// The token that `s` is at. In the text of a JSX element `<<` is two tokens.
+priv fn navigation_token<S: ast.TreeStore>(mut s: scanner.FileScanner, a: ast.Ast<S>, file: ast.NodeId, in_jsx: bool) -> Token {
+    if in_jsx && s.scanner.token() == .LessThanLessThanToken { let _ = s.scanner.re_scan_jsx_token(a.padded_source_of(a.file(file)), true) }
+    token_of(s)
+}
+
+priv fn token_of(s: scanner.FileScanner) -> Token {
+    Token { kind: s.scanner.token(), start: s.scanner.token_full_start(), end: s.scanner.token_end(), flags: s.scanner.token_flags() }
+}
+
+pub fn Navigator.new() -> Navigator { Navigator { parser: parser.Parser.new(), scanner: scanner.FileScanner.new(), tokens: [], passed: [] } }
+
+/// Forgets all new nodes, if the caller starts again with an empty `own`. Ids mean something else then.
+pub fn Navigator.reset(mut n: Navigator) {
+    n.parser = parser.Parser.new()
+    n.tokens.clear()
+}
+
+/// Go `Node.JSDoc`.
+pub fn Navigator.jsdoc_of(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, node: ast.NodeId) -> ast.Nodes {
+    if own.with_forest(files).flags(node) & ast.NodeFlags.HasJSDoc == 0 { return ast.Nodes.EMPTY }
+    n.parser.jsdoc_of_shared(mut own, files, file, node)
+}
+
+/// Go `SourceFile.GetOrCreateToken`.
+pub fn Navigator.get_or_create_token(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, parent: ast.NodeId, token: Token) -> ast.NodeId {
+    let key = TokenKey { parent: parent.ix, pos: token.start, end: token.end }
+    if n.tokens.lookup(key) is .Some(found) {
+        assert(own.kind(found) == token.kind) // Go: Token cache mismatch
+        return found
+    }
+    assert(own.with_forest(files).flags(parent) & ast.NodeFlags.Reparsed == 0) // Go: Cannot create token from reparsed node
+    let trees = files.as_ast()
+    let node = create_token(mut own, trees.source(trees.file(file))[token.start.to_u64()..token.end.to_u64()], token)
+    own.set_loc(node, core.new_text_range(token.start, token.end))
+    own.set_parent(node, .Some(parent))
+    n.tokens.insert(key, node)
+    node
+}
+
+priv fn create_token(mut own: ast.Ast, source: [u8], token: Token) -> ast.NodeId {
+    let flags = token.flags
+    match token.kind {
+        .NumericLiteral => own.new_numeric_literal(own.intern(source), flags)
+        .BigIntLiteral => own.new_big_int_literal(own.intern(source), flags)
+        .StringLiteral => own.new_string_literal(own.intern(source), flags)
+        .JsxText | .JsxTextAllWhiteSpaces => own.new_jsx_text(own.intern(source), token.kind == .JsxTextAllWhiteSpaces)
+        .RegularExpressionLiteral => own.new_regular_expression_literal(own.intern(source), flags)
+        .NoSubstitutionTemplateLiteral => own.new_no_substitution_template_literal(own.intern(source), flags)
+        .TemplateHead => own.new_template_head(own.intern(source), core.Text.EMPTY, flags)
+        .TemplateMiddle => own.new_template_middle(own.intern(source), core.Text.EMPTY, flags)
+        .TemplateTail => own.new_template_tail(own.intern(source), core.Text.EMPTY, flags)
+        .Identifier => own.new_identifier(own.intern(source))
+        .PrivateIdentifier => own.new_private_identifier(own.intern(source))
+        kind => own.new_token(kind) // Punctuation and keywords
+    }
+}
+
+/// Go `GetStartOfNode` and `scanner.GetTokenPosOfNode`.
+pub fn Navigator.get_start_of_node(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, node: ast.NodeId, include_jsdoc: bool) -> u32 {
+    let a = own.with_forest(files)
+    let (kind, flags) = (a.kind(node), a.flags(node))
+    if a.node_is_missing(node) { return a.pos(node) }
+    let source = a.source(a.file(file))
+    // JsxText cannot actually contain comments, even though the scanner will think it sees comments
+    if ast.is_jsdoc_node_kind(kind) || kind == .JsxText { return scanner.skip_trivia_ex(source, a.pos(node), .{ stop_at_comments: true }) }
+    if include_jsdoc && flags & ast.NodeFlags.HasJSDoc != 0 {
+        let comments = n.jsdoc_of(mut own, files, file, node)
+        if !comments.is_empty() {
+            let first = own.with_forest(files).at(comments, 0)
+            return n.get_start_of_node(mut own, files, file, first, false)
+        }
+    }
+    let a = own.with_forest(files)
+    scanner.skip_trivia_ex(a.source(a.file(file)), a.pos(node), .{ in_jsdoc: flags & ast.NodeFlags.JSDoc != 0 })
+}
+
+@inline(always)
+priv fn is_reparsed<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> bool { a.flags(node) & ast.NodeFlags.Reparsed != 0 }
+
+/// The first node of a list from index `from` on that isn't reparsed.
+priv fn first_visible<S: ast.TreeStore>(a: ast.Ast<S>, nodes: ast.Nodes, from: u32) -> Option<ast.NodeId> {
+    for i in from..nodes.count {
+        let node = a.at(nodes, i)
+        if !is_reparsed(a, node) { return .Some(node) }
+    }
+    .None
+}
+
+/// Go `FindLastVisibleNode`.
+priv fn last_visible<S: ast.TreeStore>(a: ast.Ast<S>, nodes: ast.Nodes) -> Option<ast.NodeId> {
+    for i in 1..nodes.count + 1 {
+        let node = a.at(nodes, nodes.count - i)
+        if !is_reparsed(a, node) { return .Some(node) }
+    }
+    .None
+}
+
+priv fn is_whitespace_only_jsx_text<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> bool {
+    a.kind(node) == .JsxText && a.jsx_text_contains_only_trivia_white_spaces(node)
+}
+
+priv fn is_non_whitespace_token<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> bool {
+    ast.is_token_kind(a.kind(node)) && !is_whitespace_only_jsx_text(a, node)
+}
+
+priv fn should_skip_child(kind: ast.Kind) -> bool {
+    kind is .JSDoc | .JSDocText | .JSDocTypeLiteral | .JSDocSignature | .JSDocLink | .JSDocLinkCode | .JSDocLinkPlain || kind >= ast.Kind.FIRST_JSDOC_TAG_NODE && kind <= ast.Kind.LAST_JSDOC_TAG_NODE
+}

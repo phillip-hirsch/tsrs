@@ -1,0 +1,50 @@
+namespace astnav
+
+/// A child of a node, as Go's `NodeVisitor` hands it out.
+@derive(Copy)
+pub enum Child {
+    Node(ast.NodeId)
+    List(ast.ListId)
+}
+
+/// Go `VisitEachChildAndJSDoc`: the comments of a node, then its children, with each list as one child. Go calls
+/// functions; here the caller has a loop, which can stop early and change `own`.
+@derive(Copy)
+pub struct Children {
+    priv node: ast.NodeId
+    priv run: ast.Nodes // comments, and other nodes that Go has in a plain slice, as far as they are left
+    priv slots: ast.ChildSlots
+    priv comment: u32 // the list that `next` leaves out, or 0
+}
+
+/// Go's trees have the comment of a JSDoc node or tag as a list. Strada, the compiler before it, keeps a comment with a
+/// single part as a string, and so its `forEachChild` doesn't visit it. `IsJSDocSingleCommentNodeList` does the same.
+priv fn single_comment_of<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> u32 {
+    if a.kind(node) != .JSDoc && !a.has_jsdoc_tag(node) { return 0 }
+    if a.comment_list(node) is .Some(list) && a.nodes_of(list).count == 1 { list.ix } else { 0 }
+}
+
+pub fn Navigator.visit_each_child_and_jsdoc(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, node: ast.NodeId) -> Children {
+    let comments = n.jsdoc_of(mut own, files, file, node)
+    let a = own.with_forest(files)
+    Children { node, run: comments, slots: ast.ChildSlots.from_node(a, node, a.kind(node)), comment: single_comment_of(a, node) }
+}
+
+@overflow(wrap)
+pub fn Children.next<S: ast.TreeStore>(mut c: Children, a: ast.Ast<S>) -> Option<Child> {
+    loop {
+        if c.run.count > 0 {
+            let node = a.at(c.run, 0)
+            c.run = ast.Nodes { start: c.run.start + 1, count: c.run.count - 1 }
+            return .Some(.Node(node))
+        }
+        let .Some(slot) = c.slots.next() else { return .None }
+        let value = a.word(c.node.ix, (slot / 4).to_u64())
+        if value == 0 || value == c.comment { continue }
+        match slot % 4 {
+            ast.NODE_CHILD => { return .Some(.Node(ast.NodeId { ix: value })) }
+            ast.LIST_CHILD => { return .Some(.List(ast.ListId { ix: value })) }
+            _ => { c.run = ast.Nodes { start: value, count: a.word(c.node.ix, (slot / 4 + 1).to_u64()) } }
+        }
+    }
+}

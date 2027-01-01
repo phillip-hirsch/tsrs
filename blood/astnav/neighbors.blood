@@ -1,0 +1,111 @@
+/// The searches of `astnav` that start at a node.
+namespace astnav
+
+/// The token after one that ends at `previous_end`, in `parent`.
+pub fn Navigator.find_next_token(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, previous_token: ast.NodeId, parent: ast.NodeId) -> Option<ast.NodeId> {
+    let previous = own.with_forest(files).loc(previous_token)
+    let node = parent
+    loop {
+        let a = own.with_forest(files)
+        // this is token that starts at the end of previous token - return it
+        if ast.is_token_kind(a.kind(node)) && a.pos(node) == previous.end { return .Some(node) }
+        let children = n.visit_each_child_and_jsdoc(mut own, files, file, node)
+        // Cases:
+        // 1. no answer exists
+        // 2. answer is an unvisited token
+        // 3. answer is in the visited found node
+        let a = own.with_forest(files)
+        if child_around(a, children, previous) is .Some(child) {
+            node = child
+            continue
+        }
+        // Case 2: look for the next token directly.
+        if previous.end < a.pos(node) || previous.end >= a.end(node) { return .None }
+        n.scanner.scan_at(a, a.file(file), previous.end)
+        let token = token_of(n.scanner)
+        return .Some(n.get_or_create_token(mut own, files, file, node, token))
+    }
+}
+
+/// The child that has the token at `previous` or comes right after it. As in Go the last one counts, unless it is in a
+/// list.
+priv fn child_around<S: ast.TreeStore>(a: ast.Ast<S>, move children: Children, previous: core.TextRange) -> Option<ast.NodeId> {
+    let found: Option<ast.NodeId> = .None
+    while children.next(a) is .Some(child) {
+        match child {
+            .Node(c) => { if !is_reparsed(a, c) && a.pos(c) <= previous.end && a.end(c) > previous.end { found = .Some(c) } }
+            .List(list) => { if found.is_none() { found = node_around(a, a.nodes_of(list), previous) } }
+        }
+    }
+    found
+}
+
+priv fn node_around<S: ast.TreeStore>(a: ast.Ast<S>, nodes: ast.Nodes, previous: core.TextRange) -> Option<ast.NodeId> {
+    let (low, high) = (0u32, nodes.count)
+    while low < high {
+        let middle = low + (high - low - 1) / 2
+        let node = a.at(nodes, middle)
+        if is_reparsed(a, node) || a.pos(node) <= previous.end && a.end(node) <= previous.pos {
+            low = middle + 1
+        } else if a.pos(node) > previous.end {
+            high = middle
+        } else {
+            return .Some(node)
+        }
+    }
+    .None
+}
+
+/// Searches for a child node or token of the specified kind within a containing node, and gives the first one.
+pub fn Navigator.find_child_of_kind(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, containing_node: ast.NodeId, kind: ast.Kind) -> Option<ast.NodeId> {
+    let comments = n.jsdoc_of(mut own, files, file, containing_node)
+    let a = own.with_forest(files)
+    n.scanner.scan_at(a, a.file(file), a.pos(containing_node))
+    let g = Gaps { from: a.pos(containing_node), token: .None, child: .None, kind }
+    for i in 0..comments.count { if g.visit(mut n.scanner, a, file, a.at(comments, i)) { break } }
+    if !g.is_over() { a.for_each_child(containing_node, { child => g.visit(mut n.scanner, a, file, child) }) }
+    if g.child is .Some(child) { return .Some(child) }
+    if g.token.is_none() { g.scan_to(mut n.scanner, a, file, a.end(containing_node)) }
+    let .Some(token) = g.token else { return .None }
+    .Some(n.get_or_create_token(mut own, files, file, containing_node, token))
+}
+
+/// Where `find_child_of_kind` is.
+@derive(Copy)
+priv struct Gaps {
+    kind: ast.Kind
+    from: u32 // the end of the last child
+    token: Option<Token>
+    child: Option<ast.NodeId>
+}
+
+priv fn Gaps.is_over(g: Gaps) -> bool { g.token.is_some() || g.child.is_some() }
+
+/// Returns true if the search is over.
+priv fn Gaps.visit<S: ast.TreeStore>(mut g: Gaps, mut s: scanner.FileScanner, a: ast.Ast<S>, file: ast.NodeId, node: ast.NodeId) -> bool {
+    if is_reparsed(a, node) { return false }
+    // Look for child in preceding tokens.
+    g.scan_to(mut s, a, file, a.pos(node))
+    if g.token.is_some() { return true }
+    if a.kind(node) == g.kind {
+        g.child = .Some(node)
+        return true
+    }
+    g.from = a.end(node)
+    // As in Go the scanner still has the kind of its last token here, with the range 0 at the new place. So a token of
+    // that kind is found before the one that is really there.
+    s.scanner.reset_pos(g.from)
+    false
+}
+
+priv fn Gaps.scan_to<S: ast.TreeStore>(mut g: Gaps, mut s: scanner.FileScanner, a: ast.Ast<S>, file: ast.NodeId, end: u32) {
+    while g.from < end {
+        let token = token_of(s)
+        if token.kind == g.kind {
+            g.token = .Some(token)
+            return
+        }
+        g.from = token.end
+        s.scan(a, a.file(file))
+    }
+}

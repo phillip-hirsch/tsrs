@@ -1,0 +1,372 @@
+/// Says what a declaration or an expression has for a type, as far as its syntax tells. This is what isolated
+/// declarations allow without an annotation. The declarations of a symbol are all that it asks the binder for.
+namespace pseudochecker
+
+/// Go's `exactOptionalPropertyTypes` isn't here, since nothing in Go reads it.
+pub struct PseudoChecker {
+    priv strict_null_checks: bool
+    pub parts: Parts
+}
+
+pub fn PseudoChecker.new(strict_null_checks: bool) -> PseudoChecker { PseudoChecker { strict_null_checks, parts: Parts {} } }
+
+/// Go `NewPseudoTypeUnion`.
+pub fn PseudoChecker.new_union(mut ch: PseudoChecker, types: [Type]) -> Type {
+    let run = ast.Run { start: ch.parts.types.len().to_u32(), count: types.len().to_u32() }
+    for t in types { ch.parts.types.push(t) }
+    .Union(run)
+}
+
+pub fn PseudoChecker.get_return_type_of_signature<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, signature_node: ast.NodeId) -> Type {
+    match a.kind(signature_node) {
+        .GetAccessor => ch.get_type_of_accessor(a, signature_node)
+        .MethodDeclaration
+        | .FunctionDeclaration
+        | .Constructor
+        | .MethodSignature
+        | .CallSignature
+        | .ConstructSignature
+        | .SetAccessor
+        | .IndexSignature
+        | .FunctionType
+        | .ConstructorType
+        | .FunctionExpression
+        | .ArrowFunction
+        | .JSDocSignature => ch.create_return_from_signature(a, signature_node)
+        _ => core.unreachable()
+    }
+}
+
+/// Go's `GetTypeOfAccessor` and `typeFromAccessor`.
+pub fn PseudoChecker.get_type_of_accessor<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, accessor: ast.NodeId) -> Type {
+    let accessors = a.get_all_accessor_declarations_for_declaration(accessor, a.declarations(declared_symbol(a, accessor)))
+    if get_type_annotation_from_all_accessor_declarations(a, accessor, accessors) is .Some(t) && !a.is_type_predicate_node(t) { return .Direct(t) }
+    let .Some(getter) = accessors.get_accessor else { return .NoResult(accessor) }
+    let result = ch.create_return_from_signature(a, getter)
+    if result is .Inferred(inferred) && inferred.error_nodes.count == 0 {
+        // Move error up to the accessor
+        let errors = ast.Run { start: ch.parts.error_nodes.len().to_u32(), count: 1 }
+        ch.parts.error_nodes.push(getter)
+        if accessors.set_accessor is .Some(setter) {
+            ch.parts.error_nodes.push(setter)
+            errors.count = 2
+        }
+        return .Inferred(Inferred { error_nodes: errors, ..inferred })
+    }
+    result
+}
+
+/// Go reads the symbol of an accessor without a test. The binder gives each one a symbol.
+priv fn declared_symbol<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> ast.SymbolId {
+    let symbol = a.symbol(node)
+    assert(symbol != ast.SymbolId.NONE)
+    symbol
+}
+
+/// Go's `GetTypeOfExpression` and `typeFromExpression`. This is basically `checkExpression` for pseudo types.
+pub fn PseudoChecker.get_type_of_expression<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, expression: ast.NodeId) -> Type {
+    let node = expression
+    loop {
+        match a.kind(node) {
+            .OmittedExpression => { return .Undefined }
+            // assertions transformed on reparse, just unwrap
+            .ParenthesizedExpression => { node = a.parenthesized_expression_expression(node) }
+            // !!! TODO: in strada, this uses symbol information to ensure `node` refers to the global `undefined` symbol instead
+            // we should probably import `resolveName` and use it here to check for the same; but we have to setup some barebones pseudoglobals for that to work!
+            .Identifier => { return if a.text_is(a.identifier_text(node), "undefined") { .Undefined } else { .Inferred(Inferred { expression: node }) } }
+            .NullKeyword => { return .Null }
+            .ArrowFunction | .FunctionExpression => { return ch.type_from_function_like_expression(a, node) }
+            .TypeAssertionExpression | .AsExpression => {
+                let type_node = core.unwrap(a.type_node(node))
+                if !a.is_const_type_reference(type_node) { return .Direct(type_node) }
+                node = core.unwrap(a.expression(node))
+            }
+            .PrefixUnaryExpression => { return type_from_prefix_unary_expression(a, node) }
+            .ArrayLiteralExpression => { return ch.type_from_array_literal(a, node) }
+            .ObjectLiteralExpression => { return ch.type_from_object_literal(a, node) }
+            // No possible annotation/directly mappable syntax
+            .ClassExpression => { return ch.new_inferred_with_error(node, node) }
+            // templateLitWithHoles as const, not supported
+            .TemplateExpression => { return if is_in_const_context(a, node) { .Inferred(Inferred { expression: node }) } else { maybe_const(node, node, .Template) } }
+            .NumericLiteral => { return maybe_const(node, node, .Numeric) }
+            .NoSubstitutionTemplateLiteral | .StringLiteral => { return maybe_const(node, node, .String) }
+            .BigIntLiteral => { return maybe_const(node, node, .BigInt) }
+            .TrueKeyword => { return maybe_const(node, node, .True) }
+            .FalseKeyword => { return maybe_const(node, node, .False) }
+            _ => { return .Inferred(Inferred { expression: node }) }
+        }
+    }
+}
+
+priv fn maybe_const(node: ast.NodeId, literal: ast.NodeId, kind: LiteralKind) -> Type { .MaybeConstLocation(MaybeConstLocation.new(node, literal, kind)) }
+
+/// Go `NewPseudoTypeInferredWithErrors` with one error.
+pub fn PseudoChecker.new_inferred_with_error(mut ch: PseudoChecker, expression: ast.NodeId, error: ast.NodeId) -> Type {
+    let error_nodes = ast.Run { start: ch.parts.error_nodes.len().to_u32(), count: 1 }
+    ch.parts.error_nodes.push(error)
+    .Inferred(Inferred { expression, error_nodes })
+}
+
+pub fn PseudoChecker.get_type_of_declaration<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, node: ast.NodeId) -> Type {
+    match a.kind(node) {
+        .Parameter => ch.type_from_parameter(a, node)
+        .VariableDeclaration => ch.type_from_variable(a, node)
+        .PropertySignature | .PropertyDeclaration | .JSDocPropertyTag => ch.type_from_property(a, node)
+        .BindingElement => .NoResult(node)
+        .ExportAssignment => ch.get_type_of_expression(a, a.export_assignment_expression(node))
+        // This is _not_ redundant with the reparser; see how expandoFunctionSymbolProperty.ts and similar behaves.
+        // While `node` is an expression, as an expando, it should also always be a declaration with a symbol, which
+        // requires declaration fallback handling.
+        .PropertyAccessExpression | .ElementAccessExpression | .BinaryExpression => if a.type_node(node) is .Some(t) { .Direct(t) } else { .NoResult(node) }
+        .PropertyAssignment | .ShorthandPropertyAssignment => ch.type_from_property_assignment(a, node)
+        // TODO: How much of the checker's getTypeFromPropertyDescriptor is worth trying to emulate over ASTs?
+        .CallExpression => .NoResult(node)
+        _ => core.unreachable()
+    }
+}
+
+/// The type of an initializer, unless it says nothing. Then the declaration is the better place for an error.
+priv fn PseudoChecker.type_from_initializer<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, initializer: ast.NodeId, declaration: ast.NodeId) -> Type {
+    let result = ch.get_type_of_expression(a, initializer)
+    if result is .Inferred(inferred) && inferred.error_nodes.count == 0 { .NoResult(declaration) } else { result }
+}
+
+priv fn PseudoChecker.type_from_property_assignment<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, node: ast.NodeId) -> Type {
+    if a.type_node(node) is .Some(annotation) { return .Direct(annotation) }
+    if a.kind(node) != .PropertyAssignment { return .NoResult(node) }
+    ch.type_from_initializer(a, a.property_assignment_initializer(node), node)
+}
+
+priv fn PseudoChecker.type_from_property<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, node: ast.NodeId) -> Type {
+    if a.type_node(node) is .Some(t) { return .Direct(t) }
+    if !a.is_property_declaration(node) { return .NoResult(node) }
+    let .Some(initializer) = a.property_declaration_initializer(node) else { return .NoResult(node) }
+    if is_contextually_typed(a, node) { return .NoResult(node) }
+    // explicit fail on readonly template literals to allow for literal freshness in the future
+    if a.is_template_expression(initializer) && a.modifier_flags(node) & ast.ModifierFlags.Readonly != 0 { return .NoResult(node) }
+    let result = ch.type_from_initializer(a, initializer, node)
+    if result is .Direct(_) | .NoResult(_) { return result }
+    // type comes from the initializer expression on a property with a `?` - add `| undefined` to the type
+    if a.property_declaration_postfix_token(node) is .Some(token) && a.kind(token) == .QuestionToken { return ch.add_undefined_if_definitely_required(a, result) }
+    result
+}
+
+priv fn PseudoChecker.type_from_variable<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, node: ast.NodeId) -> Type {
+    if a.variable_declaration_type(node) is .Some(t) { return .Direct(t) }
+    let .Some(initializer) = a.variable_declaration_initializer(node) else { return .NoResult(node) }
+    // TODO: also should bail on expando declarations; reuse syntactic expando check used in declaration emit
+    if !is_only_variable_declaration(a, a.symbol(node)) || is_contextually_typed(a, node) { return .NoResult(node) }
+    // TODO: Strada forces an inference fallback on `const` variables with template expression initializers, to leave space for template literal freshness in the future
+    if a.is_template_expression(initializer) && a.is_var_const(node) { return .NoResult(node) }
+    ch.type_from_initializer(a, initializer, node)
+}
+
+/// Whether the symbol has one declaration, or one that is a variable.
+priv fn is_only_variable_declaration<S: ast.TreeStore>(a: ast.Ast<S>, symbol: ast.SymbolId) -> bool {
+    if symbol == ast.SymbolId.NONE { return false }
+    let declarations = a.view_nodes(a.declarations(symbol))
+    if declarations.len() == 1 { return true }
+    let variables: u32 = 0
+    for ix in declarations {
+        if a.kind(ast.NodeId { ix }) != .VariableDeclaration { continue }
+        variables += 1
+        if variables > 1 { return false }
+    }
+    variables == 1
+}
+
+priv fn get_type_annotation_from_all_accessor_declarations<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId, accessors: ast.AllAccessorDeclarations) -> Option<ast.NodeId> {
+    if get_type_annotation_from_accessor(a, node) is .Some(t) { return .Some(t) }
+    if node != accessors.first_accessor && get_type_annotation_from_accessor(a, accessors.first_accessor) is .Some(t) { return .Some(t) }
+    if accessors.second_accessor is .Some(second) && node != second { return get_type_annotation_from_accessor(a, second) }
+    .None
+}
+
+priv fn get_type_annotation_from_accessor<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> Option<ast.NodeId> {
+    // !!! TODO: support ripping return type off of .FullSignature
+    if a.kind(node) == .GetAccessor { return a.type_node(node) }
+    let .Some(p) = a.first(a.parameters(node)) else { return .None }
+    if a.is_parameter_declaration(p) { a.parameter_declaration_type(p) } else { .None }
+}
+
+priv fn is_value_signature_declaration(kind: ast.Kind) -> bool {
+    kind is .FunctionExpression | .ArrowFunction | .MethodDeclaration | .GetAccessor | .SetAccessor | .FunctionDeclaration | .Constructor
+}
+
+priv fn PseudoChecker.create_return_from_signature<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, function: ast.NodeId) -> Type {
+    // !!! TODO: support ripping return type off of .FullSignature
+    if a.is_function_like(function) && a.any_function_like_type(function) is .Some(t) { return .Direct(t) }
+    if is_value_signature_declaration(a.kind(function)) { ch.type_from_single_return_expression(a, function) } else { .NoResult(function) }
+}
+
+priv fn PseudoChecker.type_from_single_return_expression<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, function: ast.NodeId) -> Type {
+    let inferred: Type = .Inferred(Inferred { expression: function, is_signature_return: true })
+    let .Some(body) = a.body(function) else { return inferred }
+    if a.node_is_missing(body) || a.get_function_flags(function) & ast.FunctionFlags.AsyncGenerator != 0 { return inferred }
+    let only: Option<ast.NodeId> = if a.is_block(body) { find_single_return_expression(a, body) } else { .Some(body) }
+    let .Some(candidate) = only else { return inferred }
+    if !is_contextually_typed(a, candidate) { return ch.get_type_of_expression(a, candidate) }
+    if a.kind(candidate) is .TypeAssertionExpression | .AsExpression && a.type_node(candidate) is .Some(t) && !a.is_const_type_reference(t) { return .Direct(t) }
+    inferred
+}
+
+/// The expression of the only `return` of a function, which must be directly in its body. As in Go a `return` without an
+/// expression doesn't count if it comes first.
+priv fn find_single_return_expression<S: ast.TreeStore>(a: ast.Ast<S>, body: ast.NodeId) -> Option<ast.NodeId> {
+    let candidate: Option<ast.NodeId> = .None
+    a.for_each_return_statement(body, { statement =>
+        // Why bail on nested return statements?
+        let is_over = a.up(statement) != body || candidate.is_some()
+        candidate = if is_over { .None } else { a.return_statement_expression(statement) }
+        is_over
+    })
+    candidate
+}
+
+priv fn PseudoChecker.type_from_object_literal<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, node: ast.NodeId) -> Type {
+    let properties = a.nodes_of(a.object_literal_expression_properties(node))
+    let error_nodes = ch.can_get_type_from_object_literal(a, properties)
+    if error_nodes.count > 0 { return .Inferred(Inferred { expression: node, error_nodes }) }
+    // we are in a const context producing an object literal type, there are no shorthand or spread assignments
+    // An element may have elements too, so the places come first.
+    let elements = ast.Run.at_end_of(ch.parts.elements)
+    for i in 0..properties.count { ch.parts.elements.push(ObjectElement { name: a.at(properties, i), value: .PropertyAssignment(PropertyAssignment { type_: .Undefined }) }) }
+    for i in 0..properties.count {
+        if ch.get_object_element(a, a.at(properties, i)) is .Some(element) {
+            ch.parts.elements[(elements.start + elements.count).to_u64()] = element
+            elements.count += 1
+        }
+    }
+    .ObjectLiteral(elements)
+}
+
+priv fn PseudoChecker.get_object_element<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, e: ast.NodeId) -> Option<ObjectElement> {
+    let kind = a.kind(e)
+    if kind is .SetAccessor | .GetAccessor { return ch.get_accessor_member(a, e, core.unwrap(a.name(e))) }
+    if kind != .MethodDeclaration && kind != .PropertyAssignment { return .None }
+    let name = core.unwrap(a.name(e))
+    let is_optional = a.postfix_token(e) is .Some(token) && a.kind(token) == .QuestionToken
+    let value: ElementValue = if kind == .PropertyAssignment {
+        .PropertyAssignment(PropertyAssignment { type_: ch.get_type_of_expression(a, a.property_assignment_initializer(e)) })
+    } else if a.any_function_like_full_signature(e) is .Some(signature) {
+        .PropertyAssignment(PropertyAssignment { type_: .Direct(signature) })
+    } else {
+        .Method(Method { signature: e, parameters: ch.clone_parameters(a, a.parameters(e)), return_type: ch.create_return_from_signature(a, e) })
+    }
+    .Some(ObjectElement { name, is_optional, value })
+}
+
+/// roughly analogous to typeFromObjectLiteralAccessor in strada
+priv fn PseudoChecker.get_accessor_member<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, accessor: ast.NodeId, name: ast.NodeId) -> Option<ObjectElement> {
+    let all = a.get_all_accessor_declarations_for_declaration(accessor, a.declarations(declared_symbol(a, accessor))) // TODO: node preservation for late-bound accessor pairs?
+    let is_getter = a.kind(accessor) == .GetAccessor
+
+    // TODO: handle pseudo-annotations from get accessor return positions?
+    if all.get_accessor is .Some(getter) && a.type_node(getter).is_some() && all.set_accessor is .Some(setter) && get_type_annotation_from_accessor(a, setter).is_some() {
+        // We have possible types for both accessors, we can't know if they are the same type so we keep both accessors
+        let value: ElementValue = if is_getter {
+            .GetAccessor(GetAccessor { signature: accessor, type_: ch.get_type_of_accessor(a, accessor) })
+        } else {
+            .SetAccessor(SetAccessor { signature: accessor, parameter: ch.clone_parameters(a, a.parameters(accessor)).start })
+        }
+        return .Some(ObjectElement { name, value })
+    }
+    if accessor != all.first_accessor { return .None }
+    // only one annotated accessor; output a property - `readonly` for a single `get` accessor
+    let type_ = ch.get_type_of_accessor(a, accessor)
+    .Some(ObjectElement { name, value: .PropertyAssignment(PropertyAssignment { type_, is_readonly: is_getter && all.second_accessor.is_none() }) })
+}
+
+/// Checks whether an object literal can be typed by the pseudochecker. Returns the error nodes (shorthand/spread
+/// properties, non-literal computed names) that prevent typing.
+priv fn PseudoChecker.can_get_type_from_object_literal<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, properties: ast.Nodes) -> ast.Run {
+    let errors = ast.Run.at_end_of(ch.parts.error_nodes)
+    for ix in a.view_nodes(properties) { if find_property_error(a, ast.NodeId { ix }) is .Some(error) { ch.parts.error_nodes.push(error) } }
+    errors.count = ch.parts.error_nodes.len().to_u32() - errors.start
+    errors
+}
+
+priv fn find_property_error<S: ast.TreeStore>(a: ast.Ast<S>, e: ast.NodeId) -> Option<ast.NodeId> {
+    if a.flags(e) & ast.NodeFlags.ThisNodeHasError != 0 || a.kind(e) is .ShorthandPropertyAssignment | .SpreadAssignment { return .Some(e) }
+    let name = core.unwrap(a.name(e))
+    if a.flags(name) & ast.NodeFlags.ThisNodeHasError != 0 { return .Some(name) }
+    match a.kind(name) {
+        .PrivateIdentifier => .Some(e)
+        .ComputedPropertyName => if a.is_primitive_literal_value(a.computed_property_name_expression(name), false) { .None } else { .Some(name) }
+        _ => .None
+    }
+}
+
+/// Only an array in a const context has a type here, which is a tuple.
+priv fn PseudoChecker.type_from_array_literal<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, node: ast.NodeId) -> Type {
+    // For non-const arrays, the error node is the array expression itself.
+    if !is_in_const_context(a, node) { return ch.new_inferred_with_error(node, node) }
+    let elements = a.nodes_of(a.array_literal_expression_elements(node))
+    for ix in a.view_nodes(elements) { if a.kind(ast.NodeId { ix }) == .SpreadElement { return ch.new_inferred_with_error(node, ast.NodeId { ix }) } }
+    // expr in an as const cast with a contextual type has variable readonly state, bail
+    if is_contextually_typed(a, node) { return .Inferred(Inferred { expression: node }) }
+    // we are in a const context producing a tuple type, there are no spread elements
+    // An element may be a tuple too, so the places come first.
+    let types = ast.Run { start: ch.parts.types.len().to_u32(), count: elements.count }
+    for _ in 0..elements.count { ch.parts.types.push(.Undefined) }
+    for i in 0..elements.count { ch.parts.types[(types.start + i).to_u64()] = ch.get_type_of_expression(a, a.at(elements, i)) }
+    .Tuple(types)
+}
+
+/// See `isConstContext` in Go's `checker.go` - this is basically any node kind mentioned in that
+priv fn is_const_context_propagating_kind(kind: ast.Kind) -> bool {
+    kind is .ArrayLiteralExpression
+        | .ObjectLiteralExpression
+        | .ParenthesizedExpression
+        | .SpreadElement
+        | .PropertyAssignment
+        | .ShorthandPropertyAssignment
+        | .TemplateSpan
+        | .PrefixUnaryExpression
+}
+
+/// Where a const context ends: at assertions or anything not an array/object literal, since only those create or
+/// transfer const-ness.
+priv const CONST_CONTEXT_ENDS: [u8; 512] = ast.kind_table(0, { kind => if is_const_context_propagating_kind(kind) { 0 } else { 1 } })
+
+/// Traverses up the parent chain to determine if the node is within a const context without needing any persistent
+/// traversal scope tracking (which could be unreliable in the presence of `typeof` queries anyway!)
+pub fn is_in_const_context<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> bool { a.is_const_assertion(a.climb(a.up(node), CONST_CONTEXT_ENDS).node) }
+
+priv fn type_from_prefix_unary_expression<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> Type {
+    if !a.is_primitive_literal_value(node, true) { return .Inferred(Inferred { expression: node }) }
+    let operand = a.prefix_unary_expression_operand(node)
+    let literal = if a.prefix_unary_expression_operator(node) == .PlusToken { operand } else { node }
+    maybe_const(node, literal, if a.kind(operand) == .BigIntLiteral { .BigInt } else { .Numeric })
+}
+
+priv fn PseudoChecker.type_from_function_like_expression<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, node: ast.NodeId) -> Type {
+    if a.any_function_like_full_signature(node) is .Some(signature) { return .Direct(signature) }
+    let return_type = ch.create_return_from_signature(a, node)
+    let parameters = ch.clone_parameters(a, a.parameters(node))
+    ch.parts.types.push(return_type)
+    .SingleCallSignature(SingleCallSignature { signature: node, parameters, return_type: ch.parts.types.len().to_u32() - 1 })
+}
+
+/// Functions calls or parent type annotations (but not the return type of a function expression) may impact the
+/// inferred type and local inference is unreliable
+priv fn is_contextually_typed<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> bool {
+    let at = a.up(node)
+    while at != ast.NodeId.NONE {
+        let found = a.climb(at, CONTEXTS)
+        match found.kind {
+            .CallExpression | .SatisfiesExpression | .JsxElement | .JsxExpression => { return true }
+            .VariableDeclaration | .Parameter | .PropertySignature | .PropertyDeclaration | .TypeAssertionExpression | .AsExpression => {
+                if a.type_node(found.node).is_some() && !a.is_const_assertion(found.node) { return true }
+            }
+            _ => { return false }
+        }
+        at = found.parent
+    }
+    false
+}
+
+/// What can give a type to the expressions in it, and the end.
+priv const CONTEXTS: [u8; 512] = ast.kind_table(1, { kind =>
+    if kind is .Unknown | .SourceFile | .CallExpression | .SatisfiesExpression | .JsxElement | .JsxExpression | .VariableDeclaration | .Parameter | .PropertySignature | .PropertyDeclaration | .TypeAssertionExpression | .AsExpression { 1 } else { 0 }
+})

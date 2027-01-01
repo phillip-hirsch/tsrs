@@ -148,7 +148,6 @@ func (h *host) GetResolvedProjectReference(fileName tspath.RootedFilePath, path 
 	return entry.config
 }
 
-
 // contentMappers is getContentMapperProject of tsc, and newContentMapperProjects of the language
 // server for a program that loads the sources of referenced projects.
 func (s *scenario) contentMappers(h contentmapper.Host, root *tsoptions.ParsedCommandLine, compilerHost *host, caseSensitivity tspath.CaseSensitivity) contentmapper.Project {
@@ -428,6 +427,20 @@ func (o *output) program(p *compiler.Program, cwd tspath.RootedDirectoryPath, wi
 		packages = append(packages, name+"|"+fmt.Sprint(hasTypes))
 	}
 	o.resolutions("package", packages)
+	o.resolutions("imported package", slices.Collect(keys(p.ResolvedPackageNames())))
+	o.resolutions("missing package", slices.Collect(keys(p.UnresolvedPackageNames())))
+	o.resolutions("deep import", slices.Collect(keys(p.DeepImportPackageNames())))
+	// How a link is spelled depends on the order of a map. tools/oracle/modulespecifiers compares that, too.
+	var links []string
+	for path, link := range p.GetSymlinkCache().Directories().Range {
+		links = append(links, string(path)+"|"+string(link.RealPath))
+	}
+	o.resolutions("link", links)
+	links = nil
+	for path, real := range p.GetSymlinkCache().Files().Range {
+		links = append(links, string(path)+"|"+string(p.PathKeyForFileName(real)))
+	}
+	o.resolutions("linked file", links)
 	if withDirectory {
 		o.add("common directory", p.CommonSourceDirectory())
 	}

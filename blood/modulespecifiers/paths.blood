@@ -1,0 +1,99 @@
+namespace modulespecifiers
+
+/// The option `paths`, or those of `typesVersions`, as names of files are compared with it. Go makes each pattern again
+/// for every file.
+pub struct PathPatterns {
+    pub base_directory: Vec<u8> // that the patterns are relative to
+    priv patterns: Vec<PathPattern> = []
+}
+
+priv struct PathPattern {
+    priv key: Vec<u8>
+    priv text: Vec<u8> // one of the values of the key
+    priv star: Option<u32>
+    priv has_extension: bool
+}
+
+pub fn PathPatterns.new(paths: core.PathMappings, base_directory: [u8], case_sensitivity: tspath.CaseSensitivity) -> PathPatterns {
+    let patterns: Vec<PathPattern> = []
+    for i in 0..paths.len() {
+        for value in paths.substitutions_at(i) {
+            let text = resolve_path_pattern_if_in_same_volume(value, base_directory, case_sensitivity)
+            let star = std.bytes.find_byte_opt(text, '*').map({ move at => at.to_u32() })
+            patterns.push(PathPattern { key: paths.key_at(i).to_vec(), star, has_extension: tspath.try_get_extension_from_path(text).len() > 0, text })
+        }
+    }
+    PathPatterns { base_directory: base_directory.to_vec(), patterns }
+}
+
+/// The option `paths`. `base_directory` is where the configuration is, for options without `paths`.
+pub fn PathPatterns.from_options(options: core.CompilerOptions, base_directory: [u8], case_sensitivity: tspath.CaseSensitivity) -> PathPatterns {
+    let paths_base = options.get_paths_base_path(base_directory)
+    let base = if paths_base.len() > 0 { paths_base } else { base_directory }
+    if options.paths is .Some(paths) { PathPatterns.new(paths, base, case_sensitivity) } else { PathPatterns { base_directory: base.to_vec() } }
+}
+
+/// A relative name of the file that an import could have without the patterns.
+@derive(Copy)
+priv struct Candidate {
+    priv start: u32 // in the texts
+    priv end: u32
+    priv is_minimal: bool
+    priv may_drop_index: bool
+}
+
+/// The first key with a value that matches one of the names of the file, with the name put in. Empty if there is none.
+///
+/// In module resolution, if a pattern itself has an extension, a file with that extension is looked up directly, meaning
+/// a '.ts' or '.d.ts' extension is allowed to resolve. This is distinct from the case where a '*' substitution causes a
+/// module specifier to have an extension, i.e. the extension comes from the module specifier in a JS/TS file and matches
+/// the '*'. So a pattern with an extension is also compared with the name of the file itself, after the specifiers:
+///
+/// Filename            | Relative Module Specifier Candidates         | Path Mapping                 | Filename Result    | Module Specifier Results
+/// --------------------<----------------------------------------------<------------------------------<-------------------||----------------------------
+/// dist/haha.d.ts      <- dist/haha, dist/haha.js                     <- "@app/*": ["./dist/*.d.ts"] <- @app/haha        || (none)
+/// dist/haha.d.ts      <- dist/haha, dist/haha.js                     <- "@app/*": ["./dist/*"]      <- (none)           || @app/haha, @app/haha.js
+/// dist/foo/index.d.ts <- dist/foo, dist/foo/index, dist/foo/index.js <- "@app/*": ["./dist/*.d.ts"] <- @app/foo/index   || (none)
+/// dist/foo/index.d.ts <- dist/foo, dist/foo/index, dist/foo/index.js <- "@app/*": ["./dist/*"]      <- (none)           || @app/foo, @app/foo/index, @app/foo/index.js
+/// dist/wow.js.js      <- dist/wow.js, dist/wow.js.js                 <- "@app/*": ["./dist/*.js"]   <- @app/wow.js      || @app/wow, @app/wow.js
+pub fn Host.try_get_module_name_from_paths(h: Host, relative_to_base: [u8], file_name: [u8], paths: PathPatterns, allowed_endings: [ModuleSpecifierEnding]) -> Vec<u8> needs { std.os.Libc } {
+    let is_case_sensitive = h.case_sensitivity().is_case_sensitive()
+    let texts: Vec<u8> = []
+    let candidates: Vec<Candidate> = []
+    for ending in allowed_endings {
+        let ended = process_ending(relative_to_base, [ending], h.options())
+        let start = texts.len().to_u32()
+        texts.push_bytes(ended.stem)
+        texts.push_bytes(ended.extension)
+        candidates.push(Candidate { start, end: texts.len().to_u32(), is_minimal: ending == .Minimal, may_drop_index: ended.may_drop_index })
+    }
+    let keeps_index: Option<bool> = .None // the answer takes up to 13 questions to the file system
+    for pattern in paths.patterns {
+        for c in candidates {
+            let name = texts[c.start.to_u64()..c.end.to_u64()]
+            let star = pattern.match_name(name, is_case_sensitive)
+            if c.may_drop_index {
+                let short = without_index(name)
+                let short_star = pattern.match_name(short, is_case_sensitive)
+                if star.is_none() && short_star.is_none() { continue }
+                if keeps_index.is_none() { keeps_index = .Some(is_index_needed(file_name, h.fs)) }
+                if keeps_index == .Some(false) { star = short_star }
+            }
+            if star is .Some(text) { return pattern.specifier(text) }
+        }
+        if pattern.has_extension && pattern.match_name(relative_to_base, is_case_sensitive) is .Some(text) { return pattern.specifier(text) }
+    }
+    []
+}
+
+/// What the star stands for in `name`: nothing for a pattern without one.
+@inline
+priv fn PathPattern.match_name(p: PathPattern, name: [u8], is_case_sensitive: bool) -> Option<[u8]> from { name } {
+    let .Some(at) = p.star else { return if p.text.view_of().eq(name) { .Some(name[..0]) } else { .None } }
+    let (prefix, suffix) = (p.text[..at.to_u64()], p.text[at.to_u64() + 1..])
+    if !stringutil.has_prefix_and_suffix_without_overlap(name, prefix, suffix, is_case_sensitive) { return .None }
+    let text = name[prefix.len()..name.len() - suffix.len()]
+    if tspath.path_is_relative(text) { .None } else { .Some(text) }
+}
+
+priv fn PathPattern.specifier(p: PathPattern, text: [u8]) -> Vec<u8> { if p.star.is_some() { replace_first_star(p.key, text) } else { p.key.clone() } }

@@ -1,0 +1,78 @@
+/// Measures the searches. Parsing is not part of the time, but the tokens and the JSDoc that the first round makes are.
+namespace oracle.astnav
+
+priv struct Bench {
+    priv forest: ast.Forest
+    priv roots: Vec<ast.NodeId>
+    priv ids: Vec<ast.IdRange> // for each thread
+}
+
+priv linear struct BenchJob {
+    priv bench: std.sync.Shared<Bench>
+    priv thread: u64
+    priv rounds: u64
+}
+
+/// Asks at up to 2,000 places of each file what an editor asks at a cursor. Returns a sum of the answers, to compare it
+/// with that of another program.
+priv fn Bench.search(b: Bench, thread: u64, rounds: u64) -> u64 {
+    let f = b.forest.open()
+    let n = astnav.Navigator.new()
+    let own = ast.Ast.new_in(b.ids[thread])
+    own.set_adopts(false)
+    let sum: u64 = 0
+    for _ in 0..rounds {
+        let i = thread
+        while i < b.roots.len() {
+            sum += search_file(mut n, mut own, f, b.roots[i])
+            i += b.ids.len()
+        }
+    }
+    sum
+}
+
+priv fn search_file(mut n: astnav.Navigator, mut own: ast.Ast, f: ast.ForestReader, file: ast.NodeId) -> u64 {
+    let length = f.as_ast().source(f.as_ast().file(file)).len().to_u32()
+    let step = length / 2000 + 1
+    let sum: u64 = 0
+    let p: u32 = 0
+    while p <= length {
+        let token = n.get_touching_property_name(mut own, f, file, p)
+        let other = n.get_token_at_position(mut own, f, file, p)
+        let before = n.find_preceding_token(mut own, f, file, p)
+        let a = own.with_forest(f)
+        sum += a.pos(token).to_u64() + a.end(other).to_u64() + 2
+        if before is .Some(t) { sum += a.pos(t).to_u64() + 1 }
+        if ast.is_token_kind(a.kind(token)) && n.find_next_token(mut own, f, file, token, file) is .Some(next) { sum += own.with_forest(f).end(next).to_u64() + 1 }
+        sum += n.get_start_of_node(mut own, f, file, token, false).to_u64()
+        p += step
+    }
+    sum
+}
+
+priv fn BenchJob.run(move job: BenchJob) -> u64 {
+    let BenchJob { bench, thread, rounds } = move job
+    let sum = bench.with { b => b.search(thread, rounds) }
+    std.sync.Shared.release(move bench)
+    sum
+}
+
+priv fn bench(job: Job, threads: u64, rounds: u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
+    let ids = ast.IdSpace.new()
+    let p = parser.Parser.new_in(core.unwrap(ids.take(1 << 29)))
+    let roots = oracle.parser.parse_all(mut p, job.paths, job.flags)
+    let files = roots.len()
+    let b = std.sync.Shared.new(Bench { forest: ast.Forest.new([std.mem.replace(mut p.ast, ast.Ast.new())]), roots, ids: [core.unwrap(ids.take(1 << 27)) for _ in 0..threads] })
+    let begin = std.sys.Clock.now()
+    let sums = oracle.parser.on_threads(
+        threads, { thread => BenchJob { bench: b.share(), thread, rounds } }, BenchJob.run,
+    ) { move job =>
+        let BenchJob { bench, thread: _, rounds: _ } = move job
+        std.sync.Shared.release(move bench)
+    }
+    let took = std.sys.Clock.now() - begin
+    std.sync.Shared.release(move b)
+    let sum: u64 = 0
+    for s in sums { sum += s }
+    std.sys.Stdio.eprintln("$files asked, sum $sum, ${took / std.num.max(rounds, 1)} ns per round")
+}

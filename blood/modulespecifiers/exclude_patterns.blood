@@ -1,0 +1,455 @@
+/// The patterns of `autoImportSpecifierExcludeRegexes`. Go reads them as RE2, and the package `regex` has a language of
+/// its own: `\w` and `\b` know all of Unicode there, and it takes `(?!a)` and `\<`. So a pattern is read here by the
+/// rules of Go's `regexp/syntax`, and is written again with the few forms that mean the same to the package. Only
+/// whether a pattern matches counts, so groups have no names and repeats are never lazy.
+///
+/// Not the same as Go: more than 30 groups in each other are refused, and so are the scripts that are new in Unicode 17.
+/// No pattern matches across a byte that is not UTF-8.
+namespace modulespecifiers
+
+/// Go compiles a pattern at its first use and keeps it in a global cache. Here it belongs to the preferences.
+pub struct ExcludePatterns { priv matchers: Vec<regex.Matcher> = [] }
+
+/// A pattern that isn't valid excludes nothing.
+pub fn ExcludePatterns.new(patterns: [Vec<u8>]) -> ExcludePatterns {
+    let matchers: Vec<regex.Matcher> = []
+    for pattern in patterns { if string_to_regex(pattern) is .Some(matcher) { matchers.push(matcher) } }
+    ExcludePatterns { matchers }
+}
+
+pub fn is_excluded_by_regex(module_specifier: [u8], excludes: ExcludePatterns) -> bool { excludes.matchers.any { m => regex.is_match_bytes(m, module_specifier) } }
+
+priv fn string_to_regex(pattern: [u8]) -> Option<regex.Matcher> {
+    let text = pattern.to_vec()
+    if pattern.len() > 2 && pattern[0] == '/' {
+        let last_slash = pattern.rfind_byte('/') ?? 0
+        if last_slash > 0 && !has_unescaped_slash(pattern[1..last_slash]) {
+            let inner = pattern[1..last_slash]
+            text = if pattern[last_slash + 1..].count_byte('i') > 0 { concat(concat("(?i:", inner), ")") } else { inner.to_vec() }
+        }
+    }
+    let translated = translate(text) catch { BadPattern { .. } => return .None }
+    .Some(regex.Matcher.compile(translated, regex.CompileOptions { budget: .Runtime }) catch { regex.Refused { .. } => return .None })
+}
+
+priv fn has_unescaped_slash(text: [u8]) -> bool {
+    for i in 0..text.len() { if text[i] == '/' && (i == 0 || text[i - 1] != '\\') { return true } }
+    false
+}
+
+@derive(Copy)
+priv struct BadPattern {}
+
+@derive(Copy)
+priv struct PatternFlags {
+    priv folds_case: bool = false
+    priv is_multi_line: bool = false
+    priv dot_has_newline: bool = false
+}
+
+/// The part that a repeat is for.
+@derive(Copy)
+priv struct Atom {
+    priv start: u64 // in `out`
+    priv copies: u32 = 1 // of its innermost part, by all counted repeats
+    priv is_repeat: bool = false
+}
+
+@derive(Copy)
+priv struct Group {
+    priv start: u64
+    priv flags: PatternFlags // to go back to after the group
+    priv copies: u32 // the most of an atom so far
+}
+
+priv struct Translator {
+    priv text: [u8]
+    priv at: u64 = 0
+    priv out: str = ""
+    priv flags: PatternFlags = PatternFlags {}
+    priv groups: Vec<Group> = []
+    priv atom: Option<Atom> = .None
+    priv copies: u32 = 1
+}
+
+priv const MAX_RUNE: u32 = 0x10ffff
+priv const MAX_COPIES: u32 = 1000
+// A class that no character is in.
+priv const NOTHING: str = "[^\\x{0}-\\x{10ffff}]"
+
+priv fn translate(text: [u8]) -> str fails { BadPattern } {
+    let t = Translator { text }
+    let follows_repeat = false
+    while t.at < text.len() {
+        let is_repeat = false
+        match text[t.at] {
+            '(' => t.open_group()?
+            '|' => {
+                t.at += 1
+                t.out.push("|")
+                t.atom = .None
+            }
+            ')' => t.close_group()?
+            '^' => t.take(1, if t.flags.is_multi_line { "(?m:^)" } else { "\\A" })
+            '$' => t.take(1, if t.flags.is_multi_line { "(?m:$)" } else { "\\z" })
+            '.' => t.take(1, if t.flags.dot_has_newline { "[\\x{0}-\\x{10ffff}]" } else { "[^\\x{a}]" })
+            '[' => t.class()?
+            '*' | '+' | '?' => {
+                let symbol: str = if text[t.at] == '*' { "*" } else if text[t.at] == '+' { "+" } else { "?" }
+                t.at += 1
+                t.repeat(symbol, 1, follows_repeat)?
+                is_repeat = true
+            }
+            '{' => if t.counts() is .Some((min, max)) {
+                if min > MAX_COPIES || max is .Some(m) && (m > MAX_COPIES || m < min) { fail BadPattern {} }
+                t.repeat(if max is .Some(m) { "{$min,$m}" } else { "{$min,}" }, max ?? min, follows_repeat)?
+                is_repeat = true
+            } else {
+                t.at += 1
+                t.literal('{')
+            }
+            '\\' => t.escape()?
+            _ => t.literal(t.rune()?)
+        }
+        follows_repeat = is_repeat
+    }
+    if t.groups.len() > 0 { fail BadPattern {} }
+    t.out
+}
+
+priv fn Translator.rest(t: Translator) -> [u8] { t.text[t.at..] }
+
+priv fn Translator.rune(mut t: Translator) -> u32 fails { BadPattern } {
+    if t.at >= t.text.len() { fail BadPattern {} }
+    let (rune, size) = stringutil.decode_rune(t.text[t.at..])
+    if size == 1 && t.text[t.at] >= 0x80 { fail BadPattern {} } // not UTF-8
+    t.at += size
+    rune
+}
+
+/// The next atom, which takes `size` bytes of the pattern.
+priv fn Translator.take(mut t: Translator, size: u64, atom: str) {
+    t.at += size
+    t.atom = .Some(Atom { start: t.out.len() })
+    t.out.push(atom)
+}
+
+priv fn push_rune(mut out: str, rune: u32) { out.push("\\x{${std.text.fmt_hex_u64(rune.to_u64(), 1)}}") }
+
+priv fn Translator.literal(mut t: Translator, rune: u32) {
+    let atom = ""
+    push_rune(mut atom, rune)
+    if is_surrogate(rune) { atom = NOTHING } else if t.flags.folds_case { atom = "(?i:$atom)" }
+    t.take(0, atom)
+}
+
+priv fn is_surrogate(rune: u32) -> bool { rune >= 0xd800 && rune < 0xe000 }
+
+priv fn Translator.repeat(mut t: Translator, symbol: str, count: u32, follows_repeat: bool) fails { BadPattern } {
+    if t.rest().starts_with("?") { t.at += 1 } // lazy
+    let .Some(atom) = t.atom else { fail BadPattern {} }
+    if follows_repeat { fail BadPattern {} } // `a**`
+    if atom.is_repeat { // as in `a*(?i)*`
+        let inner = t.out[atom.start..].clone()
+        t.out = "${t.out[..atom.start]}(?:$inner)"
+    }
+    t.out.push(symbol)
+    let is_counted = symbol.starts_with("{")
+    let copies = if is_counted && count == 0 && !symbol.ends_with(",}") { 1 } else { atom.copies * std.num.max(count, 1) }
+    if is_counted && copies > MAX_COPIES && count >= 2 { fail BadPattern {} }
+    t.copies = std.num.max(t.copies, copies)
+    t.atom = .Some(Atom { start: atom.start, copies, is_repeat: true })
+}
+
+/// Reads `{2}`, `{2,}` or `{2,3}`. Anything else is a literal `{`.
+priv fn Translator.counts(mut t: Translator) -> Option<(u32, Option<u32>)> {
+    let text = t.rest()
+    let at: u64 = 1
+    let min = count_at(text, mut at)?
+    let max: Option<u32> = .Some(min)
+    if at < text.len() && text[at] == ',' {
+        at += 1
+        max = if at < text.len() && text[at] == '}' { .None } else { .Some(count_at(text, mut at)?) }
+    }
+    if at >= text.len() || text[at] != '}' { return .None }
+    t.at += at + 1
+    .Some((min, max))
+}
+
+/// A number without a leading zero. One above `MAX_COPIES` is as good as any other.
+priv fn count_at(text: [u8], mut at: u64) -> Option<u32> {
+    let start = at
+    let value: u32 = 0
+    while at < text.len() && std.text.is_ascii_digit(text[at]) {
+        value = std.num.min(value * 10 + (text[at] - '0').to_u32(), MAX_COPIES + 1)
+        at += 1
+    }
+    if at == start || text[start] == '0' && at > start + 1 { .None } else { .Some(value) }
+}
+
+priv fn Translator.open_group(mut t: Translator) fails { BadPattern } {
+    let rest = t.rest()
+    let inner = t.flags
+    if rest.starts_with("(?P<") || rest.starts_with("(?<") {
+        let start: u64 = if rest[2] == 'P' { 4 } else { 3 }
+        let end = std.bytes.find_byte_opt(rest, '>') ?? fail BadPattern {}
+        if end <= start || !rest[start..end].all({ b => std.text.is_ascii_alnum(b) || b == '_' }) { fail BadPattern {} }
+        t.at += end + 1
+    } else if rest.starts_with("(?") {
+        t.at += 2
+        let value = true
+        let has_flag = false
+        loop {
+            let c = t.rune()?
+            if c == ':' || c == ')' {
+                if !value && !has_flag { fail BadPattern {} }
+                if c == ':' { break }
+                t.flags = inner // for the rest of the group around it
+                return
+            }
+            match c {
+                '-' if value => {
+                    value = false
+                    has_flag = false
+                    continue
+                }
+                'i' => inner.folds_case = value
+                'm' => inner.is_multi_line = value
+                's' => inner.dot_has_newline = value
+                'U' => {} // lazy or not
+                _ => fail BadPattern {}
+            }
+            has_flag = true
+        }
+    } else {
+        t.at += 1
+    }
+    t.groups.push(Group { start: t.out.len(), flags: t.flags, copies: t.copies })
+    t.flags = inner
+    t.atom = .None
+    t.copies = 1
+    t.out.push("(?:")
+}
+
+priv fn Translator.close_group(mut t: Translator) fails { BadPattern } {
+    let group = t.groups.pop() ?? fail BadPattern {}
+    t.at += 1
+    t.out.push(")")
+    t.atom = .Some(Atom { start: group.start, copies: t.copies })
+    t.copies = std.num.max(t.copies, group.copies)
+    t.flags = group.flags
+}
+
+priv fn Translator.escape(mut t: Translator) fails { BadPattern } {
+    let rest = t.rest()
+    if rest.starts_with("\\A") { return t.take(2, "\\A") }
+    if rest.starts_with("\\z") { return t.take(2, "\\z") }
+    if rest.starts_with("\\b") { return t.take(2, "(?-u:\\b)") }
+    if rest.starts_with("\\B") { return t.take(2, "(?-u:\\B)") }
+    if rest.starts_with("\\Q") {
+        t.at += 2
+        let end = t.at + t.rest().find(0, t.rest().len(), "\\E")
+        while t.at < end { t.literal(t.rune()?) }
+        t.at = std.num.min(end + 2, t.text.len())
+        return
+    }
+    let set = ""
+    if t.named_set(mut set)? { return t.take(0, t.folded("[$set]")) }
+    t.literal(t.escaped_rune()?)
+}
+
+priv fn Translator.folded(t: Translator, class: str) -> str { if t.flags.folds_case { "(?i:$class)" } else { class } }
+
+/// Go `parseEscape`: an escape that stands for one character.
+priv fn Translator.escaped_rune(mut t: Translator) -> u32 fails { BadPattern } {
+    t.at += 1
+    let c = t.rune()?
+    match c {
+        'a' => 7
+        'f' => 12
+        'n' => 10
+        'r' => 13
+        't' => 9
+        'v' => 11
+        'x' => t.hex()?
+        _ if c >= '0' && c <= '7' => {
+            // A single digit but zero is a back reference, which RE2 doesn't have.
+            if c != '0' && !is_octal(t.rest()) { fail BadPattern {} }
+            let value = c - '0'
+            for _ in 0..2 {
+                if !is_octal(t.rest()) { break }
+                value = value * 8 + (t.text[t.at] - '0').to_u32()
+                t.at += 1
+            }
+            value
+        }
+        _ => if c < 0x80 && !std.text.is_ascii_alnum(c.to_u8()) { c } else { fail BadPattern {} }
+    }
+}
+
+priv fn is_octal(text: [u8]) -> bool { text.len() > 0 && text[0] >= '0' && text[0] <= '7' }
+
+/// The rest of `\x41` or `\x{1f600}`.
+priv fn Translator.hex(mut t: Translator) -> u32 fails { BadPattern } {
+    let start = t.at
+    let in_braces = t.rest().starts_with("{")
+    if in_braces { start += 1 }
+    let end = if in_braces { start + t.text[start..].find(0, t.text.len() - start, "}") } else { start + 2 }
+    if end <= start || end > t.text.len() || in_braces && end == t.text.len() { fail BadPattern {} }
+    let value: u32 = 0
+    for b in t.text[start..end] {
+        value = value * 16 + (std.enc.hex_nibble(b) ?? fail BadPattern {}).to_u32()
+        if value > MAX_RUNE { fail BadPattern {} }
+    }
+    t.at = if in_braces { end + 1 } else { end }
+    value
+}
+
+/// Adds the characters of `\d`, `\pL`, `[:alpha:]` and the like to a class, or returns false if there is none here.
+/// `out` is what stands between the brackets.
+priv fn Translator.named_set(mut t: Translator, mut out: str) -> bool fails { BadPattern } {
+    let rest = t.rest()
+    if rest.len() < 2 || rest[0] != '\\' { return false }
+    if rest[1] == 'p' || rest[1] == 'P' { return t.unicode_set(mut out)? }
+    let (is_negated, ranges) = match rest[1] {
+        'd' => (false, "0-9")
+        'D' => (true, "0-9")
+        's' => (false, "\\x{9}-\\x{a}\\x{c}-\\x{d}\\x{20}")
+        'S' => (true, "\\x{9}-\\x{a}\\x{c}-\\x{d}\\x{20}")
+        'w' => (false, "0-9A-Z_a-z")
+        'W' => (true, "0-9A-Z_a-z")
+        _ => return false
+    }
+    t.at += 2
+    out.push(if is_negated { "[^$ranges]" } else { ranges })
+    true
+}
+
+/// `[:alpha:]` or `[:^alpha:]` in a class.
+priv fn Translator.posix_set(mut t: Translator, mut out: str) -> bool fails { BadPattern } {
+    let rest = t.rest()
+    if rest.len() < 3 || !rest.starts_with("[:") { return false }
+    let end = 2 + rest[2..].find(0, rest.len() - 2, ":]")
+    if end == rest.len() { return false }
+    let is_negated = rest[2] == '^'
+    let ranges: str = match std.text.from_utf8_slice(rest[if is_negated { 3 } else { 2 }..end]) catch { std.Malformed { .. } => fail BadPattern {} } {
+        "alnum" => "0-9A-Za-z"
+        "alpha" => "A-Za-z"
+        "ascii" => "\\x{0}-\\x{7f}"
+        "blank" => "\\x{9}\\x{20}"
+        "cntrl" => "\\x{0}-\\x{1f}\\x{7f}"
+        "digit" => "0-9"
+        "graph" => "\\x{21}-\\x{7e}"
+        "lower" => "a-z"
+        "print" => "\\x{20}-\\x{7e}"
+        "punct" => "\\x{21}-\\x{2f}\\x{3a}-\\x{40}\\x{5b}-\\x{60}\\x{7b}-\\x{7e}"
+        "space" => "\\x{9}-\\x{d}\\x{20}"
+        "upper" => "A-Z"
+        "word" => "0-9A-Z_a-z"
+        "xdigit" => "0-9A-Fa-f"
+        _ => fail BadPattern {}
+    }
+    t.at += end + 2
+    out.push(if is_negated { "[^$ranges]" } else { ranges })
+    true
+}
+
+priv const CATEGORIES: [str; 38] = [
+    "C", "Cc", "Cf", "Cn", "Co", "Cs", "L", "Lc", "Ll", "Lm", "Lo", "Lt", "Lu", "M", "Mc", "Me", "Mn", "N", "Nd", "Nl", "No", "P", "Pc", "Pd", "Pe",
+    "Pf", "Pi", "Po", "Ps", "S", "Sc", "Sk", "Sm", "So", "Z", "Zl", "Zp", "Zs",
+]
+
+/// The long names of the categories, as `canonical_name` writes them.
+priv const CATEGORY_ALIASES: [(str, str); 43] = [
+    ("Casedletter", "Lc"), ("Closepunctuation", "Pe"), ("Combiningmark", "M"), ("Connectorpunctuation", "Pc"), ("Control", "Cc"),
+    ("Currencysymbol", "Sc"), ("Dashpunctuation", "Pd"), ("Decimalnumber", "Nd"), ("Enclosingmark", "Me"), ("Finalpunctuation", "Pf"),
+    ("Format", "Cf"), ("Initialpunctuation", "Pi"), ("Letter", "L"), ("Letternumber", "Nl"), ("Lineseparator", "Zl"),
+    ("Lowercaseletter", "Ll"), ("Mark", "M"), ("Mathsymbol", "Sm"), ("Modifierletter", "Lm"), ("Modifiersymbol", "Sk"),
+    ("Nonspacingmark", "Mn"), ("Number", "N"), ("Openpunctuation", "Ps"), ("Other", "C"), ("Otherletter", "Lo"), ("Othernumber", "No"),
+    ("Otherpunctuation", "Po"), ("Othersymbol", "So"), ("Paragraphseparator", "Zp"), ("Privateuse", "Co"), ("Punctuation", "P"),
+    ("Separator", "Z"), ("Spaceseparator", "Zs"), ("Spacingmark", "Mc"), ("Surrogate", "Cs"), ("Symbol", "S"), ("Titlecaseletter", "Lt"),
+    ("Unassigned", "Cn"), ("Uppercaseletter", "Lu"), ("Cntrl", "Cc"), ("Digit", "Nd"), ("Punct", "P"), ("Assigned", "Cn"),
+]
+
+// The package also takes the short names of scripts, which all have four letters. Only these names of that length are long ones.
+priv const SHORT_SCRIPTS: [str; 9] = ["Ahom", "Cham", "Kawi", "Lisu", "Miao", "Modi", "Newa", "Thai", "Toto"]
+
+priv fn Translator.unicode_set(mut t: Translator, mut out: str) -> bool fails { BadPattern } {
+    let is_negated = t.rest()[1] == 'P'
+    t.at += 2
+    let start = t.at
+    if t.rune()? == '{' {
+        start = t.at
+        t.at += t.rest().find(0, t.rest().len(), "}") + 1
+        if t.at > t.text.len() { fail BadPattern {} }
+    }
+    let name = t.text[start..if t.text[start - 1] == '{' { t.at - 1 } else { t.at }]
+    if name.starts_with("^") {
+        is_negated = !is_negated
+        name = name[1..]
+    }
+    let long = canonical_name(name)?
+    if long == "Assigned" { is_negated = !is_negated }
+    let canonical: str = if CATEGORY_ALIASES.find_index({ alias => alias.0 == long }) is .Some(i) { CATEGORY_ALIASES[i].1.clone() } else { long.clone() }
+    let set: str = if canonical == "Any" {
+        "\\x{0}-\\x{10ffff}"
+    } else if canonical == "Ascii" {
+        "\\x{0}-\\x{7f}"
+    } else if canonical == "Cs" {
+        NOTHING // no text in UTF-8 has one
+    } else if CATEGORIES.any({ c => c == canonical }) {
+        "\\p{gc=$canonical}"
+    } else {
+        if canonical.len() == 4 && !SHORT_SCRIPTS.any({ s => s == canonical }) { fail BadPattern {} }
+        "\\p{sc=$canonical}"
+    }
+    out.push(if is_negated { "[^$set]" } else { set })
+    true
+}
+
+/// A name with a large first letter and without `_`, `-` and spaces.
+priv fn canonical_name(name: [u8]) -> str fails { BadPattern } {
+    let result = ""
+    for b in name {
+        if b == '_' || b == '-' || b == ' ' { continue }
+        if !std.text.is_ascii_alpha(b) { fail BadPattern {} }
+        result.push_byte(if result.is_empty() { b & 0xdf } else { b | 0x20 })
+    }
+    if result.is_empty() { fail BadPattern {} }
+    result
+}
+
+priv fn Translator.class(mut t: Translator) fails { BadPattern } {
+    t.at += 1
+    let set = ""
+    let is_negated = t.rest().starts_with("^")
+    if is_negated { t.at += 1 }
+    let start = t.at
+    while !t.rest().starts_with("]") || t.at == start {
+        if t.posix_set(mut set)? || t.named_set(mut set)? { continue }
+        let low = t.class_rune()?
+        let high = low
+        let rest = t.rest()
+        // [a-] means (a|-) so check for final ].
+        if rest.len() >= 2 && rest[0] == '-' && rest[1] != ']' {
+            t.at += 1
+            high = t.class_rune()?
+            if high < low { fail BadPattern {} }
+        }
+        push_range(mut set, low, high)
+    }
+    let class: str = if set.is_empty() { if is_negated { "[\\x{0}-\\x{10ffff}]" } else { NOTHING } } else if is_negated { "[^$set]" } else { "[$set]" }
+    t.take(1, t.folded(class))
+}
+
+priv fn Translator.class_rune(mut t: Translator) -> u32 fails { BadPattern } { if t.rest().starts_with("\\") { t.escaped_rune()? } else { t.rune()? } }
+
+/// Leaves out the surrogates, which no text in UTF-8 has.
+priv fn push_range(mut set: str, low: u32, high: u32) {
+    for (from, to) in [(low, std.num.min(high, 0xd7ff)), (std.num.max(low, 0xe000), high)] {
+        if from > to { continue }
+        push_rune(mut set, from)
+        set.push("-")
+        push_rune(mut set, to)
+    }
+}
