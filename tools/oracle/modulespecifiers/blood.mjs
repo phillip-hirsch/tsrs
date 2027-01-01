@@ -36,11 +36,11 @@ async function askGo(go, file, scenarios) {
 }
 
 /// Go walks the resolutions in the order of a map, and the first link to a directory names it. So it doesn't always give the same answer. Returns the
-/// projects where Blood gives none of the answers that Go gives in 40 runs.
+/// projects where Blood gives none of the answers that Go gives in 200 runs.
 async function withoutUnstable(go, file, pairs) {
-    if (!pairs.length || pairs.length > 50) return pairs;
-    const { kept } = await askGo(go, file, pairs.flatMap(({ scenario }) => Array(40).fill(scenario)));
-    return pairs.filter(({ found }, i) => !kept.slice(i * 40, (i + 1) * 40).some(({ expected }) => isDeepStrictEqual(expected, found)));
+    if (!pairs.length || pairs.length > 100) return pairs;
+    const { kept } = await askGo(go, file, pairs.flatMap(({ scenario }) => Array(200).fill(scenario)));
+    return pairs.filter(({ found }, i) => !kept.slice(i * 200, (i + 1) * 200).some(({ expected }) => isDeepStrictEqual(expected, found)));
 }
 
 /// Runs Blood. Where it stops, that scenario gets no answer, and a new process goes on after it.

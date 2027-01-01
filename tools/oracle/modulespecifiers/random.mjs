@@ -288,9 +288,35 @@ function ambient(r, index) {
     return { name: `ambient ${index}`, cwd: "/p", config: "/p/tsconfig.json", caseSensitive: true, files, symlinks: {}, requests };
 }
 
+/// Packages whose single files are links to several places, which imports, type references and `types` find. The first
+/// one decides what the folder is a link to.
+function linkedFiles(r, index) {
+    const files = {}, symlinks = {}, targets = [];
+    for (const name of ["p", "@s/q"].slice(0, r.int(1, 2))) {
+        const folder = some(r, 0.7) ? `/app/node_modules/@types/${name.replace("@s/", "s__")}` : `/app/node_modules/${name}`;
+        for (const file of ["index.d.ts", "mod.d.ts", "sub/deep.d.ts"]) {
+            const real = `/${r.choice(["defs", "impl"])}/${folder.split("/").at(-1)}/${file}`;
+            files[some(r, 0.15) ? `${folder}/${file}` : real] = "export {};";
+            if (files[real]) symlinks[`${folder}/${file}`] = real;
+            targets.push(real, `${folder}/${file}`);
+        }
+    }
+    const names = targets.filter((file) => file.includes("node_modules")).map((file) => file.slice("/app/node_modules/".length).replace(/(\/index)?\.d\.ts$/, ""));
+    const sources = ["a.ts", "b.ts", "c.ts"].slice(0, r.int(1, 3));
+    for (const file of sources) {
+        const references = Array.from({ length: r.int(0, 1) }, () => `/// <reference types="${r.choice(names).replace("@types/", "")}" />`);
+        files[`/app/${file}`] = [...references, ...Array.from({ length: r.int(0, 2) }, () => `import "${r.choice(names)}";`), "export {};"].join("\n");
+    }
+    const options = { noLib: true, module: "esnext", moduleResolution: r.choice(["bundler", "node10"]), types: some(r, 0.3) ? ["*"] : some(r, 0.3) ? [r.choice(names).replace("@types/", "")] : [] };
+    files["/app/tsconfig.json"] = JSON.stringify({ compilerOptions: options, files: sources });
+    const from = sources.map((file) => `/app/${file}`);
+    const requests = targets.filter((file) => files[file]).map((to) => ({ ...request(r, from, [to], "/app"), to }));
+    return { name: `linked files ${index}`, cwd: "/app", config: "/app/tsconfig.json", caseSensitive: some(r, 0.8), files, symlinks, requests };
+}
+
 export function randomScenarios(seed, count) {
     const r = random(seed * 7919 + 11);
-    return Array.from({ length: count }, (_, i) => (i % 40 === 0 ? ambient(r, i) : i % 40 === 1 ? volumes(r, i) : i % 40 < 5 ? foreign(project(r, i)) : project(r, i)));
+    return Array.from({ length: count }, (_, i) => (i % 40 === 0 ? ambient(r, i) : i % 40 === 1 ? volumes(r, i) : i % 40 < 5 ? foreign(project(r, i)) : i % 40 < 9 ? linkedFiles(r, i) : project(r, i)));
 }
 
 /// The same project with folders whose letters have several small forms, which a host that ignores case tells apart or not.
