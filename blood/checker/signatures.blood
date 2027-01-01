@@ -1,0 +1,250 @@
+/// Signatures, type predicates and index infos (Go `types.go`). Each is a run of `Checker.words`, like a type.
+namespace checker
+
+/// A Go `*Signature`.
+@derive(Copy, Eq)
+pub struct SignatureId { pub ix: u32 }
+
+/// A Go `*TypePredicate`.
+@derive(Copy, Eq)
+pub struct PredicateId { pub ix: u32 }
+
+/// A Go `*IndexInfo`.
+@derive(Copy, Eq)
+pub struct IndexInfoId { pub ix: u32 }
+
+@inline(always)
+pub fn SignatureId.from_word(ix: u32) -> Option<SignatureId> { if ix == 0 { .None } else { .Some(SignatureId { ix }) } }
+
+@inline(always)
+pub fn PredicateId.from_word(ix: u32) -> Option<PredicateId> { if ix == 0 { .None } else { .Some(PredicateId { ix }) } }
+
+@inline(always)
+pub fn IndexInfoId.from_word(ix: u32) -> Option<IndexInfoId> { if ix == 0 { .None } else { .Some(IndexInfoId { ix }) } }
+
+priv const SIGNATURE_FLAGS: u64 = 0
+priv const MIN_ARGUMENTS: u64 = 1
+priv const RESOLVED_MIN_ARGUMENTS: u64 = 2 // one more than the number, or 0 if it isn't resolved
+priv const DECLARATION: u64 = 3
+priv const PARAMETERS: u64 = 4
+priv const RETURN_TYPE: u64 = 5
+priv const SIGNATURE_TARGET: u64 = 6
+priv const SIGNATURE_MAPPER: u64 = 7
+priv const SIGNATURE_EXTRA: u64 = 8 // the words below, or 0 when all of them are 0
+priv const SIGNATURE_WORDS: u64 = 9
+
+// Go `signatureExtra`
+priv const TYPE_PARAMETERS: u64 = 0
+
+priv const THIS_PARAMETER: u64 = 1
+priv const TYPE_PREDICATE: u64 = 2
+priv const ISOLATED_TYPE: u64 = 3
+priv const COMPOSITE: u64 = 4
+priv const COMPOSITE_IS_UNION: u64 = 5
+priv const SIGNATURE_EXTRA_WORDS: u64 = 6
+
+/// What `new_signature` needs to know. Most signatures have only some of it.
+pub struct SignatureParts {
+    pub declaration: Option<ast.NodeId> = .None
+    pub type_parameters: Types = Types.NONE
+    pub this_parameter: ast.SymbolId = ast.SymbolId.NONE
+    pub parameters: Symbols = Symbols.NONE
+    pub return_type: Option<TypeId> = .None
+    pub type_predicate: Option<PredicateId> = .None
+    pub min_argument_count: u32 = 0
+}
+
+pub fn Checker.new_signature(mut c: Checker, flags: u32, parts: SignatureParts) -> SignatureId {
+    c.signature_count += 1
+    let s = SignatureId { ix: c.take(SIGNATURE_WORDS).to_u32() }
+    c.set_word(s.ix, SIGNATURE_FLAGS, flags)
+    c.set_word(s.ix, MIN_ARGUMENTS, parts.min_argument_count)
+    c.set_word(s.ix, DECLARATION, ast.NodeId.to_slot(parts.declaration))
+    c.set_symbols_word(s.ix, PARAMETERS, parts.parameters)
+    if parts.return_type is .Some(t) { c.set_word(s.ix, RETURN_TYPE, t.ix) }
+    c.set_signature_type_parameters(s, parts.type_parameters)
+    c.set_this_parameter(s, parts.this_parameter)
+    c.set_resolved_type_predicate(s, parts.type_predicate)
+    s
+}
+
+pub fn Checker.signature_flags(c: Checker, s: SignatureId) -> u32 { c.word(s.ix, SIGNATURE_FLAGS) }
+pub fn Checker.set_signature_flags(mut c: Checker, s: SignatureId, flags: u32) { c.set_word(s.ix, SIGNATURE_FLAGS, flags) }
+
+pub fn Checker.has_rest_parameter(c: Checker, s: SignatureId) -> bool {
+    c.word(s.ix, SIGNATURE_FLAGS) & SignatureFlags.HasRestParameter != 0
+}
+
+pub fn Checker.min_argument_count(c: Checker, s: SignatureId) -> u32 { c.word(s.ix, MIN_ARGUMENTS) }
+
+pub fn Checker.resolved_min_argument_count(c: Checker, s: SignatureId) -> Option<u32> {
+    let word = c.word(s.ix, RESOLVED_MIN_ARGUMENTS)
+    if word == 0 { .None } else { .Some(word - 1) }
+}
+
+pub fn Checker.set_resolved_min_argument_count(mut c: Checker, s: SignatureId, count: u32) {
+    c.set_word(s.ix, RESOLVED_MIN_ARGUMENTS, count + 1)
+}
+
+pub fn Checker.signature_declaration(c: Checker, s: SignatureId) -> Option<ast.NodeId> { c.node_word(s.ix, DECLARATION) }
+pub fn Checker.set_signature_declaration(mut c: Checker, s: SignatureId, n: ast.NodeId) { c.set_word(s.ix, DECLARATION, n.ix) }
+pub fn Checker.parameters(c: Checker, s: SignatureId) -> Symbols { c.symbols_word(s.ix, PARAMETERS) }
+pub fn Checker.resolved_return_type(c: Checker, s: SignatureId) -> Option<TypeId> { c.type_word(s.ix, RETURN_TYPE) }
+pub fn Checker.set_resolved_return_type(mut c: Checker, s: SignatureId, t: TypeId) { c.set_word(s.ix, RETURN_TYPE, t.ix) }
+pub fn Checker.signature_target(c: Checker, s: SignatureId) -> Option<SignatureId> { SignatureId.from_word(c.word(s.ix, SIGNATURE_TARGET)) }
+pub fn Checker.set_signature_target(mut c: Checker, s: SignatureId, target: SignatureId) { c.set_word(s.ix, SIGNATURE_TARGET, target.ix) }
+pub fn Checker.signature_mapper(c: Checker, s: SignatureId) -> MapperId { MapperId { ix: c.word(s.ix, SIGNATURE_MAPPER) } }
+pub fn Checker.set_signature_mapper(mut c: Checker, s: SignatureId, mapper: MapperId) { c.set_word(s.ix, SIGNATURE_MAPPER, mapper.ix) }
+
+/// Go `Signature.ensureExtra`.
+priv fn Checker.ensure_signature_extra(mut c: Checker, s: SignatureId) -> u32 {
+    let extra = c.word(s.ix, SIGNATURE_EXTRA)
+    if extra != 0 { return extra }
+    let made = c.take(SIGNATURE_EXTRA_WORDS).to_u32()
+    c.set_word(s.ix, SIGNATURE_EXTRA, made)
+    made
+}
+
+/// Go `Signature.typeParameters`.
+pub fn Checker.signature_type_parameters(c: Checker, s: SignatureId) -> Types { c.types_word(c.word(s.ix, SIGNATURE_EXTRA), TYPE_PARAMETERS) }
+
+pub fn Checker.set_signature_type_parameters(mut c: Checker, s: SignatureId, types: Types) {
+    if types.is_nil() && c.word(s.ix, SIGNATURE_EXTRA) == 0 { return }
+    let extra = c.ensure_signature_extra(s)
+    c.set_types_word(extra, TYPE_PARAMETERS, types)
+}
+
+pub fn Checker.this_parameter(c: Checker, s: SignatureId) -> ast.SymbolId {
+    ast.SymbolId { ix: c.word(c.word(s.ix, SIGNATURE_EXTRA), THIS_PARAMETER) }
+}
+
+pub fn Checker.set_this_parameter(mut c: Checker, s: SignatureId, parameter: ast.SymbolId) {
+    if parameter == ast.SymbolId.NONE && c.word(s.ix, SIGNATURE_EXTRA) == 0 { return }
+    let extra = c.ensure_signature_extra(s)
+    c.set_word(extra, THIS_PARAMETER, parameter.ix)
+}
+
+/// Go `Signature.getResolvedTypePredicate`: nil if it isn't resolved, and `Checker.no_type_predicate` if there is none.
+pub fn Checker.resolved_type_predicate(c: Checker, s: SignatureId) -> Option<PredicateId> {
+    if c.signature_flags(s) & SignatureFlags.NoTypePredicate != 0 { return .Some(c.no_type_predicate) }
+    PredicateId.from_word(c.word(c.word(s.ix, SIGNATURE_EXTRA), TYPE_PREDICATE))
+}
+
+pub fn Checker.set_resolved_type_predicate(mut c: Checker, s: SignatureId, predicate: Option<PredicateId>) {
+    let flags = c.signature_flags(s) & ~SignatureFlags.NoTypePredicate
+    let word = if predicate is .Some(p) { p.ix } else { 0 }
+    if word != 0 && word == c.no_type_predicate.ix {
+        flags |= SignatureFlags.NoTypePredicate
+        word = 0
+    }
+    c.set_signature_flags(s, flags)
+    if word == 0 && c.word(s.ix, SIGNATURE_EXTRA) == 0 { return }
+    let extra = c.ensure_signature_extra(s)
+    c.set_word(extra, TYPE_PREDICATE, word)
+}
+
+pub fn Checker.isolated_signature_type(c: Checker, s: SignatureId) -> Option<TypeId> {
+    c.type_word(c.word(s.ix, SIGNATURE_EXTRA), ISOLATED_TYPE)
+}
+
+pub fn Checker.set_isolated_signature_type(mut c: Checker, s: SignatureId, t: TypeId) {
+    let extra = c.ensure_signature_extra(s)
+    c.set_word(extra, ISOLATED_TYPE, t.ix)
+}
+
+/// Go `CompositeSignature`: the signatures that the one of a union or an intersection was made from.
+@derive(Copy)
+pub struct Composite {
+    pub signatures: Signatures
+    pub is_union: bool // false for an intersection
+}
+
+pub fn Checker.composite(c: Checker, s: SignatureId) -> Option<Composite> {
+    let extra = c.word(s.ix, SIGNATURE_EXTRA)
+    let signatures = c.signatures_word(extra, COMPOSITE)
+    if signatures.is_nil() { return .None }
+    .Some(Composite { signatures, is_union: c.word(extra, COMPOSITE_IS_UNION) != 0 })
+}
+
+pub fn Checker.set_composite(mut c: Checker, s: SignatureId, composite: Option<Composite>) {
+    let .Some(made) = composite else {
+        let extra = c.word(s.ix, SIGNATURE_EXTRA)
+        if extra != 0 { c.set_word(extra, COMPOSITE, 0) }
+        return
+    }
+    let extra = c.ensure_signature_extra(s)
+    c.set_signatures_word(extra, COMPOSITE, made.signatures)
+    c.set_word(extra, COMPOSITE_IS_UNION, if made.is_union { 1 } else { 0 })
+}
+
+/// A Go `TypePredicate`.
+@derive(Copy)
+pub struct TypePredicate {
+    pub kind: TypePredicateKind
+    pub parameter_index: Option<u32>
+    pub parameter_name: ast.NameId = ast.NameId.EMPTY
+    pub type_id: Option<TypeId>
+}
+
+priv const PREDICATE_WORDS: u64 = 4
+
+pub fn Checker.new_type_predicate(mut c: Checker, predicate: TypePredicate) -> PredicateId {
+    let p = PredicateId { ix: c.take(PREDICATE_WORDS).to_u32() }
+    c.set_word(p.ix, 0, predicate.kind.tag().to_u32())
+    c.set_word(p.ix, 1, if predicate.parameter_index is .Some(i) { i + 1 } else { 0 })
+    c.set_word(p.ix, 2, predicate.parameter_name.ix)
+    if predicate.type_id is .Some(t) { c.set_word(p.ix, 3, t.ix) }
+    p
+}
+
+pub fn Checker.predicate(c: Checker, p: PredicateId) -> TypePredicate {
+    TypePredicate {
+        kind: core.unwrap(TypePredicateKind.at(c.word(p.ix, 0).to_u64())),
+        parameter_index: if c.word(p.ix, 1) == 0 { .None } else { .Some(c.word(p.ix, 1) - 1) },
+        parameter_name: ast.NameId { ix: c.word(p.ix, 2) },
+        type_id: c.type_word(p.ix, 3),
+    }
+}
+
+/// A Go `IndexInfo` without what only some have.
+@derive(Copy)
+pub struct IndexInfo {
+    pub key_type: TypeId
+    pub value_type: TypeId
+    pub is_readonly: bool = false
+    pub declaration: Option<ast.NodeId> = .None
+}
+
+priv const INDEX_SYMBOL: u64 = 4
+priv const COMPONENTS: u64 = 5 // a list of nodes
+priv const INDEX_INFO_WORDS: u64 = 6
+
+pub fn Checker.new_index_info(mut c: Checker, info: IndexInfo, components: [ast.NodeId] = []) -> IndexInfoId {
+    let i = IndexInfoId { ix: c.take(INDEX_INFO_WORDS).to_u32() }
+    c.set_word(i.ix, 0, info.key_type.ix)
+    c.set_word(i.ix, 1, info.value_type.ix)
+    c.set_word(i.ix, 2, if info.is_readonly { 1 } else { 0 })
+    c.set_word(i.ix, 3, ast.NodeId.to_slot(info.declaration))
+    if !components.is_empty() {
+        let start = c.new_list(components.len())
+        for j in 0..components.len() { c.words[start + j] = components[j].ix }
+        c.set_word(i.ix, COMPONENTS, start.to_u32())
+    }
+    i
+}
+
+pub fn Checker.index_info(c: Checker, i: IndexInfoId) -> IndexInfo {
+    IndexInfo { key_type: c.key_type(i), value_type: c.value_type(i), is_readonly: c.is_readonly_index(i), declaration: c.index_declaration(i) }
+}
+
+pub fn Checker.key_type(c: Checker, i: IndexInfoId) -> TypeId { TypeId { ix: c.word(i.ix, 0) } }
+pub fn Checker.value_type(c: Checker, i: IndexInfoId) -> TypeId { TypeId { ix: c.word(i.ix, 1) } }
+pub fn Checker.is_readonly_index(c: Checker, i: IndexInfoId) -> bool { c.word(i.ix, 2) != 0 }
+pub fn Checker.index_declaration(c: Checker, i: IndexInfoId) -> Option<ast.NodeId> { c.node_word(i.ix, 3) }
+pub fn Checker.index_symbol(c: Checker, i: IndexInfoId) -> ast.SymbolId { ast.SymbolId { ix: c.word(i.ix, INDEX_SYMBOL) } }
+pub fn Checker.set_index_symbol(mut c: Checker, i: IndexInfoId, s: ast.SymbolId) { c.set_word(i.ix, INDEX_SYMBOL, s.ix) }
+
+pub fn Checker.index_components(c: Checker, i: IndexInfoId) -> Vec<ast.NodeId> {
+    let start = c.word(i.ix, COMPONENTS)
+    [ast.NodeId { ix } for ix in c.run(start, c.stored_count(start))]
+}

@@ -1,0 +1,244 @@
+/// What a checker knows about symbols and nodes (Go `links.go` and the `...Links` of `types.go`). A symbol that the
+/// checker made has the links of its value in the words after it. A symbol of a file is shared with other checkers, so
+/// its links are a run of `Checker.words` that an `IdMap` finds. See PORTING.md, "Types".
+namespace checker
+
+// Go `ValueSymbolLinks`
+priv const LINK_TYPE: u64 = 0
+
+priv const LINK_TARGET: u64 = 1
+priv const LINK_MAPPER: u64 = 2
+priv const LINK_EXTRA: u64 = 3 // the words below, or 0 when all of them are 0
+
+// Go `valueSymbolExtra`
+priv const WRITE_TYPE: u64 = 0
+
+priv const NAME_TYPE: u64 = 1
+priv const CONTAINING_TYPE: u64 = 2
+priv const LINK_EXTRA_WORDS: u64 = 3
+
+@inline(always)
+priv fn Checker.symbol_link(c: Checker, s: ast.SymbolId, link: u64) -> u32 {
+    if c.own.owns(s.ix) { return c.own.symbol_link(s, link) }
+    c.word(c.value_symbol_links.get(s.ix), link)
+}
+
+@inline(always)
+priv fn Checker.set_symbol_link(mut c: Checker, s: ast.SymbolId, link: u64, value: u32) {
+    if c.own.owns(s.ix) { return c.own.set_symbol_link(s, link, value) }
+    c.set_file_symbol_link(s, link, value)
+}
+
+priv fn Checker.set_file_symbol_link(mut c: Checker, s: ast.SymbolId, link: u64, value: u32) {
+    let at = c.value_symbol_links.get(s.ix)
+    if at == 0 {
+        assert(s != ast.SymbolId.NONE)
+        at = c.take(ast.SYMBOL_LINK_WORDS).to_u32()
+        c.value_symbol_links.set(s.ix, at)
+    }
+    c.set_word(at, link, value)
+}
+
+/// Go `ValueSymbolLinks.resolvedType`.
+@inline(always)
+pub fn Checker.resolved_type_of_symbol(c: Checker, s: ast.SymbolId) -> Option<TypeId> { TypeId.from_word(c.symbol_link(s, LINK_TYPE)) }
+
+@inline(always)
+pub fn Checker.set_resolved_type_of_symbol(mut c: Checker, s: ast.SymbolId, t: TypeId) { c.set_symbol_link(s, LINK_TYPE, t.ix) }
+
+/// Go `ValueSymbolLinks.target`.
+@inline(always)
+pub fn Checker.symbol_target(c: Checker, s: ast.SymbolId) -> ast.SymbolId { ast.SymbolId { ix: c.symbol_link(s, LINK_TARGET) } }
+
+@inline(always)
+pub fn Checker.set_symbol_target(mut c: Checker, s: ast.SymbolId, target: ast.SymbolId) { c.set_symbol_link(s, LINK_TARGET, target.ix) }
+
+/// Go `ValueSymbolLinks.mapper`.
+@inline(always)
+pub fn Checker.symbol_mapper(c: Checker, s: ast.SymbolId) -> MapperId { MapperId { ix: c.symbol_link(s, LINK_MAPPER) } }
+
+@inline(always)
+pub fn Checker.set_symbol_mapper(mut c: Checker, s: ast.SymbolId, mapper: MapperId) { c.set_symbol_link(s, LINK_MAPPER, mapper.ix) }
+
+@inline(always)
+priv fn Checker.symbol_link_extra(c: Checker, s: ast.SymbolId, field: u64) -> Option<TypeId> {
+    c.type_word(c.symbol_link(s, LINK_EXTRA), field)
+}
+
+priv fn Checker.set_symbol_link_extra(mut c: Checker, s: ast.SymbolId, field: u64, t: Option<TypeId>) {
+    let extra = c.symbol_link(s, LINK_EXTRA)
+    if extra == 0 {
+        if t is .None { return }
+        extra = c.take(LINK_EXTRA_WORDS).to_u32()
+        c.set_symbol_link(s, LINK_EXTRA, extra)
+    }
+    c.set_word(extra, field, TypeId.to_word(t))
+}
+
+pub fn Checker.write_type_of_links(c: Checker, s: ast.SymbolId) -> Option<TypeId> { c.symbol_link_extra(s, WRITE_TYPE) }
+pub fn Checker.set_write_type_of_links(mut c: Checker, s: ast.SymbolId, t: Option<TypeId>) { c.set_symbol_link_extra(s, WRITE_TYPE, t) }
+pub fn Checker.name_type_of_links(c: Checker, s: ast.SymbolId) -> Option<TypeId> { c.symbol_link_extra(s, NAME_TYPE) }
+pub fn Checker.set_name_type_of_links(mut c: Checker, s: ast.SymbolId, t: Option<TypeId>) { c.set_symbol_link_extra(s, NAME_TYPE, t) }
+
+/// The mapped type of a property of one, or the union or intersection of a property that was made for it.
+pub fn Checker.containing_type(c: Checker, s: ast.SymbolId) -> Option<TypeId> { c.symbol_link_extra(s, CONTAINING_TYPE) }
+
+pub fn Checker.set_containing_type(mut c: Checker, s: ast.SymbolId, t: Option<TypeId>) { c.set_symbol_link_extra(s, CONTAINING_TYPE, t) }
+
+/// Go `MappedSymbolLinks`.
+@derive(Copy)
+pub struct MappedSymbolLinks {
+    pub key_type: Option<TypeId> = .None
+    pub synthetic_origin: ast.SymbolId = ast.SymbolId.NONE // the property that one of a mapped or a spread type comes from
+}
+
+/// Go `DeferredSymbolLinks`.
+@derive(Copy)
+pub struct DeferredSymbolLinks {
+    pub parent: Option<TypeId> = .None // the union or intersection
+    pub constituents: Types = Types.NONE
+    pub write_constituents: Types = Types.NONE
+}
+
+/// Go `AliasSymbolLinks`.
+@derive(Copy)
+pub struct AliasSymbolLinks {
+    pub immediate_target: ast.SymbolId = ast.SymbolId.NONE // ask `get_immediate_aliased_symbol` instead
+    pub alias_target: ast.SymbolId = ast.SymbolId.NONE
+    pub type_only_declaration: Option<ast.NodeId> = .None
+    pub referenced: bool = false // as a value that can be emitted
+}
+
+/// Go `ModuleSymbolLinks`.
+@derive(Copy)
+pub struct ModuleSymbolLinks {
+    pub resolved_exports: ast.TableId = ast.TableId.NONE
+    /// The place in `Checker.type_only_export_star_maps` of the names that came through `export type * from "mod"`.
+    pub type_only_export_star_map: Option<u32> = .None
+    pub exports_checked: bool = false
+}
+
+/// Go `ReverseMappedSymbolLinks`.
+@derive(Copy)
+pub struct ReverseMappedSymbolLinks {
+    pub property_type: Option<TypeId> = .None
+    pub mapped_type: Option<TypeId> = .None
+    pub constraint_type: Option<TypeId> = .None
+}
+
+/// Go `ExportTypeLinks`.
+@derive(Copy)
+pub struct ExportTypeLinks {
+    pub target: ast.SymbolId = ast.SymbolId.NONE
+    /// The import that made the symbol, if the symbol can't be called but had call signatures in
+    /// `resolve_es_module_symbol`.
+    pub originating_import: Option<ast.NodeId> = .None
+}
+
+/// Go `TypeAliasLinks`. The instantiations are in `Checker.cache`, with the symbol as the owner.
+@derive(Copy)
+pub struct TypeAliasLinks {
+    pub declared_type: Option<TypeId> = .None
+    pub type_parameters: Types = Types.NONE
+    pub is_constructor_declared_property: bool = false
+}
+
+/// Go `DeclaredTypeLinks`.
+@derive(Copy)
+pub struct DeclaredTypeLinks {
+    pub declared_type: Option<TypeId> = .None
+    pub interface_checked: bool = false
+    pub index_signatures_checked: bool = false
+    pub type_parameters_checked: bool = false
+    pub enum_checked: bool = false
+}
+
+/// Go `SpreadLinks`.
+@derive(Copy)
+pub struct SpreadLinks {
+    pub left_spread: ast.SymbolId = ast.SymbolId.NONE
+    pub right_spread: ast.SymbolId = ast.SymbolId.NONE
+}
+
+/// Go `MarkedAssignmentSymbolLinks`.
+@derive(Copy)
+pub struct MarkedAssignmentSymbolLinks {
+    pub last_assignment_pos: i32 = 0
+    pub has_definite_assignment: bool = false
+}
+
+// Links with one value are an `IdMap`, where 0 is Go's zero value.
+
+/// Go `TypeNodeLinks.resolvedType`.
+pub fn Checker.resolved_type_of_node(c: Checker, n: ast.NodeId) -> Option<TypeId> { TypeId.from_word(c.resolved_types.get(n.ix)) }
+
+pub fn Checker.set_resolved_type_of_node(mut c: Checker, n: ast.NodeId, t: TypeId) { c.resolved_types.set(n.ix, t.ix) }
+
+/// Go `SymbolNodeLinks.resolvedSymbol`.
+pub fn Checker.resolved_symbol(c: Checker, n: ast.NodeId) -> ast.SymbolId { ast.SymbolId { ix: c.resolved_symbols.get(n.ix) } }
+
+pub fn Checker.set_resolved_symbol(mut c: Checker, n: ast.NodeId, s: ast.SymbolId) { c.resolved_symbols.set(n.ix, s.ix) }
+
+/// Go `SignatureLinks.resolvedSignature`.
+pub fn Checker.resolved_signature(c: Checker, n: ast.NodeId) -> Option<SignatureId> {
+    SignatureId.from_word(c.resolved_signatures.get(n.ix))
+}
+
+pub fn Checker.set_resolved_signature(mut c: Checker, n: ast.NodeId, s: Option<SignatureId>) {
+    c.resolved_signatures.set(n.ix, if s is .Some(id) { id.ix } else { 0 })
+}
+
+/// Go `TypeNodeLinks.outerTypeParameters`.
+pub fn Checker.outer_type_parameters_of_node(c: Checker, n: ast.NodeId) -> Types {
+    let start = c.outer_type_parameters_of_nodes.get(n.ix)
+    Types { start, count: c.stored_count(start) }
+}
+
+pub fn Checker.set_outer_type_parameters_of_node(mut c: Checker, n: ast.NodeId, types: Types) {
+    let start = c.stored(types.start, types.count)
+    c.outer_type_parameters_of_nodes.set(n.ix, start)
+}
+
+/// Go `LateBoundLinks.lateSymbol`.
+pub fn Checker.late_symbol(c: Checker, s: ast.SymbolId) -> ast.SymbolId { ast.SymbolId { ix: c.late_bound_links.get(s.ix) } }
+
+pub fn Checker.set_late_symbol(mut c: Checker, s: ast.SymbolId, late: ast.SymbolId) { c.late_bound_links.set(s.ix, late.ix) }
+
+/// Go `MembersAndExportsLinks`, one map for each `MembersOrExportsResolutionKind`.
+pub fn Checker.members_or_exports(c: Checker, s: ast.SymbolId, kind: MembersOrExportsResolutionKind) -> ast.TableId {
+    ast.TableId { ix: if kind == .ResolvedExports { c.exports_links.get(s.ix) } else { c.members_links.get(s.ix) } }
+}
+
+pub fn Checker.set_members_or_exports(mut c: Checker, s: ast.SymbolId, kind: MembersOrExportsResolutionKind, table: ast.TableId) {
+    if kind == .ResolvedExports { c.exports_links.set(s.ix, table.ix) } else { c.members_links.set(s.ix, table.ix) }
+}
+
+// Go `NodeLinks` in one word: the flags, whether the declaration requires a change of scope, and one more flag.
+priv const SCOPE_CHANGE_SHIFT: u32 = 28
+
+priv const SCOPE_CHANGE_KNOWN: u32 = 1 << SCOPE_CHANGE_SHIFT
+priv const SCOPE_CHANGE: u32 = 2 << SCOPE_CHANGE_SHIFT
+priv const REPORTED_STATEMENT: u32 = 1 << 30
+
+/// Go `NodeLinks.flags`.
+pub fn Checker.node_check_flags(c: Checker, n: ast.NodeId) -> u32 { c.node_links.get(n.ix) & (1 << SCOPE_CHANGE_SHIFT) - 1 }
+
+pub fn Checker.add_node_check_flags(mut c: Checker, n: ast.NodeId, flags: u32) {
+    let word = c.node_links.get(n.ix)
+    c.node_links.set(n.ix, word | flags)
+}
+
+pub fn Checker.remove_node_check_flags(mut c: Checker, n: ast.NodeId, flags: u32) {
+    let word = c.node_links.get(n.ix)
+    c.node_links.set(n.ix, word & ~flags)
+}
+
+/// Go `NodeLinks.declarationRequiresScopeChange`, which is nothing until it was asked.
+pub fn Checker.declaration_requires_scope_change(c: Checker, n: ast.NodeId) -> Option<bool> {
+    let word = c.node_links.get(n.ix)
+    if word & SCOPE_CHANGE_KNOWN == 0 { .None } else { .Some(word & SCOPE_CHANGE != 0) }
+}
+
+pub fn Checker.set_declaration_requires_scope_change(mut c: Checker, n: ast.NodeId, is_required: bool) {
+    c.add_node_check_flags(n, if is_required { SCOPE_CHANGE_KNOWN | SCOPE_CHANGE } else { SCOPE_CHANGE_KNOWN })
+}

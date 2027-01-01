@@ -1,0 +1,268 @@
+/// The memory of a checker. What Go allocates for each type, signature, mapper, alias or list is a run of `Checker.words`
+/// here, and the id of it is the place of its first word. See PORTING.md, "Types".
+namespace checker
+
+// Word 0 is Go's nil. It is 0, and so are the words after it that a record reads at the place 0.
+priv const EMPTY_LIST: u32 = 32
+
+priv const FIRST_WORD: u64 = 64
+
+/// Hands out the next `count` words, which are zero.
+@inline(always)
+pub fn Checker.take(mut c: Checker, count: u64) -> u64 {
+    let at = c.used
+    c.used = at + count
+    if c.used > c.words.len() { c.grow() }
+    at
+}
+
+@cold
+priv fn Checker.grow(mut c: Checker) {
+    let size = std.num.max(c.words.len() * 2, c.used + 1024)
+    assert(size < 1 << 31) // the top bit says that a word is the header of a list
+    c.words.append_copy(Vec.filled(size - c.words.len(), 0u32))
+}
+
+@inline(always)
+pub fn Checker.word(c: Checker, at: u32, offset: u64) -> u32 { c.words[at.to_u64() + offset] }
+
+@inline(always)
+pub fn Checker.set_word(mut c: Checker, at: u32, offset: u64, value: u32) { c.words[at.to_u64() + offset] = value }
+
+// A list is a run of words with a header before its first one: the number of items with `HEADER` added. A record stores a
+// list as the place of the first item. In code it is a place and a number, as Go's slices are, so that a part of a list is
+// a list too.
+priv const HEADER: u32 = 1 << 31
+
+/// A Go `[]*Type`. `Types.NONE` is Go's nil, and `Types.EMPTY` an empty one that isn't nil.
+@derive(Copy, Eq)
+pub struct Types {
+    pub start: u32
+    pub count: u32
+}
+
+/// A Go `[]*ast.Symbol`.
+@derive(Copy, Eq)
+pub struct Symbols {
+    pub start: u32
+    pub count: u32
+}
+
+/// A Go `[]*Signature`.
+@derive(Copy, Eq)
+pub struct Signatures {
+    pub start: u32
+    pub count: u32
+}
+
+/// A Go `[]*IndexInfo`.
+@derive(Copy, Eq)
+pub struct IndexInfos {
+    pub start: u32
+    pub count: u32
+}
+
+/// A Go `[]string` of a template literal type.
+@derive(Copy, Eq)
+pub struct Names {
+    pub start: u32
+    pub count: u32
+}
+
+pub const Types.NONE: Types = Types { start: 0, count: 0 }
+pub const Types.EMPTY: Types = Types { start: EMPTY_LIST, count: 0 }
+pub const Symbols.NONE: Symbols = Symbols { start: 0, count: 0 }
+pub const Symbols.EMPTY: Symbols = Symbols { start: EMPTY_LIST, count: 0 }
+pub const Signatures.NONE: Signatures = Signatures { start: 0, count: 0 }
+pub const Signatures.EMPTY: Signatures = Signatures { start: EMPTY_LIST, count: 0 }
+pub const IndexInfos.NONE: IndexInfos = IndexInfos { start: 0, count: 0 }
+pub const IndexInfos.EMPTY: IndexInfos = IndexInfos { start: EMPTY_LIST, count: 0 }
+
+/// Go's `== nil`, which an empty list need not be.
+pub fn Types.is_nil(l: Types) -> bool { l.start == 0 }
+pub fn Symbols.is_nil(l: Symbols) -> bool { l.start == 0 }
+pub fn Signatures.is_nil(l: Signatures) -> bool { l.start == 0 }
+pub fn IndexInfos.is_nil(l: IndexInfos) -> bool { l.start == 0 }
+
+@inline(always)
+pub fn Types.at(l: Types, c: Checker, i: u32) -> TypeId {
+    assert(i < l.count)
+    TypeId { ix: c.words[(l.start + i).to_u64()] }
+}
+
+@inline(always)
+pub fn Symbols.at(l: Symbols, c: Checker, i: u32) -> ast.SymbolId {
+    assert(i < l.count)
+    ast.SymbolId { ix: c.words[(l.start + i).to_u64()] }
+}
+
+@inline(always)
+pub fn Signatures.at(l: Signatures, c: Checker, i: u32) -> SignatureId {
+    assert(i < l.count)
+    SignatureId { ix: c.words[(l.start + i).to_u64()] }
+}
+
+@inline(always)
+pub fn IndexInfos.at(l: IndexInfos, c: Checker, i: u32) -> IndexInfoId {
+    assert(i < l.count)
+    IndexInfoId { ix: c.words[(l.start + i).to_u64()] }
+}
+
+@inline(always)
+pub fn Names.at(l: Names, c: Checker, i: u32) -> ast.NameId {
+    assert(i < l.count)
+    ast.NameId { ix: c.words[(l.start + i).to_u64()] }
+}
+
+/// The words of a list, to read them without a check for each.
+@inline(always)
+pub fn Checker.run(c: Checker, start: u32, count: u32) -> [u32] { c.words[start.to_u64()..start.to_u64() + count.to_u64()] }
+
+pub fn Types.to_vec(l: Types, c: Checker) -> Vec<TypeId> { [TypeId { ix } for ix in c.run(l.start, l.count)] }
+pub fn Symbols.to_vec(l: Symbols, c: Checker) -> Vec<ast.SymbolId> { [ast.SymbolId { ix } for ix in c.run(l.start, l.count)] }
+pub fn Signatures.to_vec(l: Signatures, c: Checker) -> Vec<SignatureId> { [SignatureId { ix } for ix in c.run(l.start, l.count)] }
+pub fn IndexInfos.to_vec(l: IndexInfos, c: Checker) -> Vec<IndexInfoId> { [IndexInfoId { ix } for ix in c.run(l.start, l.count)] }
+pub fn Names.to_vec(l: Names, c: Checker) -> Vec<ast.NameId> { [ast.NameId { ix } for ix in c.run(l.start, l.count)] }
+
+/// Go's `types[from:to]`.
+pub fn Types.part(l: Types, from: u32, to: u32) -> Types {
+    assert(from <= to && to <= l.count)
+    Types { start: l.start + from, count: to - from }
+}
+
+/// Go `slices.Contains`.
+pub fn Types.contains(l: Types, c: Checker, t: TypeId) -> bool {
+    for ix in c.run(l.start, l.count) {
+        if ix == t.ix { return true }
+    }
+    false
+}
+
+// The new lists. An empty one is not nil.
+
+pub fn Checker.new_list(mut c: Checker, count: u64) -> u64 {
+    let at = c.take(count + 1)
+    c.words[at] = count.to_u32() | HEADER
+    at + 1
+}
+
+pub fn Checker.new_types(mut c: Checker, items: [TypeId]) -> Types {
+    if items.is_empty() { return Types.EMPTY }
+    let start = c.new_list(items.len())
+    for i in 0..items.len() { c.words[start + i] = items[i].ix }
+    Types { start: start.to_u32(), count: items.len().to_u32() }
+}
+
+pub fn Checker.new_symbols(mut c: Checker, items: [ast.SymbolId]) -> Symbols {
+    if items.is_empty() { return Symbols.EMPTY }
+    let start = c.new_list(items.len())
+    for i in 0..items.len() { c.words[start + i] = items[i].ix }
+    Symbols { start: start.to_u32(), count: items.len().to_u32() }
+}
+
+/// The word before the header is for `Checker.call_signature_count`.
+pub fn Checker.new_signatures(mut c: Checker, items: [SignatureId]) -> Signatures {
+    if items.is_empty() { return Signatures.EMPTY }
+    c.take(1)
+    let start = c.new_list(items.len())
+    for i in 0..items.len() { c.words[start + i] = items[i].ix }
+    Signatures { start: start.to_u32(), count: items.len().to_u32() }
+}
+
+pub fn Checker.new_index_infos(mut c: Checker, items: [IndexInfoId]) -> IndexInfos {
+    if items.is_empty() { return IndexInfos.EMPTY }
+    let start = c.new_list(items.len())
+    for i in 0..items.len() { c.words[start + i] = items[i].ix }
+    IndexInfos { start: start.to_u32(), count: items.len().to_u32() }
+}
+
+pub fn Checker.new_names(mut c: Checker, items: [ast.NameId]) -> Names {
+    let start = c.new_list(items.len())
+    for i in 0..items.len() { c.words[start + i] = items[i].ix }
+    Names { start: start.to_u32(), count: items.len().to_u32() }
+}
+
+/// The word that stores a list in a record. A part of a list has no header of its own, so it is copied.
+@inline(always)
+pub fn Checker.stored(mut c: Checker, start: u32, count: u32) -> u32 {
+    if start == 0 || c.words[start.to_u64() - 1] == count | HEADER { return start }
+    c.stored_copy(start, count)
+}
+
+@cold
+priv fn Checker.stored_copy(mut c: Checker, start: u32, count: u32) -> u32 {
+    if count == 0 { return EMPTY_LIST }
+    let copy = c.new_list(count.to_u64())
+    c.words.copy_within(copy, start.to_u64(), count.to_u64())
+    copy.to_u32()
+}
+
+/// `stored` for signatures, whose lists have one more word.
+pub fn Checker.stored_signatures(mut c: Checker, l: Signatures) -> u32 {
+    if l.start == 0 || c.words[l.start.to_u64() - 1] == l.count | HEADER { return l.start }
+    c.new_signatures(l.to_vec(c)).start
+}
+
+@inline(always)
+pub fn Checker.stored_count(c: Checker, start: u32) -> u32 { if start == 0 { 0 } else { c.words[start.to_u64() - 1] & ~HEADER } }
+
+/// The list that is stored in the word `at` + `offset`.
+@inline(always)
+pub fn Checker.types_word(c: Checker, at: u32, offset: u64) -> Types {
+    let start = c.word(at, offset)
+    Types { start, count: c.stored_count(start) }
+}
+
+@inline(always)
+pub fn Checker.set_types_word(mut c: Checker, at: u32, offset: u64, types: Types) {
+    let word = c.stored(types.start, types.count)
+    c.set_word(at, offset, word)
+}
+
+@inline(always)
+pub fn Checker.symbols_word(c: Checker, at: u32, offset: u64) -> Symbols {
+    let start = c.word(at, offset)
+    Symbols { start, count: c.stored_count(start) }
+}
+
+@inline(always)
+pub fn Checker.set_symbols_word(mut c: Checker, at: u32, offset: u64, symbols: Symbols) {
+    let word = c.stored(symbols.start, symbols.count)
+    c.set_word(at, offset, word)
+}
+
+@inline(always)
+pub fn Checker.signatures_word(c: Checker, at: u32, offset: u64) -> Signatures {
+    let start = c.word(at, offset)
+    Signatures { start, count: c.stored_count(start) }
+}
+
+@inline(always)
+pub fn Checker.set_signatures_word(mut c: Checker, at: u32, offset: u64, signatures: Signatures) {
+    let word = c.stored_signatures(signatures)
+    c.set_word(at, offset, word)
+}
+
+@inline(always)
+pub fn Checker.index_infos_word(c: Checker, at: u32, offset: u64) -> IndexInfos {
+    let start = c.word(at, offset)
+    IndexInfos { start, count: c.stored_count(start) }
+}
+
+@inline(always)
+pub fn Checker.names_word(c: Checker, at: u32, offset: u64) -> Names {
+    let start = c.word(at, offset)
+    Names { start, count: c.stored_count(start) }
+}
+
+@inline(always)
+pub fn Checker.set_index_infos_word(mut c: Checker, at: u32, offset: u64, infos: IndexInfos) {
+    let word = c.stored(infos.start, infos.count)
+    c.set_word(at, offset, word)
+}
+
+@inline(always)
+pub fn Checker.type_word(c: Checker, at: u32, offset: u64) -> Option<TypeId> { TypeId.from_word(c.word(at, offset)) }
+
+@inline(always)
+pub fn Checker.node_word(c: Checker, at: u32, offset: u64) -> Option<ast.NodeId> { ast.NodeId.from_slot(c.word(at, offset)) }
