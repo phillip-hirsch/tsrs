@@ -742,7 +742,7 @@ std.sync.Shared.with(data, { d => o.with_module_specifier_host(d, { host =>
 
 ### Not the same as Go
 
-- Go takes the first link that it finds to a folder, in the order of a map. Here it is the first in the order of the files and their imports, and then of their type references, which is always one of Go's answers.
+- Files below one linked folder can lead to several real folders. Go takes the real folder of the first file that it finds, in the order of a map. Here it is the first in the order of the files and their imports, and then of their type references, which is always one of Go's answers.
 - Patterns that exclude names: more than about 30 groups inside each other, scripts that only Unicode 17 has, and patterns that expand to more than about 2 million steps are refused. The characters that are new in Unicode 17 count as unassigned, in scripts and in categories (`\p{L}`, `\p{Assigned}`), and have only one case, since the package `regex` knows Unicode 16. Go also refuses patterns whose tree is more than 1,000 levels deep.
   The answer is the same for names of any length, but each is first checked for bytes that aren't UTF-8. With `^app/` that is 12 ns for 20 characters and 21 ns for 2,000, where Go takes 24 ns. Only for names of more than about 4,000 characters Go is faster (24 ns for 20,000, here 128), and paths of files are shorter than that.
 - Go stops with "mixed posix and windows paths" or "empty path" on some questions that no program asks. Here they have an answer that nothing checked.
@@ -765,8 +765,8 @@ process with the loaded program. All of them are projects made for this, and non
 | Deep folders, first time | 64 / 5.03 | 19 / 1.88 | 1,124 / 93 | 27 / 16 | 28 / 16 | 50 / 4.26 | 15 / 1.69 | 930 / 86 |
 | Deep folders, again | 64 / 5.04 | 18 / 1.69 | 1,125 / 93 | 27 / 16 | 28 / 16 | 50 / 4.17 | 15 / 1.46 | 930 / 85 |
 
-With many links between folders (150 packages that link to 30 others each) Rust takes 16 s and Blood 0.08 s, since Rust makes each path again for each link. Package names and the links between folders
-were measured only as a part of "first time".
+With many links between folders (150 packages that link to 30 others each) Rust takes 16 s and Blood 0.08 s, since Rust makes each path again for each link. The links between folders were measured
+only as a part of "first time", and package names weren't measured.
 
 ## Tokens at a position, and types from syntax
 

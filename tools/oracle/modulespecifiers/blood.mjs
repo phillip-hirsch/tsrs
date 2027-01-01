@@ -38,9 +38,9 @@ async function askGo(go, file, scenarios) {
 /// Go walks the resolutions in the order of a map, and the first link to a directory names it. So it doesn't always give the same answer. Returns the
 /// projects where Blood gives none of the answers that Go gives in 200 runs.
 async function withoutUnstable(go, file, pairs) {
-    // Patterns have the same answer each time, and their project is long.
-    const arePatterns = pairs.every(({ scenario }) => scenario.requests.every(({ op }) => op === "excluded"));
-    if (arePatterns || pairs.length > 100) return pairs;
+    // Without links the answer is the same each time, and the project with the patterns is long.
+    const haveLinks = pairs.some(({ scenario }) => Object.keys(scenario.symlinks ?? {}).length);
+    if (!haveLinks || pairs.length > 100) return pairs;
     const { kept } = await askGo(go, file, pairs.flatMap(({ scenario }) => Array(200).fill(scenario)));
     return pairs.filter(({ found }, i) => !kept.slice(i * 200, (i + 1) * 200).some(({ expected }) => isDeepStrictEqual(expected, found)));
 }
@@ -62,14 +62,15 @@ async function askBlood(blood, file, scenarios) {
     return answers.map(({ symlinks, results }) => ({ symlinks, results: results.map(({ specifiers, kind, error }) => ({ specifiers, kind, error })) }));
 }
 
-/// Prints the first differences and returns how many requests differ.
+/// Prints the first differences and returns how many there are, at least one for each pair.
 function report(pairs, shown) {
     let [different, printed] = [0, 0];
     for (const { scenario, expected, found } of pairs) {
         let here = 0;
         // The first two of a project are enough to see what is wrong.
         const print = (...lines) => void (different++, ++here < 3 && printed++ < shown && console.log(lines.join("\n")));
-        if (`${expected.symlinks}` !== `${found.symlinks}`) print(`=== ${scenario.name}: links`, `  go:    ${expected.symlinks}`, `  blood: ${found.symlinks}`);
+        const [links, foundLinks] = [expected.symlinks, found.symlinks].map((list) => JSON.stringify(list));
+        if (links !== foundLinks) print(`=== ${scenario.name}: links`, `  go:    ${links}`, `  blood: ${foundLinks}`);
         for (const [j, result] of expected.results.entries()) {
             const [a, b] = [JSON.stringify(result), JSON.stringify(found.results[j])];
             if (a !== b && scenario.requests[j].op === "excluded") {
@@ -77,6 +78,7 @@ function report(pairs, shown) {
                 print(`=== ${JSON.stringify(scenario.requests[j].exclude[at])} on ${JSON.stringify(scenario.requests[j].to)}: go ${result.specifiers[at]}`);
             } else if (a !== b) print(`=== ${scenario.name}: ${JSON.stringify(scenario.requests[j])}`, `  go:    ${a}`, `  blood: ${b}`);
         }
+        if (!here) print(`=== ${scenario.name}: ${expected.results.length} answers of Go, ${found.results.length} of Blood`);
     }
     return different;
 }
