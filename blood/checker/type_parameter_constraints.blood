@@ -1,0 +1,180 @@
+/// The constraints that type parameters have (Go checker.go, from `getConstraintOfType` to
+/// `getEffectiveTypeArgumentAtIndex`).
+namespace checker
+
+pub fn Checker.get_constraint_of_type(mut c: Checker, p: Program, t: TypeId) -> Option<TypeId> {
+    let flags = c.flags(t)
+    if flags & TypeFlags.TypeParameter != 0 { return c.get_constraint_of_type_parameter(p, t) }
+    if flags & TypeFlags.IndexedAccess != 0 { return c.get_constraint_of_indexed_access(p, t) }
+    if flags & TypeFlags.Conditional != 0 { return c.get_constraint_of_conditional_type(p, t) }
+    c.get_base_constraint_of_type(p, t)
+}
+
+pub fn Checker.get_constraint_of_type_parameter(mut c: Checker, p: Program, type_parameter: TypeId) -> Option<TypeId> {
+    if c.has_non_circular_base_constraint(p, type_parameter) { c.get_constraint_from_type_parameter(p, type_parameter) } else { .None }
+}
+
+pub fn Checker.has_non_circular_base_constraint(mut c: Checker, p: Program, t: TypeId) -> bool {
+    let from = c.constraint_walk.len()
+    c.get_resolved_base_constraint(p, t, from) != c.circular_constraint_type
+}
+
+/// This is a worker function. Use get_constraint_of_type_parameter which guards against circular constraints.
+pub fn Checker.get_constraint_from_type_parameter(mut c: Checker, p: Program, t: TypeId) -> Option<TypeId> {
+    if c.flags(t) & TypeFlags.TypeParameter == 0 { return .None }
+    let constraint = c.type_parameter_constraint(t) ?? {
+        let computed = c.compute_constraint_of_type_parameter(p, t) ?? c.no_constraint_type
+        c.set_type_parameter_constraint(t, computed)
+        computed
+    }
+    if constraint == c.no_constraint_type { .None } else { .Some(constraint) }
+}
+
+priv fn Checker.compute_constraint_of_type_parameter(mut c: Checker, p: Program, t: TypeId) -> Option<TypeId> {
+    if c.instantiation_target(t) is .Some(target) {
+        let .Some(constraint) = c.get_constraint_of_type_parameter(p, target) else { return .None }
+        return .Some(c.instantiate_type(p, constraint, c.mapper(t)))
+    }
+    let .Some(declaration) = c.get_constraint_declaration(p, t) else { return c.get_inferred_type_parameter_constraint(p, t, false) }
+    let constraint = c.get_type_from_type_node(p, declaration)
+    if c.flags(constraint) & TypeFlags.Any == 0 || c.is_error_type(constraint) { return .Some(constraint) }
+    // use stringNumberSymbolType as the base constraint for mapped type key constraints (unknown isn't assignable to
+    // that, but `any` was), use unknown otherwise
+    let a = c.at(p)
+    .Some(if a.kind(a.up(a.up(declaration))) == .MappedType { c.string_number_symbol_type } else { c.unknown_type })
+}
+
+pub fn Checker.get_constraint_or_unknown_from_type_parameter(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    c.get_constraint_from_type_parameter(p, t) ?? c.unknown_type
+}
+
+pub fn Checker.get_inferred_type_parameter_constraint(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    omit_type_references: bool,
+) -> Option<TypeId> {
+    let symbol = c.type_symbol(t)
+    if symbol == ast.SymbolId.NONE { return .None }
+    let inferences: Vec<TypeId> = []
+    let declarations = c.at(p).declarations(symbol)
+    for i in 0..declarations.count {
+        let infer_node = c.at(p).up(c.at(p).at(declarations, i))
+        if c.at(p).kind(infer_node) != .InferType { continue }
+        // When an 'infer T' declaration is immediately contained in a type reference node (such as 'Foo<infer T>'), T's
+        // constraint is inferred from the constraint of the corresponding type parameter in 'Foo'. When multiple
+        // 'infer T' declarations are present, we form an intersection of the inferred constraint types.
+        if c.infer_constraint_of_infer_type(p, t, infer_node, omit_type_references) is .Some(constraint) { inferences.push(constraint) }
+    }
+    if inferences.is_empty() { .None } else { .Some(c.get_intersection_type(p, inferences)) }
+}
+
+/// What the place of the one node `infer T` tells about `T`, which is `t`.
+priv fn Checker.infer_constraint_of_infer_type(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    infer_node: ast.NodeId,
+    omit_type_references: bool,
+) -> Option<TypeId> {
+    let a = c.at(p)
+    let child = infer_node
+    let parent = a.up(child)
+    while a.kind(parent) == .ParenthesizedType {
+        child = parent
+        parent = a.up(child)
+    }
+    let is_rest = match a.kind(parent) {
+        .Parameter => a.parameter_declaration_dot_dot_dot_token(parent).is_some()
+        .NamedTupleMember => a.named_tuple_member_dot_dot_dot_token(parent).is_some()
+        .RestType => true
+        _ => false
+    }
+    if is_rest { return .Some(c.create_array_type(c.unknown_type)) }
+    match a.kind(parent) {
+        .TypeReference => if omit_type_references { .None } else { c.infer_constraint_from_type_reference(p, t, parent, child) }
+        .TemplateLiteralTypeSpan => .Some(c.string_type)
+        .TypeParameter => if a.kind(a.up(parent)) == .MappedType { .Some(c.string_number_symbol_type) } else { .None }
+        .MappedType => c.infer_constraint_from_checked_mapped_type(p, parent, infer_node)
+        _ => .None
+    }
+}
+
+priv fn Checker.infer_constraint_from_type_reference(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    reference: ast.NodeId,
+    child: ast.NodeId,
+) -> Option<TypeId> {
+    let type_parameters = c.get_type_parameters_for_type_reference_or_import(p, reference)
+    if type_parameters.is_nil() { return .None }
+    let .Some(index) = c.at(p).view_nodes(c.at(p).type_arguments(reference)).find_index({ ix => ix == child.ix }) else { return .None }
+    if index >= type_parameters.count.to_u64() { return .None }
+    let .Some(declared_constraint) = c.get_constraint_of_type_parameter(p, type_parameters.at(c, index.to_u32())) else { return .None }
+    // Type parameter constraints can reference other type parameters so constraints need to be instantiated. If
+    // instantiation produces the type parameter itself, we discard that inference. For example, in
+    //   type Foo<T extends string, U extends T> = [T, U];
+    //   type Bar<T> = T extends Foo<infer X, infer X> ? Foo<X, X> : T;
+    // the instantiated constraint for U is X, so we discard that inference.
+    let constraint = c.instantiate_type(p, declared_constraint, c.new_deferred_type_mapper(type_parameters, reference))
+    if constraint == t { .None } else { .Some(constraint) }
+}
+
+/// For `{ [P in K]: E } extends { [P in K2]: infer T } ? X : Y`, where `mapped` is the second mapped type: the type `E`
+/// with the constraint `K` for `P`.
+priv fn Checker.infer_constraint_from_checked_mapped_type(
+    mut c: Checker,
+    p: Program,
+    mapped: ast.NodeId,
+    infer_node: ast.NodeId,
+) -> Option<TypeId> {
+    let a = c.at(p)
+    let .Some(element) = a.mapped_type_node_type(mapped) else { return .None }
+    let conditional = a.up(mapped)
+    if a.skip_parentheses(element) != infer_node || a.kind(conditional) != .ConditionalType { return .None }
+    if a.conditional_type_node_extends_type(conditional) != mapped { return .None }
+    let checked = a.conditional_type_node_check_type(conditional)
+    if a.kind(checked) != .MappedType { return .None }
+    let .Some(checked_element) = a.mapped_type_node_type(checked) else { return .None }
+    let type_parameter = a.mapped_type_node_type_parameter(checked)
+    let constraint = a.type_parameter_declaration_constraint(type_parameter)
+    let node_type = c.get_type_from_type_node(p, checked_element)
+    let source = c.get_declared_type_of_type_parameter(c.get_symbol_of_declaration(p, type_parameter))
+    let target = if constraint is .Some(node) { c.get_type_from_type_node(p, node) } else { c.string_number_symbol_type }
+    .Some(c.instantiate_type(p, node_type, c.new_simple_type_mapper(source, target)))
+}
+
+pub fn Checker.get_type_parameters_for_type_reference_or_import(mut c: Checker, p: Program, node: ast.NodeId) -> Types {
+    let t = c.get_type_from_type_node(p, node)
+    if c.is_error_type(t) { return Types.NONE }
+    let symbol = c.resolved_symbol(node)
+    if symbol == ast.SymbolId.NONE { Types.NONE } else { c.get_type_parameters_for_type_and_symbol(p, t, symbol) }
+}
+
+pub fn Checker.get_type_parameters_for_type_and_symbol(
+    c: Checker,
+    p: Program,
+    t: TypeId,
+    symbol: ast.SymbolId,
+) -> Types {
+    if c.is_error_type(t) { return Types.NONE }
+    if c.at(p).symbol_flags(symbol) & ast.SymbolFlags.TypeAlias != 0 {
+        let type_parameters = c.type_alias_links.values[c.type_alias_links.find(symbol.ix)].type_parameters
+        if type_parameters.count != 0 { return type_parameters }
+    }
+    if c.object_flags(t) & ObjectFlags.Reference != 0 { c.local_type_parameters(c.target(t)) } else { Types.NONE }
+}
+
+pub fn Checker.get_effective_type_argument_at_index(
+    mut c: Checker,
+    p: Program,
+    node: ast.NodeId,
+    type_parameters: Types,
+    index: u32,
+) -> TypeId {
+    let a = c.at(p)
+    let type_arguments = a.type_arguments(node)
+    if index < type_arguments.count { return c.get_type_from_type_node(p, a.at(type_arguments, index)) }
+    c.get_effective_type_arguments(p, node, type_parameters).at(c, index)
+}

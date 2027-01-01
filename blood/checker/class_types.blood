@@ -1,0 +1,143 @@
+/// The type that a class or an interface declares, and what a class is called with `new` through (Go checker.go, from
+/// `getBaseTypeVariableOfClass` to `getTypeOfParameter`, and from `getDeclaredTypeOfClassOrInterface` to
+/// `isThislessInterface`).
+namespace checker
+
+pub fn Checker.get_declared_type_of_class_or_interface(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    let links = c.declared_type_links.get(symbol.ix)
+    if c.declared_type_links.values[links].declared_type is .Some(known) { return known }
+    let is_class = c.at(p).symbol_flags(symbol) & ast.SymbolFlags.Class != 0
+    let t = c.new_object_type(if is_class { ObjectFlags.Class } else { ObjectFlags.Interface }, symbol)
+    c.declared_type_links.values[links].declared_type = .Some(t)
+    let outer_type_parameters = c.get_outer_type_parameters_of_class_or_interface(p, symbol)
+    let type_parameters = c.append_local_type_parameters_of_class_or_interface_or_type_alias(p, outer_type_parameters, symbol)
+    // A class or interface is generic if it has type parameters or a "this" type. We always give classes a "this" type
+    // because it is not feasible to analyze all members to determine if the "this" type escapes the class (in
+    // particular, property types inferred from initializers and method return types inferred from return statements are
+    // very hard to exhaustively analyze). We give interfaces a "this" type if we can't definitely determine that they
+    // are free of "this" references.
+    if type_parameters.is_nil() && !is_class && c.is_thisless_interface(p, symbol) { return t }
+    c.add_object_flags(t, ObjectFlags.Reference)
+    let this_type = c.new_type_parameter(symbol)
+    c.set_is_this_type(this_type)
+    c.set_type_parameter_constraint(this_type, t)
+    c.set_this_type(t, this_type)
+    c.set_all_type_parameters(t, c.append_type(type_parameters, this_type))
+    c.set_outer_type_parameter_count(t, outer_type_parameters.count)
+    let type_arguments = c.interface_type_parameters(t)
+    c.set_resolved_type_arguments(t, type_arguments)
+    c.cache.set(CacheKey.of(.Instantiation, t.ix).with_words(c.run(type_arguments.start, type_arguments.count)), t.ix)
+    c.set_target(t, t)
+    t
+}
+
+/// Returns true if the interface given by the symbol is free of "this" references.
+///
+/// Specifically, the result is true if the interface itself contains no references to "this" in its body, if all base
+/// types are interfaces, and if none of the base interfaces have a "this" type.
+priv fn Checker.is_thisless_interface(mut c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    let declarations = c.at(p).declarations(symbol)
+    for i in 0..declarations.count {
+        let a = c.at(p)
+        let declaration = a.at(declarations, i)
+        if a.kind(declaration) != .InterfaceDeclaration { continue }
+        if a.flags(declaration) & ast.NodeFlags.ContainsThis != 0 { return false }
+        let base_type_nodes = a.get_heritage_elements(declaration, .ExtendsKeyword)
+        for at in 0..base_type_nodes.count {
+            let name = c.at(p).get_heritage_clause_element_name(c.at(p).at(base_type_nodes, at))
+            if !c.at(p).is_entity_name(name) && !c.at(p).is_entity_name_expression(name) { continue }
+            let base_symbol = c.resolve_entity_name(p, name, ast.SymbolFlags.Type, .{ ignore_errors: true })
+            if base_symbol == ast.SymbolId.NONE || c.at(p).symbol_flags(base_symbol) & ast.SymbolFlags.Interface == 0 { return false }
+            if c.this_type(c.get_declared_type_of_class_or_interface(p, base_symbol)).is_some() { return false }
+        }
+    }
+    true
+}
+
+pub fn Checker.get_base_type_variable_of_class(mut c: Checker, p: Program, symbol: ast.SymbolId) -> Option<TypeId> {
+    let base_constructor_type = c.get_base_constructor_type_of_class(p, c.get_declared_type_of_class_or_interface(p, symbol))
+    let flags = c.flags(base_constructor_type)
+    if flags & TypeFlags.TypeVariable != 0 { return .Some(base_constructor_type) }
+    if flags & TypeFlags.Intersection == 0 { return .None }
+    let types = c.types(base_constructor_type)
+    for i in 0..types.count { if c.flags(types.at(c, i)) & TypeFlags.TypeVariable != 0 { return .Some(types.at(c, i)) } }
+    .None
+}
+
+/// The base constructor of a class can resolve to
+/// - undefinedType if the class has no extends clause,
+/// - errorType if an error occurred during resolution of the extends expression,
+/// - nullType if the extends expression is the null value,
+/// - anyType if the extends expression has type any, or
+/// - an object type with at least one construct signature.
+pub fn Checker.get_base_constructor_type_of_class(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if c.resolved_base_constructor_type(t) is .Some(known) { return known }
+    let .Some(base_type_node) = c.get_base_type_node_of_class(p, t) else {
+        c.set_resolved_base_constructor_type(t, c.undefined_type)
+        return c.undefined_type
+    }
+    if !c.push_type_resolution(t.ix, .ResolvedBaseConstructorType) { return c.error_type }
+    let expression = core.unwrap(c.at(p).expression(base_type_node))
+    let result = c.check_expression(p, expression)
+    if c.flags(result) & (TypeFlags.Object | TypeFlags.Intersection) != 0 {
+        // Resolving the members of a class requires us to resolve the base class of that class.
+        // We force resolution here such that we catch circularities now.
+        c.resolve_structured_type_members(p, result)
+    }
+    if !c.pop_type_resolution() {
+        let symbol = c.type_symbol(t)
+        let args = [c.symbol_to_string(p, symbol)]
+        let message = diagnostics.X_0_IS_REFERENCED_DIRECTLY_OR_INDIRECTLY_IN_ITS_OWN_BASE_EXPRESSION
+        let _ = c.error(p, c.at(p).value_declaration(symbol), message, args)
+        result = c.error_type
+    } else if c.flags(result) & TypeFlags.Any == 0 && result != c.null_widening_type && !c.is_constructor_type(p, result) {
+        c.report_not_a_constructor(p, expression, result)
+        result = c.error_type
+    }
+    if c.resolved_base_constructor_type(t) is .Some(known) { return known }
+    c.set_resolved_base_constructor_type(t, result)
+    result
+}
+
+priv fn Checker.report_not_a_constructor(mut c: Checker, p: Program, expression: ast.NodeId, t: TypeId) {
+    let args = [c.type_to_string(p, t)]
+    let diagnostic = c.error(p, .Some(expression), diagnostics.TYPE_0_IS_NOT_A_CONSTRUCTOR_FUNCTION_TYPE, args)
+    if c.flags(t) & TypeFlags.TypeParameter == 0 { return }
+    let constructor_return = c.unknown_type
+    if c.get_constraint_from_type_parameter(p, t) is .Some(constraint) {
+        let signatures = c.get_signatures_of_type(p, constraint, .Construct)
+        if signatures.count != 0 { constructor_return = c.get_return_type_of_signature(p, signatures.at(c, 0)) }
+    }
+    let symbol = c.type_symbol(t)
+    let declarations = c.at(p).declarations(symbol)
+    if declarations.count == 0 { return }
+    let related_args = [c.symbol_to_string(p, symbol), c.type_to_string(p, constructor_return)]
+    let message = diagnostics.DID_YOU_MEAN_FOR_0_TO_BE_CONSTRAINED_TO_TYPE_NEW_ARGS_COLON_ANY_1
+    let related = c.create_diagnostic_for_node(p, .Some(c.at(p).at(declarations, 0)), message, related_args)
+    c.diagnostics.add_related_info(diagnostic, move related)
+}
+
+pub fn Checker.is_constructor_type(mut c: Checker, p: Program, t: TypeId) -> bool {
+    if c.get_signatures_of_type(p, t, .Construct).count > 0 { return true }
+    if c.flags(t) & TypeFlags.TypeVariable == 0 { return false }
+    c.get_base_constraint_of_type(p, t) is .Some(constraint) && c.is_mixin_constructor_type(p, constraint)
+}
+
+/// A type is a mixin constructor if it has a single construct signature taking no type parameters and a single rest
+/// parameter of type any[].
+pub fn Checker.is_mixin_constructor_type(mut c: Checker, p: Program, t: TypeId) -> bool {
+    let signatures = c.get_signatures_of_type(p, t, .Construct)
+    if signatures.count != 1 { return false }
+    let s = signatures.at(c, 0)
+    let parameters = c.parameters(s)
+    if c.signature_type_parameters(s).count != 0 || parameters.count != 1 || !c.has_rest_parameter(s) { return false }
+    let parameter_type = c.get_type_of_parameter(p, parameters.at(c, 0))
+    c.is_type_any(parameter_type) || c.get_element_type_of_array_type(p, parameter_type) == .Some(c.any_type)
+}
+
+pub fn Checker.get_type_of_parameter(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    let declaration = c.at(p).value_declaration(symbol)
+    let t = c.get_type_of_symbol(p, symbol)
+    let is_optional = declaration is .Some(node) && (c.at(p).initializer(node).is_some() || c.is_optional_declaration(p, node))
+    c.add_optionality_ex(p, t, .{ is_optional })
+}

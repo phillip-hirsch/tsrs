@@ -1,0 +1,139 @@
+/// The types that destructuring patterns imply (Go checker.go, from `getTypeFromBindingPattern` to
+/// `getTypeFromBindingElement`).
+namespace checker
+
+/// Return the type implied by a binding pattern. This is the type implied purely by the binding pattern itself and
+/// without regard to its context (i.e. without regard any type annotation or initializer associated with the
+/// declaration in which the binding pattern is contained). For example, the implied type of [x, y] is [any, any] and
+/// the implied type of { x, y: z = 1 } is { x: any; y: number; }. The type implied by a binding pattern is used as the
+/// contextual type of an initializer associated with the binding pattern. Also, for a destructuring parameter with no
+/// type annotation or initializer, the type implied by the binding pattern becomes the type of the parameter.
+pub fn Checker.get_type_from_binding_pattern(
+    mut c: Checker,
+    p: Program,
+    pattern: ast.NodeId,
+    options: BindingPatternOptions,
+) -> TypeId {
+    let depth = c.contextual_binding_patterns.len()
+    if options.include_pattern_in_type { c.contextual_binding_patterns.push(pattern) }
+    let is_object = c.at(p).kind(pattern) == .ObjectBindingPattern
+    let result = if is_object {
+        c.get_type_from_object_binding_pattern(p, pattern, options)
+    } else { c.get_type_from_array_binding_pattern(p, pattern, options) }
+    c.contextual_binding_patterns.truncate(depth)
+    result
+}
+
+/// Return the type implied by an object binding pattern
+priv fn Checker.get_type_from_object_binding_pattern(
+    mut c: Checker,
+    p: Program,
+    pattern: ast.NodeId,
+    options: BindingPatternOptions,
+) -> TypeId {
+    let members = c.own.new_symbol_table()
+    let index_infos = IndexInfos.NONE
+    let object_flags = ObjectFlags.ObjectLiteral | ObjectFlags.ContainsObjectOrArrayLiteral
+    let elements = c.at(p).elements(pattern)
+    for i in 0..elements.count {
+        let e = c.at(p).at(elements, i)
+        if c.has_dot_dot_dot_token(p, e) {
+            let string_index_info = c.new_index_info(.{ key_type: c.string_type, value_type: c.any_type })
+            index_infos = c.new_index_infos([string_index_info])
+            continue
+        }
+        let .Some(name) = c.get_property_name_from_binding_element(p, e) else {
+            // do not include computed properties in the implied type
+            object_flags |= ObjectFlags.ObjectLiteralPatternWithComputedProperties
+            continue
+        }
+        let has_initializer = c.at(p).initializer(e).is_some()
+        let symbol = c.new_symbol(ast.SymbolFlags.Property | (if has_initializer { ast.SymbolFlags.Optional } else { 0 }), name.id)
+        let element_type = c.get_type_from_binding_element(p, e, options)
+        c.set_resolved_type_of_symbol(symbol, element_type)
+        c.own.table_set_shared(p.files, members, name, symbol)
+    }
+    let result = c.new_anonymous_type(p, ast.SymbolId.NONE, members, Signatures.NONE, Signatures.NONE, index_infos)
+    c.add_object_flags(result, object_flags)
+    if options.include_pattern_in_type { c.pattern_for_type.set(result.ix, pattern.ix) }
+    result
+}
+
+/// Return the type implied by an array binding pattern
+priv fn Checker.get_type_from_array_binding_pattern(
+    mut c: Checker,
+    p: Program,
+    pattern: ast.NodeId,
+    options: BindingPatternOptions,
+) -> TypeId {
+    let elements = c.at(p).elements(pattern)
+    let has_rest = false
+    if elements.count != 0 {
+        let last_element = c.at(p).at(elements, elements.count - 1)
+        has_rest = c.at(p).kind(last_element) == .BindingElement && c.has_dot_dot_dot_token(p, last_element)
+    }
+    if elements.count == (if has_rest { 1 } else { 0 }) {
+        let any_type = c.any_type
+        return if c.language_version >= core.ScriptTarget.ES2015 { c.create_iterable_type(p, any_type) } else { c.any_array_type }
+    }
+    let element_types: Vec<TypeId> = []
+    let element_infos: Vec<TupleElementInfo> = []
+    let required_count = c.required_element_count(p, elements, has_rest)
+    for i in 0..elements.count {
+        let e = c.at(p).at(elements, i)
+        element_types.push(if c.at(p).name(e) is .None { c.any_type } else { c.get_type_from_binding_element(p, e, options) })
+        let is_rest = has_rest && i == elements.count - 1
+        let flags = if is_rest { ElementFlags.Rest } else if i >= required_count { ElementFlags.Optional } else { ElementFlags.Required }
+        element_infos.push(TupleElementInfo { flags, labeled_declaration: .None })
+    }
+    let result = c.create_tuple_type_ex(p, c.new_types(element_types), element_infos, false)
+    if !options.include_pattern_in_type { return result }
+    let clone = c.clone_type_reference(result)
+    c.pattern_for_type.set(clone.ix, pattern.ix)
+    c.add_object_flags(clone, ObjectFlags.ContainsObjectOrArrayLiteral)
+    clone
+}
+
+/// How many elements an array needs so that each name without a default value gets one.
+priv fn Checker.required_element_count(c: Checker, p: Program, elements: ast.Nodes, has_rest: bool) -> u32 {
+    let count = if has_rest { elements.count - 1 } else { elements.count }
+    while count > 0 {
+        let e = c.at(p).at(elements, count - 1)
+        if c.at(p).name(e).is_some() && !c.has_default_value(p, e) { return count }
+        count -= 1
+    }
+    0
+}
+
+/// Return the type implied by a binding pattern element. This is the type of the initializer of the element if one is
+/// present. Otherwise, if the element is itself a binding pattern, it is the type implied by the binding pattern.
+/// Otherwise, it is the type any.
+pub fn Checker.get_type_from_binding_element(
+    mut c: Checker,
+    p: Program,
+    element: ast.NodeId,
+    options: BindingPatternOptions,
+) -> TypeId {
+    let name = core.unwrap(c.at(p).name(element))
+    let is_pattern = c.at(p).is_binding_pattern(name)
+    if c.at(p).initializer(element).is_some() {
+        // The type implied by a binding pattern is independent of context, so we check the initializer with no
+        // contextual type or, if the element itself is a binding pattern, with the type implied by that binding
+        // pattern.
+        let contextual_type = if is_pattern {
+            c.get_type_from_binding_pattern(p, name, .{ include_pattern_in_type: true })
+        } else { c.unknown_type }
+        let initializer_type = c.check_declaration_initializer(p, element, CheckMode.Normal, .Some(contextual_type))
+        return c.add_optionality(p, c.get_widened_literal_type_for_initializer(p, element, initializer_type))
+    }
+    if is_pattern { return c.get_type_from_binding_pattern(p, name, options) }
+    if options.report_errors && !c.declaration_belongs_to_private_ambient_member(p, element) {
+        let any_type = c.any_type
+        c.report_implicit_any(p, element, any_type, .Normal)
+    }
+    // When we're including the pattern in the type (an indication we're obtaining a contextual type), we use a
+    // non-inferrable any type. Inference will never directly infer this type, but it is possible to infer a type that
+    // contains it, e.g. for a binding pattern like [foo] or { foo }. In such cases, widening of the binding pattern
+    // type substitutes a regular any for the non-inferrable any.
+    if options.include_pattern_in_type { c.non_inferrable_any_type } else { c.any_type }
+}

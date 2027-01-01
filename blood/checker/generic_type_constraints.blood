@@ -1,0 +1,96 @@
+/// The constraints of indexed accesses and conditional types (Go checker.go, from `getConstraintOfIndexedAccess` to
+/// `getConstraintOfDistributiveConditionalType`).
+namespace checker
+
+pub fn Checker.get_constraint_of_indexed_access(mut c: Checker, p: Program, t: TypeId) -> Option<TypeId> {
+    if c.has_non_circular_base_constraint(p, t) { c.get_constraint_from_indexed_access(p, t) } else { .None }
+}
+
+priv fn Checker.get_constraint_from_indexed_access(mut c: Checker, p: Program, t: TypeId) -> Option<TypeId> {
+    // The constraint is cached because it can be expensive to compute (e.g. when the index type is constrained to a
+    // large union) and type relations may request it many times, such as once per constituent of a target union.
+    let constraint = c.resolved_constraint(t) ?? {
+        let computed = c.compute_constraint_from_indexed_access(p, t) ?? c.no_constraint_type
+        c.set_resolved_constraint(t, computed)
+        computed
+    }
+    if constraint == c.no_constraint_type { .None } else { .Some(constraint) }
+}
+
+priv fn Checker.compute_constraint_from_indexed_access(mut c: Checker, p: Program, t: TypeId) -> Option<TypeId> {
+    let (object_type, index_type, access_flags) = (c.object_type(t), c.index_type(t), c.access_flags(t))
+    if c.is_mapped_type_generic_indexed_access(p, t) {
+        // For indexed access types of the form { [P in K]: E }[X], where K is non-generic and X is generic, we
+        // substitute an instantiation of E where P is replaced with X.
+        return .Some(c.substitute_indexed_mapped_type(p, object_type, index_type))
+    }
+    if c.get_simplified_type_or_constraint(p, index_type) is .Some(constraint) && constraint != index_type {
+        let indexed_access = c.get_indexed_access_type_or_undefined(p, object_type, constraint, access_flags, .None, AliasId.NONE)
+        if indexed_access.is_some() { return indexed_access }
+    }
+    if c.get_simplified_type_or_constraint(p, object_type) is .Some(constraint) && constraint != object_type {
+        return c.get_indexed_access_type_or_undefined(p, constraint, index_type, access_flags, .None, AliasId.NONE)
+    }
+    .None
+}
+
+pub fn Checker.get_constraint_of_conditional_type(mut c: Checker, p: Program, t: TypeId) -> Option<TypeId> {
+    if c.has_non_circular_base_constraint(p, t) { .Some(c.get_constraint_from_conditional_type(p, t)) } else { .None }
+}
+
+pub fn Checker.get_constraint_from_conditional_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    c.get_constraint_of_distributive_conditional_type(p, t) ?? c.get_default_constraint_of_conditional_type(p, t)
+}
+
+pub fn Checker.get_default_constraint_of_conditional_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if c.resolved_default_constraint(t) is .Some(known) { return known }
+    // An `any` branch of a conditional type would normally be viral - specifically, without special handling here, a
+    // conditional type with a single branch of type `any` would be assignable to anything, since it's constraint would
+    // simplify to just `any`. This result is _usually_ unwanted - so instead here we elide an `any` branch from the
+    // constraint type, in effect treating `any` like `never` rather than `unknown` in this location.
+    let true_constraint = c.get_inferred_true_type_from_conditional_type(p, t)
+    let false_constraint = c.get_false_type_from_conditional_type(p, t)
+    let constraint = if c.is_type_any(true_constraint) { false_constraint } else if c.is_type_any(false_constraint) {
+        true_constraint
+    } else { c.get_union_type(p, [true_constraint, false_constraint]) }
+    c.set_resolved_default_constraint(t, constraint)
+    constraint
+}
+
+pub fn Checker.get_constraint_of_distributive_conditional_type(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+) -> Option<TypeId> {
+    let constraint = c.resolved_constraint_of_distributive(t) ?? {
+        let computed = c.compute_constraint_of_distributive_conditional_type(p, t) ?? c.no_constraint_type
+        c.set_resolved_constraint_of_distributive(t, computed)
+        computed
+    }
+    if constraint == c.no_constraint_type { .None } else { .Some(constraint) }
+}
+
+/// Check if we have a conditional type of the form 'T extends U ? X : Y', where T is a constrained type parameter. If
+/// so, create an instantiation of the conditional type where T is replaced with its constraint. We do this because if
+/// the constraint is a union type it will be distributed over the conditional type and possibly reduced. For example,
+/// 'T extends undefined ? never : T' removes 'undefined' from T. We skip returning a distributive constraint for a
+/// restrictive instantiation of a conditional type as the constraint for all type params (check type included) have
+/// been replace with `unknown`, which is going to produce even more false positive/negative results than the distribute
+/// constraint already does. Please note: the distributive constraint is a kludge for emulating what a negated type
+/// could to do filter a union - once negated types exist and are applied to the conditional false branch, this
+/// "constraint" likely doesn't need to exist.
+priv fn Checker.compute_constraint_of_distributive_conditional_type(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+) -> Option<TypeId> {
+    let (root, check_type) = (c.root(t), c.check_type(t))
+    if !c.is_distributive(root) || c.cached_type(CacheKey.cached(.RestrictiveInstantiation, t)) == .Some(t) { return .None }
+    let simplified = c.get_simplified_type(p, check_type, false)
+    let constraint: Option<TypeId> = if simplified == check_type { c.get_constraint_of_type(p, check_type) } else { .Some(simplified) }
+    let .Some(checked) = constraint else { return .None }
+    if checked == check_type { return .None }
+    let mapper = c.prepend_type_mapping(c.root_check_type(root), checked, c.mapper(t))
+    let instantiated = c.get_conditional_type_instantiation(p, t, mapper, true, AliasId.NONE)
+    if c.flags(instantiated) & TypeFlags.Never != 0 { .None } else { .Some(instantiated) }
+}

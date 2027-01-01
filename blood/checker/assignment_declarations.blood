@@ -1,0 +1,160 @@
+/// The types of properties that assignments declare, as `this.x = 1` and `exports.x = 1` do (Go checker.go, from
+/// `getWidenedTypeForAssignmentDeclaration` to `isConstructorDeclaredThisProperty`).
+namespace checker
+
+/// Go `thisExpandoKinds` and `thisExpandoLocations`.
+@derive(Copy)
+priv struct ThisExpandoLinks {
+    priv kind: Option<ThisAssignmentDeclarationKind> = .None // nothing until it was asked
+    priv location: Option<ast.NodeId> = .None
+}
+
+pub fn Checker.get_widened_type_for_assignment_declaration(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    let (kind, location) = c.is_constructor_declared_this_property(p, symbol)
+    let declared_type: Option<TypeId> = match kind {
+        .Unset => .None
+        .Typed => .Some(c.get_type_from_type_node(p, core.unwrap(location)))
+        .Constructor => c.get_flow_type_in_constructor(p, symbol, core.unwrap(location))
+        .Method => c.get_type_of_property_in_base_class(p, symbol)
+    }
+    let t = c.get_widened_type(p, declared_type ?? c.get_type_of_assignments(p, symbol, kind == .Method))
+    // report an all-nullable or empty union as an implicit any in JS files
+    if c.at(p).value_declaration(symbol) is .Some(declaration) && c.at(p).is_in_js_file(declaration) {
+        let other_types = c.filter_type(p, t) { mut c, s => c.flags(s) & ~TypeFlags.Nullable != 0 }
+        if other_types == c.never_type {
+            let any_type = c.any_type
+            c.report_implicit_any(p, declaration, any_type, .Normal)
+            return any_type
+        }
+    }
+    t
+}
+
+/// The type in the annotation of a declaration of `symbol`, or else the union of what the declarations assign.
+priv fn Checker.get_type_of_assignments(
+    mut c: Checker,
+    p: Program,
+    symbol: ast.SymbolId,
+    is_in_methods: bool,
+) -> TypeId {
+    let types: Vec<TypeId> = []
+    let declarations = c.at(p).declarations(symbol)
+    for i in 0..declarations.count {
+        let declaration = c.at(p).at(declarations, i)
+        if c.at(p).kind(declaration) == .BinaryExpression && c.at(p).type_node(declaration) is .Some(node) {
+            return c.get_type_from_type_node(p, node)
+        }
+        let .Some(assigned_type) = c.get_assignment_declaration_initializer_type(p, declaration) else { continue }
+        // We ignore initial assignments of undefined to CommonJS exports when there are multiple assignment
+        // declarations
+        let is_ignored = i == 0 && declarations.count != 1 && c.flags(assigned_type) & TypeFlags.Undefined != 0
+            && c.at(p).get_assignment_declaration_kind(declaration) == .ExportsProperty
+        if !is_ignored && !types.contains(assigned_type) { types.push(assigned_type) }
+    }
+    if types.is_empty() { return c.any_type }
+    if is_in_methods && c.strict_null_checks && !types.contains(c.undefined_or_missing_type) { types.push(c.undefined_or_missing_type) }
+    c.get_union_type(p, types)
+}
+
+priv fn Checker.get_assignment_declaration_initializer_type(
+    mut c: Checker,
+    p: Program,
+    node: ast.NodeId,
+) -> Option<TypeId> {
+    let a = c.at(p)
+    if a.kind(node) == .CallExpression { return .Some(c.get_type_from_property_descriptor(p, a.at(a.arguments(node), 2))) }
+    if a.kind(node) != .BinaryExpression { return .None }
+    let (left, right, kind) = (a.binary_expression_left(node), a.binary_expression_right(node), a.get_assignment_declaration_kind(node))
+    let t = if kind == .ModuleExports || kind == .ExportsProperty {
+        c.get_regular_type_of_literal_type(p, c.check_expression_cached(p, c.at(p).get_right_most_assigned_expression(node)))
+    } else {
+        if kind == .ThisProperty && c.contains_same_named_this_property(p, left, right) { return .None }
+        c.check_expression_for_mutable_location(p, right, CheckMode.Normal)
+    }
+    if c.is_empty_array_literal_type(p, t) && !c.has_parent_with_type_annotation(p, c.at(p).symbol(node)) {
+        let any_array_type = c.any_array_type
+        c.report_implicit_any(p, node, any_array_type, .Normal)
+        return .Some(any_array_type)
+    }
+    .Some(t)
+}
+
+/// Return true if the parent symbol of the given assignment declaration symbol has declaration with a type annotation.
+/// For example, returns true for the symbol associated with `f.a` below:
+///
+///     const f: { (): void, a: string[] } = () => {};
+///     f.a = [];
+priv fn Checker.has_parent_with_type_annotation(mut c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    let .Some(function) = a.value_declaration(a.symbol_parent(symbol)) else { return false }
+    if !a.is_function_expression_or_arrow_function(function) { return false }
+    let possibly_annotated_symbol = c.get_symbol_of_node(p, a.up(function))
+    c.at(p).value_declaration(possibly_annotated_symbol) is .Some(declaration) && c.at(p).type_node(declaration).is_some()
+}
+
+priv fn Checker.contains_same_named_this_property(
+    mut c: Checker,
+    p: Program,
+    this_property: ast.NodeId,
+    expression: ast.NodeId,
+) -> bool {
+    if c.is_matching_reference(p, this_property, expression) { return true }
+    if c.at(p).is_function_like(expression) { return false }
+    for child in c.at(p).children_of(expression) { if c.contains_same_named_this_property(p, this_property, child) { return true } }
+    false
+}
+
+priv fn Checker.get_type_from_property_descriptor(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    let object_literal_type = c.check_expression_cached(p, node)
+    if c.get_type_of_property_of_type(p, object_literal_type, c.intern("value")) is .Some(value_type) { return value_type }
+    if c.get_type_of_property_of_type(p, object_literal_type, c.intern("get")) is .Some(getter) {
+        if c.get_single_call_signature(p, getter) is .Some(signature) { return c.get_return_type_of_signature(p, signature) }
+    }
+    if c.get_type_of_property_of_type(p, object_literal_type, c.intern("set")) is .Some(setter) {
+        if c.get_single_call_signature(p, setter) is .Some(signature) { return c.get_type_of_first_parameter_of_signature(p, signature) }
+    }
+    c.any_type
+}
+
+/// A property is considered a constructor declared property when all declaration sites are this.xxx assignments, when
+/// no declaration sites have JSDoc type annotations, and when at least one declaration site is in the body of a class
+/// constructor.
+pub fn Checker.is_constructor_declared_this_property(
+    mut c: Checker,
+    p: Program,
+    symbol: ast.SymbolId,
+) -> (ThisAssignmentDeclarationKind, Option<ast.NodeId>) {
+    let a = c.at(p)
+    if a.value_declaration(symbol) is .Some(declaration) && a.kind(declaration) == .BinaryExpression {
+        let links = c.this_expando_links.get(symbol.ix)
+        let known = c.this_expando_links.values[links]
+        if known.kind is .Some(kind) { return (kind, known.location) }
+        let (kind, location) = c.classify_this_property(p, symbol)
+        c.this_expando_links.values[links] = ThisExpandoLinks { kind: .Some(kind), location }
+        return (kind, location)
+    }
+    (.Unset, .None)
+}
+
+priv fn Checker.classify_this_property(
+    c: Checker,
+    p: Program,
+    symbol: ast.SymbolId) -> (ThisAssignmentDeclarationKind, Option<ast.NodeId>,
+) {
+    let a = c.at(p)
+    let type_annotation: Option<ast.NodeId> = .None
+    for ix in a.view_nodes(a.declarations(symbol)) {
+        let declaration = ast.NodeId { ix }
+        let is_this_property = a.kind(declaration) == .BinaryExpression && a.get_assignment_declaration_kind(declaration) == .ThisProperty
+        if !is_this_property { return (.Unset, .None) }
+        let left = a.binary_expression_left(declaration)
+        if a.kind(left) == .ElementAccessExpression {
+            let argument = a.element_access_expression_argument_expression(left)
+            if !a.is_string_or_numeric_literal_like(argument) { return (.Unset, .None) }
+        }
+        if a.binary_expression_type(declaration) is .Some(node) { type_annotation = .Some(node) }
+    }
+    if type_annotation.is_some() { return (.Typed, type_annotation) }
+    let constructor = c.get_declaring_constructor(p, symbol)
+    (if constructor.is_some() { .Constructor } else { .Method }, constructor)
+}
