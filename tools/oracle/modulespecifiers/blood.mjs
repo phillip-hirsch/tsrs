@@ -40,9 +40,14 @@ async function askGo(go, file, scenarios) {
 async function withoutUnstable(go, file, pairs) {
     // Without links the answer is the same each time, and the project with the patterns is long.
     const haveLinks = pairs.some(({ scenario }) => Object.keys(scenario.symlinks ?? {}).length);
-    if (!haveLinks || pairs.length > 100) return pairs;
-    const { kept } = await askGo(go, file, pairs.flatMap(({ scenario }) => Array(200).fill(scenario)));
-    return pairs.filter(({ found }, i) => !kept.slice(i * 200, (i + 1) * 200).some(({ expected }) => isDeepStrictEqual(expected, found)));
+    if (!haveLinks) return pairs;
+    for (let at = 0; at < pairs.length; at += 100) {
+        const some = pairs.slice(at, at + 100);
+        const { kept } = await askGo(go, file, some.flatMap(({ scenario }) => Array(200).fill(scenario)));
+        const left = some.filter(({ found }, i) => !kept.slice(i * 200, (i + 1) * 200).some(({ expected }) => isDeepStrictEqual(expected, found)));
+        if (left.length) return [...left, ...pairs.slice(at + 100)]; // real differences, so asking for the rest isn't worth the time
+    }
+    return [];
 }
 
 /// Runs Blood. Where it stops, that scenario gets no answer, and a new process goes on after it.

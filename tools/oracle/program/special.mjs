@@ -36,6 +36,19 @@ const linked = (link, compilerOptions, rest = {}) => ({
 });
 const folderLink = { [`${cwd}/node_modules/p1`]: { symlink: "/w/p1" } };
 
+/// A package whose files are links into two folders. One file is found by an import and by a type reference.
+const scattered = (source, types) => ({
+    name: `links of one package into two folders, ${json([source, types])}`,
+    files: {
+        [`${cwd}/tsconfig.json`]: json({ compilerOptions: { module: "esnext", moduleResolution: "bundler", types }, files: ["a.ts"] }),
+        [`${cwd}/a.ts`]: source,
+        [`${cwd}/node_modules/p/index.d.ts`]: { symlink: "/defs/p/index.d.ts" },
+        [`${cwd}/node_modules/p/mod.d.ts`]: { symlink: "/impl/p/mod.d.ts" },
+        "/defs/p/index.d.ts": "export {};\n",
+        "/impl/p/mod.d.ts": "export {};\n",
+    },
+});
+
 /// A library file that is a file of the project, too.
 const library = (name, files, config) => ({ name, files: { ...files, [`${cwd}/tsconfig.json`]: json(config) } });
 const replaced = { [`${cwd}/node_modules/@typescript/lib-es5/index.d.ts`]: "interface Replaced { a: string }\nexport {};\n", [`${cwd}/node_modules/@typescript/lib-es5/package.json`]: json({ name: "@typescript/lib-es5", version: "1.0.0", type: "module" }) };
@@ -94,6 +107,8 @@ export function specialScenarios() {
         "a folder": folderLink,
         "files": { [`${cwd}/node_modules/p1/package.json`]: pkg("p1", "1.0.0", { types: "dist/index.d.ts" }), [`${cwd}/node_modules/p1/dist/index.d.ts`]: { symlink: "/w/p1/dist/index.d.ts" }, [`${cwd}/node_modules/p1/dist/b.d.ts`]: { symlink: "/w/p1/dist/b.d.ts" } },
     })) for (const options of [{}, { preserveSymlinks: false }, { module: "nodenext", moduleResolution: "nodenext" }]) scenarios.push({ name: `links to outputs through ${kind}, ${useSource ? "in an editor, " : ""}${json(options)}`, ...linked(link, options, { useSource }) });
+    const imports = ['import "p";\nimport "p/mod";\n', 'import "p/mod";\nimport "p";\n'], references = ["p", "p/mod"];
+    for (const source of imports) for (const types of [[], ["p"], ["p/mod"]]) for (const name of ["", ...references]) scenarios.push(scattered(`${name && `/// <reference types="${name}" />\n`}${source}`, types));
     for (const order of casings) for (const useSource of [false, true]) scenarios.push(casing(order, useSource));
     const commonjs = { module: "commonjs" };
     for (const compilerOptions of [commonjs, { ...commonjs, types: ["*"] }, { ...commonjs, types: ["node", "gone"] }]) for (const files of [[`${INFERRED}.ts`, "a.ts"], ["a.ts", `${INFERRED}.ts`], ["a.ts"], undefined]) scenarios.push(inferred({ compilerOptions, files }));

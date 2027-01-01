@@ -742,7 +742,7 @@ std.sync.Shared.with(data, { d => o.with_module_specifier_host(d, { host =>
 
 ### Not the same as Go
 
-- Files below one linked folder can lead to several real folders. Go takes the real folder of the first file that it finds, in the order of a map. Here it is the first in the order of the files and their imports, and then of their type references, which is always one of Go's answers.
+- Files below one linked folder can lead to several real folders. Which one counts depends on the order of a map in Go. Here it depends on the order of the files and their imports, and then of their type references, which always gives one of Go's answers.
 - Patterns that exclude names: more than about 30 groups inside each other, scripts that only Unicode 17 has, and patterns that expand to more than about 2 million steps are refused. The characters that are new in Unicode 17 count as unassigned, in scripts and in categories (`\p{L}`, `\p{Assigned}`), and have only one case, since the package `regex` knows Unicode 16. Go also refuses patterns whose tree is more than 1,000 levels deep.
   The answer is the same for names of any length, but each is first checked for bytes that aren't UTF-8. With `^app/` that is 12 ns for 20 characters and 21 ns for 2,000, where Go takes 24 ns. Only for names of more than about 4,000 characters Go is faster (24 ns for 20,000, here 128), and paths of files are shorter than that.
 - Go stops with "mixed posix and windows paths" or "empty path" on some questions that no program asks. Here they have an answer that nothing checked.
