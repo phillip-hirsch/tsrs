@@ -763,7 +763,7 @@ process with the loaded program. All of them are projects made for this, and non
 | Deep folders, first time | 64 / 5.01 | 19 / 1.91 | 1,123 / 93 | 27 / 16 | 28 / 16 | 51 / 4.29 | 15 / 1.66 | 931 / 86 |
 | Deep folders, again | 64 / 4.94 | 18 / 1.73 | 1,125 / 93 | 27 / 16 | 28 / 16 | 51 / 4.22 | 15 / 1.48 | 930 / 85 |
 
-With many links between folders (200 packages that link to each other) Rust takes 16 s and Blood 0.08 s, since Rust makes each path again for each link. Package names and the links between folders
+With many links between folders (150 packages that link to 30 others each) Rust takes 16 s and Blood 0.08 s, since Rust makes each path again for each link. Package names and the links between folders
 were measured only as a part of "first time".
 
 ## Tokens at a position, and types from syntax
