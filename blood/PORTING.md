@@ -63,7 +63,7 @@ repository root:
 - `node tools/oracle/program/blood.mjs` loads programs and compares the files and their order, the texts of `--explainFiles`, what each name in each file leads to, the project references, the package names, the links between folders, and all
   errors that don't need a checker. It takes the scenarios of the test suite, random projects in memory and on the disk, projects with content mappers that run, and edits of one file. Each is loaded
   with one thread and then with four, twice. `--group NAME` runs one group (`commandBaselines`, `caseScenarios`, `withRealLibs`, `edited`, `special`, `random`, `randomOnDisk`, `mappers` or `randomMappers`), `--seed N` and
-  `--count N` choose the random ones, and `--project CONFIG` loads an installed project. Go walks some maps in random order. Where Blood differs, Go runs 100 times more, and one of its answers has to match.
+  `--count N` choose the random ones, and `--project CONFIG` loads an installed project. Go walks some maps in random order. Where Blood differs in fewer than 50 projects, Go runs 100 times more, and one of its answers has to match.
 - `node tools/oracle/contentmapper/blood.mjs` starts content mappers that answer, fail, are slow, send broken messages, print too much or end early, and compares each result and error. It also compares
   random span maps, messages and frames. It takes about a minute and leaves no process behind. `--group NAME` and `--name TEXT` select scenarios.
 
@@ -742,7 +742,7 @@ std.sync.Shared.with(data, { d => o.with_module_specifier_host(d, { host =>
 
 ### Not the same as Go
 
-- Files below one linked folder can lead to several real folders. Which one counts depends on the order of a map in Go. Here it is the order in which Go fills that map: the files with their imports, and then the files with their type references.
+- Files below one linked folder can lead to several real folders. Which one counts depends on the order of a map in Go. Here it is the order of the files in the program: first all files with their imports, and then all files with their type references.
 - Patterns that exclude names: more than about 30 groups inside each other, scripts that only Unicode 17 has, and patterns that expand to more than about 2 million steps are refused. The characters that are new in Unicode 17 count as unassigned, in scripts and in categories (`\p{L}`, `\p{Assigned}`), and have only one case, since the package `regex` knows Unicode 16. Go also refuses patterns whose tree is more than 1,000 levels deep.
   The answer is the same for names of any length, but each is first checked for bytes that aren't UTF-8. With `^app/` that is 12 ns for 20 characters and 21 ns for 2,000, where Go takes 24 ns. Only for names of more than about 4,000 characters Go is faster (24 ns for 20,000, here 128), and paths of files are shorter than that.
 - Go stops with "mixed posix and windows paths" or "empty path" on some questions that no program asks. Here they have an answer that nothing checked.
