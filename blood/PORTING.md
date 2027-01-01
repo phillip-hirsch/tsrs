@@ -147,7 +147,7 @@ code in the program changes. The cause is not known. That is why instructions de
 | `tspath.is_normalized_slashes_relative_path` | `find_byte_opt` | up to +0.67% in the resolver |
 | `tsoptions.find_name` | `std.slice.binary_search_by` | +1.8% on command lines |
 | `program.Loaded.redirect` | `Outcome.Redirected(u32)` | +1% memory for a program of 3,000 files |
-| `spanmap.Place.segment`, -1 before the first segment | an enum with `Inside`, `After` and `BeforeAll`, or an `Option` | +0.6% to +1.9% on spans, and the enum +12% time |
+| `spanmap.Place.segment`, -1 before the first segment | an enum with `Inside`, `After` and `BeforeAll`, or an `Option` | +0.6% to +1.9% on spans. The enum took 12% more time than this form, in the same program |
 | `jsnum.is_canonical` and `sourcemap/mapping_url.blood` | `is_empty()` for `len() == 0`, in both | +0.37% in `oracle.sourcemap bench evaluate`; the functions around them are inlined in another way |
 
 ## Tree
