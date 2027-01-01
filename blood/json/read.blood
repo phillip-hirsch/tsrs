@@ -1,8 +1,8 @@
 /// Reads JSON as Go's `encoding/json/v2` does: strict, except that an object may repeat a name. The functions work on the text and a position, and
-/// expect text that `is_valid_utf8` accepts. They keep nothing, so a caller that wants few members of a file pays little for the rest.
+/// expect valid UTF-8. They keep nothing, so a caller that wants few members of a file pays little for the rest.
 namespace json
 
-/// The text isn't JSON. Go says where and why, but nobody reads that.
+/// The text isn't JSON. `explain` works out what Go says about it.
 @derive(Copy, Eq, Show)
 pub struct SyntaxError {}
 
@@ -24,7 +24,6 @@ pub fn Kind.name(k: Kind) -> str {
 /// Go refuses text that nests arrays and objects deeper than this.
 priv const MAX_DEPTH: u64 = 10000
 
-pub fn is_valid_utf8(text: [u8]) -> bool { std.bytes.is_valid_utf8_range(text, 0, text.len()) }
 
 @inline
 pub fn skip_space(text: [u8], from: u64) -> u64 {
@@ -137,7 +136,7 @@ priv fn read_hex(text: [u8], mut i: u64) -> u32 fails { SyntaxError } {
     if i + 4 > text.len() { fail SyntaxError {} }
     let unit: u32 = 0
     for c in text[i..i + 4] {
-        let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail SyntaxError {} }
+        let .Some(digit) = std.enc.hex_nibble(c) else { fail SyntaxError {} }
         unit = unit * 16 + digit.to_u32()
     }
     i += 4
@@ -244,4 +243,96 @@ priv fn find_duplicate(text: [u8], mut at: u64) -> bool fails { SyntaxError } {
         more = next_element(text, mut at, close)?
     }
     false
+}
+
+@derive(Copy)
+priv enum Integer {
+    Valid(i64)
+    NotAnInteger
+    OutOfRange
+}
+
+/// How Go reads a number of JSON into an integer with `bits` bits (at most 63 if it has no sign). It takes no fraction and no exponent.
+priv fn parse_integer(number: [u8], bits: u32, is_signed: bool) -> Integer {
+    let is_negative = is_signed && number[0] == '-'
+    let digits = if is_negative { number[1..] } else { number }
+    let value: u64 = 0
+    let too_long = false
+    for c in digits {
+        if c < '0' || c > '9' { return .NotAnInteger }
+        if value > 1_000_000_000_000_000_000 { too_long = true } else { value = value * 10 + (c - '0').to_u64() }
+    }
+    let limit = if is_signed { (1u64 << bits - 1) - if is_negative { 0 } else { 1 } } else { (1u64 << bits) - 1 }
+    if too_long || value > limit { return .OutOfRange }
+    .Valid(if is_negative { 0 - value.to_i64() } else { value.to_i64() })
+}
+
+/// `skip_value` and `has_duplicate_names` in one: fails if an object in the value has the same name twice. A large text is read once less that way.
+pub fn skip_unique_value(text: [u8], mut at: u64, depth: u64) fails { SyntaxError } {
+    let kind = kind_at(text, at)?
+    if kind != .Array && kind != .Object {
+        skip_value(text, mut at, depth)?
+        return
+    }
+    enter(depth)?
+    let names: core.ByteMap<()> = core.ByteMap.new()
+    let close: u8 = if kind == .Array { ']' } else { '}' }
+    let more = first_element(text, mut at, close)
+    while more {
+        if kind == .Object {
+            let name: Vec<u8> = []
+            read_string(text, mut at, mut name)?
+            if names.contains(name) { fail SyntaxError {} }
+            names.insert(name, ())
+            expect(text, mut at, ':')?
+        }
+        skip_unique_value(text, mut at, depth + 1)?
+        more = next_element(text, mut at, close)?
+    }
+}
+
+/// Moves `at` over `null`, if that is there.
+pub fn skip_null(text: [u8], mut at: u64) -> bool fails { SyntaxError } {
+    if kind_at(text, at)? != .Null { return false }
+    read_literal(text, mut at, "null")?
+    true
+}
+
+/// Moves `at` over an integer. `null` is 0, as in Go.
+pub fn read_int(text: [u8], mut at: u64, bits: u32, is_signed: bool) -> i64 fails { SyntaxError } {
+    if skip_null(text, mut at)? { return 0 }
+    if kind_at(text, at)? != .Number { fail SyntaxError {} }
+    let start = at
+    skip_number(text, mut at)?
+    match parse_integer(text[start..at], bits, is_signed) { .Valid(value) => value, _ => fail SyntaxError {} }
+}
+
+/// Moves `at` over a string. `null` is empty, as in Go.
+pub fn read_text(text: [u8], mut at: u64) -> Vec<u8> fails { SyntaxError } {
+    let out: Vec<u8> = []
+    if !skip_null(text, mut at)? { read_string(text, mut at, mut out)? }
+    out
+}
+
+/// Moves `at` over the start of an array or object. Says whether there is an element. `null` has none.
+pub fn open(text: [u8], mut at: u64, first: u8, close: u8) -> bool fails { SyntaxError } {
+    if skip_null(text, mut at)? { return false }
+    if text[at] != first { fail SyntaxError {} }
+    first_element(text, mut at, close)
+}
+
+/// Moves `at` over the name of a member and the colon. Returns the place of the name in `names`, or the length of `names`.
+pub fn read_name(text: [u8], mut at: u64, names: [str]) -> u64 fails { SyntaxError } {
+    let start = at
+    let has_escapes = skip_string(text, mut at)?
+    let end = at
+    expect(text, mut at, ':')?
+    if !has_escapes { return place_in(names, text[start + 1..end - 1]) }
+    let name: Vec<u8> = []
+    read_string(text, mut start, mut name)?
+    place_in(names, name)
+}
+
+priv fn place_in(names: [str], name: [u8]) -> u64 {
+    names.find_index({ other => name.eq(other) }) ?? names.len()
 }

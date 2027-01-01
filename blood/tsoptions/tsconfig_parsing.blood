@@ -52,7 +52,7 @@ pub fn ParseConfigHost.is_content_mapper_package_allowed(h: ParseConfigHost, dir
 priv fn parse_own_config_of_json_source_file(source: ConfigSource, fs: vfs.FS, base_path: [u8], config_file_name: [u8], mut errors: Vec<ast.FileDiagnostic>) -> ParsedTsconfig needs { std.os.Libc } {
     let config = OwnConfig {
         active: true,
-        options: ParsedCompilerOptions { options: get_default_compiler_options(config_file_name), unresolved_paths: [] },
+        options: ParsedCompilerOptions { options: get_default_compiler_options(config_file_name) },
         type_acquisition: get_default_type_acquisition(config_file_name),
     }
     let raw = convert_config_file_to_object(Conversion { source, fs, base_path }, mut config, mut errors)
@@ -64,7 +64,7 @@ priv fn parse_own_config_of_json_source_file(source: ConfigSource, fs: vfs.FS, b
     ParsedTsconfig { raw, options: .Some(options), type_acquisition, extended_config_paths, content_mappers_config_file: config_file_name.to_vec() }
 }
 
-/// Go `convertOptionsFromJson`: calls `set` with each option and its value.
+/// Go `convertOptionsFromJson`: each option with its checked value. The caller puts them in place.
 priv fn convert_options_from_json(map: OptionMap, json: Option<view Value>, base_path: [u8], mut errors: Vec<ast.FileDiagnostic>) -> Vec<(CommandLineOption, Value)> {
     let result: Vec<(CommandLineOption, Value)> = []
     // !!! probably should be an error
@@ -88,7 +88,7 @@ priv fn convert_options_from_json(map: OptionMap, json: Option<view Value>, base
 /// Go `parseOwnConfigOfJson`.
 priv fn parse_own_config_of_json(move json: Value, fs: vfs.FS, base_path: [u8], config_file_name: [u8], mut errors: Vec<ast.FileDiagnostic>) -> ParsedTsconfig needs { std.os.Libc } {
     if json.has("excludes") { errors.push(compiler_diagnostic(diagnostics.UNKNOWN_OPTION_EXCLUDES_DID_YOU_MEAN_EXCLUDE, [])) }
-    let options = ParsedCompilerOptions { options: get_default_compiler_options(config_file_name), unresolved_paths: [] }
+    let options = ParsedCompilerOptions { options: get_default_compiler_options(config_file_name) }
     for (option, value) in convert_options_from_json(.Compiler, json.get("compilerOptions"), base_path, mut errors) { options.parse_option(option, value) }
     if config_file_name.len() > 0 { options.options.config_file_path = config_file_name.to_vec() }
     let type_acquisition = get_default_type_acquisition(config_file_name)
@@ -105,7 +105,7 @@ priv fn parse_own_config_of_json(move json: Value, fs: vfs.FS, base_path: [u8], 
 
 /// Go `extendsResult`.
 priv struct ExtendsResult {
-    pub options: ParsedCompilerOptions
+    pub options: ParsedCompilerOptions = ParsedCompilerOptions {}
     pub include: Option<Vec<Value>> = .None
     pub exclude: Option<Vec<Value>> = .None
     pub files: Option<Vec<Value>> = .None
@@ -129,7 +129,7 @@ priv fn parse_config(
     let case_sensitivity = fs.case_sensitivity()
     let resolved_path = case_sensitivity.path_key(if config_file_name.len() > 0 { config_file_name } else { base_path })
     if stack.paths.find_index({ path => path == resolved_path }) is .Some(first) {
-        stack.lowest_circle = std.num.min(stack.lowest_circle, first)
+        stack.lowest_circle = .Some(std.num.min(stack.lowest_circle ?? first, first))
         let circle: Vec<u8> = []
         for path in stack.paths.view_of()[first..] {
             circle.push_bytes(path)
@@ -152,11 +152,11 @@ priv fn parse_config(
     }
 
     stack.paths.push(resolved_path.clone())
-    let result = ExtendsResult { options: ParsedCompilerOptions { options: core.CompilerOptions {}, unresolved_paths: [] } }
+    let result = ExtendsResult {}
     for path in own.extended_config_paths.clone() {
         let extended = get_extended_config(path, fs, mut stack, cache)
         std.sync.Shared.with(extended, { e =>
-            for error in e.errors { errors.push(error.clone()) }
+            errors.append_cloned(e.errors)
             for text in e.texts { add_text(mut own.texts, text.clone()) }
             if source.is_some() {
                 let is_first = own.extended_source_files.is_empty()
@@ -195,21 +195,22 @@ priv fn add_new(mut list: Vec<Vec<u8>>, move item: Vec<u8>) { if !list.contains(
 priv fn ExtendsResult.apply_extended_config(mut result: ExtendsResult, own_raw: Value, extended: ParsedTsconfig, extended_directory: [u8], base_path: [u8], case_sensitivity: tspath.CaseSensitivity) {
     let .Some(options) = extended.options else { return }
     let relative_difference: Vec<u8> = []
-    for i in 0..4 {
-        let name = ["include", "exclude", "files", "contentMappers"][i]
+    for name in ["include", "exclude", "files", "contentMappers"] {
         let .Some(value) = extended.raw.get(name) else { continue }
-        if i < 3 && own_raw.has(name) { continue }
+        if name != "contentMappers" && own_raw.has(name) { continue }
         if value.elements() is .Some(specs) && relative_difference.is_empty() && specs.len() > 0 { relative_difference = tspath.convert_to_relative_path(extended_directory, base_path, case_sensitivity) }
-        let rebased: Option<Vec<Value>> = if value.elements() is .Some(specs) { .Some(rebase_extended_specs(specs, relative_difference)) } else { .None }
-        match i {
-            0 => { if rebased.is_some() { result.include = rebased } }
-            1 => { if rebased.is_some() { result.exclude = rebased } }
-            2 => { if rebased.is_some() { result.files = rebased } }
-            _ => {
-                result.content_mappers = if value.elements() is .Some(mappers) { .Some([rebase_mapper(m, relative_difference) for m in mappers]) } else { .None }
-                result.content_mappers_config_file = extended.content_mappers_config_file.clone()
-                result.content_mapper_source = extended.content_mapper_source.clone()
-            }
+        if name == "contentMappers" {
+            result.content_mappers = if value.elements() is .Some(mappers) { .Some([rebase_mapper(m, relative_difference) for m in mappers]) } else { .None }
+            result.content_mappers_config_file = extended.content_mappers_config_file.clone()
+            result.content_mapper_source = extended.content_mapper_source.clone()
+            continue
+        }
+        let .Some(specs) = value.elements() else { continue }
+        let rebased = rebase_extended_specs(specs, relative_difference)
+        match name {
+            "include" => { result.include = .Some(rebased) }
+            "exclude" => { result.exclude = .Some(rebased) }
+            _ => { result.files = .Some(rebased) }
         }
     }
     if extended.raw.get("compileOnSave") is .Some(.Bool(b)) { result.compile_on_save = b }
@@ -320,10 +321,10 @@ priv fn parse_json_config_file_content_worker(
     let base_path_for_file_names = if config_file_name.len() > 0 { tspath.directory(config_file_name) } else { base_path }
     let errors: Vec<ast.FileDiagnostic> = []
     let source: Option<view ConfigSource> = if own_source is .Some(s) { .Some(s) } else { .None }
-    let stack = ResolutionStack { paths: [], lowest_circle: NO_CIRCLE }
+    let stack = ResolutionStack { paths: [] }
     let parsed_config = parse_config(move json, source, fs, base_path, config_file_name, mut stack, cache, mut errors)
     let parsed_options = core.unwrap(std.mem.take(mut parsed_config.options))
-    merge_parsed_compiler_options(mut parsed_options, ParsedCompilerOptions { options: existing_options.clone(), unresolved_paths: [] }, existing_options_raw)
+    merge_parsed_compiler_options(mut parsed_options, ParsedCompilerOptions { options: existing_options.clone() }, existing_options_raw)
     parsed_options.substitute_config_dir(base_path_for_file_names)
     let ParsedCompilerOptions { options, unresolved_paths: _ } = move parsed_options
     if config_file_name.len() > 0 { options.config_file_path = config_file_name.to_vec() }
@@ -340,7 +341,8 @@ priv fn parse_json_config_file_content_worker(
     let exclude_specs = get_prop_from_raw(raw, "exclude", is_json, "string", mut errors)
     let output_directories: Vec<Value> = []
     if exclude_specs.wrong_value == .NoProp && (options.out_dir.len() > 0 || options.declaration_dir.len() > 0) {
-        for directory in [options.out_dir.view_of(), options.declaration_dir.view_of()] { if directory.len() > 0 { output_directories.push(.String(directory.to_vec())) } }
+        let directories = [options.out_dir.view_of(), options.declaration_dir.view_of()]
+        output_directories = [.String(directory.to_vec()) for directory in directories if directory.len() > 0]
         exclude_specs = PropOfRaw { slice_value: .Some(output_directories.view_of()) }
     }
     let specs = ConfigFileSpecs {}
@@ -386,17 +388,17 @@ priv fn parse_json_config_file_content_worker(
         if get_prop_from_raw(raw, "contentMappers", is_json, "object", mut errors).slice_value is .Some(list) {
             content_mappers = parse_content_mappers(list, host, mapper_source, containing_file, base_path_for_file_names, options, mut errors)
         }
-        if errors.len() > before { if parsed_config.content_mapper_source is .Some(s) { add_text(mut parsed_config.texts, s.clone()) } }
+        if errors.len() > before && parsed_config.content_mapper_source is .Some(s) { add_text(mut parsed_config.texts, s.clone()) }
     }
     let has_content_mappers = content_mappers.is_some()
     let mapper_matcher = contentmapper.FileMatcher.new(content_mappers ?? [], base_path_for_file_names, case_sensitivity)
 
     let (file_names, literal_file_names_len) = get_file_names_from_config_specs(specs, base_path_for_file_names, options, fs, content_mapper_extensions(mapper_matcher.mappers), mapper_matcher)
     if file_names.is_empty() && !raw.has("files") && !raw.has("references") {
-        let texts: Vec<str> = [core.display(config_file_name)]
-        texts.push(specs_text(include_specs))
-        texts.push(specs_text(exclude_specs))
-        errors.push(compiler_diagnostic(diagnostics.NO_INPUTS_WERE_FOUND_IN_CONFIG_FILE_0_SPECIFIED_INCLUDE_PATHS_WERE_1_AND_EXCLUDE_PATHS_WERE_2, texts))
+        errors.push(compiler_diagnostic(
+            diagnostics.NO_INPUTS_WERE_FOUND_IN_CONFIG_FILE_0_SPECIFIED_INCLUDE_PATHS_WERE_1_AND_EXCLUDE_PATHS_WERE_2,
+            [core.display(config_file_name), specs_text(include_specs), specs_text(exclude_specs)],
+        ))
     }
     let project_references = get_project_references(get_prop_from_raw(raw, "references", is_json, "object", mut errors), source, base_path_for_file_names, mut errors)
     let result = ParsedCommandLine.new(options, file_names, project_references, base_path_for_file_names, case_sensitivity)
@@ -418,7 +420,7 @@ priv fn parse_json_config_file_content_worker(
 
 /// Go `getProjectReferences` in `parseJsonConfigFileContentWorker`.
 priv fn get_project_references(references: PropOfRaw, source: Option<view ConfigSource>, base_path: [u8], mut errors: Vec<ast.FileDiagnostic>) -> Option<Vec<core.ProjectReference>> {
-    let .Some(list) = references.slice_value else { return .None }
+    let list = references.slice_value?
     let result: Vec<core.ProjectReference> = []
     for i in 0..list.len() {
         let .Some(reference) = parse_project_reference(list[i]) else { continue }
