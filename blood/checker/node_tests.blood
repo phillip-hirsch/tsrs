@@ -1,0 +1,414 @@
+/// Questions about nodes that only the checker asks (Go utilities.go).
+namespace checker
+
+pub fn Checker.has_readonly_modifier(c: Checker, p: Program, node: ast.NodeId) -> bool { c.at(p).modifier_flags(node) & ast.ModifierFlags.Readonly != 0 }
+
+pub fn Checker.get_assignment_target_kind(c: Checker, p: Program, node: ast.NodeId) -> AssignmentKind {
+    let a = c.at(p)
+    let .Some(target) = a.get_assignment_target(node) else { return .Unset }
+    match a.kind(target) {
+        .BinaryExpression => {
+            let operator = a.kind(a.binary_expression_operator_token(target))
+            if operator == .EqualsToken || ast.is_logical_or_coalescing_assignment_operator(operator) { .Definite } else { .Compound }
+        }
+        .PrefixUnaryExpression | .PostfixUnaryExpression => .Compound
+        .ForInStatement | .ForOfStatement => .Definite
+        _ => core.unreachable()
+    }
+}
+
+pub fn Checker.is_delete_target(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.is_access_expression(node) && a.kind(a.walk_up_parenthesized_expressions(a.up(node))) == .DeleteExpression
+}
+
+pub fn Checker.is_in_compound_like_assignment(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let .Some(target) = a.get_assignment_target(node) else { return false }
+    a.is_assignment_expression(target, true) && c.is_compound_like_assignment(p, target)
+}
+
+pub fn Checker.is_compound_like_assignment(c: Checker, p: Program, assignment: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let right = a.skip_parentheses(a.binary_expression_right(assignment))
+    a.is_binary_expression(right) && is_shift_operator_or_higher(a.kind(a.binary_expression_operator_token(right)))
+}
+
+priv fn is_shift_operator_or_higher(kind: ast.Kind) -> bool {
+    kind is .LessThanLessThanToken
+        | .GreaterThanGreaterThanToken
+        | .GreaterThanGreaterThanGreaterThanToken
+        | .PlusToken
+        | .MinusToken
+        | .AsteriskToken
+        | .SlashToken
+        | .PercentToken
+        | .AsteriskAsteriskToken
+}
+
+/// Whether `node` is the `const` type name of a `const` assertion (`x as const` / `<const>x`), which must not be
+/// resolved as a real name.
+pub fn Checker.is_const_type_reference_name(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.is_identifier(node) && a.is_const_type_reference(a.up(node)) && a.is_assertion_expression(a.up(a.up(node)))
+}
+
+/// Whether `node` is (the root entity name of) the expression of an `export =` / `export default` assignment.
+/// Referencing a namespace or type-only name there is legal, and check_export_assignment decides whether it is an error,
+/// so check_identifier must not report a value-usage error for it.
+pub fn Checker.is_export_assignment_expression_name(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let current = node
+    while a.kind(a.up(current)) is .PropertyAccessExpression | .QualifiedName { current = a.up(current) }
+    a.is_export_assignment(a.up(current)) && a.expression(a.up(current)) == .Some(current)
+}
+
+pub fn Checker.is_type_reference_identifier(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.kind(a.up(a.top_of_qualified_name(node))) == .TypeReference
+}
+
+/// The outermost qualified name that starts with `start`.
+priv fn ast.Ast.top_of_qualified_name<S: ast.TreeStore>(a: ast.Ast<S>, start: ast.NodeId) -> ast.NodeId {
+    let node = start
+    while a.kind(a.up(node)) == .QualifiedName { node = a.up(node) }
+    node
+}
+
+/// TypeScript 1.0 spec (April 2014): 3.6.3
+/// A type query consists of the keyword typeof followed by an expression.
+/// The expression is restricted to a single identifier or a sequence of identifiers separated by periods
+pub fn Checker.is_in_type_query(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let at = node
+    while a.kind(at) is .Identifier | .QualifiedName { at = a.up(at) }
+    a.kind(at) == .TypeQuery
+}
+
+pub fn Checker.is_shorthand_ambient_module_symbol(c: Checker, p: Program, module_symbol: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    // The only kind of module that can be missing a body is a shorthand ambient module.
+    a.value_declaration(module_symbol) is .Some(node) && a.is_module_declaration(node) && a.body(node).is_none()
+}
+
+pub fn Checker.get_alias_declaration_from_name(c: Checker, p: Program, node: ast.NodeId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    let parent = a.up(a.top_of_qualified_name(node))
+    match a.kind(parent) {
+        .ImportClause
+        | .ImportSpecifier
+        | .NamespaceImport
+        | .ExportSpecifier
+        | .ExportAssignment
+        | .ImportEqualsDeclaration
+        | .NamespaceExport => .Some(parent)
+        _ => .None
+    }
+}
+
+pub fn Checker.entity_name_to_string(c: Checker, p: Program, name: ast.NodeId) -> str {
+    let out: Vec<u8> = []
+    push_entity_name(c.at(p), mut out, name)
+    core.display(out)
+}
+
+priv fn push_entity_name(a: ast.Ast<ast.Both>, mut out: Vec<u8>, name: ast.NodeId) {
+    match a.kind(name) {
+        .ThisKeyword => out.push_str("this")
+        .Identifier | .PrivateIdentifier => if a.node_is_synthesized(name) {
+            out.push_bytes(a.bytes(a.text(name)))
+        } else {
+            out.push_bytes(scanner.get_text_of_node(a, name))
+        }
+        .QualifiedName => {
+            push_entity_name(a, mut out, a.qualified_name_left(name))
+            out.push('.')
+            push_entity_name(a, mut out, a.qualified_name_right(name))
+        }
+        .PropertyAccessExpression => {
+            push_entity_name(a, mut out, core.unwrap(a.expression(name)))
+            out.push('.')
+            push_entity_name(a, mut out, core.unwrap(a.name(name)))
+        }
+        .JsxNamespacedName => {
+            push_entity_name(a, mut out, a.jsx_namespaced_name_namespace(name))
+            out.push(':')
+            push_entity_name(a, mut out, core.unwrap(a.name(name)))
+        }
+        _ => core.unreachable()
+    }
+}
+
+pub fn Checker.get_containing_qualified_name_node(c: Checker, p: Program, node: ast.NodeId) -> ast.NodeId { c.at(p).top_of_qualified_name(node) }
+
+pub fn Checker.is_side_effect_import(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let .Some(ancestor) = a.find_ancestor(node) { _, kind => kind == .ImportDeclaration } else { return false }
+    a.import_declaration_import_clause(ancestor).is_none()
+}
+
+pub fn Checker.get_external_module_require_argument(c: Checker, p: Program, node: ast.NodeId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    if a.is_variable_declaration_initialized_to_require(node) { a.first(a.arguments(core.unwrap(a.initializer(node)))) } else { .None }
+}
+
+pub fn Checker.is_syntactic_default(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.is_export_assignment(node) && !a.export_assignment_is_export_equals(node)
+        || a.has_syntactic_modifier(node, ast.ModifierFlags.Default)
+        || a.kind(node) is .ExportSpecifier | .NamespaceExport
+}
+
+pub fn Checker.has_export_assignment_symbol(c: Checker, p: Program, module_symbol: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    a.table_get(a.symbol_exports(module_symbol), a.name_at(ast.NameId.EXPORT_EQUALS)) != ast.SymbolId.NONE
+}
+
+pub fn Checker.is_type_alias(c: Checker, p: Program, node: ast.NodeId) -> bool { c.at(p).kind(node) is .TypeAliasDeclaration | .JSTypeAliasDeclaration }
+
+pub fn Checker.has_dot_dot_dot_token(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    match a.kind(node) {
+        .Parameter => a.parameter_declaration_dot_dot_dot_token(node).is_some()
+        .BindingElement => a.binding_element_dot_dot_dot_token(node).is_some()
+        .NamedTupleMember => a.named_tuple_member_dot_dot_dot_token(node).is_some()
+        .JsxExpression => a.jsx_expression_dot_dot_dot_token(node).is_some()
+        _ => false
+    }
+}
+
+@inline(always)
+pub fn Checker.is_type_any(c: Checker, t: TypeId) -> bool { c.flags(t) & TypeFlags.Any != 0 }
+
+pub fn Checker.is_exclamation_token(c: Checker, p: Program, node: Option<ast.NodeId>) -> bool { node is .Some(token) && c.at(p).kind(token) == .ExclamationToken }
+
+pub fn Checker.is_optional_declaration(c: Checker, p: Program, declaration: ast.NodeId) -> bool { c.at(p).has_question_token(declaration) }
+
+pub fn Checker.is_empty_array_literal(c: Checker, p: Program, expression: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.is_array_literal_expression(expression) && a.elements(expression).is_empty()
+}
+
+pub fn Checker.declaration_belongs_to_private_ambient_member(c: Checker, p: Program, declaration: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let root = a.get_root_declaration(declaration)
+    c.is_private_within_ambient(p, if a.is_parameter_declaration(root) { a.up(root) } else { root })
+}
+
+pub fn Checker.is_private_within_ambient(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    (a.modifier_flags(node) & ast.ModifierFlags.Private != 0 || a.is_private_identifier_class_element_declaration(node))
+        && a.flags(node) & ast.NodeFlags.Ambient != 0
+}
+
+/// Go `isTypeAssertion`: an assertion of any form, in parentheses or not.
+pub fn Checker.is_type_assertion(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.is_assertion_expression(a.skip_parentheses(node))
+}
+
+pub fn Checker.is_object_literal_type(c: Checker, t: TypeId) -> bool { c.object_flags(t) & ObjectFlags.ObjectLiteral != 0 }
+pub fn Checker.is_object_or_array_literal_type(c: Checker, t: TypeId) -> bool { c.object_flags(t) & (ObjectFlags.ObjectLiteral | ObjectFlags.ArrayLiteral) != 0 }
+
+pub fn Checker.is_declaration_readonly(c: Checker, p: Program, declaration: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.get_combined_modifier_flags(declaration) & ast.ModifierFlags.Readonly != 0
+        && !a.is_parameter_property_declaration(declaration, a.up(declaration))
+}
+
+pub fn Checker.is_type_usable_as_property_name(c: Checker, t: TypeId) -> bool { c.flags(t) & TypeFlags.StringOrNumberLiteralOrUnique != 0 }
+
+/// Gets the symbolic name for a member from its type.
+pub fn Checker.get_property_name_from_type(mut c: Checker, p: Program, t: TypeId) -> ast.Name {
+    let flags = c.flags(t)
+    if flags & TypeFlags.StringLiteral != 0 { return c.at(p).name_at(c.string_value(t)) }
+    if flags & TypeFlags.NumberLiteral != 0 { return c.intern(jsnum.spell(c.number_value(t)).bytes()) }
+    assert(flags & TypeFlags.UniqueESSymbol != 0)
+    c.at(p).name_at(c.type_name(t))
+}
+
+pub fn Checker.is_this_property(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.is_access_expression(node) && a.kind(core.unwrap(a.expression(node))) == .ThisKeyword
+}
+
+pub fn Checker.is_valid_es_symbol_declaration(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    match a.kind(node) {
+        .VariableDeclaration => a.is_var_const(node) && a.name(node) is .Some(name) && a.is_identifier(name) && c.is_variable_declaration_in_variable_statement(p, node)
+        .PropertyDeclaration => c.has_readonly_modifier(p, node) && a.has_static_modifier(node)
+        .PropertySignature => c.has_readonly_modifier(p, node)
+        _ => false
+    }
+}
+
+pub fn Checker.is_variable_declaration_in_variable_statement(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.is_variable_declaration_list(a.up(node)) && a.is_variable_statement(a.up(a.up(node)))
+}
+
+pub fn Checker.is_known_symbol(c: Checker, p: Program, symbol: ast.SymbolId) -> bool { c.is_late_bound_name(p, c.at(p).symbol_name(symbol)) }
+
+pub fn Checker.is_late_bound_name(c: Checker, p: Program, name: ast.NameId) -> bool {
+    let bytes = c.at(p).bytes(name)
+    bytes.len() >= 2 && bytes[0] == ast.INTERNAL_SYMBOL_NAME_PREFIX && bytes[1] == '@'
+}
+
+/// A reserved member name consists of the byte 0xFE (which is an invalid UTF-8 encoding) followed by one or more
+/// characters where the first character is not '@' or '#'. The '@' character indicates that the name is denoted by
+/// a well known ES Symbol instance and the '#' character indicates that the name is a PrivateIdentifier.
+pub fn Checker.is_reserved_member_name(c: Checker, p: Program, name: ast.NameId) -> bool {
+    let bytes = c.at(p).bytes(name)
+    bytes.len() >= 2 && bytes[0] == ast.INTERNAL_SYMBOL_NAME_PREFIX && bytes[1] != '@' && bytes[1] != '#'
+}
+
+pub fn Checker.get_containing_class_excluding_class_decorators(c: Checker, p: Program, node: ast.NodeId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    let at = a.up(node)
+    while at != ast.NodeId.NONE && !a.is_class_like(at) && a.kind(at) != .Decorator { at = a.up(at) }
+    if a.kind(at) != .Decorator { return a.get_containing_class(node) }
+    a.get_containing_class(if a.is_class_like(a.up(at)) { a.up(at) } else { at })
+}
+
+pub fn Checker.is_this_type_parameter(c: Checker, t: TypeId) -> bool { c.flags(t) & TypeFlags.TypeParameter != 0 && c.is_this_type(t) }
+
+pub fn Checker.is_class_instance_property(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    if a.is_in_js_file(node) && a.is_binary_expression(node) {
+        let left = a.binary_expression_left(node)
+        return (!a.is_bindable_static_access_expression(left, false) || !a.is_prototype_access(core.unwrap(a.expression(left))))
+            && !a.is_bindable_static_name_expression(left, true)
+    }
+    a.is_class_like(a.up(node)) && a.is_property_declaration(node) && !a.has_accessor_modifier(node)
+}
+
+pub fn Checker.is_this_initialized_object_binding_expression(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    if !(a.kind(node) is .ShorthandPropertyAssignment | .PropertyAssignment) { return false }
+    let assignment = a.up(a.up(node))
+    a.is_binary_expression(assignment)
+        && a.kind(a.binary_expression_operator_token(assignment)) == .EqualsToken
+        && a.kind(a.binary_expression_right(assignment)) == .ThisKeyword
+}
+
+pub fn Checker.is_this_initialized_declaration(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.is_variable_declaration(node) && a.initializer(node) is .Some(initializer) && a.kind(initializer) == .ThisKeyword
+}
+
+pub fn Checker.is_constant_variable(mut c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    c.at(p).symbol_flags(symbol) & ast.SymbolFlags.Variable != 0
+        && c.get_declaration_node_flags_from_symbol(p, symbol) & ast.NodeFlags.Constant != 0
+}
+
+/// Returns true if symbol is a parameter, a catch clause variable, or a mutable local variable
+pub fn Checker.is_parameter_or_mutable_local_variable(c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    let .Some(value_declaration) = a.value_declaration(symbol) else { return false }
+    let declaration = a.get_root_declaration(value_declaration)
+    a.is_parameter_declaration(declaration)
+        || a.is_variable_declaration(declaration)
+            && (a.is_catch_clause(a.up(declaration)) || c.is_mutable_local_variable_declaration(p, declaration))
+}
+
+/// Returns true if symbol is a non-exported and non-global `let` variable
+pub fn Checker.is_mutable_local_variable_declaration(c: Checker, p: Program, declaration: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let list = a.up(declaration)
+    if a.flags(list) & ast.NodeFlags.Let == 0 || a.get_combined_modifier_flags(declaration) & ast.ModifierFlags.Export != 0 { return false }
+    !a.is_variable_statement(a.up(list)) || !a.is_global_source_file(a.up(a.up(list)))
+}
+
+pub fn Checker.is_in_ambient_or_type_node(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.flags(node) & ast.NodeFlags.Ambient != 0
+        || a.find_ancestor(node) { _, kind => kind is .InterfaceDeclaration | .TypeAliasDeclaration | .JSTypeAliasDeclaration | .TypeLiteral }.is_some()
+}
+
+pub fn Checker.is_in_right_side_of_import_or_export_assignment(c: Checker, p: Program, start: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let node = a.top_of_qualified_name(start)
+    let parent = a.up(node)
+    match a.kind(parent) {
+        .ImportEqualsDeclaration => a.import_equals_declaration_module_reference(parent) == node
+        .ExportAssignment => a.expression(parent) == .Some(node)
+        _ => false
+    }
+}
+
+pub fn Checker.is_jsx_intrinsic_tag_name(c: Checker, p: Program, tag_name: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.is_identifier(tag_name) && scanner.is_intrinsic_jsx_name(a.bytes(a.text(tag_name))) || a.is_jsx_namespaced_name(tag_name)
+}
+
+pub fn Checker.is_import_type_qualifier_part(c: Checker, p: Program, start: ast.NodeId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    let node = a.top_of_qualified_name(start)
+    let parent = a.up(node)
+    if a.is_import_type_node(parent) && a.import_type_node_qualifier(parent) == .Some(node) { .Some(parent) } else { .None }
+}
+
+pub fn Checker.is_in_name_of_expression_with_type_arguments_or_heritage_type_reference(c: Checker, p: Program, start: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let node = start
+    while a.kind(a.up(node)) is .PropertyAccessExpression | .QualifiedName { node = a.up(node) }
+    a.kind(a.up(node)) == .ExpressionWithTypeArguments || a.is_name_of_heritage_clause_type_reference(node)
+}
+
+/// The text of `a.b`, or an empty one for an expression that isn't made of names.
+pub fn Checker.try_get_property_access_or_identifier_to_string(mut c: Checker, p: Program, expr: ast.NodeId) -> str {
+    let a = c.at(p)
+    match a.kind(expr) {
+        .PropertyAccessExpression => {
+            let base = c.try_get_property_access_or_identifier_to_string(p, core.unwrap(a.expression(expr)))
+            if base == "" { base } else { "$base.${c.entity_name_to_string(p, core.unwrap(c.at(p).name(expr)))}" }
+        }
+        .ElementAccessExpression => {
+            let argument = a.element_access_expression_argument_expression(expr)
+            let base = c.try_get_property_access_or_identifier_to_string(p, core.unwrap(a.expression(expr)))
+            if base == "" || !c.at(p).is_property_name(argument) { return "" }
+            let name = c.get_property_name_for_property_name_node(p, argument)
+            "$base.${c.display_name(p, name.id)}"
+        }
+        .Identifier => c.display_name(p, a.text(expr))
+        .JsxNamespacedName => c.entity_name_to_string(p, expr)
+        _ => ""
+    }
+}
+
+pub fn Checker.quoted_and_comma_separated(c: Checker, items: [str]) -> str { std.text.join(["'$item'" for item in items], ", ") }
+
+/// Determines whether a did-you-mean error should be a suggestion in an unchecked JS file.
+/// Only applies to unchecked JS files without checkJS, // @ts-check or // @ts-nocheck
+/// It does not suggest when the suggestion:
+/// - Is from a global file that is different from the reference file, or
+/// - (optionally) Is a class, or is a this.x property access expression
+pub fn Checker.is_unchecked_js_suggestion(
+    c: Checker,
+    p: Program,
+    node: Option<ast.NodeId>,
+    suggestion: ast.SymbolId,
+    exclude_classes: bool,
+) -> bool {
+    let .Some(location) = node else { return false }
+    let a = c.at(p)
+    let file = a.get_source_file_of_node(location)
+    let .Some(root) = file else { return false }
+    if !is_plain_js_file(a.file(root), p.options().check_js) { return false }
+    if a.first(a.declarations(suggestion)) is .Some(declaration) {
+        let declaration_file = a.get_source_file_of_node(declaration)
+        if declaration_file is .Some(other) && declaration_file != file && a.is_global_source_file(other) { return false }
+    }
+    if !exclude_classes || !c.has_no_extends_or_decorators(p, suggestion) { return true }
+    let is_class = a.symbol_flags(suggestion) & ast.SymbolFlags.Class != 0
+    !is_class && !(a.is_property_access_expression(location) && c.is_this_property(p, location))
+}
+
+/// As in Go, a class with an `extends` clause or a decorator counts too.
+priv fn Checker.has_no_extends_or_decorators(c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    let .Some(declaration) = a.value_declaration(symbol) else { return true }
+    !a.is_class_like(declaration)
+        || !a.get_heritage_elements(declaration, .ExtendsKeyword).is_empty()
+        || a.has_syntactic_modifier(declaration, ast.ModifierFlags.Decorator)
+}

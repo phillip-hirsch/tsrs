@@ -1,0 +1,282 @@
+/// Relations between types that need no look at their members (Go relater.go). `check_type_related_to` has the rest.
+namespace checker
+
+pub fn Checker.is_type_identical_to(mut c: Checker, p: Program, source: TypeId, target: TypeId) -> bool {
+    c.is_type_related_to(p, source, target, .Identity)
+}
+
+pub fn Checker.compare_types_identical(mut c: Checker, p: Program, source: TypeId, target: TypeId) -> Ternary {
+    Ternary.of(c.is_type_related_to(p, source, target, .Identity))
+}
+
+pub fn Checker.compare_types_assignable_worker(
+    mut c: Checker,
+    p: Program,
+    source: TypeId,
+    target: TypeId,
+    _report_errors: bool,
+) -> Ternary { Ternary.of(c.is_type_related_to(p, source, target, .Assignable)) }
+
+pub fn Checker.compare_types_subtype_of(mut c: Checker, p: Program, source: TypeId, target: TypeId) -> Ternary {
+    Ternary.of(c.is_type_related_to(p, source, target, .Subtype))
+}
+
+pub fn Checker.is_type_assignable_to(mut c: Checker, p: Program, source: TypeId, target: TypeId) -> bool {
+    c.is_type_related_to(p, source, target, .Assignable)
+}
+
+pub fn Checker.is_type_subtype_of(mut c: Checker, p: Program, source: TypeId, target: TypeId) -> bool {
+    c.is_type_related_to(p, source, target, .Subtype)
+}
+
+pub fn Checker.is_type_strict_subtype_of(mut c: Checker, p: Program, source: TypeId, target: TypeId) -> bool {
+    c.is_type_related_to(p, source, target, .StrictSubtype)
+}
+
+pub fn Checker.is_type_related_to(
+    mut c: Checker,
+    p: Program,
+    original_source: TypeId,
+    original_target: TypeId,
+    relation: Relation,
+) -> bool {
+    let source = if c.is_fresh_literal_type(original_source) { c.regular_type(original_source) } else { original_source }
+    let target = if c.is_fresh_literal_type(original_target) { c.regular_type(original_target) } else { original_target }
+    if source == target { return true }
+    let s = c.flags(source)
+    let t = c.flags(target)
+    if relation != .Identity {
+        if relation == .Comparable && t & TypeFlags.Never == 0 && c.is_simple_type_related_to(p, target, source, relation) { return true }
+        if c.is_simple_type_related_to(p, source, target, relation) { return true }
+    } else if (s | t) & (TypeFlags.UnionOrIntersection | TypeFlags.IndexedAccess | TypeFlags.Conditional | TypeFlags.Substitution) == 0 {
+        // We have excluded types that may simplify to other forms, so types must have identical flags
+        if s != t { return false }
+        if s & TypeFlags.Singleton != 0 { return true }
+    }
+    // Go looks here whether the results of the relation have two object types. Only `check_type_related_to` adds results.
+    if (s | t) & TypeFlags.StructuredOrInstantiable == 0 { return false }
+    c.check_type_related_to(p, source, target, relation, .None)
+}
+
+/// This is small enough to be put into its callers, so relating two structured or instantiable types when the target
+/// isn't a union, by far the most common case, fails without a function call.
+@inline(always)
+pub fn Checker.is_simple_type_related_to(mut c: Checker, p: Program, source: TypeId, target: TypeId, relation: Relation) -> bool {
+    let other = c.flags(source) & ~TypeFlags.StructuredOrInstantiable
+        | c.flags(target) & ~(TypeFlags.StructuredOrInstantiable & ~TypeFlags.Union)
+    other != 0 && c.is_simple_type_related_to_worker(p, source, target, relation)
+}
+
+priv fn Checker.is_simple_type_related_to_worker(
+    mut c: Checker,
+    p: Program,
+    source: TypeId,
+    target: TypeId,
+    relation: Relation,
+) -> bool {
+    let s = c.flags(source)
+    let t = c.flags(target)
+    let is_loose = relation is .Assignable | .Comparable
+    // The following two shortcuts produce the same results as the full set of checks below.
+    // Two enum members of the same kind: only the matching value and enum check can apply.
+    if s == t && (s == TypeFlags.NumberLiteral | TypeFlags.EnumLiteral || s == TypeFlags.StringLiteral | TypeFlags.EnumLiteral) {
+        return c.has_same_literal_value(p, source, target) && c.is_enum_type_related_to(p, c.type_symbol(source), c.type_symbol(target))
+    }
+    // Two structured or instantiable types: only the unknown-like union check can apply.
+    if (s | t) & ~TypeFlags.StructuredOrInstantiable == 0 {
+        return t & TypeFlags.Union != 0 && is_loose && c.is_unknown_like_union_type(p, target)
+    }
+    if t & TypeFlags.Any != 0 || s & TypeFlags.Never != 0 || source == c.wildcard_type { return true }
+    if t & TypeFlags.Unknown != 0 && !(relation == .StrictSubtype && s & TypeFlags.Any != 0) { return true }
+    if t & TypeFlags.Never != 0 { return false }
+    if s & TypeFlags.StringLike != 0 && t & TypeFlags.String != 0 { return true }
+    if is_enum_literal(s, TypeFlags.StringLiteral)
+        && is_plain_literal(t, TypeFlags.StringLiteral)
+        && c.has_same_literal_value(p, source, target) { return true }
+    if s & TypeFlags.NumberLike != 0 && t & TypeFlags.Number != 0 { return true }
+    if is_enum_literal(s, TypeFlags.NumberLiteral)
+        && is_plain_literal(t, TypeFlags.NumberLiteral)
+        && c.has_same_literal_value(p, source, target) { return true }
+    if s & TypeFlags.BigIntLike != 0 && t & TypeFlags.BigInt != 0 { return true }
+    if s & TypeFlags.BooleanLike != 0 && t & TypeFlags.Boolean != 0 { return true }
+    if s & TypeFlags.ESSymbolLike != 0 && t & TypeFlags.ESSymbol != 0 { return true }
+    if s & t & TypeFlags.Enum != 0 && c.are_enums_with_same_name(p, source, target) { return true }
+    if s & t & TypeFlags.EnumLiteral != 0 && c.is_enum_literal_related_to(p, source, target) { return true }
+    // In non-strictNullChecks mode, `undefined` and `null` are assignable to anything except `never`.
+    // Since unions and intersections may reduce to `never`, we exclude them here.
+    let takes_null = !c.strict_null_checks && t & TypeFlags.UnionOrIntersection == 0
+    if s & TypeFlags.Undefined != 0 && (takes_null || t & (TypeFlags.Undefined | TypeFlags.Void) != 0) { return true }
+    if s & TypeFlags.Null != 0 && (takes_null || t & TypeFlags.Null != 0) { return true }
+    if s & TypeFlags.Object != 0 && t & TypeFlags.NonPrimitive != 0 {
+        if relation != .StrictSubtype { return true }
+        if !c.is_empty_anonymous_object_type(p, source) || c.object_flags(source) & ObjectFlags.FreshLiteral != 0 { return true }
+    }
+    if !is_loose { return false }
+    if s & TypeFlags.Any != 0 { return true }
+    // Type number is assignable to any computed numeric enum type or any numeric enum literal type, and
+    // a numeric literal type is assignable any computed numeric enum type or any numeric enum literal type
+    // with a matching value. These rules exist such that enums can be used for bit-flag purposes.
+    let is_enum_literal_target = is_enum_literal(t, TypeFlags.NumberLiteral)
+    if s & TypeFlags.Number != 0 && (t & TypeFlags.Enum != 0 || is_enum_literal_target) { return true }
+    if is_plain_literal(s, TypeFlags.NumberLiteral)
+        && (t & TypeFlags.Enum != 0 || is_enum_literal_target && c.has_same_literal_value(p, source, target)) { return true }
+    // Anything is assignable to a union containing undefined, null, and {}
+    c.is_unknown_like_union_type(p, target)
+}
+
+@inline(always)
+priv fn is_enum_literal(flags: u32, kind: u32) -> bool { flags & kind != 0 && flags & TypeFlags.EnumLiteral != 0 }
+
+@inline(always)
+priv fn is_plain_literal(flags: u32, kind: u32) -> bool { flags & kind != 0 && flags & TypeFlags.EnumLiteral == 0 }
+
+priv fn Checker.are_enums_with_same_name(mut c: Checker, p: Program, source: TypeId, target: TypeId) -> bool {
+    let source_symbol = c.type_symbol(source)
+    let target_symbol = c.type_symbol(target)
+    let a = c.at(p)
+    a.same_text(a.symbol_name(source_symbol), a.symbol_name(target_symbol))
+        && c.is_enum_type_related_to(p, source_symbol, target_symbol)
+}
+
+/// For two types that are an enum with several members, or a member of one.
+priv fn Checker.is_enum_literal_related_to(mut c: Checker, p: Program, source: TypeId, target: TypeId) -> bool {
+    let both = c.flags(source) & c.flags(target)
+    let source_symbol = c.type_symbol(source)
+    let target_symbol = c.type_symbol(target)
+    if both & TypeFlags.Union != 0 && c.is_enum_type_related_to(p, source_symbol, target_symbol) { return true }
+    c.flags(source) & TypeFlags.Literal != 0
+        && c.flags(target) & TypeFlags.Literal != 0
+        && c.has_same_literal_value(p, source, target)
+        && c.is_enum_type_related_to(p, source_symbol, target_symbol)
+}
+
+/// Go's `==` for the values of two literal types.
+priv fn Checker.has_same_literal_value(c: Checker, p: Program, t1: TypeId, t2: TypeId) -> bool {
+    match (c.literal_value(t1), c.literal_value(t2)) {
+        (.String(x), .String(y)) => c.at(p).same_text(x, y)
+        (.Number(x), .Number(y)) => x == y
+        (.BigInt(x), .BigInt(y)) => x == y || c.big_ints[x.to_u64()] == c.big_ints[y.to_u64()]
+        (.Boolean(x), .Boolean(y)) => x == y
+        (.Computed, .Computed) => true
+        _ => false
+    }
+}
+
+pub fn Checker.is_enum_type_related_to(mut c: Checker, p: Program, source: ast.SymbolId, target: ast.SymbolId) -> bool {
+    let source_symbol = c.get_enum_of_symbol(p, source)
+    let target_symbol = c.get_enum_of_symbol(p, target)
+    if source_symbol == target_symbol { return true }
+    let a = c.at(p)
+    if !a.same_text(a.symbol_name(source_symbol), a.symbol_name(target_symbol))
+        || a.symbol_flags(source_symbol) & a.symbol_flags(target_symbol) & ast.SymbolFlags.RegularEnum == 0 { return false }
+    let key = CacheKey.of(.EnumRelation, source_symbol.ix).with(target_symbol.ix)
+    let entry = c.cache.get(key)
+    if entry != RelationComparisonResult.None { return entry & RelationComparisonResult.Succeeded != 0 }
+    let related = c.have_same_enum_members(p, source_symbol, target_symbol)
+    c.cache.set(key, if related { RelationComparisonResult.Succeeded } else { RelationComparisonResult.Failed })
+    related
+}
+
+priv fn Checker.get_enum_of_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> ast.SymbolId {
+    if c.at(p).symbol_flags(symbol) & ast.SymbolFlags.EnumMember != 0 { c.get_parent_of_symbol(p, symbol) } else { symbol }
+}
+
+/// Whether the enum `target` has each member of `source`, with the same value as far as the values are known.
+priv fn Checker.have_same_enum_members(mut c: Checker, p: Program, source: ast.SymbolId, target: ast.SymbolId) -> bool {
+    let target_enum_type = c.get_type_of_symbol(p, target)
+    let source_enum_type = c.get_type_of_symbol(p, source)
+    let properties = c.get_properties_of_type(p, source_enum_type)
+    for i in 0..properties.count {
+        let source_property = properties.at(c, i)
+        let a = c.at(p)
+        if a.symbol_flags(source_property) & ast.SymbolFlags.EnumMember == 0 { continue }
+        let name = a.name_at(a.symbol_name(source_property))
+        let target_property = c.get_property_of_type(p, target_enum_type, name)
+        if c.at(p).symbol_flags(target_property) & ast.SymbolFlags.EnumMember == 0 { return false }
+        let source_value = c.get_value_of_enum_member(p, source_property)
+        let target_value = c.get_value_of_enum_member(p, target_property)
+        if !c.are_enum_values_compatible(p, source_value, target_value) { return false }
+    }
+    true
+}
+
+priv fn Checker.get_value_of_enum_member(mut c: Checker, p: Program, symbol: ast.SymbolId) -> Option<evaluator.Value> {
+    let declaration = c.at(p).get_declaration_of_kind(symbol, .EnumMember) ?? core.unreachable()
+    c.get_enum_member_value(p, declaration).value
+}
+
+/// If we have 2 enums with *known* values that differ, they are incompatible. If one of the values is unknown, we may have
+/// an opaque member from an ambient enum declaration, or we were not able to calculate it (which is basically an error).
+/// Either way, we can assume that it's numeric. If the other is a string, we have a mismatch in types.
+priv fn Checker.are_enum_values_compatible(
+    c: Checker,
+    p: Program,
+    source: Option<evaluator.Value>,
+    target: Option<evaluator.Value>,
+) -> bool {
+    let a = c.at(p)
+    match (source, target) {
+        (.None, .None) => true
+        (.Some(known), .None) => known.text(a).is_none()
+        (.None, .Some(known)) => known.text(a).is_none()
+        (.Some(x), .Some(y)) => match (x, y) {
+            (.Number(n), .Number(m)) => n == m
+            _ => if x.text(a) is .Some(s) && y.text(a) is .Some(t) { s == t } else { false }
+        }
+    }
+}
+
+// Recursion identity
+
+pub fn Checker.get_recursion_identity(mut c: Checker, p: Program, t: TypeId) -> RecursionId {
+    let target = c.get_recursion_identity_target(p, t)
+    c.get_recursion_identity_from_target(p, target)
+}
+
+/// The type whose identity counts for `t`. Recursively (a) obtain the target object type of an indexed access (i.e. the T
+/// in T[K]), and (b) unwrap nested homomorphic mapped types and return the deepest target type that has a symbol. The
+/// unwrapping better preserves unique type identities for mapped types applied to explicitly written object literals. For
+/// example in `Mapped<{ x: Mapped<{ x: Mapped<{ x: string }>}>}>`, each of the mapped type applications will have a unique
+/// recursion identity (that of their target object type literal) and thus avoid appearing deeply nested.
+priv fn Checker.get_recursion_identity_target(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if c.flags(t) & TypeFlags.IndexedAccess != 0 { return c.get_recursion_identity_target(p, c.object_type(t)) }
+    if c.object_flags(t) & ObjectFlags.InstantiatedMapped != ObjectFlags.InstantiatedMapped { return t }
+    let target = c.get_modifiers_type_from_mapped_type(p, t)
+    let has_symbol = c.type_symbol(target) != ast.SymbolId.NONE
+        || c.flags(target) & TypeFlags.Intersection != 0
+            && (c.some_of(c.types(target)) { mut c, t => c.type_symbol(t) != ast.SymbolId.NONE })
+    if has_symbol { c.get_recursion_identity_target(p, target) } else { t }
+}
+
+/// The recursion identity of a type is an object identity that is shared among multiple instantiations of the type.
+/// We track recursion identities in order to identify deeply nested and possibly infinite type instantiations with
+/// the same origin. For example, when type parameters are in scope in an object type such as { x: T }, all
+/// instantiations of that type have the same recursion identity. The default recursion identity is the object
+/// identity of the type, meaning that every type is unique. Generally, types with constituents that could circularly
+/// reference the type have a recursion identity that differs from the object identity.
+priv fn Checker.get_recursion_identity_from_target(c: Checker, p: Program, t: TypeId) -> RecursionId {
+    let flags = c.flags(t)
+    let object_flags = c.object_flags(t)
+    let symbol = c.type_symbol(t)
+    // Object and array literals are known not to contain recursive references and don't need a recursion identity.
+    if flags & TypeFlags.Object != 0 && !c.is_object_or_array_literal_type(t) {
+        // Deferred type references are tracked through their associated AST node. This gives us finer granularity than using
+        // their associated target because each manifest type reference has a unique AST node.
+        if object_flags & ObjectFlags.Reference != 0 { if c.type_node(t) is .Some(node) { return .Node(node) } }
+        // We track object types that have a symbol by that symbol (representing the origin of the type), but exclude the
+        // static sides of classes (since they share their symbols with the instance sides) and type references that
+        // originate in resolution of AST type nodes (since such type nodes cannot be the source of generative recursion
+        // without first being instantiated).
+        let is_from_type_node = object_flags & ObjectFlags.FromTypeNode != 0
+        if symbol != ast.SymbolId.NONE
+            && !(object_flags & ObjectFlags.Anonymous != 0 && c.at(p).symbol_flags(symbol) & ast.SymbolFlags.Class != 0)
+            && !is_from_type_node { return .Symbol(symbol) }
+        if c.is_tuple_type(t) && !is_from_type_node { return .Type(c.target(t)) }
+    }
+    // We use the symbol of the type parameter such that all "fresh" instantiations of that type parameter
+    // have the same recursion identity.
+    if flags & TypeFlags.TypeParameter != 0 && symbol != ast.SymbolId.NONE { return .Symbol(symbol) }
+    // The root object represents the origin of the conditional type
+    if flags & TypeFlags.Conditional != 0 { return .Node(c.root_node(c.root(t))) }
+    .Type(t)
+}

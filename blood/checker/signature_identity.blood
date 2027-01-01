@@ -1,0 +1,167 @@
+/// Whether signatures are the same, and the one of a union made of those that are (Go relater.go).
+namespace checker
+
+/// Go's nil is an empty list.
+pub fn Checker.find_matching_signatures(
+    mut c: Checker,
+    p: Program,
+    signature_lists: [Signatures],
+    signature: SignatureId,
+    list_index: u64,
+) -> Vec<SignatureId> {
+    if c.signature_type_parameters(signature).count != 0 {
+        // We require an exact match for generic signatures, so we only return signatures from the first
+        // signature list and only if they have exact matches in the other signature lists.
+        if list_index > 0 { return [] }
+        for i in 1..signature_lists.len() { if c.find_matching_signature(p, signature_lists[i], signature, .{}).is_none() { return [] } }
+        return [signature]
+    }
+    let result: Vec<SignatureId> = []
+    for i in 0..signature_lists.len() {
+        // Allow matching non-generic signatures to have excess parameters (as a fallback if exact parameter match is not
+        // found) and different return types. Prefer matching this types if possible.
+        let match_: Option<SignatureId> = .Some(signature)
+        if i != list_index {
+            match_ = c.find_matching_signature(p, signature_lists[i], signature, .{ ignore_return_types: true })
+            if match_.is_none() {
+                match_ = c.find_matching_signature(p, signature_lists[i], signature, .{ partial_match: true, ignore_return_types: true })
+            }
+        }
+        let .Some(found) = match_ else { return [] }
+        if !result.contains(found) { result.push(found) }
+    }
+    result
+}
+
+pub fn Checker.find_matching_signature(
+    mut c: Checker,
+    p: Program,
+    signature_list: Signatures,
+    signature: SignatureId,
+    looseness: SignatureLooseness,
+) -> Option<SignatureId> {
+    for i in 0..signature_list.count {
+        let s = signature_list.at(c, i)
+        let related = if looseness.partial_match {
+            c.compare_signatures_identical(p, s, signature, looseness, { mut c, s, t => c.compare_types_subtype_of(p, s, t) })
+        } else { c.compare_signatures_identical(p, s, signature, looseness, { mut c, s, t => c.compare_types_identical(p, s, t) }) }
+        if related != .False { return .Some(s) }
+    }
+    .None
+}
+
+/// See `signature_related_to`.
+pub fn Checker.compare_signatures_identical(
+    mut c: Checker,
+    p: Program,
+    source: SignatureId,
+    target: SignatureId,
+    looseness: SignatureLooseness,
+    compare_types: (mut Checker, TypeId, TypeId) -> Ternary,
+) -> Ternary {
+    if source == target { return .True }
+    if !c.is_matching_signature(p, source, target, looseness.partial_match) { return .False }
+    // Check that the two signatures have the same number of type parameters.
+    let source_parameters = c.signature_type_parameters(source)
+    let target_parameters = c.signature_type_parameters(target)
+    if source_parameters.count != target_parameters.count { return .False }
+    // Check that type parameter constraints and defaults match. If they do, instantiate the source
+    // signature with the type parameters of the target signature and continue the comparison.
+    let compared = source
+    if target_parameters.count != 0 {
+        let mapper = c.new_type_mapper(source_parameters, target_parameters)
+        for i in 0..target_parameters.count {
+            let s = source_parameters.at(c, i)
+            let t = target_parameters.at(c, i)
+            if s == t { continue }
+            let source_constraint = c.get_constraint_or_unknown_from_type_parameter(p, s)
+            let mapped_constraint = c.instantiate_type(p, source_constraint, mapper)
+            let target_constraint = c.get_constraint_or_unknown_from_type_parameter(p, t)
+            if compare_types(mut c, mapped_constraint, target_constraint) == .False { return .False }
+            let source_default = c.get_default_or_unknown_from_type_parameter(p, s)
+            let mapped_default = c.instantiate_type(p, source_default, mapper)
+            let target_default = c.get_default_or_unknown_from_type_parameter(p, t)
+            if compare_types(mut c, mapped_default, target_default) == .False { return .False }
+        }
+        compared = c.instantiate_signature_ex(p, source, mapper, true)
+    }
+    let result: Ternary = .True
+    if !looseness.ignore_this_types {
+        if c.get_this_type_of_signature(p, compared) is .Some(source_this_type) {
+            if c.get_this_type_of_signature(p, target) is .Some(target_this_type) {
+                let related = compare_types(mut c, source_this_type, target_this_type)
+                if related == .False { return .False }
+                result = result.and(related)
+            }
+        }
+    }
+    for i in 0..c.get_parameter_count(p, target) {
+        let s = c.get_type_at_position(p, compared, i)
+        let t = c.get_type_at_position(p, target, i)
+        let related = compare_types(mut c, t, s)
+        if related == .False { return .False }
+        result = result.and(related)
+    }
+    if looseness.ignore_return_types { return result }
+    let source_predicate = c.get_type_predicate_of_signature(p, compared)
+    let target_predicate = c.get_type_predicate_of_signature(p, target)
+    if source_predicate.is_some() || target_predicate.is_some() {
+        return result.and(c.compare_type_predicates_identical(source_predicate, target_predicate, compare_types))
+    }
+    let source_return_type = c.get_return_type_of_signature(p, compared)
+    let target_return_type = c.get_return_type_of_signature(p, target)
+    result.and(compare_types(mut c, source_return_type, target_return_type))
+}
+
+pub fn Checker.is_matching_signature(
+    mut c: Checker,
+    p: Program,
+    source: SignatureId,
+    target: SignatureId,
+    partial_match: bool,
+) -> bool {
+    let source_parameter_count = c.get_parameter_count(p, source)
+    let target_parameter_count = c.get_parameter_count(p, target)
+    let source_min_argument_count = c.get_min_argument_count(p, source)
+    let target_min_argument_count = c.get_min_argument_count(p, target)
+    let source_has_rest_parameter = c.has_effective_rest_parameter(p, source)
+    let target_has_rest_parameter = c.has_effective_rest_parameter(p, target)
+    // A source signature matches a target signature if the two signatures have the same number of required,
+    // optional, and rest parameters.
+    if source_parameter_count == target_parameter_count
+        && source_min_argument_count == target_min_argument_count
+        && source_has_rest_parameter == target_has_rest_parameter { return true }
+    // A source signature partially matches a target signature if the target signature has no fewer required
+    // parameters
+    partial_match && source_min_argument_count <= target_min_argument_count
+}
+
+pub fn Checker.compare_type_parameters_identical(mut c: Checker, p: Program, source_params: Types, target_params: Types) -> bool {
+    if source_params.count != target_params.count { return false }
+    let mapper = c.new_type_mapper(target_params, source_params)
+    for i in 0..source_params.count {
+        let source = source_params.at(c, i)
+        let target = target_params.at(c, i)
+        if source == target { continue }
+        // We instantiate the target type parameter constraints into the source types so we can recognize
+        // `<T, U extends T>` as the same as `<A, B extends A>`
+        let source_constraint = c.get_constraint_from_type_parameter(p, source) ?? c.unknown_type
+        let target_constraint = c.get_constraint_from_type_parameter(p, target) ?? c.unknown_type
+        let mapped = c.instantiate_type(p, target_constraint, mapper)
+        if !c.is_type_identical_to(p, source_constraint, mapped) { return false }
+        // We don't compare defaults - we just use the type parameter defaults from the first signature that seems to match.
+        // It might make sense to combine these defaults in the future, but doing so intelligently requires knowing
+        // if the parameter is used covariantly or contravariantly (so we intersect if it's used like a parameter or
+        // union if used like a return type) and, since it's just an inference _default_, just picking one arbitrarily
+        // works OK.
+    }
+    true
+}
+
+pub fn Checker.create_union_signature(mut c: Checker, sig: SignatureId, union_signatures: [SignatureId]) -> SignatureId {
+    let result = c.clone_signature(sig)
+    let signatures = c.new_signatures(union_signatures)
+    c.set_composite(result, .Some(Composite { signatures, is_union: true }))
+    c.clear_signature_target(result)
+    result
+}

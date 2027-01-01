@@ -1,0 +1,282 @@
+/// The parameters of signatures by position, where a rest parameter with a tuple type counts as several (Go relater.go).
+namespace checker
+
+/// The type of the rest parameter of a signature, if it has one.
+priv fn Checker.get_type_of_rest_parameter(mut c: Checker, p: Program, signature: SignatureId) -> Option<TypeId> {
+    if !c.has_rest_parameter(signature) { return .None }
+    let parameters = c.parameters(signature)
+    .Some(c.get_type_of_symbol(p, parameters.at(c, parameters.count - 1)))
+}
+
+/// The number of parameters before the rest parameter.
+@inline(always)
+priv fn Checker.plain_parameter_count(c: Checker, signature: SignatureId) -> u32 {
+    c.parameters(signature).count - if c.has_rest_parameter(signature) { 1 } else { 0 }
+}
+
+/// Whether a tuple type has an element that stands for any number of them.
+@inline(always)
+priv fn Checker.has_variable_element(c: Checker, tuple: TypeId) -> bool {
+    c.combined_flags(c.target(tuple)) & ElementFlags.Variable != 0
+}
+
+/// The number of parameters in a signature. The rest parameter, if present, counts as one parameter. For example, the
+/// parameter count of (x: number, y: number, ...z: string[]) is 3 and the parameter count of
+/// (x: number, ...args: [number, ...string[], boolean])) is also 3. In the latter example, the effective rest type is
+/// [...string[], boolean].
+pub fn Checker.get_parameter_count(mut c: Checker, p: Program, signature: SignatureId) -> u32 {
+    let length = c.parameters(signature).count
+    let .Some(rest_type) = c.get_type_of_rest_parameter(p, signature) else { return length }
+    if !c.is_tuple_type(rest_type) { return length }
+    length + c.fixed_length(c.target(rest_type)) - if c.has_variable_element(rest_type) { 0 } else { 1 }
+}
+
+pub fn Checker.get_min_argument_count(mut c: Checker, p: Program, signature: SignatureId) -> u32 {
+    c.get_min_argument_count_ex(p, signature, MinArgumentCountFlags.None)
+}
+
+pub fn Checker.get_min_argument_count_ex(mut c: Checker, p: Program, signature: SignatureId, flags: u32) -> u32 {
+    let void_is_non_optional = flags & MinArgumentCountFlags.VoidIsNonOptional != 0
+    if !void_is_non_optional { if c.resolved_min_argument_count(signature) is .Some(known) { return known } }
+    let required = c.required_count_with_tuple(p, signature)
+    if required.is_none() && flags & MinArgumentCountFlags.StrongArityForUntypedJS == 0
+        && c.signature_flags(signature) & SignatureFlags.IsUntypedSignatureInJSFile != 0 { return 0 }
+    let min_argument_count = required ?? c.min_argument_count(signature)
+    if void_is_non_optional { return min_argument_count }
+    while min_argument_count > 0 {
+        let t = c.get_type_at_position(p, signature, min_argument_count - 1)
+        if !c.some_type(t, { mut c, t => c.flags(t) & TypeFlags.Void != 0 }) { break }
+        min_argument_count -= 1
+    }
+    c.set_resolved_min_argument_count(signature, min_argument_count)
+    min_argument_count
+}
+
+/// The number of required parameters if the rest parameter has a tuple type with required elements at its start.
+priv fn Checker.required_count_with_tuple(mut c: Checker, p: Program, signature: SignatureId) -> Option<u32> {
+    let .Some(rest_type) = c.get_type_of_rest_parameter(p, signature) else { return .None }
+    if !c.is_tuple_type(rest_type) { return .None }
+    let target = c.target(rest_type)
+    let required = for i in 0..c.element_count(target) {
+        if c.element_flags(target, i) & ElementFlags.Required == 0 { break i }
+    } else { c.fixed_length(target) }
+    if required > 0 { .Some(c.parameters(signature).count - 1 + required) } else { .None }
+}
+
+pub fn Checker.has_effective_rest_parameter(mut c: Checker, p: Program, signature: SignatureId) -> bool {
+    let .Some(rest_type) = c.get_type_of_rest_parameter(p, signature) else { return false }
+    !c.is_tuple_type(rest_type) || c.has_variable_element(rest_type)
+}
+
+pub fn Checker.get_type_at_position(mut c: Checker, p: Program, signature: SignatureId, pos: u32) -> TypeId {
+    c.try_get_type_at_position(p, signature, pos) ?? c.any_type
+}
+
+pub fn Checker.try_get_type_at_position(mut c: Checker, p: Program, signature: SignatureId, pos: u32) -> Option<TypeId> {
+    let param_count = c.plain_parameter_count(signature)
+    if pos < param_count { return .Some(c.get_type_of_parameter(p, c.parameters(signature).at(c, pos))) }
+    // We want to return the value undefined for an out of bounds parameter position, so we need to check bounds here
+    // before calling get_indexed_access_type (which otherwise would return the type 'undefined').
+    let .Some(rest_type) = c.get_type_of_rest_parameter(p, signature) else { return .None }
+    let index = pos - param_count
+    if c.is_tuple_type(rest_type) && !c.has_variable_element(rest_type) && index >= c.fixed_length(c.target(rest_type)) { return .None }
+    let index_type = c.get_number_literal_type(index.to_f64())
+    .Some(c.get_indexed_access_type(p, rest_type, index_type))
+}
+
+pub fn Checker.get_rest_type_at_position(mut c: Checker, p: Program, source: SignatureId, pos: u32, readonly: bool) -> TypeId {
+    let parameter_count = c.get_parameter_count(p, source)
+    let min_argument_count = c.get_min_argument_count(p, source)
+    let rest_type = c.get_effective_rest_type(p, source)
+    if rest_type is .Some(rest) && pos + 1 >= parameter_count {
+        if pos + 1 == parameter_count { return rest }
+        let number_type = c.number_type
+        let element_type = c.get_indexed_access_type(p, rest, number_type)
+        return c.create_array_type(element_type)
+    }
+    if parameter_count <= pos { return c.create_tuple_type_ex(p, Types.NONE, [], readonly) }
+    let types: Vec<TypeId> = []
+    let infos: Vec<TupleElementInfo> = []
+    for i in pos..parameter_count {
+        let flags = if i < min_argument_count { ElementFlags.Required } else { ElementFlags.Optional }
+        if rest_type is .Some(rest) && i == parameter_count - 1 {
+            types.push(rest)
+            flags = ElementFlags.Variadic
+        } else { types.push(c.get_type_at_position(p, source, i)) }
+        infos.push(TupleElementInfo { flags, labeled_declaration: c.get_nameable_declaration_at_position(p, source, i) })
+    }
+    let element_types = c.new_types(types)
+    c.create_tuple_type_ex(p, element_types, infos, readonly)
+}
+
+pub fn Checker.get_nameable_declaration_at_position(
+    mut c: Checker,
+    p: Program,
+    signature: SignatureId,
+    pos: u32,
+) -> Option<ast.NodeId> {
+    let param_count = c.plain_parameter_count(signature)
+    if pos < param_count { return c.get_label_declaration(p, c.parameters(signature).at(c, pos)) }
+    let .Some(rest_type) = c.get_type_of_rest_parameter(p, signature) else { return .None }
+    if !c.is_tuple_type(rest_type) { return c.get_label_declaration(p, c.parameters(signature).at(c, param_count)) }
+    let target = c.target(rest_type)
+    let index = pos - param_count
+    if index < c.element_count(target) { c.element_info(target, index).labeled_declaration } else { .None }
+}
+
+/// The declaration of a parameter if its name can be the label of a tuple element.
+priv fn Checker.get_label_declaration(c: Checker, p: Program, parameter: ast.SymbolId) -> Option<ast.NodeId> {
+    let .Some(declaration) = c.at(p).value_declaration(parameter) else { return .None }
+    if c.is_valid_declaration_for_tuple_label(p, declaration) { .Some(declaration) } else { .None }
+}
+
+priv fn Checker.is_valid_declaration_for_tuple_label(c: Checker, p: Program, d: ast.NodeId) -> bool {
+    let a = c.at(p)
+    if a.is_named_tuple_member(d) { return true }
+    if !a.is_parameter_declaration(d) { return false }
+    if a.name(d) is .Some(name) { a.kind(name) == .Identifier } else { false }
+}
+
+pub fn Checker.get_effective_rest_type(mut c: Checker, p: Program, signature: SignatureId) -> Option<TypeId> {
+    let .Some(rest_type) = c.get_type_of_rest_parameter(p, signature) else { return .None }
+    if !c.is_tuple_type(rest_type) { return .Some(if c.is_type_any(rest_type) { c.any_array_type } else { rest_type }) }
+    if !c.has_variable_element(rest_type) { return .None }
+    .Some(c.slice_tuple_type(p, rest_type, c.fixed_length(c.target(rest_type)), 0))
+}
+
+pub fn Checker.slice_tuple_type(mut c: Checker, p: Program, t: TypeId, index: u32, end_skip_count: u32) -> TypeId {
+    let target = c.target(t)
+    let end_index = c.get_type_reference_arity(t).saturating_sub(end_skip_count)
+    if index > c.fixed_length(target) { if c.get_rest_array_type_of_tuple_type(p, t) is .Some(rest) { return rest } }
+    if index > c.fixed_length(target) || index >= end_index { return c.create_tuple_type_ex(p, Types.NONE, [], false) }
+    let element_types = c.get_type_arguments(p, t).part(index, end_index)
+    let infos = [c.element_info(target, i) for i in index..end_index]
+    c.create_tuple_type_ex(p, element_types, infos, false)
+}
+
+pub fn Checker.get_known_keys_of_tuple_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let target = c.target(t)
+    let keys: Vec<TypeId> = []
+    for i in 0..c.fixed_length(target) {
+        let name = c.intern("${i}")
+        keys.push(c.get_string_literal_type(p, name))
+    }
+    let array_type = if c.is_readonly(target) { c.global_readonly_array_type } else { c.global_array_type }
+    keys.push(c.get_index_type(p, array_type))
+    c.get_union_type(p, keys)
+}
+
+priv fn Checker.get_rest_array_type_of_tuple_type(mut c: Checker, p: Program, t: TypeId) -> Option<TypeId> {
+    let .Some(rest_type) = c.get_rest_type_of_tuple_type(p, t) else { return .None }
+    .Some(c.create_array_type(rest_type))
+}
+
+pub fn Checker.get_this_type_of_signature(mut c: Checker, p: Program, signature: SignatureId) -> Option<TypeId> {
+    let parameter = c.this_parameter(signature)
+    if parameter == ast.SymbolId.NONE { .None } else { .Some(c.get_type_of_symbol(p, parameter)) }
+}
+
+// Names of parameters
+
+pub fn Checker.get_parameter_name_at_position(mut c: Checker, p: Program, signature: SignatureId, pos: u32) -> ast.Name {
+    let param_count = c.plain_parameter_count(signature)
+    let parameter = c.parameters(signature).at(c, std.num.min(pos, param_count))
+    if pos >= param_count {
+        let rest_type = c.get_type_of_symbol(p, parameter)
+        if c.is_tuple_type(rest_type) {
+            let index = pos - param_count
+            return c.get_tuple_element_label(p, c.element_info(c.target(rest_type), index), parameter, index)
+        }
+    }
+    let a = c.at(p)
+    a.name_at(a.symbol_name(parameter))
+}
+
+pub fn Checker.get_tuple_element_label(
+    mut c: Checker,
+    p: Program,
+    element_info: TupleElementInfo,
+    rest_symbol: ast.SymbolId,
+    index: u32,
+) -> ast.Name {
+    let a = c.at(p)
+    if element_info.labeled_declaration is .Some(declaration) {
+        let name = a.name(declaration) ?? core.unreachable()
+        return a.name_at(a.text(name))
+    }
+    if a.value_declaration(rest_symbol) is .Some(declaration) && a.is_parameter_declaration(declaration) {
+        return c.get_tuple_element_label_from_binding_element(p, declaration, index, element_info.flags)
+    }
+    if rest_symbol == ast.SymbolId.NONE { return c.intern("arg_${index}") }
+    c.numbered_name(p, a.symbol_name(rest_symbol), index)
+}
+
+/// Go `name + "_" + strconv.Itoa(index)`.
+priv fn Checker.numbered_name(mut c: Checker, p: Program, name: ast.NameId, index: u32) -> ast.Name {
+    let text = c.at(p).bytes(name).to_vec()
+    text.push_bytes("_${index}")
+    c.intern(text)
+}
+
+priv fn Checker.get_tuple_element_label_from_binding_element(
+    mut c: Checker,
+    p: Program,
+    node: ast.NodeId,
+    index: u32,
+    element_flags: u32,
+) -> ast.Name {
+    let a = c.at(p)
+    let has_rest = c.has_dot_dot_dot_token(p, node)
+    let .Some(name) = a.name(node) else { return c.intern("arg_${index}") }
+    match a.kind(name) {
+        .Identifier => {
+            let text = a.identifier_name(name)
+            if has_rest {
+                // given
+                //   (...[x, y, ...z]: [number, number, ...number[]]) => ...
+                // this produces
+                //   (x: number, y: number, ...z: number[]) => ...
+                // which preserves rest elements of 'z'
+                //
+                // given
+                //   (...[x, y, ...z]: [number, number, ...[...number[], number]]) => ...
+                // this produces
+                //   (x: number, y: number, ...z: number[], z_1: number) => ...
+                // which preserves rest elements of z but gives distinct numbers to fixed elements of 'z'
+                return if element_flags & ElementFlags.Variable != 0 { text } else { c.numbered_name(p, text.id, index) }
+            }
+            // given
+            //   (...[x]: [number]) => ...
+            // this produces
+            //   (x: number) => ...
+            // which preserves fixed elements of 'x'
+            //
+            // given
+            //   (...[x]: ...number[]) => ...
+            // this produces
+            //   (x_0: number) => ...
+            // which numbers fixed elements of 'x' whose tuple element type is variable
+            if element_flags & ElementFlags.Fixed != 0 { return text }
+            let numbered = a.bytes(text.id).to_vec()
+            numbered.push_bytes("_n")
+            return c.intern(numbered)
+        }
+        .ArrayBindingPattern if has_rest => {
+            let elements = a.elements(name)
+            let last_rest: Option<ast.NodeId> = if a.last(elements) is .Some(last) && a.is_binding_element(last) && c.has_dot_dot_dot_token(p, last) {
+                .Some(last)
+            } else { .None }
+            let element_count = elements.count - if last_rest.is_some() { 1 } else { 0 }
+            if index < element_count {
+                let element = a.at(elements, index)
+                if a.is_binding_element(element) {
+                    return c.get_tuple_element_label_from_binding_element(p, element, index, element_flags)
+                }
+            } else if last_rest is .Some(last) {
+                return c.get_tuple_element_label_from_binding_element(p, last, index - element_count, element_flags)
+            }
+        }
+        _ => {}
+    }
+    c.intern("arg_${index}")
+}

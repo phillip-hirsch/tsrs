@@ -1,0 +1,230 @@
+/// The order of types, symbols and nodes (Go utilities.go, from `sortSymbols` to `compareTypeMappers`). It depends on
+/// what the program says and not on the order in which the checker found it, so that a union has the same order each time.
+namespace checker
+
+pub fn Checker.sort_symbols(c: Checker, p: Program, mut symbols: Vec<ast.SymbolId>) { symbols.sort_by { s1, s2 => c.compare_symbols_worker(p, s1, s2) } }
+
+/// Go's nil comes last.
+pub fn Checker.compare_symbols_worker(c: Checker, p: Program, s1: ast.SymbolId, s2: ast.SymbolId) -> Ordering {
+    if s1 == s2 { return .Equal }
+    if s1 == ast.SymbolId.NONE { return .Greater }
+    if s2 == ast.SymbolId.NONE { return .Less }
+    let a = c.at(p)
+    // A symbol without a declaration comes last, as a node that is nil does.
+    let by_declaration = c.compare_nodes(p, a.first(a.declarations(s1)), a.first(a.declarations(s2)))
+    if by_declaration != .Equal { return by_declaration }
+    // The symbol ids are the last resort. It should happen only when symbols have no declaration and duplicate names.
+    std.bytes.cmp(a.bytes(a.symbol_name(s1)), a.bytes(a.symbol_name(s2))).then(s1.ix.cmp(s2.ix))
+}
+
+/// By the place of the file in the program, then by the position in it. Go's nil comes last.
+pub fn Checker.compare_nodes(c: Checker, p: Program, n1: Option<ast.NodeId>, n2: Option<ast.NodeId>) -> Ordering {
+    if n1 == n2 { return .Equal }
+    let .Some(first) = n1 else { return .Greater }
+    let .Some(second) = n2 else { return .Less }
+    let a = c.at(p)
+    if a.up(first) == ast.NodeId.NONE || a.up(first) != a.up(second) {
+        let (file1, file2) = (a.get_source_file_of_node(first), a.get_source_file_of_node(second))
+        if file1 != file2 { return c.file_index(file1).cmp(c.file_index(file2)) }
+    }
+    // The position of a node that the checker made is -1 in Go.
+    place_of(a.pos(first)).cmp(place_of(a.pos(second)))
+}
+
+priv fn Checker.file_index(c: Checker, file: Option<ast.NodeId>) -> u32 { if file is .Some(root) { c.file_index_map.get(root.ix) } else { 0 } }
+
+priv fn place_of(pos: u32) -> u32 { if pos == core.NO_POS { 0 } else { pos + 1 } }
+
+/// Go's nil comes first.
+pub fn Checker.compare_types(c: Checker, p: Program, t1: Option<TypeId>, t2: Option<TypeId>) -> Ordering {
+    if t1 == t2 { return .Equal }
+    let .Some(first) = t1 else { return .Less }
+    let .Some(second) = t2 else { return .Greater }
+    // First sort in order of increasing type flags values.
+    let (flags1, flags2) = (c.get_sort_order_flags(first), c.get_sort_order_flags(second))
+    if flags1 != flags2 { return flags1.cmp(flags2) }
+    // Order named types by name and, in the case of aliased types, by alias type arguments.
+    let by_name = c.compare_type_names(p, first, second)
+    if by_name != .Equal { return by_name }
+    // We have unnamed types or types with identical names. Now sort by data specific to the type.
+    let by_data = c.compare_type_data(p, first, second)
+    // Fall back to type IDs. This results in type creation order for built-in types.
+    if by_data != .Equal { by_data } else { first.ix.cmp(second.ix) }
+}
+
+priv const ONLY_ID_DIFFERS: u32 = TypeFlags.Any | TypeFlags.Unknown | TypeFlags.String | TypeFlags.Number | TypeFlags.Boolean | TypeFlags.BigInt | TypeFlags.ESSymbol
+    | TypeFlags.Void | TypeFlags.Undefined | TypeFlags.Null | TypeFlags.Never | TypeFlags.NonPrimitive
+
+/// Two types with the same flags.
+priv fn Checker.compare_type_data(c: Checker, p: Program, t1: TypeId, t2: TypeId) -> Ordering {
+    let flags = c.flags(t1)
+    if flags & ONLY_ID_DIFFERS != 0 { return .Equal }
+    if flags & TypeFlags.Object != 0 { return c.compare_object_types(p, t1, t2) }
+    if flags & TypeFlags.Union != 0 {
+        // Unions are ordered by origin and then constituent type lists.
+        let (origin1, origin2) = (c.origin(t1), c.origin(t2))
+        if origin1.is_none() && origin2.is_none() { return c.compare_type_lists(p, c.types(t1), c.types(t2)) }
+        if origin1.is_none() { return .Greater }
+        if origin2.is_none() { return .Less }
+        return c.compare_types(p, origin1, origin2)
+    }
+    // Intersections are ordered by their constituent type lists.
+    if flags & TypeFlags.Intersection != 0 { return c.compare_type_lists(p, c.types(t1), c.types(t2)) }
+    // Enum members are ordered by their symbol (and thus their declaration order).
+    if flags & (TypeFlags.Enum | TypeFlags.EnumLiteral | TypeFlags.UniqueESSymbol) != 0 { return c.compare_symbols_worker(p, c.type_symbol(t1), c.type_symbol(t2)) }
+    if flags & TypeFlags.StringLiteral != 0 {
+        let a = c.at(p)
+        return std.bytes.cmp(a.bytes(c.string_value(t1)), a.bytes(c.string_value(t2)))
+    }
+    if flags & TypeFlags.NumberLiteral != 0 { return compare_numbers(c.number_value(t1), c.number_value(t2)) }
+    if flags & TypeFlags.BigIntLiteral != 0 { return c.get_big_int_literal_value(t1).compare(c.get_big_int_literal_value(t2)) }
+    if flags & TypeFlags.BooleanLiteral != 0 { return c.get_boolean_literal_value(t1).cmp(c.get_boolean_literal_value(t2)) }
+    if flags & TypeFlags.TypeParameter != 0 { return c.compare_symbols_worker(p, c.type_symbol(t1), c.type_symbol(t2)) }
+    if flags & TypeFlags.Index != 0 {
+        return c.compare_types(p, .Some(c.target(t1)), .Some(c.target(t2))).then_with({ => c.index_flags(t1).cmp(c.index_flags(t2)) })
+    }
+    if flags & TypeFlags.IndexedAccess != 0 {
+        return c.compare_types(p, .Some(c.object_type(t1)), .Some(c.object_type(t2)))
+            .then_with({ => c.compare_types(p, .Some(c.index_type(t1)), .Some(c.index_type(t2))) })
+    }
+    if flags & TypeFlags.Conditional != 0 {
+        return c.compare_nodes(p, .Some(c.root_node(c.root(t1))), .Some(c.root_node(c.root(t2))))
+            .then_with({ => c.compare_type_mappers(p, c.mapper(t1), c.mapper(t2)) })
+    }
+    if flags & TypeFlags.Substitution != 0 {
+        return c.compare_types(p, .Some(c.base_type(t1)), .Some(c.base_type(t2)))
+            .then_with({ => c.compare_types(p, .Some(c.substitution_constraint(t1)), .Some(c.substitution_constraint(t2))) })
+    }
+    if flags & TypeFlags.TemplateLiteral != 0 {
+        return c.compare_texts(p, c.texts(t1), c.texts(t2)).then_with({ => c.compare_type_lists(p, c.types(t1), c.types(t2)) })
+    }
+    if flags & TypeFlags.StringMapping != 0 { return c.compare_types(p, .Some(c.target(t1)), .Some(c.target(t2))) }
+    .Equal
+}
+
+priv fn Checker.compare_object_types(c: Checker, p: Program, t1: TypeId, t2: TypeId) -> Ordering {
+    let (flags1, flags2) = (c.object_flags(t1), c.object_flags(t2))
+    // Order instantiation expression types without relying on lazy symbol IDs.
+    // Order other unnamed or identically named object types by symbol.
+    let by_symbol = if flags1 & flags2 & ObjectFlags.InstantiationExpressionType != 0 {
+        // A single instantiation expression can produce multiple types for union constituents,
+        // so compare their source declarations before comparing the shared expression node.
+        c.compare_nodes(p, c.first_declaration(p, t1), c.first_declaration(p, t2)).then_with({ => c.compare_nodes(p, c.type_node(t1), c.type_node(t2)) })
+    } else {
+        c.compare_symbols_worker(p, c.type_symbol(t1), c.type_symbol(t2))
+    }
+    if by_symbol != .Equal { return by_symbol }
+    // When object types have the same or no symbol, order by kind. We order type references before other kinds.
+    if flags1 & flags2 & ObjectFlags.Reference != 0 { return c.compare_type_references(p, t1, t2) }
+    if flags1 & ObjectFlags.Reference != 0 { return .Less }
+    if flags2 & ObjectFlags.Reference != 0 { return .Greater }
+    // Order unnamed non-reference object types by kind and instantiation data.
+    let (kind1, kind2) = (flags1 & ObjectFlags.ObjectTypeKindMask, flags2 & ObjectFlags.ObjectTypeKindMask)
+    if kind1 != kind2 { return kind1.cmp(kind2) }
+    if flags1 & ObjectFlags.ReverseMapped != 0 {
+        let order = c.compare_types(p, .Some(c.reverse_source(t1)), .Some(c.reverse_source(t2)))
+            .then_with({ => c.compare_types(p, .Some(c.reverse_mapped_type(t1)), .Some(c.reverse_mapped_type(t2))) })
+            .then_with({ => c.compare_types(p, .Some(c.reverse_constraint_type(t1)), .Some(c.reverse_constraint_type(t2))) })
+        if order != .Equal { return order }
+    }
+    let (mapper1, mapper2) = (c.mapper(t1), c.mapper(t2))
+    if flags1 & ObjectFlags.Mapped != 0 {
+        // instantiate_anonymous_type prepends a fresh type parameter mapping.
+        // Compare the effective instantiation, not the identity of that fresh parameter.
+        mapper1 = c.without_first_mapper(mapper1)
+        mapper2 = c.without_first_mapper(mapper2)
+    }
+    c.compare_type_mappers(p, mapper1, mapper2)
+}
+
+priv fn Checker.first_declaration(c: Checker, p: Program, t: TypeId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    a.first(a.declarations(c.type_symbol(t)))
+}
+
+priv fn Checker.compare_type_references(c: Checker, p: Program, t1: TypeId, t2: TypeId) -> Ordering {
+    let (target1, target2) = (c.target(t1), c.target(t2))
+    if c.object_flags(target1) & c.object_flags(target2) & ObjectFlags.Tuple != 0 {
+        // Tuple types have no associated symbol, instead we order by tuple element information.
+        let order = c.compare_tuple_types(p, target1, target2)
+        if order != .Equal { return order }
+    }
+    // Here we know we have references to instantiations of the same type because we have matching targets.
+    let (node1, node2) = (c.type_node(t1), c.type_node(t2))
+    if node1.is_none() && node2.is_none() {
+        // Non-deferred type references with the same target are sorted by their type argument lists.
+        return c.compare_type_lists(p, c.resolved_type_arguments(t1), c.resolved_type_arguments(t2))
+    }
+    // Deferred type references with the same target are ordered by the source location of the reference.
+    // Instantiations of the same deferred type reference are ordered by their associated type mappers
+    // (which reflect the mapping of in-scope type parameters to type arguments).
+    c.compare_nodes(p, node1, node2).then_with({ => c.compare_type_mappers(p, c.mapper(t1), c.mapper(t2)) })
+}
+
+/// Go `cmp.Compare`: NaN is less than every other number.
+priv fn compare_numbers(a: f64, b: f64) -> Ordering {
+    if a < b || a.is_nan() && !b.is_nan() { return .Less }
+    if a > b || b.is_nan() && !a.is_nan() { .Greater } else { .Equal }
+}
+
+priv fn Checker.compare_texts(c: Checker, p: Program, texts1: Names, texts2: Names) -> Ordering {
+    let a = c.at(p)
+    for i in 0..std.num.min(texts1.count, texts2.count) {
+        let order = std.bytes.cmp(a.bytes(texts1.at(c, i)), a.bytes(texts2.at(c, i)))
+        if order != .Equal { return order }
+    }
+    texts1.count.cmp(texts2.count)
+}
+
+pub fn Checker.compare_type_names(c: Checker, p: Program, t1: TypeId, t2: TypeId) -> Ordering {
+    let (s1, s2) = (c.get_type_name_symbol(t1), c.get_type_name_symbol(t2))
+    if s1 == s2 { return c.compare_type_lists(p, c.alias_type_arguments(c.alias(t1)), c.alias_type_arguments(c.alias(t2))) }
+    if s1 == ast.SymbolId.NONE { return .Greater }
+    if s2 == ast.SymbolId.NONE { return .Less }
+    let a = c.at(p)
+    // Keep distinct same-named declarations together before comparing alias arguments or structure.
+    std.bytes.cmp(a.bytes(a.symbol_name(s1)), a.bytes(a.symbol_name(s2))).then_with({ => c.compare_symbols_worker(p, s1, s2) })
+}
+
+pub fn Checker.get_type_name_symbol(c: Checker, t: TypeId) -> ast.SymbolId {
+    let alias = c.alias(t)
+    if alias != AliasId.NONE { return c.alias_symbol(alias) }
+    let has_name = c.flags(t) & (TypeFlags.TypeParameter | TypeFlags.StringMapping) != 0
+        || c.object_flags(t) & (ObjectFlags.ClassOrInterface | ObjectFlags.Reference) != 0
+    if has_name { c.type_symbol(t) } else { ast.SymbolId.NONE }
+}
+
+pub fn Checker.compare_tuple_types(c: Checker, p: Program, t1: TypeId, t2: TypeId) -> Ordering {
+    if t1 == t2 { return .Equal }
+    if c.is_readonly(t1) != c.is_readonly(t2) { return if c.is_readonly(t1) { .Greater } else { .Less } }
+    let count = c.element_count(t1)
+    if count != c.element_count(t2) { return count.cmp(c.element_count(t2)) }
+    for i in 0..count {
+        let (flags1, flags2) = (c.element_flags(t1, i), c.element_flags(t2, i))
+        if flags1 != flags2 { return flags1.cmp(flags2) }
+    }
+    for i in 0..count {
+        let order = c.compare_element_labels(p, c.element_info(t1, i).labeled_declaration, c.element_info(t2, i).labeled_declaration)
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+/// Go's nil comes first.
+priv fn Checker.compare_element_labels(c: Checker, p: Program, n1: Option<ast.NodeId>, n2: Option<ast.NodeId>) -> Ordering {
+    if n1 == n2 { return .Equal }
+    let .Some(first) = n1 else { return .Less }
+    let .Some(second) = n2 else { return .Greater }
+    let a = c.at(p)
+    std.bytes.cmp(a.bytes(a.text(core.unwrap(a.name(first)))), a.bytes(a.text(core.unwrap(a.name(second)))))
+}
+
+pub fn Checker.compare_type_lists(c: Checker, p: Program, s1: Types, s2: Types) -> Ordering {
+    if s1.count != s2.count { return s1.count.cmp(s2.count) }
+    if s1 == s2 { return .Equal }
+    for i in 0..s1.count {
+        let order = c.compare_types(p, .Some(s1.at(c, i)), .Some(s2.at(c, i)))
+        if order != .Equal { return order }
+    }
+    .Equal
+}

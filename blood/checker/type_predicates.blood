@@ -1,0 +1,122 @@
+/// Type predicates of signatures (Go relater.go).
+namespace checker
+
+pub fn Checker.get_type_predicate_of_signature(mut c: Checker, p: Program, sig: SignatureId) -> Option<PredicateId> {
+    if c.resolved_type_predicate(sig).is_none() {
+        let found = c.find_type_predicate_of_signature(p, sig) ?? c.no_type_predicate
+        c.set_resolved_type_predicate(sig, .Some(found))
+    }
+    let predicate = c.resolved_type_predicate(sig)
+    if predicate == .Some(c.no_type_predicate) { .None } else { predicate }
+}
+
+priv fn Checker.find_type_predicate_of_signature(mut c: Checker, p: Program, sig: SignatureId) -> Option<PredicateId> {
+    if c.signature_target(sig) is .Some(target) {
+        let .Some(predicate) = c.get_type_predicate_of_signature(p, target) else { return .None }
+        let mapper = c.signature_mapper(sig)
+        return .Some(c.instantiate_type_predicate(p, predicate, mapper))
+    }
+    if c.composite(sig) is .Some(composite) {
+        return c.get_union_or_intersection_type_predicate(p, composite.signatures, composite.is_union)
+    }
+    let .Some(declaration) = c.signature_declaration(sig) else { return .None }
+    let a = c.at(p)
+    if a.type_node(declaration) is .Some(type_node) {
+        if !a.is_type_predicate_node(type_node) { return .None }
+        return .Some(c.create_type_predicate_from_type_predicate_node(p, type_node, sig))
+    }
+    if !a.is_function_like_declaration(declaration) { return .None }
+    if c.resolved_return_type(sig) is .Some(t) && c.flags(t) & TypeFlags.Boolean == 0 { return .None }
+    if c.get_parameter_count(p, sig) == 0 { return .None }
+    let none = c.no_type_predicate
+    c.set_resolved_type_predicate(sig, .Some(none)) // avoid infinite loop
+    c.get_type_predicate_from_body(p, declaration)
+}
+
+pub fn Checker.get_union_or_intersection_type_predicate(
+    mut c: Checker,
+    p: Program,
+    signatures: Signatures,
+    is_union: bool,
+) -> Option<PredicateId> {
+    let last: Option<PredicateId> = .None
+    let types: Vec<TypeId> = []
+    for i in 0..signatures.count {
+        let sig = signatures.at(c, i)
+        let .Some(found) = c.get_type_predicate_of_signature(p, sig) else {
+            // In composite union signatures we permit and ignore signatures with a return type `false`.
+            if !is_union { return .None }
+            let return_type = c.get_return_type_of_signature(p, sig)
+            if return_type != c.false_type && return_type != c.regular_false_type { return .None }
+            continue
+        }
+        // Constituent type predicates must all have matching kinds. We don't create composite type predicates for assertions.
+        let predicate = c.predicate(found)
+        if predicate.kind != .This && predicate.kind != .Identifier { return .None }
+        if last is .Some(earlier) && !c.type_predicate_kinds_match(earlier, found) { return .None }
+        last = .Some(found)
+        types.push(predicate.type_id ?? core.unreachable())
+    }
+    let .Some(kept) = last else { return .None }
+    let composite_type = c.get_union_or_intersection_type(p, types, is_union, .Literal)
+    let predicate = c.predicate(kept)
+    predicate.type_id = .Some(composite_type)
+    .Some(c.new_type_predicate(predicate))
+}
+
+pub fn Checker.type_predicate_kinds_match(c: Checker, a: PredicateId, b: PredicateId) -> bool {
+    let x = c.predicate(a)
+    let y = c.predicate(b)
+    x.kind == y.kind && x.parameter_index == y.parameter_index
+}
+
+pub fn Checker.create_type_predicate_from_type_predicate_node(
+    mut c: Checker,
+    p: Program,
+    node: ast.NodeId,
+    signature: SignatureId,
+) -> PredicateId {
+    let type_node = c.at(p).type_predicate_node_type(node)
+    let type_id: Option<TypeId> = if type_node is .Some(n) { .Some(c.get_type_from_type_node(p, n)) } else { .None }
+    let a = c.at(p)
+    let asserts = a.type_predicate_node_asserts_modifier(node).is_some()
+    let parameter_name = a.type_predicate_node_parameter_name(node)
+    if a.is_this_type_node(parameter_name) {
+        return c.new_type_predicate(.{ kind: if asserts { .AssertsThis } else { .This }, parameter_index: .Some(0), type_id })
+    }
+    let name = a.text(parameter_name)
+    let parameters = c.parameters(signature)
+    let parameter_index: Option<u32> = for i in 0..parameters.count {
+        if a.same_text(a.symbol_name(parameters.at(c, i)), name) { break .Some(i) }
+    } else { .None }
+    c.new_type_predicate(.{
+        kind: if asserts { .AssertsIdentifier } else { .Identifier },
+        parameter_index,
+        parameter_name: name,
+        type_id,
+    })
+}
+
+pub fn Checker.instantiate_type_predicate(mut c: Checker, p: Program, predicate: PredicateId, mapper: MapperId) -> PredicateId {
+    let known = c.predicate(predicate)
+    let .Some(t) = known.type_id else { return predicate }
+    let instantiated = c.instantiate_type(p, t, mapper)
+    if instantiated == t { return predicate }
+    known.type_id = .Some(instantiated)
+    c.new_type_predicate(known)
+}
+
+pub fn Checker.compare_type_predicates_identical(
+    mut c: Checker,
+    source: Option<PredicateId>,
+    target: Option<PredicateId>,
+    compare_types: (mut Checker, TypeId, TypeId) -> Ternary,
+) -> Ternary {
+    let .Some(s) = source else { return .False }
+    let .Some(t) = target else { return .False }
+    if !c.type_predicate_kinds_match(s, t) { return .False }
+    let source_type = c.predicate(s).type_id
+    let target_type = c.predicate(t).type_id
+    if source_type == target_type { return .True }
+    if source_type is .Some(x) && target_type is .Some(y) { compare_types(mut c, x, y) } else { .False }
+}
