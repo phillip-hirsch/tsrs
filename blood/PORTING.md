@@ -161,7 +161,7 @@ throws the work away ([Speed](#speed)). That is why instructions decide, and not
 | `tspath.is_normalized_slashes_relative_path` | `find_byte_opt` | up to +0.67% in the resolver |
 | `tsoptions.find_name` | `std.slice.binary_search_by` | +1.9% on command lines |
 | `program.Loaded.redirect` | `Outcome.Redirected(u32)` | +1% memory for a program of 3,000 files |
-| `spanmap.Place`, with an `Option` and a `bool` | an enum with `Inside`, `After` and `BeforeAll` | +0.3% and 12% more time on spans |
+| `spanmap.Place`, with an `Option` and a `bool` | an enum with `Inside`, `After` and `BeforeAll` | 12% more time on spans, with 1.3% fewer instructions |
 
 ## Tree
 
