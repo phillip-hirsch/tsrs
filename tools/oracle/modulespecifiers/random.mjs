@@ -252,6 +252,7 @@ function project(r, index) {
     if (some(r, 0.1)) scenario.typings = r.choice([`${root}/node_modules`, `${root}/src`, "/w", "/cache/typings"]);
     const from = some(r, 0.1) && targets.length ? [...sources, ...targets] : sources;
     for (let i = 16; i > 0; i--) scenario.requests.push(request(r, from, all, root));
+    scenario.requests.push({ ...request(r, sources, all, root), op: "files" });
     return scenario;
 }
 
@@ -294,7 +295,7 @@ export function randomScenarios(seed, count) {
 
 const ATOMS = ["a", "b", "/", "\\/", "@", "\\.", ".", "-", "\\d", "\\w", "\\s", "\\D", "\\W", "\\S", "[a-c]", "[^/]", "[\\w-]", "[[:alpha:]]", "[a\\]b]", "é", "K", "ſ", "\\x61", "\\x{e9}", "\\pL", "\\p{Greek}", "\\P{L}", "\\p{^lu}", "\\p{Uppercase_Letter}", "\\p{Any}", "\\P{assigned}", "\\p{Latn}", "\\p{Alphabetic}", "\\p{IsGreek}", "\\p{ascii}", "\\p{Cs}", "\\p{sc=Greek}", "\\x{d800}", "[^\\x00-\\x{10FFFF}]", "[\\D\\w]", "[^\\W_]", "[[:^digit:]/]", "[:word:]", "[[:foo:]]", "[a-", "[z-a]", "[]a]", "[^]a]", "[é-ü]", "[\\x{d000}-\\x{f000}]", "[a-\\d]", "[&&a]", "[a--b]", "[a~~b]", "[[a]b]", "#", " ", "&", "~", "index", "\\Qa.b\\E", "\\n", "\\t", "\\07", "\\C", "\\1", "\\k<n>", "\\e", "\\u0061", "\\-", "\\_"];
 const GROUPS = ["(", "(", "(?:", "(?i:", "(?P<n>", "(?<n>", "(?=", "(?!", "(?<=", "(?i)(", "(?s:", "(?-i:", "(?U:", "(?m:", "(?x:", "(?#"];
-const REPEATS = ["*", "+", "?", "*?", "+?", "??", "{2}", "{1,2}", "{1,}", "{,2}", "{2,1}", "**", "{1001}", "{0}", "{", "*+"];
+const REPEATS = ["*", "+", "?", "*?", "+?", "??", "{2}", "{1,2}", "{1,}", "{,2}", "{2,1}", "**", "{1001}", "{0}", "{", "*+", "{501}", "{0,0}", "*(?i)*", "+(?i)?", "{2}(?i){2}(?i)+"];
 const EDGES = ["^", "$", "\\b", "\\B", "\\A", "\\z", "\\Z", "\\<", "\\G"];
 
 function pattern(r, depth = 0) {

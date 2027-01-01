@@ -4,6 +4,7 @@
 /// whether a pattern matches counts, so groups have no names and repeats are never lazy.
 ///
 /// Not the same as Go: more than 30 groups in each other are refused, and so are the scripts that are new in Unicode 17.
+/// The other characters that are new there count as unassigned and have only one case.
 /// No pattern matches across a byte that is not UTF-8.
 namespace modulespecifiers
 
@@ -53,6 +54,7 @@ priv struct Atom {
     priv start: u64 // in `out`
     priv copies: u32 = 1 // of its innermost part, by all counted repeats
     priv is_repeat: bool = false
+    priv others: u32 // the most copies of what comes before it in the group
 }
 
 @derive(Copy)
@@ -66,6 +68,7 @@ priv struct Translator {
     priv text: [u8]
     priv at: u64 = 0
     priv out: str = ""
+    priv wraps: Vec<u64> = [] // places in `out` where a group still has to start
     priv flags: PatternFlags = PatternFlags {}
     priv groups: Vec<Group> = []
     priv atom: Option<Atom> = .None
@@ -114,7 +117,22 @@ priv fn translate(text: [u8]) -> str fails { BadPattern } {
         follows_repeat = is_repeat
     }
     if t.groups.len() > 0 { fail BadPattern {} }
-    t.out
+    with_wraps(move t.out, move t.wraps)
+}
+
+/// Starts a group at each place of `wraps`. Doing that at once keeps a long pattern from being copied for each of them.
+priv fn with_wraps(move out: str, move wraps: Vec<u64>) -> str {
+    if wraps.is_empty() { return move out }
+    wraps.sort()
+    let result = ""
+    let from: u64 = 0
+    for at in wraps {
+        result.push(out[from..at])
+        result.push("(?:")
+        from = at
+    }
+    result.push(out[from..])
+    result
 }
 
 priv fn Translator.rest(t: Translator) -> [u8] { t.text[t.at..] }
@@ -130,7 +148,7 @@ priv fn Translator.rune(mut t: Translator) -> u32 fails { BadPattern } {
 /// The next atom, which takes `size` bytes of the pattern.
 priv fn Translator.take(mut t: Translator, size: u64, atom: str) {
     t.at += size
-    t.atom = .Some(Atom { start: t.out.len() })
+    t.atom = .Some(Atom { start: t.out.len(), others: t.copies })
     t.out.push(atom)
 }
 
@@ -150,15 +168,16 @@ priv fn Translator.repeat(mut t: Translator, symbol: str, count: u32, follows_re
     let .Some(atom) = t.atom else { fail BadPattern {} }
     if follows_repeat { fail BadPattern {} } // `a**`
     if atom.is_repeat { // as in `a*(?i)*`
-        let inner = t.out[atom.start..].clone()
-        t.out = "${t.out[..atom.start]}(?:$inner)"
+        t.wraps.push(atom.start)
+        t.out.push(")")
     }
     t.out.push(symbol)
     let is_counted = symbol.starts_with("{")
+    // As in Go what is never there doesn't count.
     let copies = if is_counted && count == 0 && !symbol.ends_with(",}") { 1 } else { atom.copies * std.num.max(count, 1) }
     if is_counted && copies > MAX_COPIES && count >= 2 { fail BadPattern {} }
-    t.copies = std.num.max(t.copies, copies)
-    t.atom = .Some(Atom { start: atom.start, copies, is_repeat: true })
+    t.copies = std.num.max(atom.others, copies)
+    t.atom = .Some(Atom { start: atom.start, copies, is_repeat: true, others: atom.others })
 }
 
 /// Reads `{2}`, `{2,}` or `{2,3}`. Anything else is a literal `{`.
@@ -235,7 +254,7 @@ priv fn Translator.close_group(mut t: Translator) fails { BadPattern } {
     let group = t.groups.pop() ?? fail BadPattern {}
     t.at += 1
     t.out.push(")")
-    t.atom = .Some(Atom { start: group.start, copies: t.copies })
+    t.atom = .Some(Atom { start: group.start, copies: t.copies, others: group.copies })
     t.copies = std.num.max(t.copies, group.copies)
     t.flags = group.flags
 }

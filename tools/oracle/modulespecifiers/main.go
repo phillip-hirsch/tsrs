@@ -208,6 +208,14 @@ func ask(program *compiler.Program, file *ast.SourceFile, r *request, prefs modu
 			add(fmt.Sprintf("%s|%t|%t", p.FileName, p.IsInNodeModules, p.IsRedirect))
 		}
 		sort.Strings(res.Specifiers) // the links of one directory have a random order
+	case "files": // the links to files
+		program.GetSymlinkCache().FilesByRealpath().Range(func(realpath tspath.PathKey, set *collections.SyncSet[tspath.RootedFilePath]) bool {
+			for _, link := range set.ToSlice() {
+				add(string(realpath) + " <- " + string(link))
+			}
+			return true
+		})
+		sort.Strings(res.Specifiers)
 	case "endings":
 		for _, ending := range modulespecifiers.GetAllowedEndingsInPreferredOrder(prefs, program, program.Options(), file, r.Old, core.ResolutionMode(r.Mode)) {
 			add([]string{"Minimal", "Index", "JsExtension", "TsExtension"}[ending])

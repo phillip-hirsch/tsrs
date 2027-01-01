@@ -43,9 +43,6 @@ async function withoutUnstable(go, file, pairs) {
     return pairs.filter(({ found }, i) => !kept.slice(i * 40, (i + 1) * 40).some(({ expected }) => isDeepStrictEqual(expected, found)));
 }
 
-/// Blood shows a value of an enum with the name of the enum.
-const plain = (text) => text.replace(/\b(ResultKind|ModuleSpecifierEnding)\./, "");
-
 /// Runs Blood. Where it stops, that scenario gets no answer, and a new process goes on after it.
 async function askBlood(blood, file, scenarios) {
     const answers = [];
@@ -60,7 +57,7 @@ async function askBlood(blood, file, scenarios) {
         requireValue(stops++ < 20, `Blood stops too often, the last time with ${code} at ${scenarios[answers.length].name}\n${stderr}`);
         answers.push({ symlinks: [`stopped with ${code}: ${stderr.trim().split("\n").slice(0, 12).join("\n    ")}`], results: [] });
     }
-    return answers.map(({ symlinks, results }) => ({ symlinks, results: results.map(({ specifiers, kind, error }) => ({ specifiers: specifiers.map(plain), kind: plain(kind), error })) }));
+    return answers.map(({ symlinks, results }) => ({ symlinks, results: results.map(({ specifiers, kind, error }) => ({ specifiers, kind, error })) }));
 }
 
 /// Prints the first differences and returns how many requests differ.
