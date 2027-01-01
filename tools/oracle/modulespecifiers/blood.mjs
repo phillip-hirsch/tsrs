@@ -105,7 +105,8 @@ if (isMain(import.meta.url))
             const kinds = {};
             for (const { expected } of kept) for (const { kind } of expected.results) kinds[kind] = (kinds[kind] ?? 0) + 1;
             const pairs = kept.map(({ scenario, expected }, i) => ({ scenario, expected, found: found[i] })).filter(({ expected, found }) => !isDeepStrictEqual(expected, found));
-            const left = await withoutUnstable(go, path.join(OUT, `${name}-again.jsonl`), pairs);
+            // Patterns always have the same answer.
+            const left = name === "patterns" ? pairs : await withoutUnstable(go, path.join(OUT, `${name}-again.jsonl`), pairs);
             const wrong = report(left, Number(options.shown));
             different += wrong;
             console.log(`${name}: ${kept.length} projects, ${requests} requests, ${wrong} different, ${pairs.length - left.length} projects with one of the answers that Go gives in turn (${Object.entries(kinds).map(([kind, n]) => `${kind} ${n}`).join(", ")})`);
