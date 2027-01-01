@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { random, ROOT as REPOSITORY } from "../../lib/cli.mjs";
+import { withMarks } from "../blood.mjs";
 
 /// The files are in memory, but a mapper runs in the folder of its package, so these folders exist on the disk too.
 const ROOT = path.join(REPOSITORY, "target/blood-oracle/program/mapped");
@@ -188,7 +189,7 @@ function randomProject(r, go, name) {
     if (some(r, 0.15)) files["lib/node_modules/mapper/package.json"] = manifest(go, plans(), {}, "near");
     if (some(r, 0.4)) files["package.json"] = JSON.stringify({ name: "p", type: r.choice(["module", "commonjs", undefined]) });
     const edits = some(r, 0.5) ? Array.from({ length: r.int(1, 3) }, () => { const name = r.choice(known); return [name, some(r, 0.5) ? `${files[name]}var added = 1;\n` : content(name)]; }) : undefined;
-    return scenario(name, files, { useSource: some(r, 0.4), edits });
+    return scenario(name, withMarks(files, r), { useSource: some(r, 0.4), edits });
 }
 
 /// Projects whose mappers the program `go` serves.

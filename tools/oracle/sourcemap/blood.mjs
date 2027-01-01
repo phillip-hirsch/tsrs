@@ -135,7 +135,9 @@ function mapper(r) {
     for (const name of ["/w/a.ts", "/w/b.ts", "/w/A.ts", "/w/src/a.ts", "/w/src/b.ts", "/w/é.ts", "http://h/w/a.ts"]) if (r.chance(0.85)) files.push([name, code(r, 8)]);
     const places = Array.from({ length: 12 }, () => [r.pick(["/w/a.js", "/w/a.ts", "/w/a.ts", "/w/b.ts", "/w/A.ts", "/w/src/a.ts", "/w/src/b.ts", "/w/é.ts", "/w/none.ts"]), r.chance(0.95) ? r.below(r.chance(0.7) ? 15 : 80) : r.pick([-1, -5, 10000])]);
     if (r.chance(0.02)) files.shift();
-    return [r.below(2), "/w/a.js", files.length, ...files.flat(), ...places.flat()];
+    // A host may count the lines from the byte order mark or from the first character after it.
+    for (const file of files) if (r.chance(0.15)) file[1] = bytes("\ufeff", r.chance(0.3) ? file[1].toString("latin1").split(/[\r\n]/)[0] : file[1]);
+    return [r.below(2), r.below(2), "/w/a.js", files.length, ...files.flat(), ...places.flat()];
 }
 
 const NUMBERS = [0, 1, 2, 3, 5, 10, 31, 32, 33, 53, 63, 64, 100, 308, 1023, 1024, 1074, 0.5, 0.1, 1.5, 1 / 3, 2 ** 31, 2 ** 31 - 1, 2 ** 32, 2 ** 32 - 1, 2 ** 53, 2 ** 53 - 1, 2 ** 63, 2 ** 64, 1e21, 1e-7, 1.7976931348623157e308, 5e-324, 2.2250738585072014e-308, Infinity, NaN];

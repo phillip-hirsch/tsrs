@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { random } from "../../lib/cli.mjs";
+import { withMarks } from "../blood.mjs";
 
 const ROOT = "/w";
 const NAMES = ["a", "b", "index", "util", "Main", "types"];
@@ -258,7 +259,8 @@ function edits(r, files, projects) {
 export function randomScenarios(seed, count, inMemory = true) {
     const r = random(seed);
     return Array.from({ length: count }, (_, i) => {
-        const { files, projects } = project(r, inMemory);
+        const { files: plain, projects } = project(r, inMemory);
+        const files = withMarks(plain, r);
         const caseSensitive = inMemory && some(r, 0.5);
         const given = { name: `random ${seed} ${i}`, cwd: `${ROOT}/p0`, caseSensitive, smallLibs: true, files: caseSensitive ? files : once(files), args: [], useSource: some(r, 0.4) };
         const changes = inMemory && some(r, 0.3) ? edits(r, given.files, projects) : [];

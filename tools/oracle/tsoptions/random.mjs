@@ -3,6 +3,7 @@
 import { optionKind } from "../../../ts-ref/tools/scripts/tsc/options-model.ts";
 import { options as model } from "../../../ts-ref/tools/scripts/tsc/options.ts";
 import { random } from "../../lib/cli.mjs";
+import { withMarks } from "../blood.mjs";
 
 const kindOf = (option) => option.kind ?? optionKind(option);
 const compilerOptions = model.compilerOptions.filter((o) => o.declaration).map((o) => ({ name: o.name, kind: kindOf(o), short: o.declaration.shortName }));
@@ -289,14 +290,15 @@ function config(seed, mappers = false) {
     if (t.chance(0.3)) for (let i = 0; i < 3; i++) add(later, some(), "");
     const names = [...Object.keys(files).filter((f) => !f.includes("node_modules") || t.chance(0.1)), ...Object.keys(later)];
     const probes = [...names.slice(0, 25), ...FOLDERS.slice(0, 8), some(), "/w/src/new.ts", "/w/x.vue", "/w/src/n.x.vue", "/w/SRC/a.TS", "/"];
-    const scenario = { name: `config ${seed}`, kind: "config", cwd: "/w", caseSensitive, latin1, files, configs: configs.filter((f) => f in files), probes };
+    const marked = withMarks(files, t.next, latin1 ? "\xef\xbb\xbf" : undefined);
+    const scenario = { name: `config ${seed}`, kind: "config", cwd: "/w", caseSensitive, latin1, files: marked, configs: configs.filter((f) => f in files), probes };
     if (Object.keys(later).length) scenario.later = later;
     if (t.chance(0.25)) scenario.args = argumentsOf(t, compilerOptions, 4).map((arg) => (latin1 ? Buffer.from(arg, "utf8").toString("latin1") : arg));
     if (mappers && t.chance(0.15)) scenario.workspace = t.pick([["/w"], ["/W"], ["/other"], ["/w/node_modules/mapper"], [], ["/w/src", "/w/mappers"], ["/"]]);
     if (t.chance(0.25)) {
         const [first] = scenario.configs;
         scenario.kind = t.pick(["source", "json", "json"]);
-        scenario.text = files[first];
+        scenario.text = marked[first];
         scenario.configs = [first];
         if (t.chance(0.5)) scenario.base = t.pick(["/w/sub", "/w", "/other"]);
     }
