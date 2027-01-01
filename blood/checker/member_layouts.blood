@@ -163,16 +163,22 @@ priv struct LayoutBuilder {
 }
 
 priv fn Checker.create_member_layout(mut c: Checker, p: Program, t: TypeId, base_types: Types) -> MemberLayoutId {
-    // The declared members come first. They are on `scratch` until all base types are resolved, because then the table
-    // can be made in its final size.
+    // The declared members come first. Their entries are on `scratch` until all base types are resolved, because then
+    // the table can be made in its final size.
     let start = c.scratch.len()
-    let declared = c.declared_members(t)
-    for i in 0..c.at(p).table_len(declared) {
-        let (symbol, id) = (c.at(p).table_symbol(declared, i), c.at(p).table_entry_name(declared, i))
-        if c.is_named_member(p, symbol, id.id) { c.scratch.push(symbol.ix) }
+    c.push_table_entries(p, c.declared_members(t))
+    let (at, end) = (start, start)
+    while at < c.scratch.len() {
+        let (hash, word) = (c.scratch[at], c.scratch[at + 1])
+        at += 2
+        let entry = c.at(p).table_entry_at(hash, word)
+        if !c.is_named_entry(p, entry) { continue }
+        c.scratch[end] = hash
+        c.scratch[end + 1] = word
+        end += 2
     }
-    let end = c.scratch.len()
-    let count = (end - start).to_u32()
+    c.scratch.truncate(end)
+    let count = ((end - start) / 2).to_u32()
     for i in 0..base_types.count {
         let base_type = base_types.at(c, i)
         count += if c.has_layout(base_type) {
@@ -180,28 +186,35 @@ priv fn Checker.create_member_layout(mut c: Checker, p: Program, t: TypeId, base
             c.layout_member_count(c.lazy_layout(c.lazy_state(base_type)))
         } else { c.get_properties_of_type(p, base_type).count }
     }
+    if start == end && base_types.count == 1 && c.has_layout(base_types.at(c, 0)) {
+        // A table never changes after its layout is made.
+        let base_indices: Vec<u32> = Vec.filled(count.to_u64(), 1)
+        return c.new_member_layout(c.layout_members(c.lazy_layout(c.lazy_state(base_types.at(c, 0)))), base_indices)
+    }
     let b = LayoutBuilder { members: ast.TableId.NONE, base_indices: [] }
     if count != 0 { b.members = c.own.new_symbol_table_with_capacity(count.to_u64()) }
     b.base_indices.reserve(count.to_u64())
-    for i in start..end {
-        let symbol = ast.SymbolId { ix: c.scratch[i] }
-        c.add_layout_member(p, mut b, symbol, c.name_of_symbol(p, symbol), 0)
+    at = start
+    while at < end {
+        c.add_layout_entry(p, mut b, c.scratch[at], c.scratch[at + 1], 0)
+        at += 2
     }
     c.scratch.truncate(start)
     for i in 0..base_types.count {
         let base_type = base_types.at(c, i)
         if c.has_layout(base_type) {
+            // None of them is static: the binder puts those with the exports of the class.
             let inherited = c.layout_members(c.lazy_layout(c.lazy_state(base_type)))
-            for j in 0..c.at(p).table_len(inherited) {
-                let (symbol, name) = (c.at(p).table_symbol(inherited, j), c.at(p).table_entry_name(inherited, j))
-                if !c.is_static_private_identifier_property(p, symbol) { c.add_layout_member(p, mut b, symbol, name, i + 1) }
+            for j in 0..c.own.table_len(inherited) {
+                let (hash, word) = c.own.table_entry_words(inherited, j)
+                c.add_layout_entry(p, mut b, hash, word, i + 1)
             }
         } else {
             let inherited = c.get_properties_of_type(p, base_type)
             for j in 0..inherited.count {
                 let symbol = inherited.at(c, j)
                 if c.is_static_private_identifier_property(p, symbol) { continue }
-                c.add_layout_member(p, mut b, symbol, c.name_of_symbol(p, symbol), i + 1)
+                c.add_layout_entry(p, mut b, c.name_of_symbol(p, symbol).hash, symbol.ix, i + 1)
             }
         }
     }
@@ -212,10 +225,14 @@ priv fn Checker.has_layout(c: Checker, t: TypeId) -> bool {
     c.object_flags(t) & (ObjectFlags.Reference | ObjectFlags.ClassOrInterface) != 0
 }
 
-/// Adds a member if there is none with its name. `base` is one more than the place of its base type, or 0.
+/// Adds an entry with these two words if there is none with its name. `base` is one more than the place of its base
+/// type, or 0.
 @inline(always)
-priv fn Checker.add_layout_member(mut c: Checker, p: Program, mut b: LayoutBuilder, symbol: ast.SymbolId, name: ast.Name, base: u32) {
-    if c.at(p).table_find(b.members, name).is_some() { return }
-    c.own.table_set_shared(p.files, b.members, name, symbol)
+priv fn Checker.add_layout_entry(mut c: Checker, p: Program, mut b: LayoutBuilder, hash: u32, word: u32, base: u32) {
+    let entry = ast.SymbolId { ix: word }
+    let name = ast.Name { id: c.at(p).symbol_name(entry), hash }
+    let place = c.own.table_place(p.files, b.members, name)
+    if place.symbol != ast.SymbolId.NONE { return }
+    c.own.add_at_place(b.members, place, hash, entry)
     b.base_indices.push(base)
 }

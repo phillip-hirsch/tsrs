@@ -6,15 +6,18 @@ namespace checker
 /// primitive types, returns the corresponding object types. Otherwise returns the type itself.
 @inline(always)
 pub fn Checker.get_apparent_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let (flags, object_flags) = c.both_flags(t)
     // Object types other than mapped types are their own apparent types.
-    if c.flags(t) & TypeFlags.Object != 0 && c.object_flags(t) & ObjectFlags.Mapped == 0 { return t }
+    if flags & TypeFlags.Object != 0 && object_flags & ObjectFlags.Mapped == 0 { return t }
     c.get_apparent_type_worker(p, t)
 }
 
 priv fn Checker.get_apparent_type_worker(mut c: Checker, p: Program, original_type: TypeId) -> TypeId {
     let t = original_type
     if c.flags(t) & TypeFlags.Instantiable != 0 { t = c.get_base_constraint_of_type(p, t) ?? c.unknown_type }
-    let (flags, object_flags) = (c.flags(t), c.object_flags(t))
+    let (flags, object_flags) = c.both_flags(t)
+    // `boolean` and enums are unions with a second flag.
+    if flags == TypeFlags.Union { return t }
     if object_flags & ObjectFlags.Mapped != 0 { return c.get_apparent_type_of_mapped_type(p, t) }
     if object_flags & ObjectFlags.Reference != 0 && t != original_type {
         return c.get_type_with_this_argument(p, t, .Some(original_type), false)
@@ -78,27 +81,33 @@ priv fn Checker.get_apparent_type_of_intersection_type(mut c: Checker, p: Progra
 /// no constituent property has type 'never', but the intersection of the constituent property types is 'never'.
 @inline(always)
 pub fn Checker.get_reduced_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let (flags, object_flags) = c.both_flags(t)
+    c.get_reduced_type_by_flags(p, t, flags, object_flags)
+}
+
+@inline(always)
+priv fn Checker.get_reduced_type_by_flags(mut c: Checker, p: Program, t: TypeId, flags: u32, object_flags: u32) -> TypeId {
     // Only unions and intersections can reduce.
-    if c.flags(t) & (TypeFlags.Union | TypeFlags.Intersection) == 0 { return t }
+    if flags & TypeFlags.UnionOrIntersection == 0 { return t }
+    if flags & TypeFlags.Union != 0 {
+        if object_flags & ObjectFlags.ContainsIntersections == 0 { return t }
+    } else if object_flags & ObjectFlags.IsNeverIntersectionComputed != 0 {
+        return if object_flags & ObjectFlags.IsNeverIntersection != 0 { c.never_type } else { t }
+    }
     c.get_reduced_type_worker(p, t)
 }
 
 priv fn Checker.get_reduced_type_worker(mut c: Checker, p: Program, t: TypeId) -> TypeId {
-    let object_flags = c.object_flags(t)
     if c.flags(t) & TypeFlags.Union != 0 {
-        if object_flags & ObjectFlags.ContainsIntersections == 0 { return t }
         if c.resolved_reduced_type(t) is .Some(known) { return known }
         let reduced = c.get_reduced_union_type(p, t)
         c.set_resolved_reduced_type(t, reduced)
         return reduced
     }
-    if object_flags & ObjectFlags.IsNeverIntersectionComputed == 0 {
-        c.add_object_flags(t, ObjectFlags.IsNeverIntersectionComputed)
-        if !c.is_mapping_of_same_object_type(p, c.types(t)) && c.some_property_reduces_to_never(p, t) {
-            c.add_object_flags(t, ObjectFlags.IsNeverIntersection)
-        }
-    }
-    if c.object_flags(t) & ObjectFlags.IsNeverIntersection != 0 { c.never_type } else { t }
+    c.add_object_flags(t, ObjectFlags.IsNeverIntersectionComputed)
+    if c.is_mapping_of_same_object_type(p, c.types(t)) || !c.some_property_reduces_to_never(p, t) { return t }
+    c.add_object_flags(t, ObjectFlags.IsNeverIntersection)
+    c.never_type
 }
 
 priv fn Checker.is_mapping_of_same_object_type(mut c: Checker, p: Program, types: Types) -> bool {
@@ -171,17 +180,26 @@ priv fn PropertyCounts.clear(mut h: PropertyCounts) {
 }
 
 priv fn Checker.some_property_reduces_to_never(mut c: Checker, p: Program, t: TypeId) -> bool {
-    // Collect declaration counts for each property across all constituent types of the intersection. Other intersections
-    // can be reduced while this one is, so the table is taken out of the checker.
-    let counts = std.mem.replace(mut c.property_counts, PropertyCounts.new())
+    // Collect declaration counts for each property across all constituent types of the intersection, without the names that
+    // only one of them has.
+    let from = c.scratch.len()
     let types = c.types(t)
     for i in 0..types.count {
         let properties = c.get_layout_properties_of_type(p, types.at(c, i))
-        for j in 0..properties.count {
-            let name = c.name_of_symbol(p, properties.at(c, j))
-            counts.add(c.at(p), name)
-        }
+        c.push_hashed_symbols(p, properties)
     }
+    if !c.find_shared_names(from) {
+        c.scratch.truncate(from)
+        return false
+    }
+    // Other intersections can be reduced while this one is, so the table is taken out of the checker.
+    let counts = std.mem.replace(mut c.property_counts, PropertyCounts.new())
+    for i in 0..(c.scratch.len() - from) / 2 {
+        if c.scratch[from + i * 2] == 0 { continue }
+        let name = c.name_of_symbol(p, c.stacked_symbol(from + i * 2 + 1))
+        counts.add(c.at(p), name)
+    }
+    c.scratch.truncate(from)
     // Check if any property appears in more than one constituent type and reduces to 'never'.
     // Go in the order the properties were found so the combined properties are created in the same order every time.
     let result = for i in 0..counts.names.len() {
@@ -221,14 +239,15 @@ pub fn Checker.is_never_reduced_property(mut c: Checker, p: Program, prop: ast.S
 @inline(always)
 pub fn Checker.get_reduced_apparent_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
     // Neither reduces nor has a different apparent type.
-    if c.flags(t) & TypeFlags.Object != 0 && c.object_flags(t) & ObjectFlags.Mapped == 0 { return t }
+    let (flags, object_flags) = c.both_flags(t)
+    if flags & TypeFlags.Object != 0 && object_flags & ObjectFlags.Mapped == 0 { return t }
     c.get_reduced_apparent_type_worker(p, t)
 }
 
 priv fn Checker.get_reduced_apparent_type_worker(mut c: Checker, p: Program, t: TypeId) -> TypeId {
     let reduced = c.get_reduced_type(p, t)
     let apparent = c.get_apparent_type(p, reduced)
-    c.get_reduced_type(p, apparent)
+    if apparent == reduced { reduced } else { c.get_reduced_type(p, apparent) }
 }
 
 /// Adds to `chain` which property made an intersection 'never'.

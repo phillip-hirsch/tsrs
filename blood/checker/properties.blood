@@ -51,9 +51,22 @@ pub fn Checker.get_lazy_state_of_type(mut c: Checker, p: Program, t: TypeId) -> 
 pub fn Checker.get_properties_of_union_or_intersection_type(mut c: Checker, p: Program, t: TypeId) -> Symbols {
     let known = c.resolved_properties(t)
     if !known.is_nil() { return known }
-    let is_union = c.flags(t) & TypeFlags.Union != 0
     let types = c.types(t)
-    if is_union && c.find_smallest_type(p, types) is .Some(i) { types = types.part(i, i + 1) }
+    let from = c.scratch.len()
+    let result = if c.flags(t) & TypeFlags.Union != 0 {
+        if c.find_smallest_type(p, types) is .Some(i) { types = types.part(i, i + 1) }
+        c.combine_all_properties(p, t, types)
+    } else if c.have_plain_members(p, types) {
+        c.combine_shared_properties(p, t, types)
+    } else { c.combine_all_properties(p, t, types) }
+    c.scratch.truncate(from)
+    c.set_resolved_properties(t, result)
+    result
+}
+
+/// The properties of a union or an intersection. Each property of `types` is looked up in all constituents.
+priv fn Checker.combine_all_properties(mut c: Checker, p: Program, t: TypeId, types: Types) -> Symbols {
+    let skips_augment = c.flags(t) & TypeFlags.Union == 0
     // The properties of one type have different names.
     let checked = TextTable.new(if types.count > 1 { 64 } else { 1 })
     let from = c.scratch.len()
@@ -64,16 +77,97 @@ pub fn Checker.get_properties_of_union_or_intersection_type(mut c: Checker, p: P
             let name = c.name_of_symbol(p, prop)
             if types.count > 1 {
                 let a = c.at(p)
-                if checked.find(name.hash, { ix => a.same_text(a.symbol_name(ast.SymbolId { ix }), name.id) }) != 0 { continue }
-                checked.add(name.hash, prop.ix)
+                if i > 0 && checked.find(name.hash, { ix => a.same_text(a.symbol_name(ast.SymbolId { ix }), name.id) }) != 0 { continue }
+                if i + 1 < types.count { checked.add(name.hash, prop.ix) }
             }
-            let combined = c.get_property_of_union_or_intersection_type(p, t, name, !is_union)
+            let combined = c.get_property_of_union_or_intersection_type(p, t, name, skips_augment)
             if combined != ast.SymbolId.NONE { c.scratch.push(combined.ix) }
         }
     }
-    let result = c.new_symbols_from_scratch(from)
-    c.set_resolved_properties(t, result)
-    result
+    c.new_symbols_from_scratch(from)
+}
+
+/// Whether looking up a name in each type finds what `get_properties_of_type` returns for it, and nothing else. That isn't so
+/// while the members of some type are being resolved, for a module, whose exports can be types, and for a union, which has
+/// two caches of its properties.
+priv fn Checker.have_plain_members(mut c: Checker, p: Program, types: Types) -> bool {
+    if !c.resolving_object_type_stack.is_empty() { return false }
+    for i in 0..types.count {
+        let apparent = c.get_reduced_apparent_type(p, types.at(c, i))
+        if c.flags(apparent) & TypeFlags.Union != 0 { return false }
+        if c.flags(apparent) & TypeFlags.Object != 0 && c.at(p).symbol_flags(c.type_symbol(apparent)) & ast.SymbolFlags.ValueModule != 0 { return false }
+    }
+    true
+}
+
+/// `combine_all_properties` for an intersection. A property that only one of the types has is the one of the intersection
+/// too, and most are such ones. So only the others are looked up.
+priv fn Checker.combine_shared_properties(mut c: Checker, p: Program, t: TypeId, types: Types) -> Symbols {
+    let from = c.scratch.len()
+    for i in 0..types.count {
+        let list = c.get_properties_of_type(p, types.at(c, i))
+        c.push_hashed_symbols(p, list)
+    }
+    let result = c.scratch.len()
+    let has_shared = c.find_shared_names(from)
+    let checked = TextTable.new(if has_shared { 64 } else { 1 })
+    let at = from
+    while at < result {
+        let (is_shared, prop) = (c.scratch[at] != 0, c.stacked_symbol(at + 1))
+        at += 2
+        if !is_shared {
+            c.scratch.push(prop.ix)
+            continue
+        }
+        let name = c.name_of_symbol(p, prop)
+        let a = c.at(p)
+        if checked.find(name.hash, { ix => a.same_text(a.symbol_name(ast.SymbolId { ix }), name.id) }) != 0 { continue }
+        checked.add(name.hash, prop.ix)
+        let combined = c.get_property_of_union_or_intersection_type(p, t, name, true)
+        if combined != ast.SymbolId.NONE { c.scratch.push(combined.ix) }
+    }
+    c.new_symbols_from_scratch(result)
+}
+
+/// Puts the hash of the name of each symbol on `scratch`, and the symbol behind it.
+pub fn Checker.push_hashed_symbols(mut c: Checker, p: Program, symbols: Symbols) {
+    c.scratch.reserve(symbols.count.to_u64() * 2)
+    for i in 0..symbols.count {
+        let symbol = symbols.at(c, i)
+        let hash = c.name_of_symbol(p, symbol).hash
+        c.scratch.push(hash)
+        c.scratch.push(symbol.ix)
+    }
+}
+
+/// How many bits of a hash `find_shared_names` looks at.
+priv const NAME_BITS: u32 = 1 << 12
+
+/// Replaces each hash that `push_hashed_symbols` put on `scratch` after `from`: by 0 if no other name of the list is the same,
+/// or by 1 if another one may be. Returns whether there is such a name.
+pub fn Checker.find_shared_names(mut c: Checker, from: u64) -> bool {
+    let once: [u64; 64] = [0; 64]
+    let twice: [u64; 64] = [0; 64]
+    let has_shared: u64 = 0
+    let end = c.scratch.len()
+    let names = c.scratch.slice_mut(from, end)
+    let i: u64 = 0
+    while i < names.len() {
+        let bit = names[i] & NAME_BITS - 1
+        let (word, mask) = ((bit / 64).to_u64(), 1u64 << (bit % 64).to_u64())
+        let repeated = once[word] & mask
+        twice[word] |= repeated
+        has_shared |= repeated
+        once[word] |= mask
+        i += 2
+    }
+    i = 0
+    while i < names.len() {
+        let bit = names[i] & NAME_BITS - 1
+        names[i] = if has_shared == 0 { 0 } else { (twice[(bit / 64).to_u64()] >> (bit % 64).to_u64() & 1).to_u32() }
+        i += 2
+    }
+    has_shared != 0
 }
 
 /// The constituent type of a union with the fewest properties and no index signature. This type is used
@@ -109,13 +203,15 @@ pub fn Checker.get_property_of_type_ex(
 ) -> ast.SymbolId {
     let PropertyLookup { skip_object_function_property_augment, include_type_only_members } = lookup
     let apparent = c.get_reduced_apparent_type(p, t)
-    let flags = c.flags(apparent)
+    let (flags, object_flags) = c.both_flags(apparent)
     if flags & TypeFlags.Object != 0 {
-        if c.object_flags(apparent) & ObjectFlags.MembersResolved == 0 && !c.resolving_object_type_stack.is_empty() {
-            let declared = c.get_declared_property_of_resolving_type(p, apparent, name)
-            if declared != ast.SymbolId.NONE { return declared }
+        if object_flags & ObjectFlags.MembersResolved == 0 {
+            if !c.resolving_object_type_stack.is_empty() {
+                let declared = c.get_declared_property_of_resolving_type(p, apparent, name)
+                if declared != ast.SymbolId.NONE { return declared }
+            }
+            c.resolve_structured_type_members(p, apparent)
         }
-        c.resolve_structured_type_members(p, apparent)
         let symbol = c.get_member(p, apparent, name)
         if symbol != ast.SymbolId.NONE {
             if !include_type_only_members && c.is_type_only_export(p, c.type_symbol(apparent), name) { return ast.SymbolId.NONE }
@@ -214,8 +310,10 @@ pub fn Checker.get_value_member_of_resolved_object_type(
     skip_object_function_property_augment: bool,
 ) -> Option<ast.SymbolId> {
     let kinds = ObjectFlags.Mapped | ObjectFlags.MembersResolved
-    if c.flags(t) != TypeFlags.Object || c.object_flags(t) & kinds != ObjectFlags.MembersResolved { return .None }
-    if c.at(p).symbol_flags(c.type_symbol(t)) & ast.SymbolFlags.ValueModule != 0 { return .None }
+    let (flags, object_flags) = c.both_flags(t)
+    if flags != TypeFlags.Object || object_flags & kinds != ObjectFlags.MembersResolved { return .None }
+    // The type of a module is an anonymous one.
+    if object_flags & ObjectFlags.Anonymous != 0 && c.at(p).symbol_flags(c.type_symbol(t)) & ast.SymbolFlags.ValueModule != 0 { return .None }
     let prop = c.get_member(p, t, name)
     let is_known = if prop == ast.SymbolId.NONE {
         skip_object_function_property_augment

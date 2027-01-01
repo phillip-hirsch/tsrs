@@ -1,0 +1,119 @@
+/// Remembers what the names of types and namespaces mean at the top of a file. Most names of types are declared there or
+/// are global, and a file names the same ones again and again. Go goes up through all scopes each time. Not in Go.
+namespace checker
+
+/// The statement of a file that the last name was in. The parser makes the nodes of one statement after the other, so
+/// each id between two nodes of a statement is of a node in it too.
+@derive(Copy)
+priv struct TopStatement {
+    priv node: ast.NodeId = ast.NodeId.NONE
+    priv first: u32 = 0 // the lowest and the highest id of its nodes that are known
+    priv last: u32 = 0
+    priv symbol: ast.SymbolId = ast.SymbolId.NONE // what a use inside of it does not count for
+    priv scope: u32 = 0 // the file if it is a module. All other files have the same names
+    priv is_open: bool = false // names can come from another file, or the file has a language of its own
+    priv inner_types: ast.NameFilter = ast.NameFilter.EMPTY
+}
+
+@derive(Copy)
+priv struct RememberedName {
+    priv name: ast.Name
+    priv scope: u32
+    priv meaning: u32
+    priv symbol: ast.SymbolId
+    priv state: u32
+}
+
+priv const REMEMBERED: u64 = 1 << 11
+priv const IS_ALIAS: u32 = 1
+priv const IS_REFERENCED: u32 = 1 << 1 // no use has to be counted any more
+
+priv const NO_NAME: RememberedName = RememberedName { name: ast.Name { id: ast.NameId { ix: 0 }, hash: 0 }, scope: 0, meaning: 0, symbol: ast.SymbolId.NONE, state: 0 }
+
+priv fn remembered_place(name: ast.Name, scope: u32) -> u64 { ((name.hash ^ name.hash >> 16 ^ scope) & (REMEMBERED - 1).to_u32()).to_u64() }
+
+/// What `name` means at `location`, if it was found at the top of the file before, and whether that is an alias.
+/// Otherwise `SymbolId.NONE`.
+@inline(always)
+pub fn Checker.remembered_name(mut c: Checker, p: Program, location: ast.NodeId, name: ast.Name, meaning: u32) -> (ast.SymbolId, bool) {
+    if c.remembered_names.is_empty() || !c.is_at_top(p, location, name) { return (ast.SymbolId.NONE, false) }
+    let i = remembered_place(name, c.top_statement.scope)
+    let known = c.remembered_names[i]
+    if known.name.hash != name.hash || known.scope != c.top_statement.scope || known.meaning != meaning || !c.at(p).same_text(known.name.id, name.id) {
+        return (ast.SymbolId.NONE, false)
+    }
+    if known.state & IS_REFERENCED == 0 && known.symbol != c.top_statement.symbol {
+        c.add_reference(known.symbol, meaning)
+        c.remembered_names[i].state |= IS_REFERENCED
+    }
+    (known.symbol, known.state & IS_ALIAS != 0)
+}
+
+/// `resolve_name` for a name that only the top of the file or the global scope can have, and remembers what it means. It
+/// returns `SymbolId.NONE` for all other names and if there is no such symbol, and it doesn't call
+/// `on_successfully_resolved_symbol`, which does something only for an alias.
+@inline(never)
+pub fn Checker.resolve_at_top(mut c: Checker, p: Program, location: ast.NodeId, name: ast.Name, meaning: u32) -> ast.SymbolId {
+    if c.remembered_names.is_empty() || !c.is_at_top(p, location, name) { return ast.SymbolId.NONE }
+    let (scope, own_symbol) = (c.top_statement.scope, c.top_statement.symbol)
+    let found = if scope == 0 { ast.SymbolId.NONE } else {
+        c.resolve_name(p, ast.NodeId { ix: scope }, name, meaning, .None, .{ exclude_globals: true })
+    }
+    let state: u32 = 0
+    if found == ast.SymbolId.NONE {
+        // Only the uses of what a file declares for itself are counted.
+        state = IS_REFERENCED
+        let globals = c.globals
+        found = c.get_symbol(p, globals, name, meaning | ast.SymbolFlags.GlobalLookup)
+    } else if found != own_symbol {
+        state = IS_REFERENCED
+        c.add_reference(found, meaning)
+    }
+    if found == ast.SymbolId.NONE || c.get_merged_symbol(p, found) != found { return found }
+    if c.at(p).symbol_flags(found) & meaning == 0 {
+        // An alias that is being resolved may mean something else later.
+        if c.get_symbol_flags(p, found) == ast.SymbolFlags.All { return found }
+        state |= IS_ALIAS
+    }
+    c.remembered_names[remembered_place(name, scope)] = RememberedName { name, scope, meaning, symbol: found, state }
+    found
+}
+
+/// Whether no scope inside a statement of the file can have `name` for a type or a namespace.
+@inline(always)
+priv fn Checker.is_at_top(mut c: Checker, p: Program, location: ast.NodeId, name: ast.Name) -> bool {
+    if location.ix < c.top_statement.first || location.ix > c.top_statement.last { c.find_top_statement(p, location) }
+    !c.top_statement.is_open && !c.top_statement.inner_types.may_have(name.hash) && name.hash != CONST_HASH
+}
+
+priv const CONST_HASH: u32 = ast.hash_name("const") // `as const`
+
+priv const FILES: [u8; 512] = ast.kind_table(0u8, { kind => if kind is .SourceFile | .Unknown { 1 } else { 0 } })
+
+@inline(never)
+priv fn Checker.find_top_statement(mut c: Checker, p: Program, location: ast.NodeId) {
+    let a = c.at(p)
+    let climbed = a.climb(location, FILES)
+    let statement = climbed.below
+    if c.own.owns(location.ix) || climbed.kind != .SourceFile || statement == ast.NodeId.NONE {
+        c.top_statement = TopStatement { is_open: true }
+        return
+    }
+    let (first, last) = (std.num.min(statement.ix, location.ix), std.num.max(statement.ix, location.ix))
+    if statement == c.top_statement.node {
+        c.top_statement.first = std.num.min(c.top_statement.first, first)
+        c.top_statement.last = std.num.max(c.top_statement.last, last)
+        return
+    }
+    let file = climbed.node
+    let kind = a.kind(statement)
+    c.top_statement = TopStatement {
+        node: statement,
+        first,
+        last,
+        symbol: if kind is .FunctionDeclaration | .ClassDeclaration | .InterfaceDeclaration | .TypeAliasDeclaration { a.symbol(statement) } else { ast.SymbolId.NONE },
+        scope: if a.is_external_or_common_js_module(file) { file.ix } else { 0 },
+        is_open: kind is .ModuleDeclaration | .EnumDeclaration || a.is_in_js_file(statement),
+        inner_types: a.file(file).inner_types,
+    }
+}

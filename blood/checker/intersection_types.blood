@@ -366,28 +366,72 @@ priv fn Checker.intersect_unions_of_primitive_types(mut c: Checker, p: Program, 
         c.scratch.truncate(unions)
         return false
     }
-    // A type is in the result if it matches in every union.
-    for i in unions..result {
-        let types = c.types(c.stacked_type(i))
-        for j in 0..types.count {
-            let t = types.at(c, j)
-            // Go keeps a list of the types it has checked. Those are the types of the unions before this one.
-            if c.an_earlier_union_has(p, unions, i, t) || !c.each_union_contains(p, unions, result, t) { continue }
-            // `undefined_type` and `missing_type` are always the first ones.
-            let has_result = c.scratch.len() > result
-            if t == c.undefined_type && has_result && c.stacked_type(result) == c.missing_type { continue }
-            if t == c.missing_type && has_result && c.stacked_type(result) == c.undefined_type {
-                c.scratch[result] = t.ix
-                continue
-            }
-            c.insert_type(p, result, t)
-        }
-    }
+    if result - unions == 2 {
+        c.push_types_of_both(p, c.stacked_type(unions), c.stacked_type(unions + 1))
+    } else { c.push_types_of_all(p, unions, result) }
     let intersection = c.get_union_type_from_sorted_list(result, c.scratch.len(), ObjectFlags.PrimitiveUnion, AliasId.NONE, .Plain)
     c.scratch.truncate(unions)
     for i in first + 1..unions { if c.is_primitive_union(c.stacked_type(i)) { c.scratch[i] = 0 } }
     c.scratch[first] = intersection.ix
     c.drop_zeros(set)
+    true
+}
+
+/// Pushes the types that match in every union of a part of the stack, sorted.
+priv fn Checker.push_types_of_all(mut c: Checker, p: Program, from: u64, to: u64) {
+    for i in from..to {
+        let types = c.types(c.stacked_type(i))
+        for j in 0..types.count {
+            let t = types.at(c, j)
+            // Go keeps a list of the types it has checked. Those are the types of the unions before this one.
+            if c.an_earlier_union_has(p, from, i, t) || !c.each_union_contains(p, from, to, t) { continue }
+            if !c.replaces_undefined(to, t) { c.insert_type(p, to, t) }
+        }
+    }
+}
+
+/// What a type can match in a union that doesn't have the type itself, apart from the plain literal of a member of an enum.
+priv const MATCHES_OTHERS: u32 = TypeFlags.String | TypeFlags.Number | TypeFlags.BigInt | TypeFlags.ESSymbol | TypeFlags.Undefined
+
+/// `push_types_of_all` for two unions. Most of these types are in both, and a mark in the types of the second union finds
+/// them without a search.
+priv fn Checker.push_types_of_both(mut c: Checker, p: Program, first: TypeId, second: TypeId) {
+    let start = c.scratch.len()
+    let (types1, types2) = (c.types(first), c.types(second))
+    let matches_others1 = c.content_of_union(first, types1) & MATCHES_OTHERS != 0
+    let matches_others2 = c.content_of_union(second, types2) & MATCHES_OTHERS != 0
+    for i in 0..types2.count { c.add_object_flags(types2.at(c, i), IS_MARKED) }
+    for i in 0..types1.count {
+        let t = types1.at(c, i)
+        let is_match = c.take_mark(t) || (matches_others2 || c.flags(t) & TypeFlags.EnumLiteral != 0) && c.union_matches(p, second, t)
+        if is_match && !c.replaces_undefined(start, t) { c.push_type(t) }
+    }
+    // What still has a mark is only in the second union.
+    for i in 0..types2.count {
+        let t = types2.at(c, i)
+        let is_match = c.take_mark(t) && (matches_others1 || c.flags(t) & TypeFlags.EnumLiteral != 0) && c.union_matches(p, first, t)
+        if is_match && !c.replaces_undefined(start, t) { c.insert_type(p, start, t) }
+    }
+}
+
+/// An object flag that isn't in Go. No type has it longer than `push_types_of_both` runs.
+priv const IS_MARKED: u32 = 1 << 31
+
+@inline(always)
+priv fn Checker.take_mark(mut c: Checker, t: TypeId) -> bool {
+    let flags = c.object_flags(t)
+    c.set_object_flags(t, flags & ~IS_MARKED)
+    flags & IS_MARKED != 0
+}
+
+/// Of `undefined_type` and `missing_type`, which are always the first ones, only `missing_type` stays in the list from
+/// `start`. Returns whether that is done for `t`.
+@inline
+priv fn Checker.replaces_undefined(mut c: Checker, start: u64, t: TypeId) -> bool {
+    if t != c.undefined_type && t != c.missing_type || c.scratch.len() == start { return false }
+    let first = c.stacked_type(start)
+    if first != c.undefined_type && first != c.missing_type { return false }
+    c.scratch[start] = c.missing_type.ix
     true
 }
 
@@ -399,14 +443,13 @@ priv fn Checker.an_earlier_union_has(c: Checker, p: Program, from: u64, to: u64,
 /// Whether the type matches in every union of a part of the stack. It matches the same type, a literal matches its
 /// primitive type, a member of an enum its plain literal, and `missing_type` and `undefined_type` match each other.
 priv fn Checker.each_union_contains(c: Checker, p: Program, from: u64, to: u64, t: TypeId) -> bool {
-    let literal = c.get_matching_non_enum_literal(p, t)
-    for i in from..to {
-        let u = c.stacked_type(i)
-        if !c.union_contains_type(p, u, t, true) && !(literal is .Some(l) && c.contains_type(p, c.types(u), l)) {
-            return false
-        }
-    }
+    for i in from..to { if !c.union_matches(p, c.stacked_type(i), t) { return false } }
     true
+}
+
+priv fn Checker.union_matches(c: Checker, p: Program, union: TypeId, t: TypeId) -> bool {
+    c.union_contains_type(p, union, t, true)
+        || c.get_matching_non_enum_literal(p, t) is .Some(literal) && c.contains_type(p, c.types(union), literal)
 }
 
 pub fn Checker.union_contains_type(c: Checker, p: Program, union: TypeId, t: TypeId, match_symbol: bool) -> bool {

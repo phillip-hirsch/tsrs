@@ -13,6 +13,9 @@ priv const LONG_LIST: u64 = 24
 /// At most one type in so many can be without a place.
 priv const LEAST_PLACED: u64 = 16
 
+/// The places of a list must be among so many times as many, for a table of them.
+priv const MOST_PLACES: u64 = 4
+
 /// A type or a symbol with the first bytes of what decides its order, so that few comparisons have to look at more.
 @derive(Copy)
 priv struct SortItem {
@@ -93,47 +96,62 @@ priv fn Checker.remember_places(mut c: Checker, start: u64) {
     }
 }
 
+/// The place of `t` in the last long list that it was sorted in, and which list that was. The list is 0 if there was none.
+@inline(always)
+priv fn Checker.sorted_place(c: Checker, t: TypeId) -> (u32, u32) {
+    if c.get_sort_order_flags(t) != TypeFlags.StringLiteral { return (0, 0) }
+    (c.word(t.ix, SORTED_LIST), c.word(t.ix, SORTED_PLACE))
+}
+
 /// Sorts the list from `start` if nearly all of its types have a place in the same list, and returns whether it did.
 priv fn Checker.sort_by_places(mut c: Checker, p: Program, start: u64) -> bool {
     let end = c.scratch.len()
     let list = 0u32
-    let placed: Vec<u64> = Vec.with_capacity(end - start)
-    let others: Vec<TypeId> = []
+    let (low, high) = (~0u32, 0u32)
+    let others: u64 = 0
+    for i in start..end {
+        let (own, place) = c.sorted_place(c.stacked_type(i))
+        if list == 0 { list = own }
+        if own == 0 || own != list {
+            others += 1
+            if others * LEAST_PLACED > end - start { return false }
+            continue
+        }
+        low = std.num.min(low, place)
+        high = std.num.max(high, place)
+    }
+    if list == 0 || (high - low).to_u64() > (end - start) * MOST_PLACES { return false }
+    // Each type goes to its place in a table behind the list.
+    let table = c.scratch.len()
+    c.scratch.reserve((high - low).to_u64() + 1)
+    for _ in low..high + 1 { c.scratch.push(0) }
+    let unplaced: Vec<TypeId> = []
     for i in start..end {
         let t = c.stacked_type(i)
-        let own = if c.get_sort_order_flags(t) == TypeFlags.StringLiteral { c.word(t.ix, SORTED_LIST) } else { 0 }
-        if list == 0 { list = own }
-        if own != 0 && own == list {
-            placed.push(c.word(t.ix, SORTED_PLACE).to_u64() << 32 | t.ix.to_u64())
-        } else {
-            others.push(t)
-            if others.len() * LEAST_PLACED > end - start { return false }
-        }
+        let (own, place) = c.sorted_place(t)
+        if own == list { c.scratch[table + (place - low).to_u64()] = t.ix } else { unplaced.push(t) }
     }
-    placed.sort_u64()
-    c.scratch.truncate(start)
-    let last: u64 = 0
-    for entry in placed {
-        if entry != last { c.scratch.push((entry & 0xFFFF_FFFF).to_u32()) }
-        last = entry
-    }
-    for t in others { c.insert_type(p, start, t) }
+    c.scratch.copy_within(start, table, c.scratch.len() - table)
+    c.scratch.truncate(start + c.scratch.len() - table)
+    c.drop_zeros(start)
+    for t in unplaced { c.insert_type(p, start, t) }
     true
 }
 
 /// Go `sortSymbols` for the list from `start` on the stack.
 pub fn Checker.sort_symbols(mut c: Checker, p: Program, start: u64) {
     if c.scratch.len() == start { return }
-    let before = c.symbol_sort_item(p, c.stacked_symbol(start))
+    let siblings = Siblings { parent: ast.NodeId.NONE, file: 0 }
+    let before = c.symbol_sort_item(p, c.stacked_symbol(start), mut siblings)
     let sorted = start + 1
     while sorted < c.scratch.len() {
-        let item = c.symbol_sort_item(p, c.stacked_symbol(sorted))
+        let item = c.symbol_sort_item(p, c.stacked_symbol(sorted), mut siblings)
         if c.is_before(p, .Symbols, item, before) { break }
         before = item
         sorted += 1
     }
     if sorted == c.scratch.len() { return }
-    let items = c.sorted_items(p, .Symbols, [c.symbol_sort_item(p, ast.SymbolId { ix }) for ix in c.scratch[start..]])
+    let items = c.sorted_items(p, .Symbols, [c.symbol_sort_item(p, ast.SymbolId { ix }, mut siblings) for ix in c.scratch[start..]])
     c.scratch.truncate(start)
     for item in items { c.scratch.push(item.ix) }
 }
@@ -219,11 +237,21 @@ priv fn Checker.sort_item(c: Checker, p: Program, t: TypeId) -> SortItem {
     SortItem { prefix, flags, ix: t.ix }
 }
 
+/// The place of the file of the nodes with this parent. Most declarations of the properties of a type have the same one.
+@derive(Copy)
+priv struct Siblings {
+    priv parent: ast.NodeId
+    priv file: u32
+}
+
 /// By the place of the first declaration, as in `compare_nodes`. A symbol without one comes last.
-priv fn Checker.symbol_sort_item(c: Checker, p: Program, s: ast.SymbolId) -> SortItem {
+@inline
+priv fn Checker.symbol_sort_item(c: Checker, p: Program, s: ast.SymbolId, mut siblings: Siblings) -> SortItem {
     let a = c.at(p)
     let .Some(declaration) = a.first(a.view_symbol(s).declarations()) else { return SortItem { prefix: std.u64.MAX, flags: std.u32.MAX, ix: s.ix } }
-    SortItem { prefix: place_of(a.pos(declaration)).to_u64(), flags: c.file_index(a.get_source_file_of_node(declaration)), ix: s.ix }
+    let parent = a.up(declaration)
+    if parent != siblings.parent || parent == ast.NodeId.NONE { siblings = Siblings { parent, file: c.file_index(a.get_source_file_of_node(declaration)) } }
+    SortItem { prefix: place_of(a.pos(declaration)).to_u64(), flags: siblings.file, ix: s.ix }
 }
 
 /// A number that is less for a text that comes first, and the same for texts with the same start.

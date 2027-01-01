@@ -11,13 +11,16 @@ namespace core
 ///      and 1 insertion/deletion at 3 characters)
 pub fn get_spelling_suggestion_for_strings(name: [u8], candidates: [str]) -> Option<str> {
     let search = SpellingSearch.new(name)
+    let limits = search.limits
     let best: Option<str> = .None
     for candidate in candidates {
-        match search.compare(name, candidate) {
+        if limits.exclude(name, candidate) { continue }
+        match search.measure(name, candidate) {
             .Closer => { best = .Some(candidate.clone()) }
             .AsClose => { if best is .Some(b) && std.text.cmp(candidate, b) == .Less { best = .Some(candidate.clone()) } }
             .Farther => {}
         }
+        limits = search.limits
     }
     best
 }
@@ -30,13 +33,29 @@ pub enum Closeness {
     Farther // or no suggestion at all
 }
 
+/// What tells for most candidates that they are not close, without a look at the distance.
+@derive(Copy)
+priv struct SpellingLimits {
+    priv name_len: u64
+    priv name_letters: u64
+    priv maximum_length_difference: u64
+    priv best_distance: f64 // If the best result is worse than this, don't bother.
+}
+
+@inline(always)
+priv fn SpellingLimits.exclude(l: SpellingLimits, name: [u8], candidate: [u8]) -> bool {
+    // Go compares the candidate's byte length with the name's rune count here.
+    let len = candidate.len()
+    if len == 0 || abs_diff(len, l.name_len) > l.maximum_length_difference || name.eq(candidate) { return true }
+    // The half is more than all rounding of the distances.
+    (l.name_letters ^ letters(candidate)).popcount().to_f64() > l.best_distance + 0.5
+}
+
 /// The loop of Go's `GetSpellingSuggestion` for a caller that has the candidates: it asks `compare` for one after the
 /// other and remembers the best one.
 pub struct SpellingSearch {
     priv target: Runes
-    priv name_letters: u64
-    priv maximum_length_difference: u64
-    priv best_distance: f64 // If the best result is worse than this, don't bother.
+    priv limits: SpellingLimits
     priv has_best: bool
     priv runes: Runes // memory for each call, as the next two
     priv previous: Vec<f64>
@@ -46,11 +65,15 @@ pub struct SpellingSearch {
 pub fn SpellingSearch.new(name: [u8]) -> SpellingSearch {
     let target = Runes.new(name)
     let target_len = target.all.len().to_f64()
-    SpellingSearch {
-        target,
+    let limits = SpellingLimits {
+        name_len: target.all.len(),
         name_letters: letters(name),
         maximum_length_difference: std.num.max((target_len * 0.34).to_u64(), 2),
         best_distance: (target_len * 0.4).floor() + 0.9,
+    }
+    SpellingSearch {
+        target,
+        limits,
         has_best: false,
         runes: Runes { all: [], lower: [] },
         previous: [],
@@ -58,20 +81,26 @@ pub fn SpellingSearch.new(name: [u8]) -> SpellingSearch {
     }
 }
 
+/// Whether a candidate of `length` bytes can be close. It saves a caller the look at the others.
+@inline(always)
+pub fn SpellingSearch.fits(s: SpellingSearch, length: u32) -> bool {
+    abs_diff(length.to_u64(), s.limits.name_len) <= s.limits.maximum_length_difference
+}
+
 /// `name` is the one that `s` was made with.
 pub fn SpellingSearch.compare(mut s: SpellingSearch, name: [u8], candidate: [u8]) -> Closeness {
-    // Go compares the candidate's byte length with the name's rune count here.
-    let len = candidate.len()
-    if len == 0 || abs_diff(len, s.target.all.len()) > s.maximum_length_difference || name.eq(candidate) { return .Farther }
-    // Most candidates end here. The half is more than all rounding of the distances.
-    if (s.name_letters ^ letters(candidate)).popcount().to_f64() > s.best_distance + 0.5 { return .Farther }
+    if s.limits.exclude(name, candidate) { .Farther } else { s.measure(name, candidate) }
+}
+
+@inline(always)
+priv fn SpellingSearch.measure(mut s: SpellingSearch, name: [u8], candidate: [u8]) -> Closeness {
     // Only consider candidates less than 3 characters long when they differ by case.
     // Otherwise, don't bother, since a user would usually notice differences of a 2-character name.
-    if len < 3 && !stringutil.equal_fold(candidate, name) { return .Farther }
+    if candidate.len() < 3 && !stringutil.equal_fold(candidate, name) { return .Farther }
     s.runes.fill(candidate)
-    let .Some(distance) = levenshtein_with_max(mut s.previous, mut s.current, s.target, s.runes, s.best_distance) else { return .Farther }
-    if distance < s.best_distance || !s.has_best {
-        s.best_distance = distance
+    let .Some(distance) = levenshtein_with_max(mut s.previous, mut s.current, s.target, s.runes, s.limits.best_distance) else { return .Farther }
+    if distance < s.limits.best_distance || !s.has_best {
+        s.limits.best_distance = distance
         s.has_best = true
         return .Closer
     }

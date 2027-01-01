@@ -342,8 +342,15 @@ priv fn Checker.get_primitive_type_alias_suggestions(mut c: Checker, p: Program,
 pub fn Checker.get_suggestion_for_symbol_name_lookup(mut c: Checker, p: Program, symbols: ast.TableId, name: ast.Name, meaning: u32) -> ast.SymbolId {
     let symbol = c.get_symbol(p, symbols, name, meaning)
     if symbol != ast.SymbolId.NONE { return symbol }
-    let search = SpellingSearch { spelling: core.SpellingSearch.new(c.at(p).bytes(name.id)), name: name.id, meaning }
-    for i in 0..c.at(p).table_len(symbols) { search.consider(mut c, p, c.at(p).table_symbol(symbols, i)) }
+    let search = c.new_spelling_search(p, name, meaning)
+    let from = c.scratch.len()
+    c.push_table_entries(p, symbols)
+    for i in 0..(c.scratch.len() - from) / 2 {
+        // Most symbols have another meaning, and their names don't matter.
+        let entry = c.at(p).table_entry_at(c.scratch[from + i * 2], c.scratch[from + i * 2 + 1])
+        if entry.flags & (meaning | ast.SymbolFlags.Alias) != 0 { search.consider(mut c, p, entry.symbol) }
+    }
+    c.scratch.truncate(from)
     if meaning & ast.SymbolFlags.GlobalLookup != 0 {
         for candidate in c.get_primitive_type_alias_suggestions(p, symbols) { search.consider(mut c, p, candidate) }
     }
@@ -364,7 +371,7 @@ pub fn Checker.get_suggestion_for_symbol_name_lookup(mut c: Checker, p: Program,
 ///   - Whose levenshtein distance is more than 0.4 of the length of the name (0.4 allows 1 substitution/transposition
 ///     for every 5 characters, and 1 insertion/deletion at 3 characters)
 pub fn Checker.get_spelling_suggestion_for_name(mut c: Checker, p: Program, name: ast.Name, symbols: [ast.SymbolId], meaning: u32) -> ast.SymbolId {
-    let search = SpellingSearch { spelling: core.SpellingSearch.new(c.at(p).bytes(name.id)), name: name.id, meaning }
+    let search = c.new_spelling_search(p, name, meaning)
     for candidate in symbols { search.consider(mut c, p, candidate) }
     search.best
 }
@@ -372,13 +379,17 @@ pub fn Checker.get_spelling_suggestion_for_name(mut c: Checker, p: Program, name
 /// The variables of Go's `getSpellingSuggestionForName`, so that the symbols can come from a table without a copy.
 priv struct SpellingSearch {
     priv spelling: core.SpellingSearch
-    priv name: ast.NameId
+    priv name: Vec<u8>
     priv meaning: u32
     priv best: ast.SymbolId = ast.SymbolId.NONE
 }
 
+priv fn Checker.new_spelling_search(c: Checker, p: Program, name: ast.Name, meaning: u32) -> SpellingSearch {
+    let bytes = c.at(p).bytes(name.id)
+    SpellingSearch { spelling: core.SpellingSearch.new(bytes), name: bytes.to_vec(), meaning }
+}
+
 priv fn SpellingSearch.consider(mut s: SpellingSearch, mut c: Checker, p: Program, candidate: ast.SymbolId) {
-    // Most symbols have another meaning, and their names don't matter.
     let flags = c.at(p).symbol_flags(candidate)
     if flags & (s.meaning | ast.SymbolFlags.Alias) == 0 { return }
     if flags & s.meaning == 0 {
@@ -387,9 +398,12 @@ priv fn SpellingSearch.consider(mut s: SpellingSearch, mut c: Checker, p: Progra
         if c.at(p).symbol_flags(target) & s.meaning == 0 { return }
     }
     let a = c.at(p)
+    // The display name of a private name is shorter.
+    let id = a.symbol_name(candidate)
+    if !s.spelling.fits(a.text_len(id)) && a.bytes(id).first() != .Some(ast.INTERNAL_SYMBOL_NAME_PREFIX) { return }
     let name = a.symbol_display_name(candidate)
     if !can_be_suggested(name) { return }
-    match s.spelling.compare(a.bytes(s.name), name) {
+    match s.spelling.compare(s.name, name) {
         .Closer => { s.best = candidate }
         .AsClose => { if c.compare_symbols_worker(p, candidate, s.best) == .Less { s.best = candidate } }
         .Farther => {}

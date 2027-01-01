@@ -101,19 +101,22 @@ pub fn Ast.new_declared_symbol(mut a: Ast, flags: u32, name: NameId, node: NodeI
     s
 }
 
-pub fn Ast.symbol_flags<S: TreeStore>(a: Ast<S>, s: SymbolId) -> u32 { a.word(s.ix, SYMBOL_FLAGS) }
+@inline(always)
+priv fn Ast.word_of_symbol<S: TreeStore>(a: Ast<S>, s: SymbolId, offset: u64) -> u32 { a.store.symbol_word(s.ix, offset) }
+
+pub fn Ast.symbol_flags<S: TreeStore>(a: Ast<S>, s: SymbolId) -> u32 { a.word_of_symbol(s, SYMBOL_FLAGS) }
 pub fn Ast.set_symbol_flags(mut a: Ast, s: SymbolId, flags: u32) { a.store.words[a.word_at(s.ix) + SYMBOL_FLAGS] = flags }
 pub fn Ast.add_symbol_flags(mut a: Ast, s: SymbolId, flags: u32) { a.store.words[a.word_at(s.ix) + SYMBOL_FLAGS] |= flags }
 pub fn Ast.remove_symbol_flags(mut a: Ast, s: SymbolId, flags: u32) { a.store.words[a.word_at(s.ix) + SYMBOL_FLAGS] &= ~flags }
-pub fn Ast.symbol_check_flags<S: TreeStore>(a: Ast<S>, s: SymbolId) -> u32 { a.word(s.ix, CHECK_FLAGS) }
+pub fn Ast.symbol_check_flags<S: TreeStore>(a: Ast<S>, s: SymbolId) -> u32 { a.word_of_symbol(s, CHECK_FLAGS) }
 pub fn Ast.set_symbol_check_flags(mut a: Ast, s: SymbolId, flags: u32) { a.store.words[a.word_at(s.ix) + CHECK_FLAGS] = flags }
-pub fn Ast.symbol_name<S: TreeStore>(a: Ast<S>, s: SymbolId) -> NameId { NameId { ix: a.word(s.ix, SYMBOL_NAME) } }
+pub fn Ast.symbol_name<S: TreeStore>(a: Ast<S>, s: SymbolId) -> NameId { NameId { ix: a.word_of_symbol(s, SYMBOL_NAME) } }
 pub fn Ast.set_symbol_name(mut a: Ast, s: SymbolId, name: NameId) { a.store.words[a.word_at(s.ix) + SYMBOL_NAME] = name.ix }
-pub fn Ast.symbol_parent<S: TreeStore>(a: Ast<S>, s: SymbolId) -> SymbolId { SymbolId { ix: a.word(s.ix, SYMBOL_PARENT) } }
+pub fn Ast.symbol_parent<S: TreeStore>(a: Ast<S>, s: SymbolId) -> SymbolId { SymbolId { ix: a.word_of_symbol(s, SYMBOL_PARENT) } }
 pub fn Ast.set_symbol_parent(mut a: Ast, s: SymbolId, parent: SymbolId) { a.store.words[a.word_at(s.ix) + SYMBOL_PARENT] = parent.ix }
 
 pub fn Ast.value_declaration<S: TreeStore>(a: Ast<S>, s: SymbolId) -> Option<NodeId> {
-    NodeId.from_slot(a.word(s.ix, VALUE_DECLARATION))
+    NodeId.from_slot(a.word_of_symbol(s, VALUE_DECLARATION))
 }
 
 pub fn Ast.set_value_declaration(mut a: Ast, s: SymbolId, node: NodeId) {
@@ -128,7 +131,7 @@ pub struct SymbolView {
 }
 
 @inline(always)
-pub fn Ast.view_symbol<S: TreeStore>(a: Ast<S>, s: SymbolId) -> SymbolView { SymbolView { id: s, words: a.view_words(s.ix, SYMBOL_WORDS) } }
+pub fn Ast.view_symbol<S: TreeStore>(a: Ast<S>, s: SymbolId) -> SymbolView { SymbolView { id: s, words: a.store.view_symbol_words(s.ix, SYMBOL_WORDS) } }
 
 @inline(always)
 pub fn SymbolView.flags(s: SymbolView) -> u32 { s.words[SYMBOL_FLAGS] }
@@ -149,8 +152,8 @@ pub fn SymbolView.declarations(s: SymbolView) -> Nodes {
 
 /// Go `Symbol.Declarations`.
 pub fn Ast.declarations<S: TreeStore>(a: Ast<S>, s: SymbolId) -> Nodes {
-    let count = a.word(s.ix, DECLARATION_COUNT)
-    let start = if count > 1 { a.word(s.ix, DECLARATION) } else { s.ix + DECLARATION.to_u32() }
+    let count = a.word_of_symbol(s, DECLARATION_COUNT)
+    let start = if count > 1 { a.word_of_symbol(s, DECLARATION) } else { s.ix + DECLARATION.to_u32() }
     Nodes { start, count }
 }
 
@@ -242,7 +245,7 @@ pub fn Ast.add_declarations_shared(mut a: Ast, files: ForestReader, s: SymbolId,
 
 pub fn Ast.extra<S: TreeStore>(a: Ast<S>, s: SymbolId, field: u64) -> u32 {
     // A symbol without them has extra 0, whose words are 0.
-    a.word(a.word(s.ix, EXTRA), field)
+    a.word(a.word_of_symbol(s, EXTRA), field)
 }
 
 /// Go `Symbol.ensureExtra`: where the three words are.
@@ -421,11 +424,37 @@ priv fn Ast.table_entry<S: TreeStore>(a: Ast<S>, t: TableId, i: u32) -> SymbolId
     SymbolId { ix: a.word(a.word(t.ix, TABLE_ENTRIES), i.to_u64() * ENTRY_WORDS + 1) }
 }
 
-/// The symbol of entry `i`, its flags and the name of the entry.
-pub fn Ast.table_entry_at<S: TreeStore>(a: Ast<S>, t: TableId, i: u32) -> (SymbolId, u32, NameId) {
-    let symbol = a.table_entry(t, i)
-    let s = a.view_symbol(symbol)
-    if s.flags() == SymbolFlags.NameProxy { (s.parent(), a.symbol_flags(s.parent()), s.name()) } else { (symbol, s.flags(), s.name()) }
+/// The entries of a table, for a caller that reads all of them: `table_entry_at` tells what two words of it say.
+@overflow(wrap)
+pub fn Ast.table_entries<S: TreeStore>(a: Ast<S>, t: TableId) -> [u32] {
+    let table = a.words_from(t.ix)
+    let start = (table[TABLE_ENTRIES] - t.ix).to_u64()
+    table[start..start + table[TABLE_COUNT].to_u64() * ENTRY_WORDS]
+}
+
+/// An entry of a table.
+@derive(Copy)
+pub struct TableEntry {
+    pub symbol: SymbolId
+    pub flags: u32 // of the symbol
+    pub name: Name // of the entry
+}
+
+/// The entry with these two words of `table_entries`.
+@inline
+pub fn Ast.table_entry_at<S: TreeStore>(a: Ast<S>, hash: u32, entry: u32) -> TableEntry {
+    let s = a.view_symbol(SymbolId { ix: entry })
+    let name = Name { id: s.name(), hash }
+    if s.flags() == SymbolFlags.NameProxy { return TableEntry { symbol: s.parent(), flags: a.symbol_flags(s.parent()), name } }
+    TableEntry { symbol: SymbolId { ix: entry }, flags: s.flags(), name }
+}
+
+/// The two words of entry `i` of a table that this `Ast` has.
+@overflow(wrap)
+pub fn Ast.table_entry_words(a: Ast, t: TableId, i: u32) -> (u32, u32) {
+    assert(i < a.table_len(t))
+    let at = a.entries_at(t) + i.to_u64() * ENTRY_WORDS
+    (a.store.words[at], a.store.words[at + 1])
 }
 
 /// The name of entry `i` with the hash that the table keeps.
@@ -726,6 +755,9 @@ priv fn Ast.put_entry(mut a: Ast, t: TableId, found: Option<std.NonMaxU32>, name
     let at = a.entries_at(t) + i.to_u64() * ENTRY_WORDS + 1
     a.store.words[at] = entry.ix
 }
+
+/// Adds an entry for a name that the table doesn't have. `symbol` has that name.
+pub fn Ast.add_new_name(mut a: Ast, t: TableId, hash: u32, symbol: SymbolId) { a.table_add(t, hash, symbol) }
 
 /// Adds an entry for a name that the table does not have.
 priv fn Ast.table_add(mut a: Ast, t: TableId, hash: u32, symbol: SymbolId) {

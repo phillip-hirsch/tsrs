@@ -511,6 +511,10 @@ function genNodes() {
     for (const [name, field] of [["NAME_SLOT", "name"], ["MODIFIERS_SLOT", "modifiers"]]) {
         out.push(...table(name, "u8", offsetTable((n) => (n.name === "SourceFile" ? undefined : layouts.get(n.name).byName.get(field)?.slot))));
     }
+    // Go's `Type()` has no case for two JSDoc kinds, and it returns another field for a JSDoc parameter tag.
+    const typeField = (n) => (["JSDocVariadicType", "JSDocSignature"].includes(n.name) ? undefined : n.name === "JSDocParameterOrPropertyTag" ? "TypeExpression" : "Type");
+    out.push("/// The slot of what Go's `Type()` returns, `NO_SLOT` in a kind without it.");
+    out.push(...table("TYPE_SLOT", "u8", offsetTable((n) => layouts.get(n.name).byName.get(typeField(n))?.slot)));
     for (const key of BASE_ACCESSORS) {
         const base = layoutOf(key, api.getBase(key).fields.filter((m) => isStored(m)), api.getBase(key).extendsKeys);
         const prefix = snake(key).replace(/_base$/, ""), upper = screamingSnakeCase(key);

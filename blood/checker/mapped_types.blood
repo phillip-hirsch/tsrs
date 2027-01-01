@@ -61,21 +61,22 @@ pub fn Checker.for_each_mapped_type_property_key_type_and_index_signature_key_ty
     t: TypeId,
     include: u32,
     strings_only: bool,
-    cb: (mut Checker, TypeId) -> (),
+    cb: (mut Checker, TypeId, ast.SymbolId) -> (), // gets the property too, or `SymbolId.NONE` for the key of an index signature
 ) {
     let properties = c.get_properties_of_type(p, t)
     for i in 0..properties.count {
-        let key = c.get_literal_type_from_property(p, properties.at(c, i), include, false)
-        cb(mut c, key)
+        let prop = properties.at(c, i)
+        let key = c.get_literal_type_from_property(p, prop, include, false)
+        cb(mut c, key, prop)
     }
     if c.flags(t) & TypeFlags.Any != 0 {
         let key = c.string_type
-        return cb(mut c, key)
+        return cb(mut c, key, ast.SymbolId.NONE)
     }
     let infos = c.get_index_infos_of_type(p, t)
     for i in 0..infos.count {
         let key = c.key_type(infos.at(c, i))
-        if !strings_only || c.flags(key) & (TypeFlags.String | TypeFlags.TemplateLiteral) != 0 { cb(mut c, key) }
+        if !strings_only || c.flags(key) & (TypeFlags.String | TypeFlags.TemplateLiteral) != 0 { cb(mut c, key, ast.SymbolId.NONE) }
     }
 }
 
@@ -90,6 +91,8 @@ priv struct MappedMembers {
     priv modifiers: u32
     priv should_link_declarations: bool
     priv members: ast.TableId
+    /// Each member so far comes from another property of `modifiers_type`, in their order, and has the same name.
+    priv is_copy: bool
     priv index_infos: Vec<IndexInfoId> = []
 }
 
@@ -113,20 +116,37 @@ pub fn Checker.resolve_mapped_type_members(mut c: Checker, p: Program, t: TypeId
         modifiers: c.get_mapped_type_modifiers(p, t),
         should_link_declarations,
         members: ast.TableId.NONE,
+        // `get_property_of_type` hides some properties of a module.
+        is_copy: name_type.is_none() && c.at(p).symbol_flags(c.type_symbol(modifiers_type)) & ast.SymbolFlags.ValueModule == 0,
     }
+    let is_sorted = false
     if c.is_mapped_type_with_keyof_constraint_declaration(p, t) {
         // We have a { [P in keyof T]: X }
         m.members = c.own.new_symbol_table_with_capacity(c.get_properties_of_type(p, modifiers_type).count.to_u64())
-        c.for_each_mapped_type_property_key_type_and_index_signature_key_type(p, modifiers_type, TypeFlags.StringOrNumberLiteralOrUnique, false) { mut c, key_type =>
-            c.add_member_for_key_type(p, mut m, key_type)
+        c.for_each_mapped_type_property_key_type_and_index_signature_key_type(p, modifiers_type, TypeFlags.StringOrNumberLiteralOrUnique, false) { mut c, key_type, prop =>
+            if prop == ast.SymbolId.NONE || !c.copy_property(p, m, key_type, prop) { c.add_member_for_key_type(p, mut m, key_type) }
         }
+        // The properties of a union, an intersection or a type with a layout have another order.
+        is_sorted = m.is_copy && c.flags(modifiers_type) & TypeFlags.Object != 0 && c.get_lazy_state(modifiers_type) == LazyStateId.NONE
     } else {
         let keys = c.get_lower_bound_of_key_type(p, constraint_type)
         m.members = c.own.new_symbol_table_with_capacity(if c.flags(keys) & TypeFlags.Union != 0 { c.types(keys).count.to_u64() } else { 1 })
         c.for_each_type(keys) { mut c, key_type => c.add_member_for_key_type(p, mut m, key_type) }
     }
     let infos = if m.index_infos.is_empty() { IndexInfos.NONE } else { c.new_index_infos(m.index_infos) }
+    if is_sorted { return c.set_sorted_type_members(t, m.members, Signatures.NONE, Signatures.NONE, infos) }
     c.set_structured_type_members(p, t, m.members, Signatures.NONE, Signatures.NONE, infos)
+}
+
+/// `add_member_for_key_type` for the key of `source`, a property of the modifiers type, if the new property gets its
+/// name. Then nothing has to be searched. Returns whether it did that.
+priv fn Checker.copy_property(mut c: Checker, p: Program, m: MappedMembers, key_type: TypeId, source: ast.SymbolId) -> bool {
+    if !m.is_copy || !c.is_type_usable_as_property_name(key_type) { return false }
+    let name = c.get_property_name_from_type(p, key_type)
+    if !c.at(p).same_text(c.at(p).symbol_name(source), name.id) { return false }
+    let prop = c.new_mapped_property(p, m, key_type, key_type, name.id, source)
+    c.own.add_new_name(m.members, name.hash, prop)
+    true
 }
 
 priv fn Checker.add_member_for_key_type(mut c: Checker, p: Program, mut m: MappedMembers, key_type: TypeId) {
@@ -141,6 +161,7 @@ priv fn Checker.add_member_for_key_type(mut c: Checker, p: Program, mut m: Mappe
 /// A key that is a string literal type makes a property, and the type string a string index signature.
 priv fn Checker.add_member_for_key_type_worker(mut c: Checker, p: Program, mut m: MappedMembers, key_type: TypeId, prop_name_type: TypeId) {
     if c.is_type_usable_as_property_name(prop_name_type) {
+        m.is_copy = false
         let prop_name = c.get_property_name_from_type(p, prop_name_type)
         // String enum members from separate enums with identical values are distinct types with the same property name.
         // Make the resulting property symbol's name type be the union of those enum member types.
@@ -176,8 +197,25 @@ priv fn Checker.add_mapped_property(mut c: Checker, p: Program, m: MappedMembers
         let key_name = if key_type == prop_name_type { prop_name } else { c.get_property_name_from_type(p, key_type) }
         modifiers_prop = c.get_property_of_type(p, m.modifiers_type, key_name)
     }
+    let prop = c.new_mapped_property(p, m, key_type, prop_name_type, prop_name.id, modifiers_prop)
+    c.own.add_at_place(m.members, place, prop_name.hash, prop)
+}
+
+/// `modifiers_prop` is the property of the modifiers type with this key, or `SymbolId.NONE`.
+@inline
+priv fn Checker.new_mapped_property(
+    mut c: Checker,
+    p: Program,
+    m: MappedMembers,
+    key_type: TypeId,
+    prop_name_type: TypeId,
+    name: ast.NameId,
+    modifiers_prop: ast.SymbolId,
+) -> ast.SymbolId {
     // No symbol has no flags.
-    let is_source_optional = c.at(p).symbol_flags(modifiers_prop) & ast.SymbolFlags.Optional != 0
+    let source = c.at(p).view_symbol(modifiers_prop)
+    let is_source_optional = source.flags() & ast.SymbolFlags.Optional != 0
+    let late_flag = source.check_flags() & ast.CheckFlags.Late
     let is_optional = m.modifiers & MappedTypeModifiers.IncludeOptional != 0
         || m.modifiers & MappedTypeModifiers.ExcludeOptional == 0 && is_source_optional
     let is_readonly = m.modifiers & MappedTypeModifiers.IncludeReadonly != 0
@@ -185,16 +223,15 @@ priv fn Checker.add_mapped_property(mut c: Checker, p: Program, m: MappedMembers
         && modifiers_prop != ast.SymbolId.NONE
         && c.is_readonly_symbol(p, modifiers_prop)
     let strip_optional = c.strict_null_checks && !is_optional && is_source_optional
-    let late_flag = c.at(p).symbol_check_flags(modifiers_prop) & ast.CheckFlags.Late
     let check_flags = late_flag
         | ast.CheckFlags.Mapped
         | (if is_readonly { ast.CheckFlags.Readonly } else { 0 })
         | (if strip_optional { ast.CheckFlags.StripOptional } else { 0 })
     let flags = ast.SymbolFlags.Property | (if is_optional { ast.SymbolFlags.Optional } else { 0 })
-    let prop = c.new_symbol_ex(flags, prop_name.id, check_flags)
+    let prop = c.new_symbol_ex(flags, name, check_flags)
     c.set_mapped_symbol_links(prop, m.t, prop_name_type, key_type, modifiers_prop)
     if modifiers_prop != ast.SymbolId.NONE && m.should_link_declarations { c.own.share_declarations(p.files, prop, modifiers_prop) }
-    c.own.add_at_place(m.members, place, prop_name.hash, prop)
+    prop
 }
 
 pub fn Checker.get_type_of_mapped_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
