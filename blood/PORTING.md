@@ -126,7 +126,8 @@ speed, then style. Before you write a helper, search the standard library: `bloo
 ### The shorter form was slower
 
 Each was tried and measured in instructions. Leave the longer form, or measure again with a newer Blood. A small change in one file can also change what the compiler puts inline in another
-file. So look at the machine code of the slower function before you blame a line.
+file. So look at the machine code of the slower function before you blame a line. And a short loop can take up to a third more time with the same machine code, only because it moved to another
+address. That is why instructions decide, and not time.
 
 | Where | The form that would be usual | Cost |
 | --- | --- | --- |
@@ -138,6 +139,7 @@ file. So look at the machine code of the slower function before you blame a line
 | `printer.State.EMPTY` | `State {}` | up to +0.33% in every row of the printer |
 | `tspath.is_normalized_slashes_relative_path` | `find_byte_opt` | up to +0.67% in the resolver |
 | `tsoptions.find_name` | `std.slice.binary_search_by` | +1.8% on command lines |
+| `program.Loaded.redirect` | `Outcome.Redirected(u32)` | +1% memory for a program of 3,000 files |
 | `jsnum.is_canonical` and `sourcemap/mapping_url.blood` | `is_empty()` for `len() == 0`, in both | +0.37% in `oracle.sourcemap bench evaluate`; the functions around them are inlined in another way |
 
 ## Tree
