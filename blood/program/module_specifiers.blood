@@ -2,7 +2,8 @@
 /// never asked, so this is made at the first question.
 namespace program
 
-/// What `Program` keeps of it. A program after an update has the same, since the files then import the same.
+/// What `Program` keeps of it. A program after an update has the same, since the files then import the same. Both are
+/// made outside of the lock, since that may ask the file system. If two threads do it at once, one result is dropped.
 priv struct LateData {
     priv module_specifiers: Option<std.sync.Shared<ModuleSpecifierData>> = .None
     priv package_names: Option<std.sync.Shared<PackageNames>> = .None
@@ -42,20 +43,27 @@ pub fn Program.clear_module_specifiers(p: Program) {
 
 /// A caller that asks often keeps the result. Give it to `release_module_specifier_data` after use.
 pub fn OpenProgram.module_specifier_data(o: OpenProgram) -> std.sync.Shared<ModuleSpecifierData> needs { std.os.Libc } {
-    std.sync.Mutex.with(o.program.late, { mut late =>
-        let data = if move late.module_specifiers is .Some(found) { move found } else {
-            std.sync.Shared.new(ModuleSpecifierData {
-                symlinks: o.find_symlinks(),
-                common_source_directory: o.common_source_directory(),
-                referenced_mappers: o.referenced_mappers(),
-                paths: modulespecifiers.PathPatterns.from_options(o.config.compiler_options, o.config.base_directory(), o.program.case_sensitivity),
-                names: std.sync.Mutex.new(modulespecifiers.NameCache.new()),
-            })
-        }
-        let result = std.sync.Shared.share(data)
-        late.module_specifiers = .Some(move data)
-        result
-    })
+    if move std.sync.Mutex.with(o.program.late, { late => share_kept(late.module_specifiers) }) is .Some(found) { return move found }
+    let made: Option<std.sync.Shared<ModuleSpecifierData>> = .Some(std.sync.Shared.new(ModuleSpecifierData {
+        symlinks: o.find_symlinks(),
+        common_source_directory: o.common_source_directory(),
+        referenced_mappers: o.referenced_mappers(),
+        paths: modulespecifiers.PathPatterns.from_options(o.config.compiler_options, o.config.base_directory(), o.program.case_sensitivity),
+        names: std.sync.Mutex.new(modulespecifiers.NameCache.new()),
+    }))
+    let result = std.sync.Mutex.with(o.program.late, { mut late => keep_first(mut late.module_specifiers, mut made) })
+    if move made is .Some(extra) { release_module_specifier_data(move extra) }
+    result
+}
+
+/// Puts `made` into `kept` if nothing is there, and shares what is there then.
+priv fn keep_first<T: ?Discard>(mut kept: Option<std.sync.Shared<T>>, mut made: Option<std.sync.Shared<T>>) -> std.sync.Shared<T> {
+    if kept.is_none() { std.mem.swap(mut kept, mut made) }
+    if kept is .Some(first) { std.sync.Shared.share(first) } else { core.unreachable() }
+}
+
+priv fn share_kept<T: ?Discard>(kept: Option<std.sync.Shared<T>>) -> Option<std.sync.Shared<T>> {
+    if kept is .Some(first) { .Some(std.sync.Shared.share(first)) } else { .None }
 }
 
 /// Lends what `modulespecifiers` reads of the program.
@@ -209,12 +217,11 @@ pub struct PackageNames {
 /// Go `ResolvedPackageNames`, `UnresolvedPackageNames` and `DeepImportPackageNames`: the packages that the sources of
 /// the program import. Release it after use.
 pub fn OpenProgram.package_names(o: OpenProgram) -> std.sync.Shared<PackageNames> needs { std.os.Libc } {
-    std.sync.Mutex.with(o.program.late, { mut late =>
-        let names = if move late.package_names is .Some(found) { move found } else { std.sync.Shared.new(o.program.collect_package_names()) }
-        let result = std.sync.Shared.share(names)
-        late.package_names = .Some(move names)
-        result
-    })
+    if move std.sync.Mutex.with(o.program.late, { late => share_kept(late.package_names) }) is .Some(found) { return move found }
+    let made: Option<std.sync.Shared<PackageNames>> = .Some(std.sync.Shared.new(o.program.collect_package_names()))
+    let result = std.sync.Mutex.with(o.program.late, { mut late => keep_first(mut late.package_names, mut made) })
+    if move made is .Some(extra) { std.sync.Shared.release(move extra) }
+    result
 }
 
 priv fn Program.collect_package_names(p: Program) -> PackageNames needs { std.os.Libc } {

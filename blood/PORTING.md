@@ -52,7 +52,7 @@ repository root:
   `cases.go`: the options of the printer, copies without positions, trees that a visitor changed at random, nodes that the factory and its helpers make, generated names, each node alone, the writer of the change tracker, and source maps through a
   span map. The random files are changed test files (comments, line breaks and escapes in odd places, broken code), literals, expressions with parentheses in odd places, and very long and very deep ones.
   `--mode NAME` runs one way, `--list FILE` other files, `--seed N` and `--count N` choose the random ones. Go panics on some files; the count is in the output. Then the ways are compared one by one.
-- `node tools/oracle/modulespecifiers/blood.mjs` compares the names that files get in an import: 35 handcrafted projects, 6,000 random ones with about 15 questions each (`paths`, `exports`, `imports`, `typesVersions`, links, `rootDirs`,
+- `node tools/oracle/modulespecifiers/blood.mjs` compares the names that files get in an import: 40 handcrafted projects, 6,000 random ones with about 15 questions each (`paths`, `exports`, `imports`, `typesVersions`, links, `rootDirs`,
   referenced projects, all endings and preferences), and 3,000 random regular expressions that exclude names, on 56 texts each. `--seed N` and `--count N` choose the random ones, `--files FILE` runs the scenarios in a file. Go looks through the
   links in the order of a map, so where Blood differs Go runs 40 times, and one of its answers has to match. Questions that Go panics on are left out and counted.
 - `node tools/oracle/astnav/blood.mjs` asks every function of `astnav` at every position of the conformance and library files and of 4,000 random ones (at samples of the positions in long files), also in broken code and JSDoc. Then it asks all but the library files once more, with nodes
@@ -743,7 +743,7 @@ std.sync.Shared.with(data, { d => o.with_module_specifier_host(d, { host =>
 ### Not the same as Go
 
 - Go takes the first link that it finds to a folder, in the order of a map. Here it is the first in the order of the files and their imports, which is always one of Go's answers.
-- Patterns that exclude names: more than about 30 groups inside each other, scripts that only Unicode 17 has, and patterns that expand to more than about 2 million steps are refused. The characters that are new in Unicode 17 count as unassigned, in scripts and in categories (`\p{L}`, `\p{Assigned}`), and have only one case, since the package `regex` knows Unicode 16. A `.` doesn't match a byte that isn't UTF-8.
+- Patterns that exclude names: more than about 30 groups inside each other, scripts that only Unicode 17 has, and patterns that expand to more than about 2 million steps are refused. The characters that are new in Unicode 17 count as unassigned, in scripts and in categories (`\p{L}`, `\p{Assigned}`), and have only one case, since the package `regex` knows Unicode 16. Go also refuses patterns whose tree is more than 1,000 levels deep.
 - Go stops with "mixed posix and windows paths" or "empty path" on some questions that no program asks. Here they have an answer that nothing checked.
 
 ### Numbers for module specifiers
