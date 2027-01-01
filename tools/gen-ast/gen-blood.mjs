@@ -11,6 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { CELL_EXPLICIT, FORCE_OPTION, OBSERVED_NIL, snake } from "./field-policy.mts";
 import { api, kindGuardName } from "./schema.ts";
+import { bloodText } from "../lib/blood-text.mjs";
 import { constantNames, screamingSnakeCase } from "../lib/rust-names.mjs";
 
 const root = path.resolve(import.meta.dirname, "../..");
@@ -25,7 +26,7 @@ const INLINE = "@inline(always)";
 
 function write(file, lines) {
     const full = path.join(root, "blood", file);
-    const text = [HEADER, ...lines].join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
+    const text = bloodText(HEADER, lines);
     if (fs.existsSync(full) && fs.readFileSync(full, "utf8") === text) return;
     if (check) {
         console.error(`stale: ${path.relative(root, full)}`);

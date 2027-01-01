@@ -123,6 +123,8 @@ speed, then style. Before you write a helper, search the standard library: `bloo
   and `range_of_list` give the range 0 to 0 for what was never written, which Go reads from its maps.
 - **An empty text, an empty list, `Kind.Unknown` and `core.Text.EMPTY` where Go has them for "none".** Go has no options for strings, and paths, names and options go through the code as its empty string. The port keeps that, and the
   comment of a function or field says what empty means there. Something that Go has as a nil pointer is an `Option`. So is a number, unless it is in this list, and a text if empty is a real answer beside "none".
+  About 120 older places don't follow this yet, most of them with an `ast.NodeId.NONE` or a zero of our own. The pull request that added this section lists them. Change one when you work on its file, and
+  measure it if it is hot.
 - **A flag beside the value that it belongs to** stays where Go has both, or where the value is memory that is used again, such as `printer.Printer.has_generator` or `has_cached`.
 - **Generated code has members that nobody calls yet.** The generators write the accessors, factories and tables of all of Go's nodes, and some of Go's functions wait for a later part. `blood lint --dead` lists
   them. Don't delete them. Delete what isn't from Go and isn't used.

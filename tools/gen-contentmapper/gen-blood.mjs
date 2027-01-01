@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { options as model } from "../../ts-ref/tools/scripts/tsc/options.ts";
 import { snake } from "../gen-ast/field-policy.mts";
+import { bloodText } from "../lib/blood-text.mjs";
 import { ROOT, run } from "../lib/cli.mjs";
 import { screamingSnakeCase } from "../lib/rust-names.mjs";
 
@@ -19,7 +20,7 @@ let stale = 0;
 
 function write(file, lines) {
     const full = path.join(ROOT, "blood", file);
-    const text = [HEADER, ...lines].join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
+    const text = bloodText(HEADER, lines);
     if (fs.existsSync(full) && fs.readFileSync(full, "utf8") === text) return;
     if (check) {
         console.error(`stale: ${path.relative(ROOT, full)}`);
