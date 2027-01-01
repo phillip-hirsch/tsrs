@@ -18,22 +18,28 @@ priv const EAGER_CONTENT: u64 = 1 << 24
 
 priv const READ_SIZE: u64 = 64 << 10
 
+/// Which part of a message comes next.
+@derive(Copy)
+priv enum Phase {
+    Header(Option<std.NonZeroU64>) // the length that it has told so far. For Go, 0 is as good as none
+    Content(u64) // of this length
+}
+
 /// Go `Reader`, which waits for its bytes. This one is given them, and says when it has a message.
 pub struct Reader {
     priv buffer: std.bytes.Bytes // what comes before the content of a message, and maybe the next messages
     priv at: u64 // in `buffer`, the first byte that is not used
     priv searched: u64 // from `at` up to here there is no end of a line
-    priv content_length: Option<std.NonZeroU64> // 0 is as good as no length for Go
-    priv in_content: bool
+    priv phase: Phase
     priv content: std.bytes.Bytes
 }
 
-pub fn Reader.new() -> Reader { Reader { buffer: std.bytes.Bytes.new(), at: 0, searched: 0, content_length: .None, in_content: false, content: std.bytes.Bytes.new() } }
+pub fn Reader.new() -> Reader { Reader { buffer: std.bytes.Bytes.new(), at: 0, searched: 0, phase: .Header(.None), content: std.bytes.Bytes.new() } }
 
 /// Reads once from `fd`. Returns how many bytes there were, which is 0 at the end of the stream.
 pub fn Reader.read_from(mut r: Reader, fd: std.os.Fd) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
-    if r.in_content && r.at == r.buffer.len() {
-        let missing = core.unwrap(r.content_length) - r.content.len()
+    if r.phase is .Content(length) && r.at == r.buffer.len() {
+        let missing = length - r.content.len()
         let count = std.num.min(missing, std.num.max(r.content.len(), READ_SIZE))
         if r.content.cap() - r.content.len() < std.num.min(count, READ_SIZE) { r.content.reserve(count) }
         return r.content.read_from_fd_upto(fd, std.num.min(count, r.content.cap() - r.content.len()))?
@@ -57,7 +63,7 @@ priv fn Reader.drop_used(mut r: Reader) {
 
 /// Go `Read`: the content of the next message, or `.None` if more bytes are needed for it.
 pub fn Reader.next(mut r: Reader) -> Option<Vec<u8>> fails { ReadError } {
-    while !r.in_content {
+    while r.phase is .Header(content_length) {
         let end = r.buffer.view_of().find_byte(r.searched, r.buffer.len(), '\n')
         if end == r.buffer.len() {
             r.searched = end
@@ -69,14 +75,14 @@ pub fn Reader.next(mut r: Reader) -> Option<Vec<u8>> fails { ReadError } {
         r.searched = r.at
         let line = r.buffer.view_range(start, end + 1)
         if line.eq("\r\n") {
-            let .Some(length) = r.content_length else { fail ReadError { text: "jsonrpc: no content length" } }
+            let .Some(length) = content_length else { fail ReadError { text: "jsonrpc: no content length" } }
             let length: u64 = length
             if length > MAX_CONTENT { fail ReadError { text: "jsonrpc: read content: message too long" } }
-            r.in_content = true
+            r.phase = .Content(length)
             r.content = std.bytes.Bytes.with_capacity(std.num.min(length, EAGER_CONTENT))
-        } else if read_header(line)? is .Some(length) { r.content_length = std.NonZeroU64.new(length) }
+        } else if read_header(line)? is .Some(length) { r.phase = .Header(std.NonZeroU64.new(length)) }
     }
-    let length = core.unwrap(r.content_length)
+    let .Content(length) = r.phase else { return core.unreachable() }
     let count = std.num.min(length - r.content.len(), r.buffer.len() - r.at)
     if count > 0 {
         r.content.push_bytes(r.buffer.view_range(r.at, r.at + count))
@@ -84,8 +90,7 @@ pub fn Reader.next(mut r: Reader) -> Option<Vec<u8>> fails { ReadError } {
         r.searched = r.at
     }
     if r.content.len() < length { return .None }
-    r.in_content = false
-    r.content_length = .None
+    r.phase = .Header(.None)
     let content = std.mem.replace(mut r.content, std.bytes.Bytes.new())
     .Some(content.into_vec())
 }
@@ -93,7 +98,7 @@ pub fn Reader.next(mut r: Reader) -> Option<Vec<u8>> fails { ReadError } {
 /// What Go's `Read` says when the stream ends here. `.None` is Go's `io.EOF`, the end of a conversation. That is also
 /// what half a header gives, and a header without any content after it.
 pub fn Reader.error_at_end(r: Reader) -> Option<ReadError> {
-    if r.in_content && r.content.len() > 0 { .Some(ReadError { text: "jsonrpc: read content: unexpected EOF" }) } else { .None }
+    if r.phase is .Content(_) && r.content.len() > 0 { .Some(ReadError { text: "jsonrpc: read content: unexpected EOF" }) } else { .None }
 }
 
 /// The length that a line of the header has, if it is about that.

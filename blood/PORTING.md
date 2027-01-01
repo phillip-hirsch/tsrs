@@ -89,15 +89,16 @@ The programs in `oracle/` print what the comparisons need: `oracle.parser`, `ora
 Blood's own guide decides: `blood guide` (`style`, `naming`, `traps`, `testing`, `perf`), then `docs/style.md` of the Blood repository. The same answers as Go come first, then
 speed, then style. Before you write a helper, search the standard library: `blood map --sig 'std.*' | rg WORD`.
 
-- Every item, method and field has `pub` or `priv`. A file shows with `pub` what other files use, and nothing else. This goes for each field too, except in an options struct: there all fields are `pub`.
-  The compiler won't tell you, because a file of another namespace can read a `priv` field.
+- Every item, method and field has `pub` or `priv`. A file shows with `pub` what other files use, and nothing else.
+- A field is `pub` if another file uses it, or if another namespace writes the struct as a literal or takes it apart in a pattern. One `priv` field closes both, even if it has a default and the literal leaves it out. So all fields
+  of an options struct are `pub`. `blood check` refuses such a literal, but not a read from another namespace, so look for reads yourself.
 - No semicolons. `.Some(x)` and not `Option.Some(x)`; if the compiler finds no type, give the `let` one. The full name stays only where there is no `let`, such as a `return` inside a closure.
   A short guard, match arm or argument list stays on one line of up to 120 columns. Comments keep to 120 columns too, and code may be wider where a break reads worse.
 - Go's names stay, in snake_case. A name that repeats its namespace loses that part (`printer.Printer` stays, `PrinterOptions` is `printer.Options`), and `opts` is `options`.
 - No variant is called `None`: say what is absent (`.Unset`, `.Absent`, `.Synthesized`). Sets of flags keep Go's `NodeFlags.None`, which is a constant and not a variant.
 - A function takes at most one `bool`; two or more become an options struct with defaults, so that a call names what it turns on. A private function that has Go's parameters may keep them.
 - A number that may be missing is an `Option`. No number means "none" by itself. Where many are stored and the number is never the largest `u32`, it is an
-  `Option<std.NonMaxU32>`, which is as small as a `u32`; elsewhere `Option<u32>` or `Option<u64>` is fine.
+  `Option<std.NonMaxU32>`, which is as small as a `u32` (0.0.28 can't derive `Eq` for a struct with one); elsewhere `Option<u32>` or `Option<u64>` is fine.
 - A struct of more than 64 bytes isn't `Copy`. Copies of one are visible as `.clone()`.
 - A byte that stands for a character is written as one: `'{'` where a `u8` is expected, and not `0x7b`.
 - Don't write `let _ =` for a result that nobody needs, except at the end of a block. A function whose result no caller reads returns nothing, unless Go's returns it and a later part needs it.
@@ -109,12 +110,15 @@ speed, then style. Before you write a helper, search the standard library: `bloo
 - **Ids have public numbers, and 0 is nil.** `NodeId`, `ListId`, `SymbolId` and the others are places in a vector of words (["Tree"](#tree)), and Go's nil is word 0. Blood's guide would hide the number
   and wrap the id in an `Option`. Here a list of nodes is read as the plain words that it is, and maps use the number as their key, so other namespaces need it. Write `Option<NodeId>` where Go's pointer may be nil, and
   `NodeId.NONE` only where the answer goes back into a word.
-- **Numbers that stay special:** `core.NO_POS` is Go's position -1, the `MISSING_*` of source maps are Go's constants, and `std.u64.MAX` is a real upper limit for "read as much as there is". Two are bounds
+- **Numbers that stay special:** `core.NO_POS` is Go's position -1, the `MISSING_*` of source maps are Go's constants, and `std.u64.MAX` is a real upper limit for "read as much as there is". `spanmap.Place.segment` is -1 before the first segment, as in Go, for speed (below). Two are bounds
   inside one calculation and no missing values: `PathState.lowest_depth` starts above every depth, and the walk of `vfsmatch` counts down from a number that it never gets through. A `core.SyncMap` stores plain
   `u32`, so a missing value is written there as `std.u32.MAX` and read back with `std.NonMaxU32.new`.
 - **Two reserved values in hot tables.** `ast.NO_SLOT` is 255 in tables with one byte for each kind of node, where an `Option<u8>` takes two. `scanner.Glance.UNKNOWN` is two words that
   the parser compares for nearly every token, and its place past the end of every file answers the next glance without a test.
-- **0 in the words of a tree and in `core.IdMap`.** Both are vectors of plain words where most places are empty, and a new one is all zeros. `IdMap.get` gives the 0 to its caller. The accessors of a tree return an `Option` where Go has a pointer.
+- **0 in the words of a tree, in `core.IdMap` and for the default of a `core.LinkStore`.** The first two are vectors of plain words where most places are empty, and a new one is all zeros. `IdMap.get` gives the 0 to its caller, and
+  the accessors of a tree return an `Option` where Go has a pointer. A `LinkStore` keeps the value that new links start with in its first place. `find` gives that place, 0, for an id without links, so that a caller reads the
+  default without a test, as Go reads the zero value of a map. It is a place to read and never one to write. An `ast.NodeId` in a record of links is a word like those of a tree. A number that says where
+  something else is, such as `NodeLinks.extra` in the printer, is an `Option<std.NonZeroU32>`, which is as small as a `u32` too.
 - **Generated code has members that nobody calls yet.** The generators write the accessors, factories and tables of all of Go's nodes, and some of Go's functions wait for a later part. `blood lint --dead` lists
   them. Don't delete them. Delete what isn't from Go and isn't used.
 - **Files with the same first word stay in one folder**, such as `printer/emit_*.blood` and `tsoptions/tsconfig_*.blood`. Blood's guide folds three or more into a
@@ -129,8 +133,8 @@ speed, then style. Before you write a helper, search the standard library: `bloo
 ### The shorter form was slower
 
 Each was tried and measured in instructions, and `Loaded.redirect` in memory. Leave the longer form, or measure again with a newer Blood. A small change in one file can also change what the compiler puts inline in another
-file. So look at the machine code of the slower function before you blame a line. And a short loop can take up to a third more time with the same machine code, only because it moved to another
-address. That is why instructions decide, and not time.
+file. So look at the machine code of the slower function before you blame a line. And the time of a short loop can change by up to a third with about the same instructions when other
+code in the program changes. The cause is not known. That is why instructions decide, and not time.
 
 | Where | The form that would be usual | Cost |
 | --- | --- | --- |
@@ -143,6 +147,7 @@ address. That is why instructions decide, and not time.
 | `tspath.is_normalized_slashes_relative_path` | `find_byte_opt` | up to +0.67% in the resolver |
 | `tsoptions.find_name` | `std.slice.binary_search_by` | +1.8% on command lines |
 | `program.Loaded.redirect` | `Outcome.Redirected(u32)` | +1% memory for a program of 3,000 files |
+| `spanmap.Place.segment`, -1 before the first segment | an enum with `Inside`, `After` and `BeforeAll`, or an `Option` | +0.6% to +1.9% on spans, and the enum +12% time |
 | `jsnum.is_canonical` and `sourcemap/mapping_url.blood` | `is_empty()` for `len() == 0`, in both | +0.37% in `oracle.sourcemap bench evaluate`; the functions around them are inlined in another way |
 
 ## Tree
