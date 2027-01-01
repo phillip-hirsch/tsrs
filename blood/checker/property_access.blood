@@ -1,0 +1,424 @@
+/// The types of `a.b`, in expressions and in qualified names (Go checker.go).
+namespace checker
+
+/// A property access or a qualified name.
+@derive(Copy)
+priv struct Access {
+    priv node: ast.NodeId
+    priv left: ast.NodeId
+    priv left_type: TypeId
+    priv right: ast.NodeId
+}
+
+pub fn Checker.check_property_access_expression(
+    mut c: Checker,
+    p: Program,
+    node: ast.NodeId,
+    check_mode: u32,
+    write_only: bool,
+) -> TypeId {
+    let a = c.at(p)
+    if a.flags(node) & ast.NodeFlags.OptionalChain != 0 { return c.check_property_access_chain(p, node, check_mode) }
+    let left = a.property_access_expression_expression(node)
+    let right = a.property_access_expression_name(node)
+    let left_type = c.check_non_null_expression(p, left)
+    c.check_property_access_expression_or_qualified_name(p, .{ node, left, left_type, right }, check_mode, write_only)
+}
+
+priv fn Checker.check_property_access_chain(mut c: Checker, p: Program, node: ast.NodeId, check_mode: u32) -> TypeId {
+    let a = c.at(p)
+    let left = a.property_access_expression_expression(node)
+    let right = a.property_access_expression_name(node)
+    let original_type = c.check_expression(p, left)
+    let non_optional_type = c.get_optional_expression_type(p, original_type, left)
+    let left_type = c.check_non_null_type(p, non_optional_type, left)
+    let t = c.check_property_access_expression_or_qualified_name(p, .{ node, left, left_type, right }, check_mode, false)
+    c.propagate_optional_type_marker(p, t, node, non_optional_type != original_type)
+}
+
+pub fn Checker.check_property_access_expression_or_qualified_name(
+    mut c: Checker,
+    p: Program,
+    access: Access,
+    check_mode: u32,
+    write_only: bool,
+) -> TypeId {
+    let Access { node, left, left_type, right } = access
+    let parent_symbol = c.resolved_symbol(left)
+    let assignment_kind = c.get_assignment_target_kind(p, node)
+    let widened_type = if assignment_kind != .Unset || c.is_method_access_for_call(p, node) { c.get_widened_type(p, left_type) } else { left_type }
+    let apparent_type = c.get_apparent_type(p, widened_type)
+    let is_any_like = c.is_type_any(apparent_type) || apparent_type == c.silent_never_type
+    let prop = ast.SymbolId.NONE
+    if c.at(p).is_private_identifier(right) {
+        match c.get_private_property_of_access(p, access, apparent_type, is_any_like) {
+            .Type(t) => return t
+            .Property(found) => prop = found
+        }
+    } else {
+        if is_any_like {
+            if c.at(p).is_identifier(left) && parent_symbol != ast.SymbolId.NONE {
+                c.mark_linked_references(p, node, .Property, ast.SymbolId.NONE, .Some(left_type))
+            }
+            return if c.is_error_type(apparent_type) { c.error_type } else { apparent_type }
+        }
+        let a = c.at(p)
+        prop = c.get_property_of_type_ex(p, apparent_type, a.name_at(a.text(right)), .{
+            skip_object_function_property_augment: c.is_const_enum_object_type(p, apparent_type),
+            include_type_only_members: a.is_qualified_name(node),
+        })
+    }
+    c.mark_linked_references(p, node, .Property, prop, .Some(left_type))
+    let prop_type = if prop == ast.SymbolId.NONE {
+        match c.get_index_type_of_access(p, access, apparent_type, assignment_kind) {
+            .Type(t) => return t
+            .Index(t) => t
+        }
+    } else {
+        c.check_use_of_property(p, access, prop, c.is_self_type_access(p, left, parent_symbol))
+        c.set_resolved_symbol(node, prop)
+        let is_super = c.at(p).kind(left) == .SuperKeyword
+        c.check_property_accessibility(p, node, .{ is_super, writing: c.at(p).is_write_access(node) }, apparent_type, prop)
+        if c.is_assignment_to_readonly_entity(p, node, prop, assignment_kind) {
+            c.error(p, .Some(right), diagnostics.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_A_READ_ONLY_PROPERTY, [c.display_text(p, right)])
+            return c.error_type
+        }
+        if c.is_this_property_access_in_constructor(p, node, prop) {
+            c.auto_type
+        } else if write_only || c.at(p).is_write_only_access(node) { c.get_write_type_of_symbol(p, prop) } else { c.get_type_of_symbol(p, prop) }
+    }
+    c.get_flow_type_of_access_expression(p, node, prop, prop_type, right, check_mode)
+}
+
+/// Go `node.Text()` for a message.
+pub fn Checker.display_text(c: Checker, p: Program, node: ast.NodeId) -> str { c.display_name(p, c.at(p).text(node)) }
+
+/// The property of an access with a private name, or the type of the access if that ends the check.
+@derive(Copy)
+priv enum PrivateProperty {
+    Type(TypeId)
+    Property(ast.SymbolId)
+}
+
+priv fn Checker.get_private_property_of_access(
+    mut c: Checker,
+    p: Program,
+    access: Access,
+    apparent_type: TypeId,
+    is_any_like: bool,
+) -> PrivateProperty {
+    let Access { node, left_type, right, .. } = access
+    let assignment_kind = c.get_assignment_target_kind(p, node)
+    if c.language_version < LanguageFeatureMinimumTarget.PrivateNamesAndClassStaticBlocks
+        || c.language_version < LanguageFeatureMinimumTarget.ClassAndClassElementDecorators
+        || !p.options().get_use_define_for_class_fields() {
+        if assignment_kind != .Unset { c.check_external_emit_helpers(p, node, ExternalEmitHelpers.ClassPrivateFieldSet) }
+        if assignment_kind != .Definite { c.check_external_emit_helpers(p, node, ExternalEmitHelpers.ClassPrivateFieldGet) }
+    }
+    let a = c.at(p)
+    let lexical_symbol = c.lookup_symbol_for_private_identifier_declaration(p, a.name_at(a.text(right)), right)
+    if assignment_kind != .Unset
+        && c.at(p).value_declaration(lexical_symbol) is .Some(declaration)
+        && c.at(p).is_method_declaration(declaration) {
+        c.grammar_error_on_node(p, right, diagnostics.CANNOT_ASSIGN_TO_PRIVATE_METHOD_0_PRIVATE_METHODS_ARE_NOT_WRITABLE, [c.display_text(p, right)])
+    }
+    if is_any_like {
+        if lexical_symbol != ast.SymbolId.NONE { return .Type(if c.is_error_type(apparent_type) { c.error_type } else { apparent_type }) }
+        if c.get_containing_class_excluding_class_decorators(p, right).is_none() {
+            c.grammar_error_on_node(p, right, diagnostics.PRIVATE_IDENTIFIERS_ARE_NOT_ALLOWED_OUTSIDE_CLASS_BODIES, [])
+            return .Type(c.any_type)
+        }
+    }
+    let prop = if lexical_symbol == ast.SymbolId.NONE { lexical_symbol } else { c.get_private_identifier_property_of_type(p, left_type, lexical_symbol) }
+    if prop != ast.SymbolId.NONE {
+        let accessors = c.at(p).symbol_flags(prop) & ast.SymbolFlags.Accessor
+        if accessors == ast.SymbolFlags.SetAccessor && assignment_kind != .Definite {
+            c.error(p, .Some(node), diagnostics.PRIVATE_ACCESSOR_WAS_DEFINED_WITHOUT_A_GETTER, [])
+        }
+        return .Property(prop)
+    }
+    // Check for private-identifier-specific shadowing and lexical-scoping errors.
+    if c.check_private_identifier_property_access(p, left_type, right, lexical_symbol) { return .Type(c.error_type) }
+    if c.get_containing_class_excluding_class_decorators(p, right) is .Some(containing_class) && c.is_in_plain_js_file(p, containing_class) {
+        c.grammar_error_on_node(p, right, diagnostics.PRIVATE_FIELD_0_MUST_BE_DECLARED_IN_AN_ENCLOSING_CLASS, [c.display_text(p, right)])
+    }
+    .Property(ast.SymbolId.NONE)
+}
+
+/// The type of an access to a property that isn't there, or the type from an index signature, which flow analysis may narrow.
+@derive(Copy)
+priv enum IndexOfAccess {
+    Type(TypeId)
+    Index(TypeId)
+}
+
+priv fn Checker.get_index_type_of_access(
+    mut c: Checker,
+    p: Program,
+    access: Access,
+    apparent_type: TypeId,
+    assignment_kind: AssignmentKind,
+) -> IndexOfAccess {
+    let Access { node, left_type, right, .. } = access
+    let index_info: Option<IndexInfoId> = .None
+    if !c.at(p).is_private_identifier(right)
+        && (assignment_kind == .Unset || !c.is_generic_object_type(p, left_type) || c.is_this_type_parameter(left_type)) {
+        let a = c.at(p)
+        index_info = c.get_applicable_index_info_for_name(p, apparent_type, a.name_at(a.text(right)))
+    }
+    let .Some(info) = index_info else { return .Type(c.report_missing_property(p, access, apparent_type)) }
+    if c.is_readonly_index(info) && (c.at(p).is_assignment_target(node) || c.is_delete_target(p, node)) {
+        let type_name = c.type_to_string(p, apparent_type)
+        c.error(p, .Some(node), diagnostics.INDEX_SIGNATURE_IN_TYPE_0_ONLY_PERMITS_READING, [type_name])
+    }
+    let prop_type = c.value_type(info)
+    if p.options().no_unchecked_indexed_access.is_true() && assignment_kind != .Definite {
+        prop_type = c.get_union_type(p, [prop_type, c.missing_type])
+    }
+    if p.options().no_property_access_from_index_signature.is_true() && c.at(p).is_property_access_expression(node) {
+        c.error(p, .Some(right), diagnostics.PROPERTY_0_COMES_FROM_AN_INDEX_SIGNATURE_SO_IT_MUST_BE_ACCESSED_WITH_0, [c.display_text(p, right)])
+    }
+    if c.index_declaration(info) is .Some(declaration) && c.is_deprecated_declaration(p, declaration) {
+        c.add_deprecated_suggestion(p, right, [declaration], c.display_text(p, right))
+    }
+    .Index(prop_type)
+}
+
+priv fn Checker.report_missing_property(mut c: Checker, p: Program, access: Access, apparent_type: TypeId) -> TypeId {
+    let Access { node, left_type, right, .. } = access
+    let is_unchecked_js = c.is_unchecked_js_suggestion(p, .Some(node), c.type_symbol(left_type), true)
+    if !is_unchecked_js && c.is_js_literal_type(p, left_type) { return c.any_type }
+    let a = c.at(p)
+    let name = a.text(right)
+    if c.type_symbol(left_type) == c.global_this_symbol {
+        if c.is_block_scoped_global(p, a.name_at(name)) {
+            let type_name = c.type_to_string(p, left_type)
+            c.error(p, .Some(right), diagnostics.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1, [c.display_name(p, name), type_name])
+        } else if c.no_implicit_any {
+            let type_name = c.type_to_string(p, left_type)
+            c.error(p, .Some(right), diagnostics.ELEMENT_IMPLICITLY_HAS_AN_ANY_TYPE_BECAUSE_TYPE_0_HAS_NO_INDEX_SIGNATURE, [type_name])
+        }
+        return c.any_type
+    }
+    if !a.bytes(name).is_empty() && !c.check_and_report_error_for_extending_interface(p, node) {
+        // must be deferred because reporting this error can cause us to materialize the containing type completely (to print
+        // it), leading to erroneous circularity errors
+        c.deferred_diagnostics.push(.NonexistentProperty {
+            prop_node: right,
+            containing_type: if c.is_this_type_parameter(left_type) { apparent_type } else { left_type },
+            is_unchecked_js,
+        })
+    }
+    c.error_type
+}
+
+/// Reports a use of a deprecated property or one before its declaration, and marks the property as used.
+priv fn Checker.check_use_of_property(mut c: Checker, p: Program, access: Access, prop: ast.SymbolId, is_self_type_access: bool) {
+    let Access { node, right, .. } = access
+    let target = c.resolve_alias_with_deprecation_check(p, prop, right)
+    if c.is_deprecated_symbol(p, target) && c.is_uncalled_function_reference(p, node, target) && c.at(p).declarations(target).count != 0 {
+        let declarations = c.at(p).copy_nodes(c.at(p).declarations(target))
+        c.add_deprecated_suggestion(p, right, declarations, c.display_text(p, right))
+    }
+    c.check_property_not_used_before_declaration(p, prop, node, right)
+    c.mark_property_as_referenced(p, prop, .Some(node), is_self_type_access)
+}
+
+pub fn Checker.get_flow_type_of_access_expression(
+    mut c: Checker,
+    p: Program,
+    node: ast.NodeId,
+    prop: ast.SymbolId,
+    original_type: TypeId,
+    error_node: ast.NodeId,
+    check_mode: u32,
+) -> TypeId {
+    // Only compute control flow type if this is a property access expression that isn't an
+    // assignment target, and the referenced property was declared as a variable, property,
+    // accessor, or optional method.
+    let assignment_kind = c.get_assignment_target_kind(p, node)
+    let prop_flags = c.at(p).symbol_flags(prop)
+    if assignment_kind == .Definite { return c.remove_missing_type(p, original_type, prop_flags & ast.SymbolFlags.Optional != 0) }
+    if prop != ast.SymbolId.NONE
+        && prop_flags & (ast.SymbolFlags.Variable | ast.SymbolFlags.Property | ast.SymbolFlags.Accessor) == 0
+        && !(prop_flags & ast.SymbolFlags.Method != 0 && c.flags(original_type) & TypeFlags.Union != 0) { return original_type }
+    if original_type == c.auto_type { return c.get_flow_type_of_property(p, node, prop) }
+    let prop_type = c.get_narrowable_type_for_reference(p, original_type, node, check_mode)
+    let assume_uninitialized = c.strict_null_checks && c.may_be_uninitialized(p, node, prop)
+    let initial_type = c.add_optionality_ex(p, prop_type, .{ is_optional: assume_uninitialized })
+    let flow_type = c.get_flow_type_of_reference_ex(p, node, prop_type, .{ initial_type: .Some(initial_type) })
+    if assume_uninitialized && !c.contains_undefined_type(prop_type) && c.contains_undefined_type(flow_type) {
+        let name = c.symbol_to_string(p, prop)
+        c.error(p, .Some(error_node), diagnostics.PROPERTY_0_IS_USED_BEFORE_BEING_ASSIGNED, [name])
+        // Return the declared type to reduce follow-on errors
+        return prop_type
+    }
+    if assignment_kind == .Unset { flow_type } else { c.get_base_type_of_literal_type(p, flow_type) }
+}
+
+/// If strict null checks and strict property initialization checks are enabled, if we have
+/// a this.xxx property access, if the property is an instance property without an initializer,
+/// and if we are in a constructor of the same class as the property declaration, assume that
+/// the property is uninitialized at the top of the control flow.
+priv fn Checker.may_be_uninitialized(mut c: Checker, p: Program, node: ast.NodeId, prop: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    let .Some(declaration) = a.value_declaration(prop) else { return false }
+    if c.strict_property_initialization && a.is_access_expression(node) && a.expression(node) is .Some(object) && a.kind(object) == .ThisKeyword {
+        if !c.is_property_without_initializer(p, declaration) { return false }
+        let b = c.at(p)
+        if b.is_static(declaration) { return false }
+        let .Some(flow_container) = c.get_control_flow_container(p, node) else { return false }
+        return b.is_constructor_declaration(flow_container)
+            && b.up(flow_container) == b.up(declaration)
+            && b.flags(declaration) & ast.NodeFlags.Ambient == 0
+    }
+    a.is_binary_expression(declaration)
+        && a.is_property_access_expression(a.binary_expression_left(declaration))
+        && c.get_control_flow_container(p, node) == c.get_control_flow_container(p, declaration)
+}
+
+pub fn Checker.get_control_flow_container(c: Checker, p: Program, node: ast.NodeId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    a.find_ancestor(a.up(node)) { n, kind =>
+        kind is .ModuleBlock | .SourceFile | .PropertyDeclaration
+            || ast.is_function_like_kind(kind) && a.get_immediately_invoked_function_expression(n).is_none()
+    }
+}
+
+pub fn Checker.get_flow_type_of_property(mut c: Checker, p: Program, reference: ast.NodeId, prop: ast.SymbolId) -> TypeId {
+    let initial_type = c.undefined_type
+    let a = c.at(p)
+    if a.value_declaration(prop) is .Some(declaration)
+        && (!c.is_auto_typed_property(p, prop) || a.modifier_flags(declaration) & ast.ModifierFlags.Ambient != 0) {
+        if c.get_type_of_property_in_base_class(p, prop) is .Some(base_type) { initial_type = base_type }
+    }
+    let auto_type = c.auto_type
+    c.get_flow_type_of_reference_ex(p, reference, auto_type, .{ initial_type: .Some(initial_type) })
+}
+
+/// The inherited type of the given property or `.None` if property doesn't exist in a base class.
+pub fn Checker.get_type_of_property_in_base_class(mut c: Checker, p: Program, property_: ast.SymbolId) -> Option<TypeId> {
+    let .Some(class_type) = c.get_declaring_class(p, property_) else { return .None }
+    let base_class_types = c.get_base_types(p, class_type)
+    if base_class_types.count == 0 { return .None }
+    let a = c.at(p)
+    c.get_type_of_property_of_type(p, base_class_types.at(c, 0), a.name_at(a.symbol_name(property_)))
+}
+
+pub fn Checker.is_method_access_for_call(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let callee = node
+    while a.is_parenthesized_expression(a.up(callee)) { callee = a.up(callee) }
+    match a.kind(a.up(callee)) {
+        .CallExpression => a.call_expression_expression(a.up(callee)) == callee
+        .NewExpression => a.new_expression_expression(a.up(callee)) == callee
+        _ => false
+    }
+}
+
+pub fn Checker.check_and_report_error_for_extending_interface(mut c: Checker, p: Program, error_location: ast.NodeId) -> bool {
+    let .Some(expression) = c.get_entity_name_for_extending_interface(p, error_location) else { return false }
+    let found = c.resolve_entity_name(p, expression, ast.SymbolFlags.Interface, .{ ignore_errors: true })
+    if found == ast.SymbolId.NONE { return false }
+    let text = core.display(scanner.get_text_of_node(c.at(p), expression))
+    c.error(p, .Some(error_location), diagnostics.CANNOT_EXTEND_AN_INTERFACE_0_DID_YOU_MEAN_IMPLEMENTS, [text])
+    true
+}
+
+/// Climbs up parents to a heritage clause element and returns its entity name.
+priv fn Checker.get_entity_name_for_extending_interface(c: Checker, p: Program, node: ast.NodeId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    let at = node
+    while a.kind(at) is .Identifier | .QualifiedName | .PropertyAccessExpression { at = a.up(at) }
+    match a.kind(at) {
+        .TypeReference => .Some(a.type_reference_node_type_name(at))
+        .ExpressionWithTypeArguments => {
+            let expression = a.expression_with_type_arguments_expression(at)
+            if a.is_entity_name_expression(expression) { .Some(expression) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+pub fn Checker.check_property_not_used_before_declaration(
+    mut c: Checker,
+    p: Program,
+    prop: ast.SymbolId,
+    node: ast.NodeId,
+    right: ast.NodeId,
+) {
+    let a = c.at(p)
+    let .Some(declaration) = a.value_declaration(prop) else { return }
+    if a.file(a.get_source_file_of_node(node) ?? core.unreachable()).is_declaration_file { return }
+    let message: Option<diagnostics.Message> = if c.is_property_used_before_initialization(p, declaration, prop, node, right) {
+        .Some(diagnostics.PROPERTY_0_IS_USED_BEFORE_ITS_INITIALIZATION)
+    } else if c.is_class_used_before_declaration(p, declaration, node, right) {
+        .Some(diagnostics.CLASS_0_USED_BEFORE_ITS_DECLARATION)
+    } else { .None }
+    let .Some(found) = message else { return }
+    let name = c.display_text(p, right)
+    let diagnostic = c.error(p, .Some(right), found, [name.clone()])
+    c.diagnostics.add_related_info(diagnostic, c.new_diagnostic_for_node(p, .Some(declaration), diagnostics.X_0_IS_DECLARED_HERE, [name]))
+}
+
+priv fn Checker.is_property_used_before_initialization(
+    mut c: Checker,
+    p: Program,
+    declaration: ast.NodeId,
+    prop: ast.SymbolId,
+    node: ast.NodeId,
+    right: ast.NodeId,
+) -> bool {
+    if !c.is_in_property_initializer_or_class_static_block(p, node, false) || c.is_optional_property_declaration(p, declaration) { return false }
+    let a = c.at(p)
+    if a.is_access_expression(node) && a.expression(node) is .Some(object) && a.is_access_expression(object) { return false }
+    if c.is_block_scoped_name_declared_before_use(p, declaration, right) { return false }
+    if c.at(p).is_method_declaration(declaration) && c.get_combined_modifier_flags_cached(p, declaration) & ast.ModifierFlags.Static != 0 { return false }
+    p.options().get_use_define_for_class_fields() || !c.is_property_declared_in_ancestor_class(p, prop)
+}
+
+priv fn Checker.is_class_used_before_declaration(
+    mut c: Checker,
+    p: Program,
+    declaration: ast.NodeId,
+    node: ast.NodeId,
+    right: ast.NodeId,
+) -> bool {
+    let a = c.at(p)
+    a.is_class_declaration(declaration)
+        && !a.is_type_reference_node(a.up(node))
+        && a.flags(declaration) & ast.NodeFlags.Ambient == 0
+        && !c.is_block_scoped_name_declared_before_use(p, declaration, right)
+}
+
+pub fn Checker.is_optional_property_declaration(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    if !a.is_property_declaration(node) || a.has_accessor_modifier(node) { return false }
+    if a.postfix_token(node) is .Some(token) { a.kind(token) == .QuestionToken } else { false }
+}
+
+pub fn Checker.is_in_property_initializer_or_class_static_block(
+    c: Checker,
+    p: Program,
+    node: ast.NodeId,
+    ignore_arrow_functions: bool,
+) -> bool {
+    let a = c.at(p)
+    let at = node
+    while at != ast.NodeId.NONE {
+        match a.kind(at) {
+            .PropertyDeclaration | .ClassStaticBlockDeclaration => return true
+            .TypeQuery | .JsxClosingElement => return false
+            .ArrowFunction if !ignore_arrow_functions => return false
+            .Block if a.is_function_like_declaration(a.up(at)) && a.kind(a.up(at)) != .ArrowFunction => return false
+            _ => at = a.up(at)
+        }
+    }
+    false
+}
+
+pub fn Checker.is_property_without_initializer(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    if !a.is_property_declaration(node) || a.has_syntactic_modifier(node, ast.ModifierFlags.Abstract) || a.initializer(node).is_some() { return false }
+    if a.postfix_token(node) is .Some(token) { a.kind(token) != .ExclamationToken } else { true }
+}

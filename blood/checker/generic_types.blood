@@ -1,0 +1,94 @@
+/// Whether a type depends on type parameters (Go `checker.go`).
+namespace checker
+
+pub fn Checker.is_generic_type(mut c: Checker, p: Program, t: TypeId) -> bool { c.get_generic_object_flags(p, t) != 0 }
+
+pub fn Checker.is_generic_object_type(mut c: Checker, p: Program, t: TypeId) -> bool {
+    c.get_generic_object_flags(p, t) & ObjectFlags.IsGenericObjectType != 0
+}
+
+pub fn Checker.is_generic_index_type(mut c: Checker, p: Program, t: TypeId) -> bool {
+    c.get_generic_object_flags(p, t) & ObjectFlags.IsGenericIndexType != 0
+}
+
+/// Whether a type is generic as the object of an indexed access, as the index of one, or both.
+pub fn Checker.get_generic_object_flags(mut c: Checker, p: Program, t: TypeId) -> u32 {
+    let flags = c.flags(t)
+    if flags & (TypeFlags.UnionOrIntersection | TypeFlags.Substitution) != 0 {
+        if c.object_flags(t) & ObjectFlags.IsGenericTypeComputed == 0 { c.compute_generic_object_flags(p, t) }
+        return c.object_flags(t) & ObjectFlags.IsGenericType
+    }
+    if flags & TypeFlags.InstantiableNonPrimitive != 0 { return ObjectFlags.IsGenericObjectType | ObjectFlags.IsGenericIndexType }
+    if flags & TypeFlags.Object != 0 {
+        return if c.is_generic_mapped_type(p, t) || c.is_generic_tuple_type(t) { ObjectFlags.IsGenericObjectType } else { ObjectFlags.None }
+    }
+    if flags & TypeFlags.Index != 0 || c.is_generic_string_like_type(t) { ObjectFlags.IsGenericIndexType } else { ObjectFlags.None }
+}
+
+/// Adds the flags of the parts of a union, intersection or substitution type to it.
+priv fn Checker.compute_generic_object_flags(mut c: Checker, p: Program, t: TypeId) {
+    let combined_flags = if c.flags(t) & TypeFlags.Substitution != 0 {
+        let of_base_type = c.get_generic_object_flags(p, c.base_type(t))
+        of_base_type | c.get_generic_object_flags(p, c.substitution_constraint(t))
+    } else {
+        let (types, combined) = (c.types(t), ObjectFlags.None)
+        for i in 0..types.count { combined |= c.get_generic_object_flags(p, types.at(c, i)) }
+        combined
+    }
+    c.add_object_flags(t, ObjectFlags.IsGenericTypeComputed | combined_flags)
+}
+
+@inline
+pub fn Checker.is_generic_mapped_type(mut c: Checker, p: Program, t: TypeId) -> bool {
+    c.object_flags(t) & ObjectFlags.Mapped != 0 && c.is_mapped_type_generic(p, t)
+}
+
+priv fn Checker.is_mapped_type_generic(mut c: Checker, p: Program, t: TypeId) -> bool {
+    let constraint = c.get_constraint_type_from_mapped_type(p, t)
+    if c.is_generic_index_type(p, constraint) { return true }
+    // A mapped type is generic if the 'as' clause references generic types other than the iteration type.
+    // To determine this, we substitute the constraint type (that we now know isn't generic) for the iteration
+    // type and check whether the resulting type is generic.
+    let .Some(name_type) = c.get_name_type_from_mapped_type(p, t) else { return false }
+    let parameter = c.get_type_parameter_from_mapped_type(p, t)
+    let mapper = c.new_simple_type_mapper(parameter, constraint)
+    let instantiated = c.instantiate_type(p, name_type, mapper)
+    c.is_generic_index_type(p, instantiated)
+}
+
+/// A union type which is reducible upon instantiation (meaning some members are removed under certain instantiations)
+/// must be kept generic, as that instantiation information needs to flow through the type system. By replacing all
+/// type parameters in the union with a special never type that is treated as a literal in `get_reduced_type`, we can cause
+/// the `get_reduced_type` logic to reduce the resulting type if possible (since only intersections with conflicting
+/// literal-typed properties are reducible).
+pub fn Checker.is_generic_reducible_type(mut c: Checker, p: Program, t: TypeId) -> bool {
+    if c.flags(t) & TypeFlags.Intersection != 0 { return c.is_reducible_intersection(p, t) }
+    if c.flags(t) & TypeFlags.Union == 0 || c.object_flags(t) & ObjectFlags.ContainsIntersections == 0 { return false }
+    let types = c.types(t)
+    for i in 0..types.count { if c.is_generic_reducible_type(p, types.at(c, i)) { return true } }
+    false
+}
+
+priv fn Checker.is_reducible_intersection(mut c: Checker, p: Program, t: TypeId) -> bool {
+    let filled = match c.unique_literal_filled_instantiation(t) {
+        .Some(known) => known
+        .None => {
+            let unique_literal_mapper = c.unique_literal_mapper
+            let instantiation = c.instantiate_type(p, t, unique_literal_mapper)
+            c.set_unique_literal_filled_instantiation(t, instantiation)
+            instantiation
+        }
+    }
+    c.get_reduced_type(p, filled) != filled
+}
+
+pub fn Checker.get_unique_literal_type_for_type_parameter(c: Checker, t: TypeId) -> TypeId {
+    if c.flags(t) & TypeFlags.TypeParameter != 0 { c.unique_literal_type } else { t }
+}
+
+/// The union that `unknown` stands for where its parts matter.
+pub fn Checker.create_unknown_union_type(mut c: Checker, p: Program) -> TypeId {
+    if !c.strict_null_checks { return c.unknown_type }
+    let types = [c.undefined_type, c.null_type, c.unknown_empty_object_type]
+    c.get_union_type(p, types)
+}

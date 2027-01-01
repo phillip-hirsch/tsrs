@@ -1,0 +1,268 @@
+/// The types of type nodes (Go `checker.go`, `getTypeFromTypeNode`). References, arrays and tuples, conditional types and
+/// `import(...)` types are in type_references, tuple_types, conditional_type_nodes and import_types.
+namespace checker
+
+/// The type that the annotation of a declaration names.
+pub fn Checker.try_get_type_from_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> Option<TypeId> {
+    let .Some(type_node) = c.at(p).type_node(node) else { return .None }
+    .Some(c.get_type_from_type_node(p, type_node))
+}
+
+pub fn Checker.get_type_from_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    let t = c.get_type_from_type_node_worker(p, node)
+    c.get_conditional_flow_type_of_type(p, t, node)
+}
+
+priv fn Checker.get_type_from_type_node_worker(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    let a = c.at(p)
+    match a.kind(node) {
+        .AnyKeyword | .JSDocAllType => c.any_type
+        .JSDocNonNullableType => c.get_type_from_type_node(p, a.jsdoc_non_nullable_type_type(node))
+        .JSDocNullableType => {
+            let t = c.get_type_from_type_node(p, a.jsdoc_nullable_type_type(node))
+            if c.strict_null_checks { c.get_nullable_type(p, t, TypeFlags.Null) } else { t }
+        }
+        .JSDocVariadicType => {
+            let element_type = c.get_type_from_type_node(p, a.jsdoc_variadic_type_type(node))
+            c.create_array_type(element_type)
+        }
+        .JSDocOptionalType => {
+            let t = c.get_type_from_type_node(p, a.jsdoc_optional_type_type(node))
+            c.add_optionality(p, t)
+        }
+        .UnknownKeyword => c.unknown_type
+        .StringKeyword => c.string_type
+        .NumberKeyword => c.number_type
+        .BigIntKeyword => c.bigint_type
+        .BooleanKeyword => c.boolean_type
+        .SymbolKeyword => c.es_symbol_type
+        .VoidKeyword => c.void_type
+        .UndefinedKeyword => c.undefined_type
+        .NullKeyword => c.null_type
+        .NeverKeyword => c.never_type
+        .ObjectKeyword => c.non_primitive_type
+        .IntrinsicKeyword => c.intrinsic_marker_type
+        .ThisType | .ThisKeyword => c.get_type_from_this_type_node(p, node)
+        .LiteralType => c.get_type_from_literal_type_node(p, node)
+        .TypeReference | .ExpressionWithTypeArguments => c.get_type_from_type_reference(p, node)
+        .TypePredicate => if a.type_predicate_node_asserts_modifier(node).is_some() { c.void_type } else { c.boolean_type }
+        .TypeQuery => c.get_type_from_type_query_node(p, node)
+        .ArrayType | .TupleType => c.get_type_from_array_or_tuple_type_node(p, node)
+        .OptionalType => c.get_type_from_optional_type_node(p, node)
+        .UnionType => c.get_type_from_union_type_node(p, node)
+        .IntersectionType => c.get_type_from_intersection_type_node(p, node)
+        .NamedTupleMember => c.get_type_from_named_tuple_type_node(p, node)
+        .ParenthesizedType => c.get_type_from_type_node(p, a.parenthesized_type_node_type(node))
+        .RestType => c.get_type_from_rest_type_node(p, node)
+        .FunctionType | .ConstructorType | .TypeLiteral => c.get_type_from_type_literal_or_function_or_constructor_type_node(p, node)
+        .TypeOperator => c.get_type_from_type_operator_node(p, node)
+        .IndexedAccessType => c.get_type_from_indexed_access_type_node(p, node)
+        .TemplateLiteralType => c.get_type_from_template_type_node(p, node)
+        .MappedType => c.get_type_from_mapped_type_node(p, node)
+        .ConditionalType => c.get_type_from_conditional_type_node(p, node)
+        .InferType => c.get_type_from_infer_type_node(p, node)
+        .ImportType => c.get_type_from_import_type_node(p, node)
+        .Identifier | .QualifiedName | .PropertyAccessExpression => {
+            // These aren't valid TypeNodes, but we treat them as such because `is_part_of_type_node` returns `true` for them
+            // when they name a type. Callers should first ensure the node is a type expression by calling
+            // `is_part_of_type_node`.
+            let symbol = c.get_symbol_at_location(p, node, false)
+            if symbol == ast.SymbolId.NONE { c.error_type } else { c.get_declared_type_of_symbol(p, symbol) }
+        }
+        _ => c.error_type
+    }
+}
+
+pub fn Checker.get_type_from_this_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    if c.resolved_type_of_node(node) is .Some(known) { return known }
+    let t = c.get_this_type(p, node)
+    c.set_resolved_type_of_node(node, t)
+    t
+}
+
+pub fn Checker.get_this_type(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    let a = c.at(p)
+    let container = a.get_this_container(node, .{})
+    let parent = a.up(container)
+    if parent != ast.NodeId.NONE && (a.is_class_like(parent) || a.is_interface_declaration(parent)) {
+        let is_in_instance = !a.is_static(container)
+            && (!a.is_constructor_declaration(container)
+                || a.body(container) is .Some(body) && a.is_node_descendant_of(node, body))
+        if is_in_instance {
+            let symbol = c.get_symbol_of_declaration(p, parent)
+            let declared = c.get_declared_type_of_class_or_interface(p, symbol)
+            return c.this_type(declared) ?? c.error_type
+        }
+    }
+    c.error(p, .Some(node), diagnostics.A_THIS_TYPE_IS_AVAILABLE_ONLY_IN_A_NON_STATIC_MEMBER_OF_A_CLASS_OR_INTERFACE, [])
+    c.error_type
+}
+
+priv fn Checker.get_type_from_literal_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    let literal = c.at(p).literal_type_node_literal(node)
+    if c.at(p).kind(literal) == .NullKeyword { return c.null_type }
+    if c.resolved_type_of_node(node) is .Some(known) { return known }
+    let checked = c.check_expression(p, literal)
+    let t = c.get_regular_type_of_literal_type(p, checked)
+    c.set_resolved_type_of_node(node, t)
+    t
+}
+
+/// The members are found later, by `resolve_structured_type_members`.
+priv fn Checker.get_type_from_type_literal_or_function_or_constructor_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    if c.resolved_type_of_node(node) is .Some(known) { return known }
+    let alias = c.get_alias_for_type_node(p, node)
+    let symbol = c.at(p).symbol(node)
+    let t = if symbol == ast.SymbolId.NONE || c.has_no_members(p, symbol) && alias == AliasId.NONE {
+        c.empty_type_literal_type
+    } else {
+        let literal = c.new_object_type(ObjectFlags.Anonymous, symbol)
+        c.set_alias(literal, alias)
+        literal
+    }
+    c.set_resolved_type_of_node(node, t)
+    t
+}
+
+priv fn Checker.has_no_members(mut c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    let members = c.get_members_of_symbol(p, symbol)
+    c.at(p).table_len(members) == 0
+}
+
+priv fn Checker.get_type_from_indexed_access_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    if c.resolved_type_of_node(node) is .Some(known) { return known }
+    let object_type = c.get_type_from_type_node(p, c.at(p).indexed_access_type_node_object_type(node))
+    let index_type = c.get_type_from_type_node(p, c.at(p).indexed_access_type_node_index_type(node))
+    let potential_alias = c.get_alias_for_type_node(p, node)
+    let t = c.get_indexed_access_type_ex(p, object_type, index_type, AccessFlags.None, .Some(node), potential_alias)
+    c.set_resolved_type_of_node(node, t)
+    t
+}
+
+priv fn Checker.get_type_from_type_operator_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    if c.resolved_type_of_node(node) is .Some(known) { return known }
+    let a = c.at(p)
+    let arg_type = a.type_operator_node_type(node)
+    let t = match a.type_operator_node_operator(node) {
+        .KeyOfKeyword => {
+            let target = c.get_type_from_type_node(p, arg_type)
+            c.get_index_type(p, target)
+        }
+        .UniqueKeyword => {
+            if a.kind(arg_type) == .SymbolKeyword {
+                c.get_es_symbol_like_type_for_node(p, a.walk_up_parenthesized_types(a.up(node)))
+            } else { c.error_type }
+        }
+        .ReadonlyKeyword => c.get_type_from_type_node(p, arg_type)
+        _ => core.unreachable()
+    }
+    c.set_resolved_type_of_node(node, t)
+    t
+}
+
+pub fn Checker.get_es_symbol_like_type_for_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    if !c.is_valid_es_symbol_declaration(p, node) { return c.es_symbol_type }
+    let symbol = c.get_symbol_of_node(p, node)
+    if symbol == ast.SymbolId.NONE { return c.es_symbol_type }
+    let key = CacheKey.of(.UniqueESSymbol, symbol.ix)
+    if c.cached_type(key) is .Some(known) { return known }
+    // The place of the symbol stands for the number that Go gives it.
+    let name: Vec<u8> = [ast.INTERNAL_SYMBOL_NAME_PREFIX, '@']
+    name.push_bytes(c.at(p).bytes(c.at(p).symbol_name(symbol)))
+    name.push_bytes("@${symbol.ix}")
+    let unique_name = c.intern(name).id
+    let unique_type = c.new_unique_es_symbol_type(symbol, unique_name)
+    c.cache.set(key, unique_type.ix)
+    unique_type
+}
+
+/// The type of `typeof x`. The expression is processed as an identifier expression (section 4.3 of the TypeScript 1.0
+/// spec, 3.6.3) or property access expression (section 4.10), the widened type (section 3.9) of which becomes the result.
+priv fn Checker.get_type_from_type_query_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    if c.resolved_type_of_node(node) is .Some(known) { return known }
+    let checked = c.check_expression_with_type_arguments(p, node)
+    let widened = c.get_widened_type(p, checked)
+    let t = c.get_regular_type_of_literal_type(p, widened)
+    c.set_resolved_type_of_node(node, t)
+    t
+}
+
+priv fn Checker.get_type_from_union_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    if c.resolved_type_of_node(node) is .Some(known) { return known }
+    let alias = c.get_alias_for_type_node(p, node)
+    let from = c.scratch.len()
+    c.push_types_of_nodes(p, c.at(p).nodes_of(c.at(p).union_type_node_types(node)))
+    let t = c.union_of_stack(p, from, .Literal, alias, .None)
+    c.set_resolved_type_of_node(node, t)
+    t
+}
+
+/// Pushes the types of `nodes` on the stack.
+pub fn Checker.push_types_of_nodes(mut c: Checker, p: Program, nodes: ast.Nodes) {
+    for i in 0..nodes.count {
+        let t = c.get_type_from_type_node(p, c.at(p).at(nodes, i))
+        c.push_type(t)
+    }
+}
+
+priv fn Checker.get_type_from_intersection_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    if c.resolved_type_of_node(node) is .Some(known) { return known }
+    let alias = c.get_alias_for_type_node(p, node)
+    let from = c.scratch.len()
+    c.push_types_of_nodes(p, c.at(p).nodes_of(c.at(p).intersection_type_node_types(node)))
+    // We perform no supertype reduction for X & {} or {} & X, where X is one of string, number, bigint,
+    // or a pattern literal template type. This enables union types like "a" | "b" | string & {} or
+    // "aa" | "ab" | `a${string}` which preserve the literal types for purposes of statement completion.
+    let flags = IntersectionFlags.None
+    if c.scratch.len() == from + 2 {
+        let (first, second) = (c.stacked_type(from), c.stacked_type(from + 1))
+        let is_kept = if first == c.empty_type_literal_type {
+            c.is_kept_beside_empty_type_literal(second)
+        } else { second == c.empty_type_literal_type && c.is_kept_beside_empty_type_literal(first) }
+        if is_kept { flags = IntersectionFlags.NoSupertypeReduction }
+    }
+    let t = c.intersection_of_stack(p, from, flags, alias)
+    c.set_resolved_type_of_node(node, t)
+    t
+}
+
+priv fn Checker.is_kept_beside_empty_type_literal(c: Checker, t: TypeId) -> bool {
+    let flags = c.flags(t)
+    flags & (TypeFlags.String | TypeFlags.Number | TypeFlags.BigInt) != 0 || flags & TypeFlags.TemplateLiteral != 0 && c.is_pattern_literal_type(t)
+}
+
+priv fn Checker.get_type_from_template_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    if c.resolved_type_of_node(node) is .Some(known) { return known }
+    let spans = c.at(p).nodes_of(c.at(p).template_literal_type_node_template_spans(node))
+    let texts: Vec<ast.NameId> = [c.at(p).text(c.at(p).template_literal_type_node_head(node))]
+    let types: Vec<TypeId> = []
+    for i in 0..spans.count {
+        let span = c.at(p).at(spans, i)
+        texts.push(c.at(p).text(c.at(p).template_literal_type_span_literal(span)))
+        types.push(c.get_type_from_type_node(p, c.at(p).template_literal_type_span_type(span)))
+    }
+    let t = c.get_template_literal_type(p, texts, types)
+    c.set_resolved_type_of_node(node, t)
+    t
+}
+
+pub fn Checker.get_type_from_mapped_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    if c.resolved_type_of_node(node) is .Some(known) { return known }
+    let t = c.new_object_type(ObjectFlags.Mapped, c.at(p).symbol(node))
+    c.set_type_node(t, node)
+    let alias = c.get_alias_for_type_node(p, node)
+    c.set_alias(t, alias)
+    c.set_resolved_type_of_node(node, t)
+    // Eagerly resolve the constraint type which forces an error if the constraint type circularly
+    // references itself through one or more type aliases.
+    c.get_constraint_type_from_mapped_type(p, t)
+    t
+}
+
+priv fn Checker.get_type_from_infer_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    if c.resolved_type_of_node(node) is .Some(known) { return known }
+    let symbol = c.get_symbol_of_declaration(p, c.at(p).infer_type_node_type_parameter(node))
+    let t = c.get_declared_type_of_type_parameter(symbol)
+    c.set_resolved_type_of_node(node, t)
+    t
+}

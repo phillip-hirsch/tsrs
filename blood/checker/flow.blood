@@ -1,0 +1,230 @@
+/// Control flow analysis: the type of a reference at a place (Go flow.go). This part has the walk over the flow nodes. What
+/// each kind of node does to a type is part 2e1.
+namespace checker
+
+/// Go `SharedFlow`.
+@derive(Copy)
+priv struct SharedFlow {
+    priv flow: ast.FlowId
+    priv flow_type: FlowType
+}
+
+/// What `get_flow_type_of_reference_ex` starts with, for which Go has three more parameters.
+@derive(Copy)
+pub struct FlowStart {
+    pub initial_type: Option<TypeId> = .None // the declared type if there is none
+    pub flow_container: Option<ast.NodeId> = .None
+    pub flow_node: ast.FlowId = ast.FlowId.NONE // that of the reference if there is none
+}
+
+/// To keep the stack from overflowing, this is the most recursive calls of `get_type_at_flow_node`.
+priv const MOST_FLOW_DEPTH: u32 = 2000
+
+pub fn Checker.get_flow_type_of_reference(mut c: Checker, p: Program, reference: ast.NodeId, declared_type: TypeId) -> TypeId {
+    c.get_flow_type_of_reference_ex(p, reference, declared_type, .{})
+}
+
+pub fn Checker.get_flow_type_of_reference_ex(
+    mut c: Checker,
+    p: Program,
+    reference: ast.NodeId,
+    declared_type: TypeId,
+    start: FlowStart,
+) -> TypeId {
+    if c.flow_analysis_disabled { return c.error_type }
+    let flow_node = if start.flow_node == ast.FlowId.NONE { c.at(p).node_flow(reference) } else { start.flow_node }
+    if flow_node == ast.FlowId.NONE { return declared_type }
+    let shared_flow_start = c.shared_flows.len()
+    let f = FlowState {
+        reference,
+        declared_type,
+        initial_type: start.initial_type ?? declared_type,
+        flow_container: start.flow_container,
+        shared_flow_start,
+    }
+    c.flow_invocation_count += 1
+    let evolved_type = c.get_type_at_flow_node(p, mut f, flow_node).type_id
+    c.shared_flows.truncate(shared_flow_start)
+    // When the reference is 'x' in an 'x.length', 'x.push(value)', 'x.unshift(value)' or x[n] = value' operation,
+    // we give type 'any[]' to 'x' instead of using the type determined by control flow analysis such that operations
+    // on empty arrays are possible without implicit any errors and new element types can be inferred without
+    // type mismatch errors.
+    let result_type = if c.object_flags(evolved_type) & ObjectFlags.EvolvingArray != 0 && c.is_evolving_array_operation_target(p, reference) {
+        c.auto_array_type
+    } else { c.finalize_evolving_array_type(p, evolved_type) }
+    if result_type == c.unreachable_never_type { return declared_type }
+    let a = c.at(p)
+    if a.is_non_null_expression(a.up(reference)) && c.flags(result_type) & TypeFlags.Never == 0 {
+        let non_null = c.get_type_with_facts(p, result_type, TypeFacts.NEUndefinedOrNull)
+        if c.flags(non_null) & TypeFlags.Never != 0 { return declared_type }
+    }
+    result_type
+}
+
+pub fn Checker.get_type_at_flow_node(mut c: Checker, p: Program, mut f: FlowState, start: ast.FlowId) -> FlowType {
+    if f.depth == MOST_FLOW_DEPTH {
+        // We have made that many recursive invocations. To avoid overflowing the call stack we report an error
+        // and disable further control flow analysis in the containing function or module body.
+        c.flow_analysis_disabled = true
+        c.report_flow_control_error(p, f.reference)
+        return FlowType { type_id: c.error_type }
+    }
+    f.depth += 1
+    let flow = start
+    let shared_flow = ast.FlowId.NONE
+    loop {
+        let flags = c.at(p).flow_flags(flow)
+        if flags & ast.FlowFlags.Shared != 0 {
+            // We cache results of flow type resolution for shared nodes that were previously visited in
+            // the same get_flow_type_of_reference invocation. A node is considered shared when it is the
+            // antecedent of more than one node.
+            for i in f.shared_flow_start..c.shared_flows.len() {
+                if c.shared_flows[i].flow == flow {
+                    f.depth -= 1
+                    return c.shared_flows[i].flow_type
+                }
+            }
+            shared_flow = flow
+        }
+        // `.None` goes on with the antecedent.
+        let found: Option<FlowType> = if flags & ast.FlowFlags.Assignment != 0 {
+            c.get_type_at_flow_assignment(p, mut f, flow)
+        } else if flags & ast.FlowFlags.Call != 0 {
+            c.get_type_at_flow_call(p, mut f, flow)
+        } else if flags & ast.FlowFlags.Condition != 0 {
+            .Some(c.get_type_at_flow_condition(p, mut f, flow))
+        } else if flags & ast.FlowFlags.SwitchClause != 0 {
+            .Some(c.get_type_at_switch_clause(p, mut f, flow))
+        } else if flags & ast.FlowFlags.BranchLabel != 0 {
+            let antecedents = c.get_branch_label_antecedents(p, flow, f.reduce_labels)
+            if c.at(p).flow_list_next(antecedents) == ast.FlowListId.NONE {
+                flow = c.at(p).flow_list_flow(antecedents)
+                continue
+            }
+            .Some(c.get_type_at_flow_branch_label(p, mut f, flow, antecedents))
+        } else if flags & ast.FlowFlags.LoopLabel != 0 {
+            let antecedents = c.at(p).flow_antecedents(flow)
+            if c.at(p).flow_list_next(antecedents) == ast.FlowListId.NONE {
+                flow = c.at(p).flow_list_flow(antecedents)
+                continue
+            }
+            .Some(c.get_type_at_flow_loop_label(p, mut f, flow))
+        } else if flags & ast.FlowFlags.ArrayMutation != 0 {
+            c.get_type_at_flow_array_mutation(p, mut f, flow)
+        } else if flags & ast.FlowFlags.ReduceLabel != 0 {
+            f.reduce_labels.push(flow)
+            let t = c.get_type_at_flow_node(p, mut f, c.at(p).flow_antecedent(flow))
+            f.reduce_labels.truncate(f.reduce_labels.len() - 1)
+            .Some(t)
+        } else if flags & ast.FlowFlags.Start != 0 {
+            // Check if we should continue with the control flow of the containing function.
+            if c.at(p).flow_node(flow) is .Some(container) && c.goes_on_in_container(p, f, container) {
+                flow = c.at(p).node_flow(container)
+                continue
+            }
+            // At the top of the flow we have the initial type.
+            .Some(FlowType { type_id: f.initial_type })
+        } else {
+            // Unreachable code errors are reported in the binding phase. Here we
+            // simply return the non-auto declared type to reduce follow-on errors.
+            .Some(FlowType { type_id: c.convert_auto_to_any(f.declared_type) })
+        }
+        if found is .Some(t) {
+            // Record visited node and the associated type in the cache.
+            if shared_flow != ast.FlowId.NONE { c.shared_flows.push(.{ flow: shared_flow, flow_type: t }) }
+            f.depth -= 1
+            return t
+        }
+        flow = c.at(p).flow_antecedent(flow)
+    }
+}
+
+priv fn Checker.goes_on_in_container(c: Checker, p: Program, f: FlowState, container: ast.NodeId) -> bool {
+    if f.flow_container == .Some(container) { return false }
+    let a = c.at(p)
+    match a.kind(f.reference) {
+        .PropertyAccessExpression | .ElementAccessExpression => false
+        .ThisKeyword => a.is_arrow_function(container)
+        _ => true
+    }
+}
+
+/// `reduce_labels` are the flow nodes of the labels that are reduced now.
+pub fn Checker.get_branch_label_antecedents(c: Checker, p: Program, flow: ast.FlowId, reduce_labels: [ast.FlowId]) -> ast.FlowListId {
+    let a = c.at(p)
+    let i = reduce_labels.len()
+    while i > 0 {
+        i -= 1
+        let data = a.flow_reduce_label_data(reduce_labels[i])
+        if data.target == flow { return data.antecedents }
+    }
+    a.flow_antecedents(flow)
+}
+
+/// Whether the given node is 'x' in an 'x.length', x.push(value)', 'x.unshift(value)' or
+/// 'x[n] = value' operation, where 'n' is an expression of type any, undefined, or a number-like type.
+pub fn Checker.is_evolving_array_operation_target(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let root = c.get_reference_root(p, node)
+    let a = c.at(p)
+    let parent = a.up(root)
+    match a.kind(parent) {
+        .PropertyAccessExpression => {
+            let name = a.property_access_expression_name(parent)
+            a.text_is(a.text(name), "length")
+                || a.is_call_expression(a.up(parent)) && a.is_identifier(name) && a.is_push_or_unshift_identifier(name)
+        }
+        .ElementAccessExpression => {
+            let assignment = a.up(parent)
+            if a.element_access_expression_expression(parent) != root
+                || !a.is_binary_expression(assignment)
+                || a.kind(a.binary_expression_operator_token(assignment)) != .EqualsToken
+                || a.binary_expression_left(assignment) != parent
+                || a.is_assignment_target(assignment) { return false }
+            let index_type = c.get_type_of_expression(p, a.element_access_expression_argument_expression(parent))
+            c.is_type_assignable_to_kind(p, index_type, TypeFlags.NumberLike)
+        }
+        _ => false
+    }
+}
+
+pub fn Checker.finalize_evolving_array_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if c.object_flags(t) & ObjectFlags.EvolvingArray != 0 { c.get_final_array_type(p, t) } else { t }
+}
+
+pub fn Checker.get_final_array_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if c.final_array_type(t) is .Some(known) { return known }
+    let element_type = c.element_type(t)
+    let final_type = c.create_final_array_type(p, element_type)
+    c.set_final_array_type(t, final_type)
+    final_type
+}
+
+priv fn Checker.create_final_array_type(mut c: Checker, p: Program, element_type: TypeId) -> TypeId {
+    let flags = c.flags(element_type)
+    if flags & TypeFlags.Never != 0 { return c.auto_array_type }
+    if flags & TypeFlags.Union == 0 { return c.create_array_type(element_type) }
+    let from = c.scratch.len()
+    c.push_types(c.types(element_type))
+    c.create_array_type(c.union_of_stack(p, from, .Subtype, AliasId.NONE, .None))
+}
+
+pub fn Checker.get_reference_root(c: Checker, p: Program, node: ast.NodeId) -> ast.NodeId {
+    let a = c.at(p)
+    let root = node
+    loop {
+        let parent = a.up(root)
+        let goes_up = match a.kind(parent) {
+            .ParenthesizedExpression => true
+            .BinaryExpression => match a.kind(a.binary_expression_operator_token(parent)) {
+                .EqualsToken => a.binary_expression_left(parent) == root
+                .CommaToken => a.binary_expression_right(parent) == root
+                _ => false
+            }
+            _ => false
+        }
+        if !goes_up { return root }
+        root = parent
+    }
+}
+
+pub fn Checker.is_skip_direct_inference_node(c: Checker, node: ast.NodeId) -> bool { c.skip_direct_inference_nodes.contains(node) }

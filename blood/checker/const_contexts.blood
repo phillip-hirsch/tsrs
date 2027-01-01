@@ -1,0 +1,101 @@
+/// Where literals keep their exact types, as in `as const` (Go checker.go).
+namespace checker
+
+pub fn Checker.has_default_value(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    match a.kind(node) {
+        .BindingElement => a.initializer(node).is_some()
+        .PropertyAssignment => if a.initializer(node) is .Some(initializer) { c.has_default_value(p, initializer) } else { false }
+        .ShorthandPropertyAssignment => a.shorthand_property_assignment_object_assignment_initializer(node).is_some()
+        .BinaryExpression => a.kind(a.binary_expression_operator_token(node)) == .EqualsToken
+        _ => false
+    }
+}
+
+pub fn Checker.is_const_context(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let parent = c.at(p).up(node)
+    if c.at(p).is_const_assertion(parent) || c.is_inline_import_attributes(p, node) { return true }
+    if c.is_valid_const_assertion_argument(p, node) {
+        let contextual_type = c.get_contextual_type(p, node, ContextFlags.None)
+        if c.is_const_type_variable(p, contextual_type, 0) { return true }
+    }
+    match c.at(p).kind(parent) {
+        .ParenthesizedExpression | .ArrayLiteralExpression | .SpreadElement => c.is_const_context(p, parent)
+        .PropertyAssignment | .ShorthandPropertyAssignment | .TemplateSpan => c.is_const_context(p, c.at(p).up(parent))
+        _ => false
+    }
+}
+
+/// Whether `node` is the value of `with` in the options of an `import()`.
+pub fn Checker.is_inline_import_attributes(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    if !a.is_object_literal_expression(node) { return false }
+    let property_ = a.up(node)
+    if !a.is_property_assignment(property_) || a.initializer(property_) != .Some(node) { return false }
+    let .Some(name) = a.name(property_) else { return false }
+    if !a.is_identifier(name) && !a.is_string_literal_like(name) || !a.text_is(a.text(name), "with") { return false }
+    let options = a.up(property_)
+    if !a.is_object_literal_expression(options) { return false }
+    let .Some(import_call) = a.find_ancestor(options) { n, _kind => a.is_import_call(n) } else { return false }
+    let arguments = a.arguments(import_call)
+    arguments.count > 1 && a.skip_parentheses(a.at(arguments, 1)) == options
+}
+
+pub fn Checker.is_valid_const_assertion_argument(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    match a.kind(node) {
+        .StringLiteral | .NoSubstitutionTemplateLiteral | .NumericLiteral | .BigIntLiteral | .TrueKeyword | .FalseKeyword | .ArrayLiteralExpression
+            | .ObjectLiteralExpression | .TemplateExpression => true
+        .ParenthesizedExpression => c.is_valid_const_assertion_argument(p, a.parenthesized_expression_expression(node))
+        .PrefixUnaryExpression => {
+            let operand = a.kind(a.prefix_unary_expression_operand(node))
+            match a.prefix_unary_expression_operator(node) {
+                .MinusToken => operand is .NumericLiteral | .BigIntLiteral
+                .PlusToken => operand == .NumericLiteral
+                _ => false
+            }
+        }
+        .PropertyAccessExpression | .ElementAccessExpression => {
+            let expression = a.skip_parentheses(core.unwrap(a.expression(node)))
+            if !a.is_entity_name_expression(expression) { return false }
+            let symbol = c.resolve_entity_name(p, expression, ast.SymbolFlags.Value, .{ ignore_errors: true })
+            c.at(p).symbol_flags(symbol) & ast.SymbolFlags.Enum != 0
+        }
+        _ => false
+    }
+}
+
+/// The most indexed accesses and conditional types that `is_const_type_variable` follows.
+priv const MOST_CONST_DEPTH: u32 = 5
+
+pub fn Checker.is_const_type_variable(mut c: Checker, p: Program, t: Option<TypeId>, depth: u32) -> bool {
+    let .Some(variable) = t else { return false }
+    if depth >= MOST_CONST_DEPTH { return false }
+    let flags = c.flags(variable)
+    if flags & TypeFlags.TypeParameter != 0 {
+        let a = c.at(p)
+        let declarations = a.view_nodes(a.declarations(c.type_symbol(variable)))
+        return declarations.any { ix => a.has_syntactic_modifier(ast.NodeId { ix }, ast.ModifierFlags.Const) }
+    }
+    if flags & TypeFlags.UnionOrIntersection != 0 {
+        return c.some_of(c.types(variable)) { mut c, s => c.is_const_type_variable(p, .Some(s), depth) }
+    }
+    if flags & TypeFlags.IndexedAccess != 0 { return c.is_const_type_variable(p, .Some(c.object_type(variable)), depth + 1) }
+    if flags & TypeFlags.Conditional != 0 {
+        let constraint = c.get_constraint_of_conditional_type(p, variable)
+        return c.is_const_type_variable(p, constraint, depth + 1)
+    }
+    if flags & TypeFlags.Substitution != 0 { return c.is_const_type_variable(p, .Some(c.base_type(variable)), depth) }
+    if c.object_flags(variable) & ObjectFlags.Mapped != 0 {
+        let type_variable = c.get_homomorphic_type_variable(p, variable)
+        return c.is_const_type_variable(p, type_variable, depth)
+    }
+    if c.is_generic_tuple_type(variable) {
+        let element_types = c.get_element_types(p, variable)
+        let target = c.target(variable)
+        for i in 0..element_types.count {
+            if c.element_flags(target, i) & ElementFlags.Variadic != 0 && c.is_const_type_variable(p, .Some(element_types.at(c, i)), depth) { return true }
+        }
+    }
+    false
+}

@@ -1,0 +1,104 @@
+/// The declared types of symbols (Go `checker.go`). The ones of type aliases are in type_aliases, the ones of classes and
+/// interfaces in class_types.
+namespace checker
+
+pub fn Checker.get_declared_type_of_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    c.try_get_declared_type_of_symbol(p, symbol) ?? c.error_type
+}
+
+pub fn Checker.try_get_declared_type_of_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> Option<TypeId> {
+    let flags = c.at(p).symbol_flags(symbol)
+    if flags & (ast.SymbolFlags.Class | ast.SymbolFlags.Interface) != 0 { return .Some(c.get_declared_type_of_class_or_interface(p, symbol)) }
+    if flags & ast.SymbolFlags.TypeParameter != 0 { return .Some(c.get_declared_type_of_type_parameter(symbol)) }
+    if flags & ast.SymbolFlags.TypeAlias != 0 { return .Some(c.get_declared_type_of_type_alias(p, symbol)) }
+    if flags & ast.SymbolFlags.Enum != 0 { return .Some(c.get_declared_type_of_enum(p, symbol)) }
+    if flags & ast.SymbolFlags.EnumMember != 0 { return .Some(c.get_declared_type_of_enum_member(p, symbol)) }
+    if flags & ast.SymbolFlags.Alias != 0 { return .Some(c.get_declared_type_of_alias(p, symbol)) }
+    .None
+}
+
+pub fn Checker.get_declared_type_of_type_parameter(mut c: Checker, symbol: ast.SymbolId) -> TypeId {
+    let links = c.declared_type_links.get(symbol.ix)
+    if c.declared_type_links.values[links].declared_type is .Some(known) { return known }
+    let t = c.new_type_parameter(symbol)
+    c.declared_type_links.values[links].declared_type = .Some(t)
+    t
+}
+
+priv fn Checker.get_declared_type_of_alias(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    let links = c.declared_type_links.get(symbol.ix)
+    if c.declared_type_links.values[links].declared_type is .Some(known) { return known }
+    let target = c.resolve_alias(p, symbol)
+    let t = c.get_declared_type_of_symbol(p, target)
+    c.declared_type_links.values[links].declared_type = .Some(t)
+    t
+}
+
+// Enums
+
+pub fn Checker.get_declared_type_of_enum(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    let links = c.declared_type_links.get(symbol.ix)
+    if c.declared_type_links.values[links].declared_type is .Some(known) { return known }
+    let from = c.scratch.len()
+    let declarations = c.at(p).declarations(symbol)
+    for i in 0..declarations.count {
+        let declaration = c.at(p).at(declarations, i)
+        if c.at(p).kind(declaration) != .EnumDeclaration { continue }
+        let members = c.at(p).nodes_of(c.at(p).enum_declaration_members(declaration))
+        for j in 0..members.count {
+            let member = c.at(p).at(members, j)
+            if c.at(p).has_dynamic_name(member) { continue }
+            let member_symbol = c.get_symbol_of_declaration(p, member)
+            let member_type = match c.get_enum_literal_value(p, member) {
+                .Some(value) => c.get_enum_literal_type(p, value, symbol, member_symbol)
+                .None => c.create_computed_enum_type(member_symbol)
+            }
+            let fresh_type = c.get_fresh_type_of_literal_type(member_type)
+            let member_links = c.declared_type_links.get(member_symbol.ix)
+            c.declared_type_links.values[member_links].declared_type = .Some(fresh_type)
+            c.push_type(member_type)
+        }
+    }
+    let enum_type = if c.scratch.len() != from {
+        let alias = c.new_type_alias(symbol, Types.NONE)
+        c.union_of_stack(p, from, .Literal, alias, .None)
+    } else { c.create_computed_enum_type(symbol) }
+    if c.flags(enum_type) & TypeFlags.Union != 0 {
+        c.set_flags(enum_type, c.flags(enum_type) | TypeFlags.EnumLiteral)
+        c.set_type_symbol(enum_type, symbol)
+    }
+    c.declared_type_links.values[links].declared_type = .Some(enum_type)
+    enum_type
+}
+
+/// The value of an enum member as its literal type has it, or nothing if it is computed.
+priv fn Checker.get_enum_literal_value(mut c: Checker, p: Program, member: ast.NodeId) -> Option<LiteralValue> {
+    let .Some(value) = c.get_enum_member_value(p, member).value else { return .None }
+    match value {
+        .Number(number) => .Some(.Number(number))
+        .Literal(text) => .Some(.String(text))
+        .String(text) => .Some(.String(c.intern(text).id))
+        .Boolean(_) | .BigInt(_) => core.unreachable()
+    }
+}
+
+pub fn Checker.create_computed_enum_type(mut c: Checker, symbol: ast.SymbolId) -> TypeId {
+    let regular_type = c.new_literal_type(TypeFlags.Enum, .Computed, .None)
+    c.set_type_symbol(regular_type, symbol)
+    let fresh_type = c.new_literal_type(TypeFlags.Enum, .Computed, .Some(regular_type))
+    c.set_type_symbol(fresh_type, symbol)
+    c.set_fresh_type(regular_type, fresh_type)
+    c.set_fresh_type(fresh_type, fresh_type)
+    regular_type
+}
+
+pub fn Checker.get_declared_type_of_enum_member(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    let links = c.declared_type_links.get(symbol.ix)
+    if c.declared_type_links.values[links].declared_type is .Some(known) { return known }
+    let parent = c.get_parent_of_symbol(p, symbol)
+    let enum_type = c.get_declared_type_of_enum(p, parent)
+    // This sets the type of the member too, unless its name isn't known before the program runs.
+    if c.declared_type_links.values[links].declared_type is .Some(known) { return known }
+    c.declared_type_links.values[links].declared_type = .Some(enum_type)
+    enum_type
+}

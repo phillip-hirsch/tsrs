@@ -1,0 +1,151 @@
+/// The type parameters that a declaration has or sees (Go `checker.go`, from `getOuterTypeParametersOfClassOrInterface`
+/// to `appendTypeParameters`).
+namespace checker
+
+pub fn Checker.get_outer_type_parameters_of_class_or_interface(mut c: Checker, p: Program, symbol: ast.SymbolId) -> Types {
+    c.get_outer_type_parameters(p, c.get_class_or_interface_like_declaration(p, symbol), false)
+}
+
+/// Returns the declaration used to obtain a class, interface, or function symbol's outer type parameters.
+pub fn Checker.get_class_or_interface_like_declaration(c: Checker, p: Program, symbol: ast.SymbolId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    if a.symbol_flags(symbol) & (ast.SymbolFlags.Class | ast.SymbolFlags.Function) != 0 { return a.value_declaration(symbol) }
+    for ix in a.view_nodes(a.declarations(symbol)) {
+        let declaration = ast.NodeId { ix }
+        let is_found = match a.kind(declaration) {
+            .InterfaceDeclaration => true
+            .VariableDeclaration => a.variable_declaration_initializer(declaration) is .Some(value) && a.is_function_expression_or_arrow_function(value)
+            _ => false
+        }
+        if is_found { return .Some(declaration) }
+    }
+    .None
+}
+
+/// The type parameters that are in scope around a node, the outermost first. If there are none, the list is nil.
+pub fn Checker.get_outer_type_parameters(mut c: Checker, p: Program, node: Option<ast.NodeId>, include_this_types: bool) -> Types {
+    let .Some(n) = node else { return Types.NONE }
+    let from = c.scratch.len()
+    c.push_outer_type_parameters(p, n, from, include_this_types)
+    c.list_of_stack(from)
+}
+
+/// Takes the list from `from` off the stack. An empty one is nil.
+priv fn Checker.list_of_stack(mut c: Checker, from: u64) -> Types {
+    let end = c.scratch.len()
+    if from == end { return Types.NONE }
+    let types = c.new_types_from_scratch(from, end)
+    c.scratch.truncate(from)
+    types
+}
+
+/// Pushes the outer type parameters of `start` on the list that begins at `from`.
+priv fn Checker.push_outer_type_parameters(mut c: Checker, p: Program, start: ast.NodeId, from: u64, include_this_types: bool) {
+    let climbed = c.at(p).climb(c.at(p).up(start), MAY_HAVE_TYPE_PARAMETERS)
+    let (node, kind) = (climbed.node, climbed.kind)
+    if kind == .Unknown { return }
+    c.push_outer_type_parameters(p, node, from, include_this_types)
+    let is_value = kind is .FunctionExpression | .ArrowFunction || c.at(p).is_object_literal_method(node)
+    if is_value && c.is_context_sensitive(p, node) {
+        let symbol = c.get_symbol_of_declaration(p, node)
+        let t = c.get_type_of_symbol(p, symbol)
+        let signatures = c.get_signatures_of_type(p, t, .Call)
+        if signatures.count != 0 {
+            let type_parameters = c.signature_type_parameters(signatures.at(c, 0))
+            if type_parameters.count != 0 { return c.push_types(type_parameters) }
+        }
+    }
+    if kind == .MappedType {
+        let symbol = c.get_symbol_of_declaration(p, c.at(p).mapped_type_node_type_parameter(node))
+        let parameter = c.get_declared_type_of_type_parameter(symbol)
+        return c.push_type(parameter)
+    }
+    if kind == .ConditionalType { return c.push_infer_type_parameters(p, node) }
+    c.push_type_parameters(p, from, c.at(p).type_parameters(node))
+    if include_this_types && kind is .ClassDeclaration | .ClassExpression | .InterfaceDeclaration {
+        let symbol = c.get_symbol_of_declaration(p, node)
+        let declared = c.get_declared_type_of_class_or_interface(p, symbol)
+        if c.this_type(declared) is .Some(this_type) { c.push_type(this_type) }
+    }
+}
+
+priv const MAY_HAVE_TYPE_PARAMETERS: [u8; 512] = ast.kind_table(0u8, { kind =>
+    match kind {
+        .ClassDeclaration
+        | .ClassExpression
+        | .InterfaceDeclaration
+        | .CallSignature
+        | .ConstructSignature
+        | .MethodSignature
+        | .FunctionType
+        | .ConstructorType
+        | .FunctionDeclaration
+        | .MethodDeclaration
+        | .FunctionExpression
+        | .ArrowFunction
+        | .TypeAliasDeclaration
+        | .JSTypeAliasDeclaration
+        | .MappedType
+        | .ConditionalType
+        | .Unknown => 1
+        _ => 0
+    }
+})
+
+/// The `infer` type parameters of a conditional type.
+pub fn Checker.get_infer_type_parameters(mut c: Checker, p: Program, node: ast.NodeId) -> Types {
+    let from = c.scratch.len()
+    c.push_infer_type_parameters(p, node)
+    c.list_of_stack(from)
+}
+
+priv fn Checker.push_infer_type_parameters(mut c: Checker, p: Program, node: ast.NodeId) {
+    let from = c.scratch.len()
+    let locals = c.at(p).locals(node)
+    for i in 0..c.at(p).table_len(locals) {
+        let symbol = c.at(p).table_symbol(locals, i)
+        if c.at(p).symbol_flags(symbol) & ast.SymbolFlags.TypeParameter != 0 {
+            let parameter = c.get_declared_type_of_symbol(p, symbol)
+            c.push_type(parameter)
+        }
+    }
+    c.sort_types(p, from)
+}
+
+/// The local type parameters are the combined set of type parameters from all declarations of the class,
+/// interface, or type alias.
+pub fn Checker.get_local_type_parameters_of_class_or_interface_or_type_alias(mut c: Checker, p: Program, symbol: ast.SymbolId) -> Types {
+    c.append_local_type_parameters_of_class_or_interface_or_type_alias(p, Types.NONE, symbol)
+}
+
+/// A new list of `types` and the local type parameters that are not in it. It is nil if it is empty.
+pub fn Checker.append_local_type_parameters_of_class_or_interface_or_type_alias(mut c: Checker, p: Program, types: Types, symbol: ast.SymbolId) -> Types {
+    let from = c.scratch.len()
+    c.push_types(types)
+    let declarations = c.at(p).declarations(symbol)
+    for i in 0..declarations.count {
+        let node = c.at(p).at(declarations, i)
+        if c.at(p).kind(node) is .InterfaceDeclaration | .ClassDeclaration | .ClassExpression || c.is_type_alias(p, node) {
+            c.push_type_parameters(p, from, c.at(p).type_parameters(node))
+        }
+    }
+    c.list_of_stack(from)
+}
+
+/// Pushes the type parameters given by a list of declarations that are not in the list from `from` on yet (Go
+/// `appendTypeParameters`).
+priv fn Checker.push_type_parameters(mut c: Checker, p: Program, from: u64, declarations: ast.Nodes) {
+    for i in 0..declarations.count {
+        let symbol = c.get_symbol_of_declaration(p, c.at(p).at(declarations, i))
+        let parameter = c.get_declared_type_of_type_parameter(symbol)
+        if !c.stack_has(from, c.scratch.len(), parameter) { c.push_type(parameter) }
+    }
+}
+
+pub fn Checker.has_type_parameter_default(c: Checker, p: Program, tp: TypeId) -> bool {
+    let a = c.at(p)
+    a.view_nodes(a.declarations(c.type_symbol(tp))).any { ix =>
+        let declaration = ast.NodeId { ix }
+        a.is_type_parameter_declaration(declaration) && a.type_parameter_declaration_default_type(declaration).is_some()
+    }
+}

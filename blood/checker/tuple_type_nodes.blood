@@ -1,0 +1,122 @@
+/// The types of array and tuple type nodes (Go `checker.go`).
+namespace checker
+
+pub fn Checker.get_type_from_array_or_tuple_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    if c.resolved_type_of_node(node) is .Some(known) { return known }
+    let t = c.resolve_array_or_tuple_type_node(p, node)
+    c.set_resolved_type_of_node(node, t)
+    t
+}
+
+priv fn Checker.resolve_array_or_tuple_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    let target = c.get_array_or_tuple_target_type(p, node)
+    if target == c.empty_generic_type { return c.empty_object_type }
+    let is_tuple = c.at(p).is_tuple_type_node(node)
+    let elements = if is_tuple { c.at(p).nodes_of(c.at(p).tuple_type_node_elements(node)) } else { ast.Nodes.EMPTY }
+    let has_variadic_element = false
+    for i in 0..elements.count { if c.is_variadic_tuple_element(p, c.at(p).at(elements, i)) { has_variadic_element = true } }
+    if !has_variadic_element && c.is_deferred_type_reference_node(p, node, false) {
+        if is_tuple && elements.count == 0 { return target }
+        return c.create_deferred_type_reference(p, target, node, MapperId.NONE, AliasId.NONE)
+    }
+    let from = c.scratch.len()
+    if is_tuple { c.push_types_of_nodes(p, elements) } else {
+        let element_type = c.get_type_from_type_node(p, c.at(p).array_type_node_element_type(node))
+        c.push_type(element_type)
+    }
+    if c.object_flags(target) & ObjectFlags.Tuple == 0 || c.combined_flags(target) & ElementFlags.NonRequired == 0 {
+        return c.type_reference_of_stack(target, from, ObjectFlags.FromTypeNode)
+    }
+    let element_types = c.new_types_from_scratch(from, c.scratch.len())
+    c.scratch.truncate(from)
+    c.create_normalized_tuple_type_ex(p, target, element_types, ObjectFlags.FromTypeNode)
+}
+
+priv fn Checker.is_variadic_tuple_element(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    c.get_tuple_element_flags(p, node) & ElementFlags.Variadic != 0
+}
+
+pub fn Checker.get_array_or_tuple_target_type(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    let a = c.at(p)
+    let readonly = c.is_readonly_type_operator(p, a.up(node))
+    if c.get_array_element_type_node(p, node).is_some() { return if readonly { c.global_readonly_array_type } else { c.global_array_type } }
+    let infos = [c.get_tuple_element_info(p, ast.NodeId { ix }) for ix in a.view_nodes(a.nodes_of(a.tuple_type_node_elements(node)))]
+    c.get_tuple_target_type(p, infos, readonly)
+}
+
+pub fn Checker.is_readonly_type_operator(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.is_type_operator_node(node) && a.type_operator_node_operator(node) == .ReadonlyKeyword
+}
+
+pub fn Checker.get_type_from_named_tuple_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    if c.resolved_type_of_node(node) is .Some(known) { return known }
+    let a = c.at(p)
+    let t = if a.named_tuple_member_dot_dot_dot_token(node).is_some() { c.get_type_from_rest_type_node(p, node) } else {
+        let is_optional = a.named_tuple_member_question_token(node).is_some()
+        let element_type = c.get_type_from_type_node(p, a.named_tuple_member_type(node))
+        c.add_optionality_ex(p, element_type, .{ is_property: true, is_optional })
+    }
+    c.set_resolved_type_of_node(node, t)
+    t
+}
+
+/// The type of a rest element, or of a named one with `...`.
+pub fn Checker.get_type_from_rest_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    let type_node = core.unwrap(c.at(p).type_node(node))
+    c.get_type_from_type_node(p, c.get_array_element_type_node(p, type_node) ?? type_node)
+}
+
+/// The type of the elements if `node` is an array type, also as `(T[])` and `[...T[]]`.
+pub fn Checker.get_array_element_type_node(c: Checker, p: Program, node: ast.NodeId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    let at = node
+    loop {
+        match a.kind(at) {
+            .ArrayType => return .Some(a.array_type_node_element_type(at))
+            .ParenthesizedType => { at = a.parenthesized_type_node_type(at) }
+            .TupleType => {
+                let elements = a.nodes_of(a.tuple_type_node_elements(at))
+                if elements.count != 1 { return .None }
+                let element = a.at(elements, 0)
+                at = match a.kind(element) {
+                    .RestType => a.rest_type_node_type(element)
+                    .NamedTupleMember => {
+                        if a.named_tuple_member_dot_dot_dot_token(element).is_none() { return .None }
+                        a.named_tuple_member_type(element)
+                    }
+                    _ => return .None
+                }
+            }
+            _ => return .None
+        }
+    }
+}
+
+pub fn Checker.get_type_from_optional_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    let t = c.get_type_from_type_node(p, c.at(p).optional_type_node_type(node))
+    c.add_optionality_ex(p, t, .{ is_property: true, is_optional: true })
+}
+
+/// The `ElementFlags` of an element of a tuple type node.
+pub fn Checker.get_tuple_element_flags(c: Checker, p: Program, node: ast.NodeId) -> u32 {
+    let a = c.at(p)
+    let rest_type = match a.kind(node) {
+        .OptionalType => return ElementFlags.Optional
+        .RestType => a.rest_type_node_type(node)
+        .NamedTupleMember => {
+            if a.named_tuple_member_question_token(node).is_some() { return ElementFlags.Optional }
+            if a.named_tuple_member_dot_dot_dot_token(node).is_none() { return ElementFlags.Required }
+            a.named_tuple_member_type(node)
+        }
+        _ => return ElementFlags.Required
+    }
+    if c.get_array_element_type_node(p, rest_type).is_some() { ElementFlags.Rest } else { ElementFlags.Variadic }
+}
+
+pub fn Checker.get_tuple_element_info(c: Checker, p: Program, node: ast.NodeId) -> TupleElementInfo {
+    TupleElementInfo {
+        flags: c.get_tuple_element_flags(p, node),
+        labeled_declaration: if c.at(p).kind(node) is .NamedTupleMember | .Parameter { .Some(node) } else { .None },
+    }
+}

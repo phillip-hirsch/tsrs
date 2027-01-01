@@ -1,0 +1,372 @@
+/// The types of expressions, and which function checks each kind (Go checker.go).
+namespace checker
+
+/// The type of an expression. Unlike `check_expression`, this function is simply concerned with computing the type and may
+/// not fully check all contained sub-expressions for errors.
+pub fn Checker.get_type_of_expression(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    // Don't bother caching types that require no flow analysis and are quick to compute.
+    if c.get_quick_type_of_expression(p, node) is .Some(quick_type) { return quick_type }
+    // If a type has been cached for the node, return it.
+    if c.flow_type_cache.get_cloned(node.ix) is .Some(cached_type) { return cached_type }
+    let start_invocation_count = c.flow_invocation_count
+    let t = c.check_expression_ex(p, node, CheckMode.TypeOnly)
+    // If control flow analysis was required to determine the type, it is worth caching.
+    if c.flow_invocation_count != start_invocation_count { c.flow_type_cache.insert(node.ix, t) }
+    t
+}
+
+priv fn Checker.get_quick_type_of_expression(mut c: Checker, p: Program, node: ast.NodeId) -> Option<TypeId> {
+    let a = c.at(p)
+    let expr = a.skip_parentheses(node)
+    match a.kind(expr) {
+        .AwaitExpression => {
+            let .Some(t) = c.get_quick_type_of_expression(p, a.await_expression_expression(expr)) else { return .None }
+            return c.get_awaited_type(p, t)
+        }
+        // Optimize for the common case of a call to a function with a single non-generic call
+        // signature where we can just fetch the return type without checking the arguments.
+        .CallExpression => {
+            let callee = a.call_expression_expression(expr)
+            if a.kind(callee) == .SuperKeyword
+                || a.is_require_call(expr, true)
+                || c.is_symbol_or_symbol_for_call(p, expr)
+                || c.at(p).is_import_call(expr) { return .None }
+            if c.at(p).flags(expr) & ast.NodeFlags.OptionalChain != 0 {
+                return c.get_return_type_of_single_non_generic_signature_of_call_chain(p, expr)
+            }
+            let func_type = c.check_non_null_expression(p, callee)
+            return c.get_return_type_of_single_non_generic_signature(p, func_type, .Call)
+        }
+        .NewExpression => {
+            let func_type = c.check_non_null_expression(p, a.new_expression_expression(expr))
+            return c.get_return_type_of_single_non_generic_signature(p, func_type, .Construct)
+        }
+        .TypeAssertionExpression | .AsExpression => {
+            let type_node = a.type_node(expr) ?? core.unreachable()
+            if !a.is_const_type_reference(type_node) { return .Some(c.get_type_from_type_node(p, type_node)) }
+        }
+        _ => {}
+    }
+    if ast.is_literal_kind(a.kind(node)) || a.is_boolean_literal(node) { .Some(c.check_expression(p, node)) } else { .None }
+}
+
+pub fn Checker.get_return_type_of_single_non_generic_signature(
+    mut c: Checker,
+    p: Program,
+    func_type: TypeId,
+    kind: SignatureKind,
+) -> Option<TypeId> {
+    let .Some(signature) = c.get_single_signature(p, func_type, kind, true) else { return .None }
+    if c.signature_type_parameters(signature).count != 0 { return .None }
+    .Some(c.get_return_type_of_signature(p, signature))
+}
+
+priv fn Checker.get_return_type_of_single_non_generic_signature_of_call_chain(mut c: Checker, p: Program, expr: ast.NodeId) -> Option<TypeId> {
+    let callee = c.at(p).call_expression_expression(expr)
+    let func_type = c.check_expression(p, callee)
+    let non_optional_type = c.get_optional_expression_type(p, func_type, callee)
+    let .Some(return_type) = c.get_return_type_of_single_non_generic_signature(p, func_type, .Call) else { return .None }
+    .Some(c.propagate_optional_type_marker(p, return_type, expr, non_optional_type != func_type))
+}
+
+pub fn Checker.check_non_null_expression(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    let t = c.check_expression(p, node)
+    c.check_non_null_type(p, t, node)
+}
+
+pub fn Checker.check_non_null_type(mut c: Checker, p: Program, t: TypeId, node: ast.NodeId) -> TypeId {
+    c.check_non_null_type_with_reporter(p, t, node, { mut c, node, facts => c.report_object_possibly_null_or_undefined_error(p, node, facts) })
+}
+
+/// Names up to this length are part of an error about a value that is null, undefined or unknown.
+priv const MOST_NAME_IN_ERROR: u64 = 100
+
+/// `report_error` gets the node and the `TypeFacts` of its type.
+pub fn Checker.check_non_null_type_with_reporter(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    node: ast.NodeId,
+    report_error: (mut Checker, ast.NodeId, u32) -> (),
+) -> TypeId {
+    if c.strict_null_checks && c.flags(t) & TypeFlags.Unknown != 0 {
+        if c.at(p).is_entity_name_expression(node) {
+            let node_text = c.entity_name_to_string(p, node)
+            if node_text.len() < MOST_NAME_IN_ERROR {
+                c.error(p, .Some(node), diagnostics.X_0_IS_OF_TYPE_UNKNOWN, [node_text])
+                return c.error_type
+            }
+        }
+        c.error(p, .Some(node), diagnostics.OBJECT_IS_OF_TYPE_UNKNOWN, [])
+        return c.error_type
+    }
+    let facts = c.get_type_facts(p, t, TypeFacts.IsUndefinedOrNull)
+    if facts & TypeFacts.IsUndefinedOrNull == 0 { return t }
+    report_error(mut c, node, facts)
+    let non_nullable = c.get_non_nullable_type(p, t)
+    if c.flags(non_nullable) & (TypeFlags.Nullable | TypeFlags.Never) != 0 { c.error_type } else { non_nullable }
+}
+
+priv fn Checker.report_object_possibly_null_or_undefined_error(mut c: Checker, p: Program, node: ast.NodeId, facts: u32) {
+    let a = c.at(p)
+    if a.kind(node) == .NullKeyword {
+        c.error(p, .Some(node), diagnostics.THE_VALUE_0_CANNOT_BE_USED_HERE, ["null"])
+        return
+    }
+    let is_undefined = facts & TypeFacts.IsUndefined != 0
+    let is_null = facts & TypeFacts.IsNull != 0
+    let node_text = if a.is_entity_name_expression(node) { c.entity_name_to_string(p, node) } else { "" }
+    if node_text.is_empty() || node_text.len() >= MOST_NAME_IN_ERROR {
+        let message = if is_undefined && is_null {
+            diagnostics.OBJECT_IS_POSSIBLY_NULL_OR_UNDEFINED
+        } else if is_undefined { diagnostics.OBJECT_IS_POSSIBLY_UNDEFINED } else { diagnostics.OBJECT_IS_POSSIBLY_NULL }
+        c.error(p, .Some(node), message, [])
+        return
+    }
+    let message = if a.is_identifier(node) && node_text == "undefined" {
+        diagnostics.THE_VALUE_0_CANNOT_BE_USED_HERE
+    } else if is_undefined && is_null {
+        diagnostics.X_0_IS_POSSIBLY_NULL_OR_UNDEFINED
+    } else if is_undefined { diagnostics.X_0_IS_POSSIBLY_UNDEFINED } else { diagnostics.X_0_IS_POSSIBLY_NULL }
+    let _ = c.error(p, .Some(node), message, [node_text])
+}
+
+pub fn Checker.check_expression_cached(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    c.check_expression_cached_ex(p, node, CheckMode.Normal)
+}
+
+pub fn Checker.check_expression_cached_ex(mut c: Checker, p: Program, node: ast.NodeId, check_mode: u32) -> TypeId {
+    if check_mode != CheckMode.Normal { return c.check_expression_ex(p, node, check_mode) }
+    if c.resolved_type_of_node(node) is .Some(known) { return known }
+    // When computing a type that we're going to cache, we need to ignore any ongoing control flow
+    // analysis because variables may have transient types in indeterminable states. Emptying the stack
+    // of loops ensures all transient types are computed from a known point.
+    let flow_loop_stack = std.mem.replace(mut c.flow_loop_stack, [])
+    let flow_type_cache = std.mem.replace(mut c.flow_type_cache, std.Map.new())
+    let t = c.check_expression_ex(p, node, check_mode)
+    c.set_resolved_type_of_node(node, t)
+    c.flow_type_cache = flow_type_cache
+    c.flow_loop_stack = flow_loop_stack
+    t
+}
+
+pub fn Checker.check_expression(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    c.check_expression_ex(p, node, CheckMode.Normal)
+}
+
+pub fn Checker.check_expression_ex(mut c: Checker, p: Program, node: ast.NodeId, check_mode: u32) -> TypeId {
+    let current_node = c.current_node
+    c.current_node = .Some(node)
+    c.instantiation_count = 0
+    let uninstantiated_type = c.check_expression_worker(p, node, check_mode)
+    let t = c.instantiate_type_with_single_generic_call_signature(p, node, uninstantiated_type, check_mode)
+    if c.is_const_enum_object_type(p, t) { c.check_const_enum_access(p, node, t) }
+    c.current_node = current_node
+    t
+}
+
+priv fn Checker.check_const_enum_access(mut c: Checker, p: Program, node: ast.NodeId, t: TypeId) {
+    // enum object type for const enums are only permitted in:
+    // - 'left' in property access
+    // - 'object' in indexed access
+    // - target in rhs of import statement
+    let a = c.at(p)
+    let parent = a.up(node)
+    let is_allowed = match a.kind(parent) {
+        .PropertyAccessExpression | .ElementAccessExpression => a.expression(parent) == .Some(node)
+        .TypeQuery => a.type_query_node_expr_name(parent) == node
+        .ExportSpecifier => true // We allow reexporting const enums
+        _ => false
+    }
+    let ok = is_allowed || (a.is_identifier(node) || a.is_qualified_name(node)) && c.is_in_right_side_of_import_or_export_assignment(p, node)
+    if !ok {
+        c.error(p, .Some(node), diagnostics.X_CONST_ENUMS_CAN_ONLY_BE_USED_IN_PROPERTY_OR_INDEX_ACCESS_EXPRESSIONS_OR_THE_RIGHT_HAND_SIDE_OF_AN_IMPORT_DEC_2475, [])
+    }
+    // --verbatimModuleSyntax only gets checked here when the enum usage does not
+    // resolve to an import, because imports of ambient const enums get checked
+    // separately in `check_alias_symbol`.
+    let options: view core.CompilerOptions = p.options()
+    if !options.isolated_modules.is_true() {
+        if !options.verbatim_module_syntax.is_true() || !ok { return }
+        let b = c.at(p)
+        let name = b.identifier_name(b.get_first_identifier(node))
+        if c.resolve_name(p, node, name, ast.SymbolFlags.Alias, .None, .{ exclude_globals: true }) != ast.SymbolId.NONE { return }
+    }
+    if c.is_ambient_const_enum_of_project(p, c.type_symbol(t)) && !c.at(p).is_valid_type_only_alias_use_site(node) {
+        let flag_name = c.get_isolated_modules_like_flag_name(p)
+        let _ = c.error(p, .Some(node), diagnostics.CANNOT_ACCESS_AMBIENT_CONST_ENUMS_WHEN_0_IS_ENABLED, [flag_name])
+    }
+}
+
+/// Whether a const enum is ambient and doesn't come from a referenced project that keeps its const enums.
+priv fn Checker.is_ambient_const_enum_of_project(c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    assert(a.symbol_flags(symbol) & ast.SymbolFlags.ConstEnum != 0)
+    let declaration = a.value_declaration(symbol) ?? core.unreachable()
+    if a.flags(declaration) & ast.NodeFlags.Ambient == 0 { return false }
+    let root = a.get_source_file_of_node(declaration) ?? core.unreachable()
+    let files: view program.Program = p.open.program
+    let .Some(reference) = p.open.mapper.get_project_reference_from_output_dts(files.path_key_of(c.program_file(p, root))) else { return true }
+    let mapper: view program.ProjectReferenceFileMapper = p.open.mapper
+    !(mapper.with_config(mapper.sources[reference.to_u64()].config, { config => config.compiler_options.should_preserve_const_enums() }) ?? false)
+}
+
+pub fn Checker.instantiate_type_with_single_generic_call_signature(
+    mut c: Checker,
+    p: Program,
+    node: ast.NodeId,
+    t: TypeId,
+    check_mode: u32,
+) -> TypeId {
+    if check_mode & (CheckMode.Inferential | CheckMode.SkipGenericFunctions) == 0 { return t }
+    let call_signature = c.get_single_signature(p, t, .Call, true)
+    let construct_signature = c.get_single_signature(p, t, .Construct, true)
+    let .Some(signature) = (if call_signature.is_some() { call_signature } else { construct_signature }) else { return t }
+    if c.signature_type_parameters(signature).count == 0 { return t }
+    let .Some(contextual_type) = c.get_apparent_type_of_contextual_type(p, node, ContextFlags.NoConstraints) else { return t }
+    let non_nullable = c.get_non_nullable_type(p, contextual_type)
+    let kind: SignatureKind = if call_signature.is_some() { .Call } else { .Construct }
+    let .Some(contextual_signature) = c.get_single_signature(p, non_nullable, kind, false) else { return t }
+    if c.signature_type_parameters(contextual_signature).count != 0 { return t }
+    if check_mode & CheckMode.SkipGenericFunctions != 0 {
+        c.skipped_generic_function(p, node, check_mode)
+        return c.any_function_type
+    }
+    // What follows in Go needs the inference contexts of part 2d2.
+    let _ = c.get_inference_context(p, node)
+    core.unreachable()
+}
+
+pub fn Checker.check_expression_worker(mut c: Checker, p: Program, node: ast.NodeId, check_mode: u32) -> TypeId {
+    match c.at(p).kind(node) {
+        .Identifier => c.check_identifier(p, node, check_mode)
+        .PrivateIdentifier => c.check_private_identifier_expression(p, node)
+        .ThisKeyword => c.check_this_expression(p, node)
+        .SuperKeyword => c.check_super_expression(p, node)
+        .NullKeyword => c.null_widening_type
+        .StringLiteral | .NoSubstitutionTemplateLiteral => {
+            if c.is_skip_direct_inference_node(node) { return c.blocked_string_type }
+            let a = c.at(p)
+            let value = a.name_at(a.text(node))
+            let t = c.get_string_literal_type(p, value)
+            c.get_fresh_type_of_literal_type(t)
+        }
+        .NumericLiteral => {
+            let a = c.at(p)
+            let value = jsnum.from_string(a.bytes(a.text(node)))
+            c.check_grammar_numeric_literal(p, node, value)
+            let t = c.get_number_literal_type(value)
+            c.get_fresh_type_of_literal_type(t)
+        }
+        .BigIntLiteral => {
+            c.check_grammar_big_int_literal(p, node)
+            let a = c.at(p)
+            let value = jsnum.PseudoBigInt.new(jsnum.parse_pseudo_big_int(a.bytes(a.text(node))), false)
+            let t = c.get_big_int_literal_type(move value)
+            c.get_fresh_type_of_literal_type(t)
+        }
+        .TrueKeyword => c.true_type
+        .FalseKeyword => c.false_type
+        .TemplateExpression => c.check_template_expression(p, node)
+        .RegularExpressionLiteral => c.check_regular_expression_literal(p, node)
+        .ArrayLiteralExpression => c.check_array_literal(p, node, check_mode)
+        .ObjectLiteralExpression => c.check_object_literal(p, node, check_mode)
+        .PropertyAccessExpression => c.check_property_access_expression(p, node, check_mode, false)
+        .QualifiedName => c.check_qualified_name(p, node, check_mode)
+        .ElementAccessExpression => c.check_indexed_access(p, node, check_mode)
+        .CallExpression => if c.at(p).is_import_call(node) {
+            c.check_import_call_expression(p, node)
+        } else { c.check_call_expression(p, node, check_mode) }
+        .NewExpression => c.check_call_expression(p, node, check_mode)
+        .TaggedTemplateExpression => c.check_tagged_template_expression(p, node)
+        // Go has `checkParenthesizedExpression` for this.
+        .ParenthesizedExpression => c.check_expression_ex(p, c.at(p).parenthesized_expression_expression(node), check_mode)
+        .ClassExpression => c.check_class_expression(p, node)
+        .FunctionExpression | .ArrowFunction => c.check_function_expression_or_object_literal_method(p, node, check_mode)
+        .TypeAssertionExpression | .AsExpression => c.check_assertion(p, node, check_mode)
+        .TypeOfExpression => c.check_type_of_expression(p, node)
+        .NonNullExpression => c.check_non_null_assertion(p, node)
+        .ExpressionWithTypeArguments => c.check_expression_with_type_arguments(p, node)
+        .SatisfiesExpression => c.check_satisfies_expression(p, node)
+        .MetaProperty => c.check_meta_property(p, node)
+        .DeleteExpression => c.check_delete_expression(p, node)
+        .VoidExpression => c.check_void_expression(p, node)
+        .AwaitExpression => c.check_await_expression(p, node)
+        .PrefixUnaryExpression => c.check_prefix_unary_expression(p, node)
+        .PostfixUnaryExpression => c.check_postfix_unary_expression(p, node)
+        .BinaryExpression => c.check_binary_expression(p, node, check_mode)
+        .ConditionalExpression => c.check_conditional_expression(p, node, check_mode)
+        .SpreadElement => c.check_spread_expression(p, node, check_mode)
+        .OmittedExpression => c.undefined_widening_type
+        .YieldExpression => c.check_yield_expression(p, node)
+        .SyntheticExpression => c.check_synthetic_expression(p, node)
+        .JsxExpression => c.check_jsx_expression(p, node, check_mode)
+        .JsxElement => c.check_jsx_element(p, node, check_mode)
+        .JsxSelfClosingElement => c.check_jsx_self_closing_element(p, node, check_mode)
+        .JsxFragment => c.check_jsx_fragment(p, node)
+        .JsxAttributes => c.check_jsx_attributes(p, node, check_mode)
+        .JsxOpeningElement => core.unreachable()
+        _ => c.error_type
+    }
+}
+
+pub fn Checker.check_qualified_name(mut c: Checker, p: Program, node: ast.NodeId, check_mode: u32) -> TypeId {
+    let a = c.at(p)
+    let left = a.qualified_name_left(node)
+    let right = a.qualified_name_right(node)
+    let left_type = if a.is_part_of_type_query(node) && a.is_this_identifier(left) {
+        let this_type = c.check_this_expression(p, left)
+        c.check_non_null_type(p, this_type, left)
+    } else { c.check_non_null_expression(p, left) }
+    c.check_property_access_expression_or_qualified_name(p, .{ node, left, left_type, right }, check_mode, false)
+}
+
+pub fn Checker.check_expression_for_mutable_location(mut c: Checker, p: Program, node: ast.NodeId, check_mode: u32) -> TypeId {
+    let t = c.check_expression_ex(p, node, check_mode)
+    if c.is_const_context(p, node) { return c.get_regular_type_of_literal_type(p, t) }
+    if c.is_type_assertion(p, node) { return t }
+    let contextual_type = c.get_contextual_type(p, node, ContextFlags.None)
+    let instantiated = c.instantiate_contextual_type(p, contextual_type, node, ContextFlags.None)
+    c.get_widened_literal_like_type_for_contextual_type(p, t, instantiated)
+}
+
+// Literals
+
+priv const MAX_SAFE_INTEGER: f64 = 9007199254740991.0
+
+priv fn Checker.check_grammar_numeric_literal(mut c: Checker, p: Program, node: ast.NodeId, value: f64) {
+    // Scientific notation (e.g. 2e54 and 1e00000000010) can't be converted to bigint
+    // Fractional numbers (e.g. 9000000000000000.001) are inherently imprecise anyway
+    let a = c.at(p)
+    if a.any_literal_like_node_token_flags(node) & ast.TokenFlags.Scientific != 0 { return }
+    // Here `node` is a numeric literal that isn't fractional, or is at most the limit below.
+    // We need to judge whether the integer `node` represents is <= 2 ** 53 - 1, which can be accomplished by comparing to
+    // its value because:
+    // 1) when `node` represents an integer <= 2 ** 53 - 1, its text is its exact string representation and thus the value
+    //    precisely represents the integer.
+    // 2) otherwise, although the text may be imprecise string representation, its mathematical value and consequently the
+    //    value cannot be less than 2 ** 53, thus the result of the predicate won't be affected.
+    if value <= MAX_SAFE_INTEGER { return }
+    // We should test against the text of the file rather than the text of the node, because that of large numeric literals
+    // can contain ".": for `1100000000000000000000` it is `1.1e21`.
+    if scanner.get_text_of_node(a, node).contains('.') { return }
+    let diagnostic = c.create_diagnostic_for_node(p, .Some(node), diagnostics.NUMERIC_LITERALS_WITH_ABSOLUTE_VALUES_EQUAL_TO_2_53_OR_GREATER_ARE_TOO_LARGE_TO_BE_REPRESENTED_ACCURATELY_AS_INTEGERS, [])
+    c.add_error_or_suggestion(false, move diagnostic)
+}
+
+/// Whether an error was reported.
+pub fn Checker.grammar_error_on_node(mut c: Checker, p: Program, node: ast.NodeId, message: diagnostics.Message, args: [str]) -> bool {
+    let root = c.at(p).get_source_file_of_node(node) ?? core.unreachable()
+    if c.has_parse_diagnostics(p, root) { return false }
+    c.error(p, .Some(node), message, args)
+    true
+}
+
+priv fn Checker.check_grammar_big_int_literal(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let parent = a.up(node)
+    let is_literal_type = a.is_literal_type_node(parent) || a.is_prefix_unary_expression(parent) && a.is_literal_type_node(a.up(parent))
+    // Don't error on BigInt literals in ambient contexts
+    if is_literal_type || a.flags(node) & ast.NodeFlags.Ambient != 0 || c.language_version >= core.ScriptTarget.ES2020 { return false }
+    c.grammar_error_on_node(p, node, diagnostics.BIG_INT_LITERALS_ARE_NOT_AVAILABLE_WHEN_TARGETING_LOWER_THAN_ES2020, [])
+}
