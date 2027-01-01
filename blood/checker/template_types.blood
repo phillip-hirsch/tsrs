@@ -36,9 +36,11 @@ pub fn Checker.get_template_literal_type(mut c: Checker, p: Program, texts: [ast
         let _ = c.error(p, node, diagnostics.TYPE_INSTANTIATION_IS_EXCESSIVELY_DEEP_AND_POSSIBLY_INFINITE, [])
         return c.error_type
     }
-    let last = c.take_template_text(mut spans)
-    if spans.types.is_empty() { return c.get_string_literal_type(p, last) }
-    spans.texts.push(last.id)
+    if spans.types.is_empty() {
+        stringutil.combine_surrogate_pairs(mut spans.text)
+        return c.string_literal_type_of(p, spans.text)
+    }
+    spans.texts.push(c.take_template_text(mut spans).id)
     if spans.texts.view_of().all({ id => c.at(p).bytes(id).is_empty() }) {
         if spans.types.view_of().all({ t => c.flags(t) & TypeFlags.String != 0 }) { return c.string_type }
         // Normalize `${Mapping<xxx>}` into Mapping<xxx>
@@ -103,8 +105,8 @@ pub fn Checker.get_string_mapping_type(mut c: Checker, p: Program, symbol: ast.S
         return c.map_type(p, t) { mut c, s => c.get_string_mapping_type(p, symbol, s) }
     }
     if flags & TypeFlags.StringLiteral != 0 {
-        let mapped = c.map_string(p, symbol, c.string_value(t))
-        return c.get_string_literal_type(p, mapped)
+        let .Some(mapped) = c.map_string(p, symbol, c.string_value(t)) else { return c.get_string_literal_type(p, c.at(p).name_at(c.string_value(t))) }
+        return c.string_literal_type_of(p, mapped)
     }
     if flags & TypeFlags.TemplateLiteral != 0 {
         let (texts, types) = c.apply_template_string_mapping(p, symbol, c.texts(t).to_vec(c), c.types(t).to_vec(c))
@@ -131,11 +133,17 @@ priv fn Checker.intrinsic_type_kind(c: Checker, p: Program, symbol: ast.SymbolId
     if a.text_is(name, "NoInfer") { .NoInfer } else { .Unknown }
 }
 
-/// Go `applyStringMapping`.
-priv fn Checker.map_string(mut c: Checker, p: Program, symbol: ast.SymbolId, text: ast.NameId) -> ast.Name {
+/// Go `applyStringMapping` for a name.
+priv fn Checker.map_name(mut c: Checker, p: Program, symbol: ast.SymbolId, text: ast.NameId) -> ast.NameId {
+    let .Some(mapped) = c.map_string(p, symbol, text) else { return text }
+    c.intern(mapped).id
+}
+
+/// Go `applyStringMapping`, or nothing if the text stays.
+priv fn Checker.map_string(c: Checker, p: Program, symbol: ast.SymbolId, text: ast.NameId) -> Option<Vec<u8>> {
     let bytes = c.at(p).bytes(text)
     let (_, first) = stringutil.decode_js_string_rune(bytes)
-    let mapped = match c.intrinsic_type_kind(p, symbol) {
+    .Some(match c.intrinsic_type_kind(p, symbol) {
         .Uppercase => stringutil.to_upper_js(bytes)
         .Lowercase => stringutil.to_lower_js(bytes)
         .Capitalize => {
@@ -148,9 +156,8 @@ priv fn Checker.map_string(mut c: Checker, p: Program, symbol: ast.SymbolId, tex
             out.push_bytes(bytes[first..])
             out
         }
-        .NoInfer | .Unknown => return c.at(p).name_at(text)
-    }
-    c.intern(mapped)
+        .NoInfer | .Unknown => return .None
+    })
 }
 
 priv fn Checker.apply_template_string_mapping(
@@ -162,13 +169,13 @@ priv fn Checker.apply_template_string_mapping(
 ) -> (Vec<ast.NameId>, Vec<TypeId>) {
     match c.intrinsic_type_kind(p, symbol) {
         .Uppercase | .Lowercase => {
-            for i in 0..texts.len() { texts[i] = c.map_string(p, symbol, texts[i]).id }
+            for i in 0..texts.len() { texts[i] = c.map_name(p, symbol, texts[i]) }
             for i in 0..types.len() { types[i] = c.get_string_mapping_type(p, symbol, types[i]) }
         }
         .Capitalize | .Uncapitalize => {
             if c.at(p).bytes(texts[0]).is_empty() {
                 types[0] = c.get_string_mapping_type(p, symbol, types[0])
-            } else { texts[0] = c.map_string(p, symbol, texts[0]).id }
+            } else { texts[0] = c.map_name(p, symbol, texts[0]) }
         }
         .NoInfer | .Unknown => {}
     }

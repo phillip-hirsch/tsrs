@@ -10,6 +10,9 @@ priv const SHORT_RUN: u64 = 8
 /// Lists with more types are sorted by the first bytes of what decides their order.
 priv const LONG_LIST: u64 = 24
 
+/// At most one type in so many can be without a place.
+priv const LEAST_PLACED: u64 = 16
+
 /// A type or a symbol with the first bytes of what decides its order, so that few comparisons have to look at more.
 @derive(Copy)
 priv struct SortItem {
@@ -44,6 +47,7 @@ pub fn Checker.sort_types(mut c: Checker, p: Program, start: u64) {
 }
 
 priv fn Checker.sort_many_types(mut c: Checker, p: Program, start: u64) {
+    if c.sort_by_places(p, start) { return }
     let items = c.sorted_items(p, .Types, [c.sort_item(p, TypeId { ix }) for ix in c.scratch[start..]])
     c.scratch.truncate(start)
     let last = 0u32
@@ -51,6 +55,50 @@ priv fn Checker.sort_many_types(mut c: Checker, p: Program, start: u64) {
         if item.ix != last { c.scratch.push(item.ix) }
         last = item.ix
     }
+    c.remember_places(start)
+}
+
+// A program makes many unions of the same strings, such as what is left of a union without some of its types. So each
+// string literal type remembers its place in the last long list that was sorted by text. A list whose types were in the
+// same one is sorted by these numbers.
+
+/// The string literal types of the list from `start` get new places.
+priv fn Checker.remember_places(mut c: Checker, start: u64) {
+    c.sorted_lists += 1
+    for i in start..c.scratch.len() {
+        let t = c.stacked_type(i)
+        if c.get_sort_order_flags(t) != TypeFlags.StringLiteral { continue }
+        c.set_word(t.ix, SORTED_LIST, c.sorted_lists)
+        c.set_word(t.ix, SORTED_PLACE, (i - start).to_u32())
+    }
+}
+
+/// Sorts the list from `start` if nearly all of its types have a place in the same list, and returns whether it did.
+priv fn Checker.sort_by_places(mut c: Checker, p: Program, start: u64) -> bool {
+    let end = c.scratch.len()
+    let list = 0u32
+    let placed: Vec<u64> = Vec.with_capacity(end - start)
+    let others: Vec<TypeId> = []
+    for i in start..end {
+        let t = c.stacked_type(i)
+        let own = if c.get_sort_order_flags(t) == TypeFlags.StringLiteral { c.word(t.ix, SORTED_LIST) } else { 0 }
+        if list == 0 { list = own }
+        if own != 0 && own == list {
+            placed.push(c.word(t.ix, SORTED_PLACE).to_u64() << 32 | t.ix.to_u64())
+        } else {
+            others.push(t)
+            if others.len() * LEAST_PLACED > end - start { return false }
+        }
+    }
+    placed.sort_u64()
+    c.scratch.truncate(start)
+    let last: u64 = 0
+    for entry in placed {
+        if entry != last { c.scratch.push((entry & 0xFFFF_FFFF).to_u32()) }
+        last = entry
+    }
+    for t in others { c.insert_type(p, start, t) }
+    true
 }
 
 /// Go `sortSymbols` for the list from `start` on the stack.
@@ -104,13 +152,11 @@ priv fn Checker.merge_runs(c: Checker, p: Program, order: SortOrder, items: [Sor
         let end = if n + 2 < runs.len() { runs[n + 2] } else { items.len() }
         while left < middle && right < end {
             let (a, b) = (items[left], items[right])
-            if c.is_before(p, order, b, a) {
-                merged.push(b)
-                right += 1
-            } else {
-                merged.push(a)
-                left += 1
-            }
+            // No branch, because which one is first is hard to predict.
+            let takes_right = c.is_before(p, order, b, a)
+            merged.push(if takes_right { b } else { a })
+            right += if takes_right { 1 } else { 0 }
+            left += if takes_right { 0 } else { 1 }
         }
         for i in left..middle { merged.push(items[i]) }
         for i in right..end { merged.push(items[i]) }
@@ -131,13 +177,12 @@ priv fn Checker.is_before(c: Checker, p: Program, order: SortOrder, a: SortItem,
 }
 
 priv fn Checker.sort_item(c: Checker, p: Program, t: TypeId) -> SortItem {
-    let a = c.at(p)
     let flags = c.get_sort_order_flags(t)
+    if flags == TypeFlags.StringLiteral { return SortItem { prefix: c.text_start(t), flags, ix: t.ix } }
+    let a = c.at(p)
     let symbol = c.get_type_name_symbol(t)
     let prefix = if symbol != ast.SymbolId.NONE {
         first_bytes(a.bytes(a.symbol_name(symbol)))
-    } else if flags == TypeFlags.StringLiteral {
-        first_bytes(a.bytes(c.string_value(t)))
     } else if flags == TypeFlags.NumberLiteral {
         ordered_bits(c.number_value(t))
     } else {
@@ -155,7 +200,7 @@ priv fn Checker.symbol_sort_item(c: Checker, p: Program, s: ast.SymbolId) -> Sor
 }
 
 /// A number that is less for a text that comes first, and the same for texts with the same start.
-priv fn first_bytes(text: [u8]) -> u64 {
+pub fn first_bytes(text: [u8]) -> u64 {
     if text.len() >= 8 { return std.bytes.load_u64_be(text, 0) }
     let bits: u64 = 0
     for byte in text { bits = bits << 8 | byte.to_u64() }
