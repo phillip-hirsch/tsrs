@@ -13,7 +13,7 @@ Write `blood/`, and the Blood code that `tools/gen-*/gen-blood.mjs` prints, the 
 - When sources disagree, the first one wins: Go's answers, speed, `blood guide` of the pinned version, `docs/style.md` of the Blood repository.
 - Search the standard library before you write a helper: `blood map --sig 'std.*' | rg WORD`.
 - A new exception goes into that section, with its measured cost if the reason is speed.
-- Done means: `blood check`, `blood lint` with no findings and no advice, `blood test`, and the comparisons with Go that reach the change.
+- Done means: `blood check`, `blood lint` with no findings and no advice (`blood lint --json | jq -e '.count == 0'`, as in `.github/workflows/blood.yml`), `blood test`, and the comparisons with Go that reach the change.
 
 ## Reproductions and fixes
 
