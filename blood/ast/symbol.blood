@@ -373,6 +373,7 @@ priv const TABLE_COUNT: u64 = 0
 priv const TABLE_CAPACITY: u64 = 1 // a power of two
 priv const TABLE_ENTRIES: u64 = 2
 priv const TABLE_INDEX: u64 = 3 // twice `TABLE_CAPACITY` words with the position of an entry plus 1, or 0
+priv const TABLE_FILTER: u64 = 3 // in a table without an index: `filter_bit` of each name
 priv const TABLE_WORDS: u64 = 4
 priv const ENTRY_WORDS: u64 = 2
 priv const FIRST_CAPACITY: u64 = 2 // most tables hold one or two entries
@@ -389,6 +390,16 @@ pub fn Ast.new_symbol_table_with_capacity(mut a: Ast, capacity: u64) -> TableId 
     w[TABLE_ENTRIES] = t.ix + TABLE_WORDS.to_u32()
     if room > LINEAR_MAX.to_u64() { a.build_index(t) }
     t
+}
+
+priv fn filter_bit(hash: u32) -> u32 { 1 << (hash & 31) }
+
+/// Whether the filter of `t` tells that it doesn't have `name`, which it does for most searches of a name that isn't
+/// there. Ask it before `table_get` where most searches find nothing.
+@inline(always)
+pub fn Ast.table_surely_lacks<S: TreeStore>(a: Ast<S>, t: TableId, name: Name) -> bool {
+    let table = a.view_words(t.ix, TABLE_WORDS)
+    table[TABLE_FILTER] & filter_bit(name.hash) == 0 && table[TABLE_CAPACITY] <= LINEAR_MAX
 }
 
 pub fn Ast.table_len<S: TreeStore>(a: Ast<S>, t: TableId) -> u32 { a.word(t.ix, TABLE_COUNT) }
@@ -575,6 +586,7 @@ pub fn Ast.table_get_or_reserve(mut a: Ast, t: TableId, name: Name) -> SymbolId 
     let entries_id = table[TABLE_ENTRIES]
     if count == capacity || capacity > LINEAR_MAX { return a.table_get_or_reserve_in_index(t, name) }
     table[TABLE_COUNT] = count + 1
+    table[TABLE_FILTER] |= filter_bit(name.hash)
     let start = a.word_at(entries_id)
     let last = count.to_u64() * ENTRY_WORDS
     let entries = a.store.words.slice_mut(start, start + last + ENTRY_WORDS)
@@ -667,6 +679,7 @@ pub fn Ast.add_at_place(mut a: Ast, t: TableId, place: TablePlace, hash: u32, sy
     if count == capacity { return a.table_add(t, hash, symbol) }
     let (entries, index) = (table[TABLE_ENTRIES], table[TABLE_INDEX])
     table[TABLE_COUNT] = count + 1
+    if capacity <= LINEAR_MAX { table[TABLE_FILTER] |= filter_bit(hash) }
     let start = a.word_at(entries) + count.to_u64() * ENTRY_WORDS
     let entry = a.store.words.slice_mut(start, start + ENTRY_WORDS)
     entry[0] = hash
@@ -695,7 +708,14 @@ pub fn Ast.clone_table_shared(mut a: Ast, files: ForestReader, t: TableId) -> Ta
         let entries = files.as_ast().view_words(from, words)
         for i in 0..words { a.store.words[to + i] = entries[i] }
     }
-    if capacity > LINEAR_MAX.to_u64() { a.build_index(result) }
+    if capacity > LINEAR_MAX.to_u64() {
+        a.build_index(result)
+        return result
+    }
+    let copy = a.store.words.slice_mut(a.word_at(result.ix), a.word_at(result.ix) + TABLE_WORDS + words)
+    let filter: u32 = 0
+    for i in 0..count.to_u64() { filter |= filter_bit(copy[TABLE_WORDS + i * ENTRY_WORDS]) }
+    copy[TABLE_FILTER] = filter
     result
 }
 
@@ -717,6 +737,7 @@ priv fn Ast.table_add(mut a: Ast, t: TableId, hash: u32, symbol: SymbolId) {
     let has_index = table[TABLE_CAPACITY] > LINEAR_MAX
     let entries = table[TABLE_ENTRIES]
     table[TABLE_COUNT] = count + 1
+    if !has_index { table[TABLE_FILTER] |= filter_bit(hash) }
     let slot = a.word_at(entries) + count.to_u64() * ENTRY_WORDS
     let entry = a.store.words.slice_mut(slot, slot + ENTRY_WORDS)
     entry[0] = hash
@@ -857,6 +878,27 @@ pub const NameId.MODULE_EXPORTS: NameId = NameId { ix: FIRST_NAME + 38 }
 pub const NameId.PROTOTYPE: NameId = NameId { ix: FIRST_NAME + 40 }
 pub const NameId.MODULE: NameId = NameId { ix: FIRST_NAME + 42 }
 pub const NameId.EXPORTS: NameId = NameId { ix: FIRST_NAME + 44 }
+
+// The same names with their hashes.
+pub const Name.INDEX: Name = internal_name(NameId.INDEX)
+pub const Name.EXPORT_STAR: Name = internal_name(NameId.EXPORT_STAR)
+pub const Name.GLOBAL: Name = internal_name(NameId.GLOBAL)
+pub const Name.MISSING: Name = internal_name(NameId.MISSING)
+pub const Name.COMPUTED: Name = internal_name(NameId.COMPUTED)
+pub const Name.ASSIGNMENT_DECLARATION: Name = internal_name(NameId.ASSIGNMENT_DECLARATION)
+pub const Name.EXPORT_EQUALS: Name = internal_name(NameId.EXPORT_EQUALS)
+pub const Name.DEFAULT: Name = internal_name(NameId.DEFAULT)
+pub const Name.MODULE_EXPORTS: Name = internal_name(NameId.MODULE_EXPORTS)
+pub const Name.PROTOTYPE: Name = internal_name(NameId.PROTOTYPE)
+pub const Name.EXPORTS: Name = internal_name(NameId.EXPORTS)
+
+priv fn internal_name(id: NameId) -> Name {
+    let i = ((id.ix - FIRST_NAME) / 2).to_u64()
+    let text: Vec<u8> = []
+    if i < PREFIXED_NAMES { text.push(INTERNAL_SYMBOL_NAME_PREFIX) }
+    text.push_bytes(INTERNAL_NAMES[i])
+    Name { id, hash: hash_name(text) }
+}
 
 /// Puts `INTERNAL_NAMES` at their places in an empty `Ast`.
 pub fn Ast.add_internal_names(mut a: Ast) {

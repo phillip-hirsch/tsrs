@@ -44,6 +44,11 @@ pub trait NameResolver<P> {
         if a.symbol_flags(symbol) & meaning != 0 { symbol } else { ast.SymbolId.NONE }
     }
 
+    /// `lookup` for a caller that knows what `symbols` has for `name`: `found`, which is not nil.
+    fn lookup_again(mut r: Self, p: P, symbols: ast.TableId, name: ast.Name, meaning: u32, found: ast.SymbolId) -> ast.SymbolId {
+        r.lookup(p, symbols, name, meaning)
+    }
+
     fn symbol_referenced(mut r: Self, p: P, symbol: ast.SymbolId, meaning: u32) {}
     fn set_requires_scope_change_cache(mut r: Self, node: ast.NodeId, value: core.Tristate) {}
     fn get_requires_scope_change_cache(r: Self, node: ast.NodeId) -> core.Tristate { .Unknown }
@@ -204,7 +209,6 @@ priv fn steps_of(kind: ast.Kind) -> u8 {
     steps
 }
 
-priv const DEFAULT: ast.Name = ast.Name { id: ast.NameId.DEFAULT, hash: ast.hash_name("default") }
 priv const CONST_HASH: u32 = ast.hash_name("const")
 priv const ARGUMENTS_HASH: u32 = ast.hash_name("arguments")
 
@@ -384,10 +388,11 @@ priv fn resolve_in_container<P, R: NameResolver<P>>(
             if module_symbol == ast.SymbolId.NONE { return .Next(location) }
             let a = r.at(p)
             let module_exports = a.symbol_exports(module_symbol)
+            let module_export = ast.SymbolId.NONE
             if kind == .SourceFile || a.flags(location) & ast.NodeFlags.Ambient != 0 && !a.is_global_scope_augmentation(location) {
                 // It's an external module. First see if the module has an export default and if the local
                 // name of that export default matches.
-                let result = a.table_get(module_exports, DEFAULT)
+                let result = if a.table_surely_lacks(module_exports, ast.Name.DEFAULT) { ast.SymbolId.NONE } else { a.table_get(module_exports, ast.Name.DEFAULT) }
                 if result != ast.SymbolId.NONE {
                     let local_symbol = get_local_symbol_for_export_default(a, result)
                     if local_symbol != ast.SymbolId.NONE
@@ -409,18 +414,22 @@ priv fn resolve_in_container<P, R: NameResolver<P>>(
                 //     2. We check === SymbolFlags.Alias in order to check that the symbol is *purely*
                 //        an alias. If we used &, we'd be throwing out symbols that have non alias aspects,
                 //        which is not the desired behavior.
-                let module_export = a.table_get(module_exports, name)
+                if a.table_surely_lacks(module_exports, name) { return .Next(location) }
+                module_export = a.table_get(module_exports, name)
+                if module_export == ast.SymbolId.NONE { return .Next(location) } // `lookup` would search the same table
                 if a.symbol_flags(module_export) == ast.SymbolFlags.Alias
                     && (a.get_declaration_of_kind(module_export, .ExportSpecifier).is_some()
                         || a.get_declaration_of_kind(module_export, .NamespaceExport).is_some())
                 {
                     return .Next(location)
                 }
-                if module_export == ast.SymbolId.NONE { return .Next(location) } // `lookup` would search the same table
             }
-            if name.hash == DEFAULT.hash && a.same_text(name.id, DEFAULT.id) { return .Next(location) }
+            if name.hash == ast.Name.DEFAULT.hash && a.same_text(name.id, ast.Name.DEFAULT.id) { return .Next(location) }
             let is_common_js = kind == .SourceFile && a.file(location).common_js_module_indicator.is_some()
-            let result = r.lookup(p, module_exports, name, meaning & ast.SymbolFlags.ModuleMember)
+            let module_meaning = meaning & ast.SymbolFlags.ModuleMember
+            let result = if module_export == ast.SymbolId.NONE {
+                r.lookup(p, module_exports, name, module_meaning)
+            } else { r.lookup_again(p, module_exports, name, module_meaning, module_export) }
             if result != ast.SymbolId.NONE && !(is_common_js && r.at(p).symbol_flags(result) & ast.SymbolFlags.Type == 0) {
                 w.result = result
                 return .Found
