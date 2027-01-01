@@ -188,6 +188,7 @@ func main() {
 	full := flag.Bool("full", false, "write the answers")
 	orders := flag.String("orders", "source,backwards,types", "the orders in which to ask")
 	count := flag.String("count", "", "write calls of functions to this file")
+	flag.BoolVar(&checker.OracleCounts, "counts", false, "write with each answer how many types there are")
 	flag.Parse()
 	watchMemory()
 	debug.SetMaxStack(512 << 20)

@@ -59,6 +59,9 @@ type OracleResult struct {
 	Crashed string            // a panic of Go itself, after which the pass ended
 }
 
+// OracleCounts adds to each answer how many types, signatures and instantiations there are then.
+var OracleCounts bool
+
 // OracleRun asks a fresh checker. The order is "source", "backwards" (the files) or "types" (type nodes before symbols).
 func OracleRun(p Program, files []*ast.SourceFile, order string, skip map[string]string, hit func(key string)) OracleResult {
 	o := &oracle{skip: skip, fresh: map[string]string{}, types: map[*Type]int{}, symbols: map[*ast.Symbol]int{}, asked: map[*ast.Symbol]bool{}, hit: hit}
@@ -125,6 +128,9 @@ func (o *oracle) ask(key string, question func() string) (ok bool) {
 	answer := question()
 	if o.hit != nil {
 		o.hit(key)
+	}
+	if OracleCounts && o.c != nil {
+		answer += fmt.Sprint("\t", o.c.TypeCount, " ", o.c.SignatureCount, " ", o.c.TotalInstantiationCount)
 	}
 	o.lines = append(o.lines, key+" "+answer)
 	return true
