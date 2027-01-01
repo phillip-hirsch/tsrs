@@ -105,12 +105,12 @@ pub fn SpanMap.virtual_to_original_span(m: SpanMap, r: core.TextRange) -> (core.
         return (core.new_text_range(position, position), fidelity)
     }
 
-    let (start_index, start_inside) = m.segment_index_at(virtual_start)
-    let (end_index, end_inside) = m.segment_index_at(virtual_end - 1)
+    let first = m.place_of(virtual_start)
+    let last = m.place_of(virtual_end - 1)
 
-    if start_index == end_index && start_inside == end_inside {
-        if start_inside {
-            let s = m.segments[start_index.to_u64()]
+    if first == last {
+        if first is .Inside(index) {
+            let s = m.segments[index]
             if s.kind == Kind.VERBATIM {
                 let start = clamp(s.original_start + (virtual_start - s.virtual_start), s.original_start, s.original_end)
                 let end = clamp(s.original_start + (virtual_end - s.virtual_start), start, s.original_end)
@@ -118,12 +118,12 @@ pub fn SpanMap.virtual_to_original_span(m: SpanMap, r: core.TextRange) -> (core.
             }
             return (range(s.original_start, s.original_end), .Atom)
         }
-        let pos = m.insertion_point(start_index)
+        let pos = m.insertion_point(first)
         return (range(pos, pos), .Synthesized)
     }
 
-    let start = m.map_low(virtual_start, start_index, start_inside)
-    let end = std.num.max(m.map_high(virtual_end, end_index, end_inside), start)
+    let start = m.map_low(virtual_start, first)
+    let end = std.num.max(m.map_high(virtual_end, last), start)
     (range(start, end), .Approximate)
 }
 
@@ -137,11 +137,9 @@ pub fn SpanMap.virtual_to_original_span_for_feature(m: SpanMap, r: core.TextRang
 priv fn SpanMap.virtual_span_supports_feature(m: SpanMap, r: core.TextRange, feature: Feature) -> bool {
     let start = r.pos.to_i32()
     let end = std.num.max(r.end.to_i32(), start)
-    let (index, inside) = m.segment_index_at(start)
-    if !inside { return false }
-    if start == end { return supports_feature(m.segments[index.to_u64()], feature) }
+    let .Inside(i) = m.place_of(start) else { return false }
+    if start == end { return supports_feature(m.segments[i], feature) }
     let covered_through = start
-    let i = index.to_u64()
     while i < m.segments.len() && covered_through < end {
         let s = m.segments[i]
         if s.virtual_start > covered_through || s.virtual_end <= covered_through || !supports_feature(s, feature) { return false }
@@ -153,9 +151,9 @@ priv fn SpanMap.virtual_span_supports_feature(m: SpanMap, r: core.TextRange, fea
 
 pub fn SpanMap.virtual_to_original_position(m: SpanMap, pos: u32) -> (u32, Fidelity) {
     let at = pos.to_i32()
-    let (index, inside) = m.segment_index_at(at)
-    if !inside { return (m.insertion_point(index).to_u32(), .Synthesized) }
-    let s = m.segments[index.to_u64()]
+    let place = m.place_of(at)
+    let .Inside(index) = place else { return (m.insertion_point(place).to_u32(), .Synthesized) }
+    let s = m.segments[index]
     if s.kind == Kind.VERBATIM { return (clamp(s.original_start + (at - s.virtual_start), s.original_start, s.original_end).to_u32(), .Exact) }
     (s.original_start.to_u32(), .Atom)
 }
@@ -164,9 +162,7 @@ pub fn SpanMap.virtual_to_original_position(m: SpanMap, pos: u32) -> (u32, Fidel
 pub fn SpanMap.virtual_to_original_position_exact(m: SpanMap, pos: u32) -> (u32, bool) {
     let (mapped, fidelity) = m.virtual_to_original_position(pos)
     if fidelity != .Exact { return (mapped, false) }
-    let (found, _) = m.segment_index_at(pos.to_i32())
-    let index = found.to_u64()
-    if index > 0 {
+    if m.place_of(pos.to_i32()) is .Inside(index) && index > 0 {
         let previous = m.segments[index - 1]
         if previous.virtual_end == pos.to_i32() && (previous.kind != Kind.VERBATIM || previous.original_end != m.segments[index].original_start) { return (mapped, false) }
     }
@@ -177,22 +173,27 @@ pub fn SpanMap.virtual_to_original_position_exact(m: SpanMap, pos: u32) -> (u32,
 /// don't use this.
 pub fn SpanMap.virtual_to_original_position_for_feature(m: SpanMap, pos: u32, feature: Feature) -> (u32, Fidelity) {
     let (mapped, fidelity) = m.virtual_to_original_position(pos)
-    let (index, inside) = m.segment_index_at(pos.to_i32())
-    if !inside || !supports_feature(m.segments[index.to_u64()], feature) { return (mapped, .Synthesized) }
-    (mapped, fidelity)
+    let is_supported = m.place_of(pos.to_i32()) is .Inside(index) && supports_feature(m.segments[index], feature)
+    (mapped, if is_supported { fidelity } else { .Synthesized })
 }
 
 /// The alias that is exactly `r`. A message may name the original only if it is about all of the alias.
 pub fn SpanMap.alias_for_virtual_span(m: SpanMap, r: core.TextRange) -> Option<Segment> {
-    let (index, inside) = m.segment_index_at(r.pos.to_i32())
-    if !inside { return .None }
-    let s = m.segments[index.to_u64()]
+    let .Inside(index) = m.place_of(r.pos.to_i32()) else { return .None }
+    let s = m.segments[index]
     if s.kind == Kind.ALIAS && r.pos.to_i32() == s.virtual_start && r.end.to_i32() == s.virtual_end { .Some(s) } else { .None }
 }
 
-/// The segment that has `pos`, and true. If there is none, the last one before `pos` (or -1), and false. The end of the
-/// last segment counts as inside.
-priv fn SpanMap.segment_index_at(m: SpanMap, pos: i32) -> (i64, bool) {
+/// Where a position of the virtual text is. The numbers are of segments.
+@derive(Copy, Eq)
+priv enum Place {
+    Inside(u64)
+    After(u64)
+    BeforeAll
+}
+
+/// Go `segmentIndexAt`. The end of the last segment counts as inside.
+priv fn SpanMap.place_of(m: SpanMap, pos: i32) -> Place {
     // This runs for each mapped position, and `std.slice.partition_point` takes more instructions, see `first_from` in
     // sourcemap.
     let (low, high) = (0u64, m.segments.len())
@@ -200,24 +201,24 @@ priv fn SpanMap.segment_index_at(m: SpanMap, pos: i32) -> (i64, bool) {
         let middle = low + (high - low) / 2
         if m.segments[middle].virtual_start < pos { low = middle + 1 } else { high = middle }
     }
-    if low < m.segments.len() && m.segments[low].virtual_start == pos { return (low.to_i64(), true) }
-    if low == 0 { return (-1, false) }
+    if low < m.segments.len() && m.segments[low].virtual_start == pos { return .Inside(low) }
+    if low == 0 { return .BeforeAll }
     let end = m.segments[low - 1].virtual_end
-    (low.to_i64() - 1, pos < end || low == m.segments.len() && pos == end)
+    if pos < end || low == m.segments.len() && pos == end { .Inside(low - 1) } else { .After(low - 1) }
 }
 
-/// Where text without an origin after the segment `previous` is in the original.
-priv fn SpanMap.insertion_point(m: SpanMap, previous: i64) -> i32 { if previous < 0 { 0 } else { m.segments[previous.to_u64()].original_end } }
+/// Where text at `place`, which has no origin, is in the original.
+priv fn SpanMap.insertion_point(m: SpanMap, place: Place) -> i32 { if place is .After(previous) { m.segments[previous].original_end } else { 0 } }
 
-priv fn SpanMap.map_low(m: SpanMap, pos: i32, index: i64, inside: bool) -> i32 {
-    if !inside { return m.insertion_point(index) }
-    let s = m.segments[index.to_u64()]
+priv fn SpanMap.map_low(m: SpanMap, pos: i32, place: Place) -> i32 {
+    let .Inside(index) = place else { return m.insertion_point(place) }
+    let s = m.segments[index]
     if s.kind == Kind.VERBATIM { clamp(s.original_start + (pos - s.virtual_start), s.original_start, s.original_end) } else { s.original_start }
 }
 
-priv fn SpanMap.map_high(m: SpanMap, pos: i32, index: i64, inside: bool) -> i32 {
-    if !inside { return m.insertion_point(index) }
-    let s = m.segments[index.to_u64()]
+priv fn SpanMap.map_high(m: SpanMap, pos: i32, place: Place) -> i32 {
+    let .Inside(index) = place else { return m.insertion_point(place) }
+    let s = m.segments[index]
     if s.kind == Kind.VERBATIM { clamp(s.original_start + (pos - s.virtual_start), s.original_start, s.original_end) } else { s.original_end }
 }
 

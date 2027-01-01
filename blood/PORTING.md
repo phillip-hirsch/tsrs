@@ -89,8 +89,10 @@ The programs in `oracle/` print what the comparisons need: `oracle.parser`, `ora
 Blood's own guide decides: `blood guide` (`style`, `naming`, `traps`, `testing`, `perf`), then `docs/style.md` of the Blood repository. The same answers as Go come first, then
 speed, then style. Before you write a helper, search the standard library: `blood map --sig 'std.*' | rg WORD`.
 
-- Every item, method and field has `pub` or `priv`. A file shows with `pub` what other files use, and nothing else.
-- No semicolons. `.Some(x)` and not `Option.Some(x)`. A short guard, match arm or argument list stays on one line of up to 120 columns. Comments keep to 120 columns too, and code may be wider where a break reads worse.
+- Every item, method and field has `pub` or `priv`. A file shows with `pub` what other files use, and nothing else. This goes for each field too, except in an options struct: there all fields are `pub`.
+  The compiler won't tell you, because a file of another namespace can read a `priv` field.
+- No semicolons. `.Some(x)` and not `Option.Some(x)`; if the compiler finds no type, give the `let` one. The full name stays only where there is no `let`, such as a `return` inside a closure.
+  A short guard, match arm or argument list stays on one line of up to 120 columns. Comments keep to 120 columns too, and code may be wider where a break reads worse.
 - Go's names stay, in snake_case. A name that repeats its namespace loses that part (`printer.Printer` stays, `PrinterOptions` is `printer.Options`), and `opts` is `options`.
 - No variant is called `None`: say what is absent (`.Unset`, `.Absent`, `.Synthesized`). Sets of flags keep Go's `NodeFlags.None`, which is a constant and not a variant.
 - A function takes at most one `bool`; two or more become an options struct with defaults, so that a call names what it turns on. A private function that has Go's parameters may keep them.
@@ -112,6 +114,7 @@ speed, then style. Before you write a helper, search the standard library: `bloo
   `u32`, so a missing value is written there as `std.u32.MAX` and read back with `std.NonMaxU32.new`.
 - **Two reserved values in hot tables.** `ast.NO_SLOT` is 255 in tables with one byte for each kind of node, where an `Option<u8>` takes two. `scanner.Glance.UNKNOWN` is two words that
   the parser compares for nearly every token, and its place past the end of every file answers the next glance without a test.
+- **0 in the words of a tree and in `core.IdMap`.** Both are vectors of plain words where most places are empty, and a new one is all zeros. `IdMap.get` gives the 0 to its caller. The accessors of a tree return an `Option` where Go has a pointer.
 - **Generated code has members that nobody calls yet.** The generators write the accessors, factories and tables of all of Go's nodes, and some of Go's functions wait for a later part. `blood lint --dead` lists
   them. Don't delete them. Delete what isn't from Go and isn't used.
 - **Files with the same first word stay in one folder**, such as `printer/emit_*.blood` and `tsoptions/tsconfig_*.blood`. Blood's guide folds three or more into a
@@ -125,7 +128,7 @@ speed, then style. Before you write a helper, search the standard library: `bloo
 
 ### The shorter form was slower
 
-Each was tried and measured in instructions. Leave the longer form, or measure again with a newer Blood. A small change in one file can also change what the compiler puts inline in another
+Each was tried and measured in instructions, and `Loaded.redirect` in memory. Leave the longer form, or measure again with a newer Blood. A small change in one file can also change what the compiler puts inline in another
 file. So look at the machine code of the slower function before you blame a line. And a short loop can take up to a third more time with the same machine code, only because it moved to another
 address. That is why instructions decide, and not time.
 

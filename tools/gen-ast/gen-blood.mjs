@@ -323,7 +323,7 @@ function genFactory(out, n) {
     const l = layouts.get(n.name);
     const members = n.members.filter((m) => !m.noFactory && !isAny(m));
     const params = [], values = new Map(), before = [], after = [], flags = flagsOf(n);
-    if (flags.length) out.push("@derive(Copy)", `pub struct ${n.name}Flags {`, ...flags.map((p) => `    pub ${p}: bool`), "}", "");
+    if (flags.length) out.push("@derive(Copy)", `pub struct ${n.name}Flags {`, ...flags.map((p) => `    pub ${p}: bool = false`), "}", "");
     let kind;
     for (const m of members) {
         const p = ident(m.goParamName());

@@ -42,7 +42,7 @@ pub fn explain(text: [u8], types: GoTypes, root: u32) -> Option<Vec<u8>> {
     try {
         d.unmarshal(types, root)?
         let at = skip_space(text, d.end)
-        if at < text.len() { d.syntax(invalid_character(text[at..], "after top-level value"), at, 0)? }
+        if at < text.len() { d.syntax(invalid_character(text[at..], "after top-level value"), at, .Around)? }
         .None
     } catch {
         GoError { text: message } => .Some(message)
@@ -83,17 +83,25 @@ priv const START_OF_VALUE: str = "at start of value"
 priv const EXCEEDED_MAX_DEPTH: str = "exceeded max depth"
 priv fn unexpected_eof() -> Vec<u8> { std.bytes.of_str(UNEXPECTED_EOF) }
 
-/// Go `appendStackPointer`: the last value for -1, the one around it for 0, and the next one for 1.
-priv fn Decoder.pointer(d: Decoder, side: i32) -> Vec<u8> {
+/// What `Decoder.pointer` is about. Go has -1, 0 and 1.
+@derive(Copy, Eq)
+priv enum Value {
+    Last
+    Around // what has the last one in it
+    Next
+}
+
+/// Go `appendStackPointer`.
+priv fn Decoder.pointer(d: Decoder, value: Value) -> Vec<u8> {
     let out: Vec<u8> = []
     for i in 1..d.stack.len() {
         let level = d.stack[i]
         let is_last = i + 1 == d.stack.len()
-        if is_last && (side < 0 && level.length == 0 || side == 0 && !level.needs_value() || side > 0 && level.needs_name()) { return out }
+        if is_last && (value == .Last && level.length == 0 || value == .Around && !level.needs_value() || value == .Next && level.needs_name()) { return out }
         if level.is_object {
             push_name(mut out, unquote(d.text[level.name_start..level.name_end]))
         } else {
-            out.push_bytes("/${if is_last && side > 0 { level.length } else { level.length - 1 }}")
+            out.push_bytes("/${if is_last && value == .Next { level.length } else { level.length - 1 }}")
         }
     }
     out
@@ -132,7 +140,7 @@ priv fn truncate(s: [u8]) -> Vec<u8> {
 priv fn is_invalid(rune: (u32, u64)) -> bool { rune.0 == 0xfffd && rune.1 == 1 }
 
 /// Go `wrapSyntacticError` and `SyntacticError.Error`.
-priv fn Decoder.syntax(d: Decoder, error: [u8], at: u64, side: i32) fails { GoError } { fail syntactic(error, d.pointer(side), at) }
+priv fn Decoder.syntax(d: Decoder, error: [u8], at: u64, value: Value) fails { GoError } { fail syntactic(error, d.pointer(value), at) }
 
 priv fn syntactic(error: [u8], pointer: [u8], offset: u64) -> GoError {
     let out = b"jsontext: ".to_vec()
@@ -164,16 +172,16 @@ priv fn duplicate(pointer: [u8]) -> GoError {
     syntactic(error, around, 0)
 }
 
-/// Go `SemanticError.Error`. `kind` is 0 if there is none, and `value` is empty for all but numbers.
-priv fn semantic(kind: u8, value: [u8], type_name: str, pointer: [u8], offset: u64, error: [u8]) -> GoError {
+/// Go `SemanticError.Error`. `kind` is what the JSON has, if that is the problem, and `value` is empty for all but numbers.
+priv fn semantic(kind: Option<u8>, value: [u8], type_name: str, pointer: [u8], offset: u64, error: [u8]) -> GoError {
     let out = b"json: cannot unmarshal".to_vec()
     out.push_bytes(match kind {
-        'n' => " JSON null"
-        'f' | 't' => " JSON boolean"
-        '"' => " JSON string"
-        '0' => " JSON number"
-        '{' | '}' => " JSON object"
-        '[' | ']' => " JSON array"
+        .Some('n') => " JSON null"
+        .Some('f' | 't') => " JSON boolean"
+        .Some('"') => " JSON string"
+        .Some('0') => " JSON number"
+        .Some('{' | '}') => " JSON object"
+        .Some('[' | ']') => " JSON array"
         _ => ""
     })
     if value.len() > 0 && value.len() < 100 {
@@ -198,7 +206,7 @@ priv fn semantic(kind: u8, value: [u8], type_name: str, pointer: [u8], offset: u
 /// Go `newUnmarshalErrorAfter`: about the value that was just read.
 priv fn Decoder.mismatch(d: Decoder, type_name: str, error: [u8], with_value: bool) -> GoError {
     let value = d.text[d.start..d.end]
-    semantic(normalize(value[0]), if with_value { value } else { value[..0] }, type_name, d.pointer(-1), d.start, error)
+    semantic(.Some(normalize(value[0])), if with_value { value } else { value[..0] }, type_name, d.pointer(.Last), d.start, error)
 }
 
 /// Go `NewInvalidCharacterError`.
@@ -244,7 +252,7 @@ priv fn Decoder.peek(mut d: Decoder) -> u8 fails { GoError } {
     if d.peeked is .Some(at) { return normalize(d.text[at]) }
     let text = d.text
     let at = skip_space(text, d.end)
-    if at >= text.len() { d.syntax(UNEXPECTED_EOF, at, 0)? }
+    if at >= text.len() { d.syntax(UNEXPECTED_EOF, at, .Around)? }
     let delimiter: u8 = 0
     if text[at] == ':' || text[at] == ',' {
         delimiter = text[at]
@@ -252,7 +260,7 @@ priv fn Decoder.peek(mut d: Decoder) -> u8 fails { GoError } {
         if at >= text.len() {
             // A string may always follow, so Go takes that to find out whether the delimiter is right.
             d.check_delimiter(delimiter, '"')?
-            d.syntax(UNEXPECTED_EOF, at, 0)?
+            d.syntax(UNEXPECTED_EOF, at, .Around)?
         }
     }
     let next = normalize(text[at])
@@ -271,7 +279,7 @@ priv fn Decoder.check_delimiter(d: Decoder, delimiter: u8, next: u8) fails { GoE
         _ => START_OF_VALUE
     }
     let at = skip_space(d.text, d.end)
-    d.syntax(invalid_character(d.text[at..], place), at, 0)?
+    d.syntax(invalid_character(d.text[at..], place), at, .Around)?
 }
 
 /// Moves over the token or value from `start` to `end`.
@@ -288,7 +296,7 @@ priv fn Decoder.increment(mut d: Decoder) { d.stack[d.stack.len() - 1].length +=
 priv fn Decoder.add_name(mut d: Decoder, start: u64, end: u64) fails { GoError } {
     let name = unquote(d.text[start..end])
     if d.last().names.contains(name) {
-        let pointer = d.pointer(1)
+        let pointer = d.pointer(.Next)
         push_name(mut pointer, name)
         fail duplicate(pointer)
     }
@@ -306,15 +314,15 @@ priv fn Decoder.read_token(mut d: Decoder) -> u8 fails { GoError } {
     let at = core.unwrap(d.peeked)
     match kind {
         '{' | '[' => {
-            if d.last().needs_name() { d.syntax(NOT_A_NAME, at, 1)? }
-            if d.stack.len() - 1 == MAX_DEPTH { d.syntax(EXCEEDED_MAX_DEPTH, at, 1)? }
+            if d.last().needs_name() { d.syntax(NOT_A_NAME, at, .Next)? }
+            if d.stack.len() - 1 == MAX_DEPTH { d.syntax(EXCEEDED_MAX_DEPTH, at, .Next)? }
             d.increment()
             d.stack.push(Level { is_object: kind == '{' })
             d.advance(at, at + 1)
         },
         '}' | ']' => {
-            if d.last().is_object != (kind == '}') || d.stack.len() == 1 { fail d.mismatched_end(d.pointer(1), at) }
-            if d.last().needs_value() { d.syntax("missing value after object name", at, 1)? }
+            if d.last().is_object != (kind == '}') || d.stack.len() == 1 { fail d.mismatched_end(d.pointer(.Next), at) }
+            if d.last().needs_value() { d.syntax("missing value after object name", at, .Next)? }
             d.stack.truncate(d.stack.len() - 1)
             d.advance(at, at + 1)
         },
@@ -322,7 +330,7 @@ priv fn Decoder.read_token(mut d: Decoder) -> u8 fails { GoError } {
             let end = d.scan(at, 1)?
             let is_name = d.last().needs_name()
             if is_name {
-                if kind != '"' { d.syntax(NOT_A_NAME, at, 1)? }
+                if kind != '"' { d.syntax(NOT_A_NAME, at, .Next)? }
                 d.add_name(at, end)?
             }
             d.increment()
@@ -348,7 +356,7 @@ priv fn Decoder.read_value(mut d: Decoder) -> u8 fails { GoError } {
     let is_name = d.last().needs_name()
     let end = d.scan(at, d.stack.len())?
     if is_name {
-        if kind != '"' { d.syntax(NOT_A_NAME, at, 1)? }
+        if kind != '"' { d.syntax(NOT_A_NAME, at, .Next)? }
         d.add_name(at, end)?
     }
     d.increment()
@@ -381,7 +389,7 @@ priv struct ScanError {
 priv fn Decoder.scan(d: Decoder, at: u64, depth: u64) -> u64 fails { GoError } {
     try { scan_value(d.text, at, depth)? } catch {
         ScanError { error, at: place, suffix } => {
-            let pointer = d.pointer(1)
+            let pointer = d.pointer(.Next)
             pointer.push_bytes(suffix)
             let .Some(error) = move error else { fail duplicate(pointer) }
             // Go compares the bracket with what it reads tokens from, also when the bracket is deeper.
@@ -452,7 +460,7 @@ priv fn scan_escape(text: [u8], at: u64) -> u64 fails { ScanError } {
         if is_escape_prefix(text[at + 6..], true) { fail scan_error(unexpected_eof(), at) }
         fail scan_error(invalid_escape(text[at..]), at)
     }
-    let second = if text[at + 6] == '\\' && text[at + 7] == 'u' { hex_unit(text[at + 8..at + 12]) } else { Option<u32>.None }
+    let second: Option<u32> = if text[at + 6] == '\\' && text[at + 7] == 'u' { hex_unit(text[at + 8..at + 12]) } else { .None }
     if second is .Some(low) && unit < 0xdc00 && low >= 0xdc00 && low <= 0xdfff { return at + 12 }
     fail scan_error(invalid_escape(text[at..at + 12]), at)
 }
@@ -663,14 +671,14 @@ priv fn Decoder.unmarshal_tuple(mut d: Decoder, types: GoTypes, name: str, label
         let _ = d.read_token()?
     }
     let length = elements.len().to_u32()
-    if length != required && length != count { fail semantic(0, [], name, d.pointer(-1), start, "$label tuple must contain $required or $count elements, got $length") }
+    if length != required && length != count { fail semantic(.None, [], name, d.pointer(.Last), start, "$label tuple must contain $required or $count elements, got $length") }
     for i in 0..elements.len() {
         let field = types.fields[first.to_u64() + i]
         if explain(d.text[elements[i].0..elements[i].1], types, field.go_type) is .Some(error) {
             let message: Vec<u8> = []
             message.push_bytes("invalid $label tuple element $i: ")
             message.push_bytes(error)
-            fail semantic(0, [], name, d.pointer(-1), start, message)
+            fail semantic(.None, [], name, d.pointer(.Last), start, message)
         }
     }
 }
