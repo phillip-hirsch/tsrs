@@ -89,7 +89,8 @@ The programs in `oracle/` print what the comparisons need: `oracle.parser`, `ora
 Blood's own guide decides: `blood guide` (`style`, `naming`, `traps`, `testing`, `perf`), then `docs/style.md` of the Blood repository. The same answers as Go come first, then
 speed, then style. Before you write a helper, search the standard library: `blood map --sig 'std.*' | rg WORD`.
 
-- Every item, method and field has `pub` or `priv`. A file shows with `pub` what other files use, and nothing else.
+- Every item, method and field has `pub` or `priv`. A free function, constant or type is `priv` if only its own namespace uses it, even from several files. A method is `pub` if another file calls it, because
+  0.0.28 shows a `priv` one only to its own file.
 - A field is `pub` if another file uses it, or if another namespace writes the struct as a literal or takes it apart in a pattern. One `priv` field closes both, even if it has a default and the literal leaves it out. So all fields
   of an options struct are `pub`. `blood check` refuses such a literal, but not a read from another namespace, so look for reads yourself.
 - No semicolons. `.Some(x)` and not `Option.Some(x)`; if the compiler finds no type, give the `let` one. The full name stays only where there is no `let`, such as a `return` inside a closure.
