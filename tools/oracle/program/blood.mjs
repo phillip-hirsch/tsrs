@@ -52,11 +52,11 @@ async function answersOfGo(go, name, scenarios, full) {
     return answers;
 }
 
-/// Go walks some maps in a random order, so it doesn't always give the same answer. Returns all that it gives in 40 runs, for each scenario.
+/// Go walks some maps in a random order, so it doesn't always give the same answer. Returns all that it gives in 100 runs, for each scenario.
 async function allAnswersOfGo(go, name, scenarios) {
-    const repeated = scenarios.flatMap((scenario) => Array(40).fill(scenario));
+    const repeated = scenarios.flatMap((scenario) => Array(100).fill(scenario));
     const answers = await answersOfGo(go, `${name}-repeated`, repeated, false);
-    return scenarios.map((_, i) => new Set(answers.slice(i * 40, (i + 1) * 40).map((answer) => answer.hash)));
+    return scenarios.map((_, i) => new Set(answers.slice(i * 100, (i + 1) * 100).map((answer) => answer.hash)));
 }
 
 /// Runs Blood on `scenarios`. Where it stops, that scenario gets no answer, and a new process goes on after it.

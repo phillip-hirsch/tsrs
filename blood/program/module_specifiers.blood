@@ -161,11 +161,25 @@ priv fn OpenProgram.find_symlinks(o: OpenProgram) -> symlinks.KnownSymlinks need
     // Resolved modules store realpath information when they're resolved inside node_modules. All of them come before the
     // type references, since the first and the last file that are found below a link decide where it leads.
     let seen: core.ByteMap<()> = core.ByteMap.new()
-    let seen_results = SeenResults {}
-    for file in p.files { p.add_symlinks(mut known, mut seen_results, p.resolutions_of(file)) }
-    for lib in p.libs { if lib is .Some(l) && l.resolution is .Some(result) { p.add_symlink(mut known, result) } }
-    for file in p.files { p.add_symlinks(mut known, mut seen_results, p.type_resolutions_of(file)) }
-    if p.has_automatic_type_directives() { p.add_symlinks(mut known, mut seen_results, p.automatic_type_directive_resolutions()) }
+    for file in p.files {
+        let a = p.tree_of(file)
+        p.add_symlinks(mut known, p.resolutions_of(file)) { entry => a.bytes(a.text(entry.specifier)) }
+    }
+    for lib in p.libs {
+        if lib is .Some(l) && l.resolution is .Some(result) { p.resolver.with_result(result, { r => known.process_resolution(r.original_path(), r.resolved_file_name()) }) }
+    }
+    for file in p.files {
+        let entries = p.type_resolutions_of(file)
+        if entries.is_empty() { continue }
+        let a = p.tree_of(file)
+        let lists: view ast.FileLists = a.lists_of(a.file(file.root))
+        let references = a.file(file.root).type_reference_directives.of(lists.type_reference_directives)
+        p.add_symlinks(mut known, entries) { entry => references[entry.specifier.ix.to_u64()].file_name }
+    }
+    if p.has_automatic_type_directives() {
+        let names = p.automatic_type_directive_names()
+        p.add_symlinks(mut known, p.automatic_type_directive_resolutions()) { entry => names[entry.specifier.ix.to_u64()] }
+    }
 
     // Check other dependencies for symlinks
     let previous: [u8] = []
@@ -182,31 +196,23 @@ priv fn OpenProgram.find_symlinks(o: OpenProgram) -> symlinks.KnownSymlinks need
     known
 }
 
-/// The results of the file that is looked at, so that two imports of one name count once, as in Go.
-priv struct SeenResults {
-    priv last_file: Vec<u32> = [] // by the number of the result
-    priv file: u32 = 0
-}
-
-/// The links that the results of one file went through.
-priv fn Program.add_symlinks(p: Program, mut known: symlinks.KnownSymlinks, mut seen: SeenResults, entries: [ResolutionEntry]) {
-    seen.file += 1
+/// The links that the resolutions of one file went through. As in the map of Go, a name with its mode counts once, at its
+/// first place. Two names of one file both count, since the last one decides where a link leads.
+priv fn Program.add_symlinks(p: Program, mut known: symlinks.KnownSymlinks, entries: [ResolutionEntry], name_of: ResolutionEntry -> [u8]) {
+    let seen: core.ByteMap<()> = core.ByteMap.new()
     for entry in entries {
         let .Some(result) = entry.result else { continue }
-        let at = result.to_u64()
-        if at >= seen.last_file.len() {
-            let missing = at + 1 - seen.last_file.len()
-            seen.last_file.reserve(missing)
-            for _ in 0..missing { seen.last_file.push(0) }
-        }
-        if seen.last_file[at] == seen.file { continue }
-        seen.last_file[at] = seen.file
-        p.add_symlink(mut known, result)
+        p.resolver.with_result(result, { r =>
+            if r.original_path().len() > 0 {
+                let key = name_of(entry).to_vec()
+                key.push((entry.mode.value & 0xff).to_u8())
+                if !seen.contains(key) {
+                    seen.insert(key, ())
+                    known.process_resolution(r.original_path(), r.resolved_file_name())
+                }
+            }
+        })
     }
-}
-
-priv fn Program.add_symlink(p: Program, mut known: symlinks.KnownSymlinks, result: std.NonMaxU32) {
-    p.resolver.with_result(result, { r => known.process_resolution(r.original_path(), r.resolved_file_name()) })
 }
 
 priv fn Program.add_symlinks_of_dependencies(p: Program, mut known: symlinks.KnownSymlinks, directory: [u8]) needs { std.os.Libc } {

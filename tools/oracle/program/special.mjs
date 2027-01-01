@@ -49,19 +49,19 @@ const scattered = (source, types) => ({
     },
 });
 
-/// Two such packages in two files. The last file decides where a package leads, so Go never says `b` for `x` and `d` for `y`.
-const scatteredTwice = {
-    name: "links of two packages into four folders",
+/// Two such packages, imported by these names in each file. The last name decides where a package leads. Go goes through a small map in the order of
+/// its entries from a random start, so it never gives some of the pairs.
+const scatteredNames = (...files) => ({
+    name: `links of two packages into four folders, ${json(files)}`,
     files: {
-        [`${cwd}/tsconfig.json`]: json({ compilerOptions: { module: "esnext", moduleResolution: "bundler", types: [] }, files: ["a.ts", "b.ts"] }),
-        [`${cwd}/a.ts`]: 'import "x/a";\nimport "x/b";\nimport "y/c";\n',
-        [`${cwd}/b.ts`]: 'import "x/a";\nimport "y/d";\n',
+        [`${cwd}/tsconfig.json`]: json({ compilerOptions: { module: "esnext", moduleResolution: "bundler", types: [] }, files: files.map((_, i) => `${i}.ts`) }),
+        ...Object.fromEntries(files.map((names, i) => [`${cwd}/${i}.ts`, names.map((name) => `import "${name}";\n`).join("")])),
         ...Object.fromEntries(["x/a", "x/b", "y/c", "y/d"].flatMap((file) => {
             const real = `/store${file.slice(1)}${file.slice(1)}.d.ts`;
             return [[real, "export {};\n"], [`${cwd}/node_modules/${file}.d.ts`, { symlink: real }]];
         })),
     },
-};
+});
 
 /// A library file that is a file of the project, too.
 const library = (name, files, config) => ({ name, files: { ...files, [`${cwd}/tsconfig.json`]: json(config) } });
@@ -123,7 +123,8 @@ export function specialScenarios() {
     })) for (const options of [{}, { preserveSymlinks: false }, { module: "nodenext", moduleResolution: "nodenext" }]) scenarios.push({ name: `links to outputs through ${kind}, ${useSource ? "in an editor, " : ""}${json(options)}`, ...linked(link, options, { useSource }) });
     const imports = ['import "p";\nimport "p/mod";\n', 'import "p/mod";\nimport "p";\n'], references = ["p", "p/mod"];
     for (const source of imports) for (const types of [[], ["p"], ["p/mod"]]) for (const name of ["", ...references]) scenarios.push(scattered(`${name && `/// <reference types="${name}" />\n`}${source}`, types));
-    scenarios.push(scatteredTwice);
+    const twoNames = ["x/a", "x/b", "x/a.js", "y/c", "y/d", "y/c.js"];
+    scenarios.push(scatteredNames(["x/a", "x/b", "y/c"], ["x/a", "y/d"]), scatteredNames(twoNames), scatteredNames(["x/b", "y/c"], twoNames), scatteredNames(["x/a", "x/b", "x/a", "y/c", "y/d", "y/c"]));
     for (const order of casings) for (const useSource of [false, true]) scenarios.push(casing(order, useSource));
     const commonjs = { module: "commonjs" };
     for (const compilerOptions of [commonjs, { ...commonjs, types: ["*"] }, { ...commonjs, types: ["node", "gone"] }]) for (const files of [[`${INFERRED}.ts`, "a.ts"], ["a.ts", `${INFERRED}.ts`], ["a.ts"], undefined]) scenarios.push(inferred({ compilerOptions, files }));
