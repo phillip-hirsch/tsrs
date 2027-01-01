@@ -17,7 +17,7 @@ diagnostics. This file covers what is different in Blood.
 
 ## Commands
 
-`package.blood` pins Blood 0.0.28. A computer with a newer default needs `BLOOD_TOOLCHAIN=0.0.28` in front of each command. Run these in `blood/`:
+`package.blood` pins Blood 0.0.29. A computer with a newer default needs `BLOOD_TOOLCHAIN=0.0.29` in front of each command. Run these in `blood/`:
 
 ```sh
 blood check --all-errors
@@ -89,17 +89,18 @@ The programs in `oracle/` print what the comparisons need: `oracle.parser`, `ora
 Blood's own guide decides: `blood guide` (`style`, `naming`, `traps`, `testing`, `perf`), then `docs/style.md` of the Blood repository. The same answers as Go come first, then
 speed, then style. Before you write a helper, search the standard library: `blood map --sig 'std.*' | rg WORD`.
 
-- Every item, method and field has `pub` or `priv`. A free function, constant or type is `priv` if only its own namespace uses it, even from several files. A method is `pub` if another file calls it, because
-  0.0.28 shows a `priv` one only to its own file.
+- Every item, method and field has `pub` or `priv`. A free function, constant or type is `priv` if only its own namespace uses it, even from several files. A method or constant of a
+  type is `pub` if another file uses it, also if the type is `priv`: Blood shows a `priv` one only to its own file. Other namespaces can hold a value of a `priv` type that a function gives them, but can't write its name. If one needs the name, make
+  the type `pub`. `vfs.FileInfo` and `evaluator.Value` already are, because callers in Go name or take apart what they get.
 - A field is `pub` if another file uses it, or if another namespace writes the struct as a literal or takes it apart in a pattern. One `priv` field closes both, even if it has a default and the literal leaves it out. So all fields
   of an options struct are `pub`. `blood check` refuses such a literal, but not a read from another namespace, so look for reads yourself.
 - No semicolons. `.Some(x)` and not `Option.Some(x)`; if the compiler finds no type, give the `let` one. The full name stays only where there is no `let`, such as a `return` inside a closure.
   A short guard, match arm or argument list stays on one line of up to 120 columns. Comments keep to 120 columns too, and code may be wider where a break reads worse.
 - Go's names stay, in snake_case. A name that repeats its namespace loses that part (`printer.Printer` stays, `PrinterOptions` is `printer.Options`), and `opts` is `options`.
 - No variant is called `None`: say what is absent (`.Unset`, `.Absent`, `.Synthesized`). Sets of flags keep Go's `NodeFlags.None`, which is a constant and not a variant.
-- A function takes at most one `bool`; two or more become an options struct with defaults, so that a call names what it turns on. A private function that has Go's parameters may keep them.
+- A function takes at most one `bool`; two or more become an options struct with defaults, so that a call names what it turns on.
 - A number that may be missing is an `Option`. No number means "none" by itself. Where many are stored and the number is never the largest `u32`, it is an
-  `Option<std.NonMaxU32>`, which is as small as a `u32` (0.0.28 can't derive `Eq` for a struct with one); elsewhere `Option<u32>` or `Option<u64>` is fine.
+  `Option<std.NonMaxU32>`, which is as small as a `u32` (Blood can't compare two of them with `==`, or derive `Eq` for a struct with one); elsewhere `Option<u32>` or `Option<u64>` is fine.
 - A struct of more than 64 bytes isn't `Copy`. Copies of one are visible as `.clone()`.
 - A byte that stands for a character is written as one: `'{'` where a `u8` is expected, and not `0x7b`.
 - Don't write `let _ =` for a result that nobody needs, except at the end of a block or where the lint asks for it. A function whose result no caller reads returns nothing, unless Go's returns it and a later part needs it.
@@ -111,7 +112,7 @@ speed, then style. Before you write a helper, search the standard library: `bloo
 - **Ids have public numbers, and 0 is nil.** `NodeId`, `ListId`, `SymbolId` and the others are places in a vector of words (["Tree"](#tree)), and Go's nil is word 0. Blood's guide would hide the number
   and wrap the id in an `Option`. Here a list of nodes is read as the plain words that it is, and maps use the number as their key, so other namespaces need it. Write `Option<NodeId>` where Go's pointer may be nil, and
   `NodeId.NONE` only where the answer goes back into a word.
-- **Numbers that stay special:** `core.NO_POS` is Go's position -1, the `MISSING_*` of source maps are Go's constants, and `std.u64.MAX` is a real upper limit for "read as much as there is". `spanmap.Place.segment` is -1 before the first segment, as in Go, for speed (below). `MAX_INDENTATION` in the printer is Go's limit, where a text counts as not indented. Two are bounds
+- **Numbers that stay special:** `core.NO_POS` is Go's position -1, the `MISSING_*` of source maps are Go's constants, and `std.u64.MAX` is a real upper limit for "read as much as there is". `MAX_INDENTATION` in the printer is Go's limit, where a text counts as not indented. Two are bounds
   inside one calculation and no missing values: `PathState.lowest_depth` starts above every depth, and the walk of `vfsmatch` counts down from a number that it never gets through. A `core.SyncMap` stores plain
   `u32`, so a missing value is written there as `std.u32.MAX` and read back with `std.NonMaxU32.new`.
 - **Two reserved values in hot tables.** `ast.NO_SLOT` is 255 in tables with one byte for each kind of node, where an `Option<u8>` takes two. `scanner.Glance.UNKNOWN` is two words that
@@ -132,8 +133,15 @@ speed, then style. Before you write a helper, search the standard library: `bloo
   subfolder that keeps the namespace. Here a folder holds one package of Go, so that a file is as easy to find as Go's file of the same name.
 - **Names of Go that the lexicon wouldn't choose** stay if they are part of the port, such as `make_directories` or `get_resolved_module`. `get_` is dropped only from functions that Go doesn't have.
 - **Files above 800 lines** are fine if they have one subject. The longest are `parser/types.blood`, `ast/subtree_facts.blood` and `printer/emit_context.blood`.
-- **Types that are `pub` though only their file names them.** In 0.0.28 the functions and constants of a `priv` type are visible only in the file of the type. If another file of the namespace
-  needs one, the type is `pub`.
+- **Rules of the lint that are off.** `blood-lint.json` can only turn off a rule as a whole. These want to merge, rename or regroup functions that are Go's, and then nobody could compare them with Go side by side:
+  - `forwarding_twin`: Go has `X` beside `XEx`, `XWithDiagnostic` or `XWithOptions`. `Ast.set_loc` stands for Go's `node.Loc = loc`.
+  - `lex_try_parse`: Go's `tryParseX`, `TryParseVersion` and the like.
+  - `trivial_alias`: three names of Go in the printer, such as `emitModuleExportName`, and `ParameterList` do the same here as another function. `Binder.bind` is the form of `bind_inline` that isn't inline, for speed.
+  - `shared_core_fan_in`: one private helper for many functions of Go, such as `EmitContext.new_operation`.
+  - `too_many_params`: the generated `EmitContext.update_method_declaration` takes all parts of the node, as Go's does.
+  - `default_boilerplate`: messages whose name starts with `DEFAULT_`, such as `diagnostics.DEFAULT_LIBRARY`. They are no default values.
+
+  A twin, an alias or a `try_parse` that Go doesn't have is still wrong here, though the lint no longer says so.
 - **Kernel lines** (`// Kernel:`, `// Reference:` and `// Test:`) go at the top of a file whose hand-tuned code replaces a slow version that is still there to compare with. They name that version and the test that compares them by its title, so change
   all of them together.
 
@@ -141,21 +149,19 @@ speed, then style. Before you write a helper, search the standard library: `bloo
 
 Each was tried and measured in instructions, and `Loaded.redirect` in memory. Leave the longer form, or measure again with a newer Blood. A small change in one file can also change what the compiler puts inline in another
 file. So look at the machine code of the slower function before you blame a line. And the time of a short loop can change by up to a third with about the same instructions when other
-code in the program changes. The cause is not known. That is why instructions decide, and not time.
+code in the program changes. In the one case that we followed, the processor read a value back right after storing it. It guesses by the address of the code whether it has to wait, and a wrong guess
+throws the work away ([Speed](#speed)). That is why instructions decide, and not time. The numbers are from 0.0.29, if a row says nothing else.
 
 | Where | The form that would be usual | Cost |
 | --- | --- | --- |
-| `end_of_ascii` in `ast/position_map.blood` | `std.bytes.find_non_ascii` | 3.2 times on Cyrillic text |
-| `core.utf16_len` | `std.bytes.find_non_ascii` | +1.2% on source maps |
-| `Ast.deep_clone`, the loop over slots | `copy_words` | +1.2% on JSDoc |
-| `Ast.find_child_node` | `reverse` and `append_move` | +2.9% on a walk over the whole tree |
-| `sourcemap.first_from` | `std.slice.partition_point` | +5.7% on mapped positions |
-| `printer.State.EMPTY` | `State {}` | up to +0.33% in every row of the printer |
+| `end_of_ascii` in `ast/position_map.blood` | `std.bytes.find_non_ascii` | 2.4 times on Cyrillic text |
+| `core.utf16_len` | `std.bytes.find_non_ascii` | up to +2.0% on source maps |
+| `sourcemap.first_from` | `std.slice.partition_point` | +1.6% to +7.0% on mapped positions |
+| `printer.State.EMPTY` | `State {}` | +0.1% to +0.7% in every row of the printer |
 | `tspath.is_normalized_slashes_relative_path` | `find_byte_opt` | up to +0.67% in the resolver |
-| `tsoptions.find_name` | `std.slice.binary_search_by` | +1.8% on command lines |
+| `tsoptions.find_name` | `std.slice.binary_search_by` | +1.9% on command lines |
 | `program.Loaded.redirect` | `Outcome.Redirected(u32)` | +1% memory for a program of 3,000 files |
-| `spanmap.Place.segment`, -1 before the first segment | an enum with `Inside`, `After` and `BeforeAll`, or an `Option` | +0.6% to +1.9% on spans. The enum took 12% more time than this form, and 19% more than the code before this rule, which the form here trails by 6% |
-| `jsnum.is_canonical` and `sourcemap/mapping_url.blood` | `is_empty()` for `len() == 0`, in both | +0.37% in `oracle.sourcemap bench evaluate`; the functions around them are inlined in another way |
+| `spanmap.Place`, with an `Option` and a `bool` | an enum with `Inside`, `After` and `BeforeAll` | 12% more time on spans, with 1.3% fewer instructions |
 
 ## Tree
 
@@ -184,7 +190,7 @@ code in the program changes. The cause is not known. That is why instructions de
 
 - Go's scanner calls the parser back on an error. Here it queues errors, and the parser calls `report_scan_errors`
   after each scan, which keeps Go's order.
-- The parser passes itself as `mut` to function values, as Go does. Blood 0.0.28 rejects that for a struct with a `[u8]`
+- The parser passes itself as `mut` to function values, as Go does. Blood 0.0.29 rejects that for a struct with a `[u8]`
   field, whose bytes the function could write. It also rejects a read-only `view [u8]` field, which is a bug
   (anomalyco/blood issue 244). So the scanner has no text: each of its functions that reads one gets it as the argument `src`.
   The parser passes `p.ast.padded_source(p.file_text)`, the text in the tree and `core.PADDING` after it. A text is in memory once.
@@ -219,7 +225,7 @@ code in the program changes. The cause is not known. That is why instructions de
 - A view of one field can't be passed to a method of the whole parser that writes the field. It can be passed to a method of another field:
   `take_nodes` passes a view of `p.node_stack` to `p.ast`.
 - Parameters can't be reassigned. Go's functions that change one start with a local of another name here, such as `let at = pos`.
-- A public function takes at most one `bool`. Where Go has more, they are fields of an options struct with defaults, such as `parser.ModifierOptions`.
+- A function takes at most one `bool`. Where Go has more, they are fields of an options struct with defaults, such as `parser.ModifierOptions`.
 
 ## Symbols and flow nodes
 
@@ -755,10 +761,17 @@ A file through a mapper that answers at once, Rust / Blood. Medians of 7 runs th
 ## Speed
 
 - Compare with `blood build oracle.binder.main --release --lto full` and `cargo build --release --example binder_oracle -p tsrs_binder`.
-- For PGO build with `--pgo generate=DIR`, run it, merge with `xcrun llvm-profdata merge`, and build with `--pgo use=FILE`. Blood 0.0.28 writes the
+- For PGO build with `--pgo generate=DIR`, run it, merge with `xcrun llvm-profdata merge`, and build with `--pgo use=FILE`. Blood 0.0.29 writes the
   format of Apple's `llvm-profdata`; the Rust toolchain needs that of LLVM 23.
 - A small function that is called for each node pays for its frame and its checks. What helped: `@inline(always)` on accessors, `@cold` on the rare
   branch, one slice for several words of a node, and `@overflow(wrap)` where a bounds check follows anyway.
+- A new version of Blood can choose other functions to put inline. With 0.0.29, `MappingsDecoder.decode_long` and `Parser.with_jsdoc` were no longer inline, and that cost 7% to 9% and 0.8% until each said so itself. Compare the
+  functions of two builds with `--symbols` to find such a case.
+- Several `push` in a row to a list in a field each wait for the length that the one before stored. `sourcemap.Generator` collects the characters of a mapping in a number and pushes them together, which takes 28%
+  less time on a file with one line.
+- A large value that is stored and read back at once, such as an `Option` that a function returns and the caller takes apart, can cost a wrong guess of the processor each time. `evaluate` of plain expressions took a third more
+  time with 0.0.28 in one of twelve builds that differed only in unused code. With 0.0.29 all twelve took the same time. `xcrun xctrace` shows it with the template "CPU Counters" in the mode `discarded_sampling`, as
+  `discarded_memory`.
 - A `match` on the kind before other branches helps the processor to predict those. The generated `for_each_child` has one arm for the kinds with the
   same children, and a walk over a shared tree takes 35% less time with it than with a loop over a table of slots.
 - A program that parses many times in one process gets used memory back from the allocator, which then has to clear all that `Ast.reserve` asks for. The repeated rounds
@@ -767,28 +780,29 @@ A file through a mapper that answers at once, Rust / Blood. Medians of 7 runs th
 - `load` with one round is what a user gets: each thread reads its files into its tree. All other modes read the files first and keep them,
   so the text is in memory twice.
 
-## Limits of Blood 0.0.28
+## Limits of Blood 0.0.29
 
-- A method that takes `mut p` can get a view of a field of `p` only if it never writes that field. Else use a loop over indexes.
+- A method that takes `mut p` can get a view of a field of `p` only if it never writes that field, also not through another method. Else use a loop over indexes.
 - A function with `@inline` can call its callback in one place only, and `@overflow(wrap)` on it must match the caller. `for_each_child` is
   therefore no `@inline` function.
-- The length of an array must be written as a number.
+- The length of an array must be written as a number, in the type and in `[x; n]`.
 - A type that goes into `std.sync.Shared` must not say `linear struct`, even if it is linear by its fields.
-- `std.sync.Mutex.with` can't lend what is inside to the closure of a caller. Take a `Shared` out and lend that.
-- A `?` or `fail` in a closure for `std.sync.Mutex.with` leaves the function around it, and the lock is released. `std.sync.Shared.with` has no `fails`: write `unwrap(Shared.with(.., { h => try h.f() }))?`.
-- A function that lends a view to a closure and returns its result `R` needs `R: std.Storable`.
+- A function with a generic result `R` can lend what is inside a `std.sync.Mutex` to the closure of its caller only with the bound `R: std.Storable`. The lock is held while the closure runs, so for longer work take a
+  `Shared` out and lend that.
+- A function with a generic result `R` also needs `R: std.Storable` if it calls the closure of its caller inside two nested closures, as `Program.open` does. One closure, or a result that isn't generic, needs no bound.
+- A `?` or `fail` in a closure for `std.sync.Mutex.with` leaves the function around it, and the lock is released. `std.sync.Shared.with` has no `fails`: write `Shared.with(.., { h => try h.f() })?`.
 - There is no lock for many readers and no cell that is written once. A thread that reads shared things often keeps its own handles, as `ResultReader` does.
-- `std.hash.wyhash` reads 8 bytes in each step. `core.hash_bytes` reads 48 in three lanes and takes less than half the time on a path.
-- A struct with a `[u8]` or `view [u8]` field can't be passed on as `mut` ("Where the shape differs from Go").
-- A view from `std.json.DocNode` borrows the local it was read from, so a helper can't return a list of them.
-- `std.sys.spawn_io` hides the process id and can't take a directory, wait for several pipes at once or keep the pipes from other children. `contentmapper/process.blood` calls `std.sys.ProcSys` for that reason.
-- `let x = if c { a.big } else { b.big }` and a `match` whose arms are lists copy the whole list, also deep in a tree. Return a view from a function (`made_by` in `program/files_parser.blood`), or index inside each arm. Find such copies with
-  `blood profile NAMESPACE.main --release --alloc -- ARGS`.
-- `f(g(x).list)`, where `g` returns a view of a struct, copies the list with all that is in it before `f` borrows it. Give the view a name with its type first: `let v: view T = g(x);`, then `f(v.list)`. For the lists of a file (`Ast.lists_of`)
-  this cost more than all other work on a file with type references.
-- `std.bytes.Bytes.from_vec` forgets the spare room of a vector. `resize_u8` first and `truncate` afterwards.
-- A local closure can't capture anything. Write a function, or pass the closure straight into the call.
-- A `str` constant is static, and so is a `Vec<u8>` made with `std.bytes.of_str` up to about 600 kB. A long `b"..."` compiles in quadratic time.
-- Some views pass `blood check` and fail in `blood build`. Build once before you go on.
+- `std.hash.wyhash` reads 8 bytes in each step. `core.hash_bytes` reads 48 in three lanes and takes half the time on a path.
+- A struct with a slice field, such as `[u8]` or `view [u8]`, can't be passed as `mut` to a function value, a closure or a method of a trait ("Where the shape differs from Go"). A plain function takes it.
+- A node that was read from a `std.json.DocNode` borrows the local it was read from. So a helper can return the children of its argument, but nothing from further down.
+- `std.sys.spawn_io` gives no descriptors, so a thread can't wait for the output of a child and for a pipe of its own at the same time. `contentmapper/process.blood` calls `std.sys.ProcSys` for that reason.
+- `let x = if c { a.big } else { b.big }` and a `match` whose arms are lists copy the whole list, also deep in a tree, and so does such an `if` as an argument. Give `x` the type of a view, return a view from a function
+  (`made_by` in `program/files_parser.blood`), or index inside each arm. Find such copies with `blood profile NAMESPACE.main --release --alloc -- ARGS`.
+- `g(y).big`, where `g` returns a view of a struct, copies `big` with all that is in it if the receiver or an argument of `g` is a local variable, a `bool` or a value made in the call. That goes for `f(g(y).list)`,
+  `for x in g(y).list` and `let x = g(y).list`, and for a struct such as `core.CompilerOptions` too. Give the `let` a type, `let x: view T = g(y).big`, or give the view a name first: `let v: view T = g(y)`, then `f(v.big)`. The
+  loader copied all compiler options for each name that it resolved.
+- A closure in a `let` can't capture anything. Write a function, or pass the closure straight into the call.
+- A constant of type `str` or `[u8]` is static, and so is a `Vec<u8>` made with `std.bytes.of_str` up to about 1 MB. A long `b"..."` that becomes a `Vec<u8>` compiles in quadratic time.
+- Some views pass `blood check` and fail in `blood build`, such as a struct with a `view [u8]` field that a generic function passes on as `mut`. Build once before you go on.
 - A name has at most 128 bytes, so the names of long diagnostics are cut and end in their code.
-- The namespace `compiler` is taken.
+- The namespace `compiler`, and all below it, belongs to Blood: a file in it can't use the private fields of its own types.
