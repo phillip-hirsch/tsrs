@@ -19,6 +19,18 @@ priv struct TokenKey {
     end: u32
 }
 
+/// The file that is asked about, with its text, which nearly all of the functions read.
+@derive(Copy)
+priv struct OpenFile {
+    files: view ast.ForestReader
+    root: ast.NodeId
+    source: [u8]
+}
+
+pub fn OpenFile.new(files: ast.ForestReader, root: ast.NodeId) -> OpenFile { OpenFile { files, root, source: files.source(files.file(root)) } }
+
+pub fn OpenFile.info(at: OpenFile) -> view ast.FileInfo { at.files.file(at.root) }
+
 /// A token that the scanner is at. `start` is where its white space and comments start.
 @derive(Copy)
 priv struct Token {
@@ -29,8 +41,8 @@ priv struct Token {
 }
 
 /// The token that `s` is at. In the text of a JSX element `<<` is two tokens.
-priv fn navigation_token<S: ast.TreeStore>(mut s: scanner.FileScanner, a: ast.Ast<S>, file: ast.NodeId, in_jsx: bool) -> Token {
-    if in_jsx && s.scanner.token() == .LessThanLessThanToken { let _ = s.scanner.re_scan_jsx_token(a.padded_source_of(a.file(file)), true) }
+priv fn navigation_token(mut s: scanner.FileScanner, at: OpenFile, in_jsx: bool) -> Token {
+    if in_jsx && s.scanner.token() == .LessThanLessThanToken { let _ = s.scanner.re_scan_jsx_token(at.files.as_ast().padded_source_of(at.info()), true) }
     token_of(s)
 }
 
@@ -47,21 +59,23 @@ pub fn Navigator.reset(mut n: Navigator) {
 }
 
 /// Go `Node.JSDoc`.
-pub fn Navigator.jsdoc_of(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, node: ast.NodeId) -> ast.Nodes {
-    if own.with_forest(files).flags(node) & ast.NodeFlags.HasJSDoc == 0 { return ast.Nodes.EMPTY }
-    n.parser.jsdoc_of_shared(mut own, files, file, node)
+pub fn Navigator.jsdoc_of(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, node: ast.NodeId) -> ast.Nodes { n.comments_of(mut own, OpenFile.new(files, file), node) }
+
+@inline(always)
+pub fn Navigator.comments_of(mut n: Navigator, mut own: ast.Ast, at: OpenFile, node: ast.NodeId) -> ast.Nodes {
+    if own.with_forest(at.files).flags(node) & ast.NodeFlags.HasJSDoc == 0 { return ast.Nodes.EMPTY }
+    n.parser.jsdoc_of_shared(mut own, at.files, at.root, node)
 }
 
 /// Go `SourceFile.GetOrCreateToken`.
-pub fn Navigator.get_or_create_token(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, parent: ast.NodeId, token: Token) -> ast.NodeId {
+pub fn Navigator.get_or_create_token(mut n: Navigator, mut own: ast.Ast, at: OpenFile, parent: ast.NodeId, token: Token) -> ast.NodeId {
     let key = TokenKey { parent: parent.ix, pos: token.start, end: token.end }
     if n.tokens.lookup(key) is .Some(found) {
         assert(own.kind(found) == token.kind) // Go: Token cache mismatch
         return found
     }
-    assert(own.with_forest(files).flags(parent) & ast.NodeFlags.Reparsed == 0) // Go: Cannot create token from reparsed node
-    let trees = files.as_ast()
-    let node = create_token(mut own, trees.source(trees.file(file))[token.start.to_u64()..token.end.to_u64()], token)
+    assert(own.with_forest(at.files).flags(parent) & ast.NodeFlags.Reparsed == 0) // Go: Cannot create token from reparsed node
+    let node = create_token(mut own, at.source[token.start.to_u64()..token.end.to_u64()], token)
     own.set_loc(node, core.new_text_range(token.start, token.end))
     own.set_parent(node, .Some(parent))
     n.tokens.insert(key, node)
@@ -88,21 +102,24 @@ priv fn create_token(mut own: ast.Ast, source: [u8], token: Token) -> ast.NodeId
 
 /// Go `GetStartOfNode` and `scanner.GetTokenPosOfNode`.
 pub fn Navigator.get_start_of_node(mut n: Navigator, mut own: ast.Ast, files: ast.ForestReader, file: ast.NodeId, node: ast.NodeId, include_jsdoc: bool) -> u32 {
-    let a = own.with_forest(files)
-    let (kind, flags) = (a.kind(node), a.flags(node))
-    if a.node_is_missing(node) { return a.pos(node) }
-    let source = a.source(a.file(file))
+    n.start_of(mut own, OpenFile.new(files, file), node, include_jsdoc)
+}
+
+/// Never before the `pos` of the node.
+pub fn Navigator.start_of(mut n: Navigator, mut own: ast.Ast, at: OpenFile, node: ast.NodeId, include_jsdoc: bool) -> u32 {
+    let a = own.with_forest(at.files)
+    let (kind, flags, pos) = (a.kind(node), a.flags(node), a.pos(node))
+    if a.node_is_missing(node) { return pos }
     // JsxText cannot actually contain comments, even though the scanner will think it sees comments
-    if ast.is_jsdoc_node_kind(kind) || kind == .JsxText { return scanner.skip_trivia_ex(source, a.pos(node), .{ stop_at_comments: true }) }
+    if ast.is_jsdoc_node_kind(kind) || kind == .JsxText { return scanner.skip_trivia_ex(at.source, pos, .{ stop_at_comments: true }) }
     if include_jsdoc && flags & ast.NodeFlags.HasJSDoc != 0 {
-        let comments = n.jsdoc_of(mut own, files, file, node)
+        let comments = n.comments_of(mut own, at, node)
         if !comments.is_empty() {
-            let first = own.with_forest(files).at(comments, 0)
-            return n.get_start_of_node(mut own, files, file, first, false)
+            let first = own.with_forest(at.files).at(comments, 0)
+            return n.start_of(mut own, at, first, false)
         }
     }
-    let a = own.with_forest(files)
-    scanner.skip_trivia_ex(a.source(a.file(file)), a.pos(node), .{ in_jsdoc: flags & ast.NodeFlags.JSDoc != 0 })
+    scanner.skip_trivia_ex(at.source, pos, .{ in_jsdoc: flags & ast.NodeFlags.JSDoc != 0 })
 }
 
 @inline(always)

@@ -1,9 +1,12 @@
 namespace pseudochecker
 
-priv fn type_node_could_refer_to_undefined<S: ast.TreeStore>(a: ast.Ast<S>, type_node: ast.NodeId) -> bool {
-    let node = type_node
-    while a.kind(node) == .ParenthesizedType { node = a.parenthesized_type_node_type(node) }
-    match a.kind(node) {
+priv const NEVER: u8 = 0
+priv const MAYBE: u8 = 1
+priv const AS_ITS_PARTS: u8 = 2
+
+/// Whether a type node of a kind could refer to `undefined`.
+priv const REFERS_TO_UNDEFINED: [u8; 512] = ast.kind_table(NEVER, { kind =>
+    match kind {
         // these types require symbolic/type resolution to know if they definitely do or do not refer to `undefined`, so might (or definitely do)
         .TypeReference
         | .IndexedAccessType
@@ -17,31 +20,47 @@ priv fn type_node_could_refer_to_undefined<S: ast.TreeStore>(a: ast.Ast<S>, type
         | .TypeOperator
         // suspect - always refers to `never` or `boolean`, depending on kind - considered possibly-`undefined` referencing for strada compat
         | .TypePredicate
-        | .UndefinedKeyword => true
+        | .UndefinedKeyword => MAYBE
+        .ParenthesizedType | .IntersectionType | .UnionType => AS_ITS_PARTS
+        _ => NEVER // all other keywords, literal types, function-y types, array/tuple types, type literals, template types, this types
+    }
+})
+
+@inline(always)
+priv fn type_node_could_refer_to_undefined<S: ast.TreeStore>(a: ast.Ast<S>, type_node: ast.NodeId) -> bool {
+    let answer = REFERS_TO_UNDEFINED[a.kind_number(type_node)]
+    if answer == AS_ITS_PARTS { parts_could_refer_to_undefined(a, type_node) } else { answer == MAYBE }
+}
+
+priv fn parts_could_refer_to_undefined<S: ast.TreeStore>(a: ast.Ast<S>, type_node: ast.NodeId) -> bool {
+    match a.kind(type_node) {
+        .ParenthesizedType => type_node_could_refer_to_undefined(a, a.parenthesized_type_node_type(type_node))
         .IntersectionType => {
-            for ix in a.view_list(a.intersection_type_node_types(node)) { if !type_node_could_refer_to_undefined(a, ast.NodeId { ix }) { return false } }
+            for ix in a.view_list(a.intersection_type_node_types(type_node)) { if !type_node_could_refer_to_undefined(a, ast.NodeId { ix }) { return false } }
             true
         }
         .UnionType => {
-            for ix in a.view_list(a.union_type_node_types(node)) { if type_node_could_refer_to_undefined(a, ast.NodeId { ix }) { return true } }
+            for ix in a.view_list(a.union_type_node_types(type_node)) { if type_node_could_refer_to_undefined(a, ast.NodeId { ix }) { return true } }
             false
         }
-        _ => false // all other keywords, literal types, function-y types, array/tuple types, type literals, template types, this types
+        _ => core.unreachable()
     }
 }
 
 /// see this as the inverse of `canAddUndefined` in `expressionToTypeNode` in strada
+@inline(always)
 pub fn PseudoChecker.could_already_refer_to_undefined_type<S: ast.TreeStore>(ch: PseudoChecker, a: ast.Ast<S>, t: Type) -> bool {
     match t {
         .NoResult(_) | .Inferred(_) | .Undefined => true
-        .MaybeConstLocation(m) => ch.could_already_refer_to_undefined_type(a, m.regular_type()) // if we're even asking this question, it's not a `const` location
         .Direct(node) => type_node_could_refer_to_undefined(a, node)
-        .Union(types) => {
-            for part in types.of(ch.parts.types) { if ch.could_already_refer_to_undefined_type(a, part) { return true } }
-            false
-        }
-        _ => false
+        .Union(types) => ch.could_union_refer_to_undefined_type(a, types)
+        _ => false // also a location that may be `const`: if we're even asking this question, it isn't, and its regular type is a keyword
     }
+}
+
+priv fn PseudoChecker.could_union_refer_to_undefined_type<S: ast.TreeStore>(ch: PseudoChecker, a: ast.Ast<S>, types: ast.Run) -> bool {
+    for part in types.of(ch.parts.types) { if ch.could_already_refer_to_undefined_type(a, part) { return true } }
+    false
 }
 
 /// If the type doesn't already contain `| undefined` or a direct/inferred type that may contain `undefined`, add `| undefined`.
@@ -76,7 +95,7 @@ priv fn has_required_after<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId, pa
 
 pub fn PseudoChecker.type_from_parameter<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, node: ast.NodeId) -> Type {
     let parent = a.up(node)
-    if a.kind(parent) == .SetAccessor { return ch.get_type_of_accessor(a, parent) }
+    if a.kind(parent) == .SetAccessor { return ch.type_from_accessor(a, parent) }
     // Fast path: no initializer means we never need parameter position info.
     if a.parameter_declaration_initializer(node).is_none() { return if a.parameter_declaration_type(node) is .Some(t) { .Direct(t) } else { .NoResult(node) } }
     ch.type_from_parameter_worker(a, node, has_required_after(a, node, a.parameters(parent)))
@@ -84,7 +103,7 @@ pub fn PseudoChecker.type_from_parameter<S: ast.TreeStore>(mut ch: PseudoChecker
 
 priv fn PseudoChecker.type_from_parameter_worker<S: ast.TreeStore>(mut ch: PseudoChecker, a: ast.Ast<S>, node: ast.NodeId, has_required_after: bool) -> Type {
     let parent = a.up(node)
-    if a.kind(parent) == .SetAccessor { return ch.get_type_of_accessor(a, parent) }
+    if a.kind(parent) == .SetAccessor { return ch.type_from_accessor(a, parent) }
     let initializer = a.parameter_declaration_initializer(node)
     if a.parameter_declaration_type(node) is .Some(declared_type) {
         // When the parameter has an initializer and strict null checks are enabled,
@@ -93,8 +112,8 @@ priv fn PseudoChecker.type_from_parameter_worker<S: ast.TreeStore>(mut ch: Pseud
         if ch.strict_null_checks && initializer.is_some() && has_required_after { return ch.add_undefined_if_definitely_required(a, .Direct(declared_type)) }
         return .Direct(declared_type)
     }
-    if initializer is .Some(expression) && a.is_identifier(a.parameter_declaration_name(node)) && !is_contextually_typed(a, node) {
-        let t = ch.get_type_of_expression(a, expression)
+    if initializer is .Some(expression) && a.is_identifier(a.parameter_declaration_name(node)) && !ch.is_in_typed_context(a, parent) {
+        let t = ch.type_from_expression(a, expression)
         if t is .Inferred(inferred) && inferred.error_nodes.count == 0 { t = ch.new_inferred_with_error(inferred.expression, node) } // Move error up to the parameter
         // if there is a non-optional parameter after this one, a `| undefined` will need to explicitly be emitted on this parameter, if it's not already there
         return if ch.strict_null_checks && has_required_after { ch.add_undefined_if_definitely_required(a, t) } else { t }
