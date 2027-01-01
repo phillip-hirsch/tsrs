@@ -90,7 +90,8 @@ Blood's own guide decides: `blood guide` (`style`, `naming`, `traps`, `testing`,
 speed, then style. Before you write a helper, search the standard library: `blood map --sig 'std.*' | rg WORD`.
 
 - Every item, method and field has `pub` or `priv`. A free function, constant or type is `priv` if only its own namespace uses it, even from several files. A method or constant of a
-  type is `pub` if another file uses it, also if the type is `priv`: Blood shows a `priv` one only to its own file.
+  type is `pub` if another file uses it, also if the type is `priv`: Blood shows a `priv` one only to its own file. Other namespaces can hold a value of a `priv` type that a function gives them, but can't write its name. If one needs the name, make
+  the type `pub`. `vfs.FileInfo` and `evaluator.Value` already are, because callers in Go name or take apart what they get.
 - A field is `pub` if another file uses it, or if another namespace writes the struct as a literal or takes it apart in a pattern. One `priv` field closes both, even if it has a default and the literal leaves it out. So all fields
   of an options struct are `pub`. `blood check` refuses such a literal, but not a read from another namespace, so look for reads yourself.
 - No semicolons. `.Some(x)` and not `Option.Some(x)`; if the compiler finds no type, give the `let` one. The full name stays only where there is no `let`, such as a `return` inside a closure.
@@ -111,7 +112,7 @@ speed, then style. Before you write a helper, search the standard library: `bloo
 - **Ids have public numbers, and 0 is nil.** `NodeId`, `ListId`, `SymbolId` and the others are places in a vector of words (["Tree"](#tree)), and Go's nil is word 0. Blood's guide would hide the number
   and wrap the id in an `Option`. Here a list of nodes is read as the plain words that it is, and maps use the number as their key, so other namespaces need it. Write `Option<NodeId>` where Go's pointer may be nil, and
   `NodeId.NONE` only where the answer goes back into a word.
-- **Numbers that stay special:** `core.NO_POS` is Go's position -1, the `MISSING_*` of source maps are Go's constants, and `std.u64.MAX` is a real upper limit for "read as much as there is". `spanmap.Place.segment` is -1 before the first segment, as in Go, for speed (below). `MAX_INDENTATION` in the printer is Go's limit, where a text counts as not indented. Two are bounds
+- **Numbers that stay special:** `core.NO_POS` is Go's position -1, the `MISSING_*` of source maps are Go's constants, and `std.u64.MAX` is a real upper limit for "read as much as there is". `MAX_INDENTATION` in the printer is Go's limit, where a text counts as not indented. Two are bounds
   inside one calculation and no missing values: `PathState.lowest_depth` starts above every depth, and the walk of `vfsmatch` counts down from a number that it never gets through. A `core.SyncMap` stores plain
   `u32`, so a missing value is written there as `std.u32.MAX` and read back with `std.NonMaxU32.new`.
 - **Two reserved values in hot tables.** `ast.NO_SLOT` is 255 in tables with one byte for each kind of node, where an `Option<u8>` takes two. `scanner.Glance.UNKNOWN` is two words that
@@ -160,7 +161,7 @@ throws the work away ([Speed](#speed)). That is why instructions decide, and not
 | `tspath.is_normalized_slashes_relative_path` | `find_byte_opt` | up to +0.67% in the resolver |
 | `tsoptions.find_name` | `std.slice.binary_search_by` | +1.9% on command lines |
 | `program.Loaded.redirect` | `Outcome.Redirected(u32)` | +1% memory for a program of 3,000 files |
-| `spanmap.Place.segment`, -1 before the first segment | an enum with `Inside`, `After` and `BeforeAll`, or an `Option` | +0.3% and 12% more time for the enum. The `Option` was +0.6% to +1.9% with 0.0.28 and not tried again |
+| `spanmap.Place`, with an `Option` and a `bool` | an enum with `Inside`, `After` and `BeforeAll` | +0.3% and 12% more time on spans |
 
 ## Tree
 
