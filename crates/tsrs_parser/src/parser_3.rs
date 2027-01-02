@@ -167,7 +167,7 @@ impl Parser {
                 let rest = self.scanner.bytes_after_token();
                 if rest.starts_with(b") =>") || rest.starts_with(b"):") || rest.starts_with(b") {")
                 {
-                    self.take_scanner_token();
+                    self.sync_token();
                     return Tristate::True;
                 }
             }
@@ -178,7 +178,7 @@ impl Parser {
                     Some(b'(' | b'!' | b'"' | b'\'' | b'`' | b'0'..=b'9')
                 )
             {
-                self.take_scanner_token();
+                self.sync_token();
                 return Tristate::False;
             }
             let state = self.mark();
@@ -1958,7 +1958,7 @@ impl Parser {
             .byte_after_token()
             .is_some_and(|b| scanner::is_ascii_identifier_start(b) || b == b'[')
         {
-            self.take_scanner_token();
+            self.sync_token();
             return true;
         }
         self.look_ahead(Parser::next_token_is_identifier_or_keyword_or_open_bracket_or_template)
@@ -2854,7 +2854,7 @@ impl Parser {
                     || self.look_ahead(Parser::scan_type_member_start)
             }
         };
-        self.take_scanner_token();
+        self.sync_token();
         result
     }
 
@@ -2913,7 +2913,7 @@ impl Parser {
                     || self.look_ahead(Parser::scan_class_member_start)
             }
         };
-        self.take_scanner_token();
+        self.sync_token();
         result
     }
 
@@ -3072,27 +3072,35 @@ impl Parser {
 
     pub(crate) fn is_start_of_declaration(&mut self) -> bool {
         // Skip the lookahead when the current token, or the byte that starts the next one, decides it.
-        let decided = match self.token {
+        match self.token {
             Kind::VarKeyword
             | Kind::LetKeyword
             | Kind::ConstKeyword
             | Kind::FunctionKeyword
             | Kind::ClassKeyword
-            | Kind::EnumKeyword => true,
+            | Kind::EnumKeyword => {
+                self.sync_token();
+                return true;
+            }
             // A string, `{`, or any identifier or keyword.
-            Kind::ImportKeyword => self.scanner.byte_after_token_and_space().is_some_and(|b| {
-                scanner::is_ascii_identifier_start(b) || matches!(b, b'"' | b'\'' | b'{')
-            }),
+            Kind::ImportKeyword
+                if self.scanner.byte_after_token_and_space().is_some_and(|b| {
+                    scanner::is_ascii_identifier_start(b) || matches!(b, b'"' | b'\'' | b'{')
+                }) =>
+            {
+                self.sync_token();
+                return true;
+            }
             // An identifier on the same line; no keyword starts with these.
-            Kind::InterfaceKeyword | Kind::TypeKeyword => self
-                .scanner
-                .byte_after_token_and_space()
-                .is_some_and(|b| scanner::is_ascii_identifier_start(b) && !b.is_ascii_lowercase()),
-            _ => false,
-        };
-        if decided {
-            self.take_scanner_token();
-            return true;
+            Kind::InterfaceKeyword | Kind::TypeKeyword
+                if self.scanner.byte_after_token_and_space().is_some_and(|b| {
+                    scanner::is_ascii_identifier_start(b) && !b.is_ascii_lowercase()
+                }) =>
+            {
+                self.sync_token();
+                return true;
+            }
+            _ => {}
         }
         self.look_ahead(Parser::scan_start_of_declaration)
     }
@@ -3481,7 +3489,7 @@ impl Parser {
             .byte_after_token_and_space()
             .is_some_and(|b| b != b'u' && scanner::is_ascii_identifier_start(b) || b == b'(')
         {
-            self.take_scanner_token();
+            self.sync_token();
             return false;
         }
         self.look_ahead(Parser::next_is_using_keyword_then_binding_identifier_or_start_of_object_destructuring_on_same_line)

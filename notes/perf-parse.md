@@ -119,7 +119,7 @@ the next source byte; these now answer without the snapshot and fall back to Go'
 - `parse_statement_list_element`: `export` was accepted by `is_list_element`, so its lookahead is not repeated.
 
 Each of Go's lookaheads also sets the parser's token to the scanner's when it rewinds. The two differ after a JSX
-fragment without a closing tag, so a shortcut must call `take_scanner_token` where Go rewinds
+fragment without a closing tag, so a shortcut must call `sync_token` where Go rewinds
 (`testdata/regressions/jsx-fragment-stale-token`).
 
 Two passes without effect are gone: `finish_leaf_node` skips `overrideParentInImmediateChildren` for names, tokens and
