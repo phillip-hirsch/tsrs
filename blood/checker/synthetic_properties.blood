@@ -32,21 +32,25 @@ pub fn Checker.get_union_or_intersection_property(
     name: ast.Name,
     skip_object_function_property_augment: bool,
 ) -> ast.SymbolId {
-    let without_augment = c.at(p).table_get(c.property_cache_without_augment(t), name)
-    if skip_object_function_property_augment {
-        if without_augment != ast.SymbolId.NONE { return without_augment }
-    } else {
-        let known = c.at(p).table_get(c.property_cache(t), name)
-        if known != ast.SymbolId.NONE { return known }
+    if !skip_object_function_property_augment {
+        let without_augment = c.at(p).table_get(c.property_cache_without_augment(t), name)
         // Complete non-augmented properties are also valid for augmented
         // lookup. Share the entry instead of retaining it in both tables.
-        let is_complete = c.at(p).symbol_check_flags(without_augment) & ast.CheckFlags.Partial == 0
-        if without_augment != ast.SymbolId.NONE && is_complete { return without_augment }
+        if without_augment != ast.SymbolId.NONE && c.at(p).symbol_check_flags(without_augment) & ast.CheckFlags.Partial == 0 {
+            let known = c.at(p).table_get(c.property_cache(t), name)
+            return if known != ast.SymbolId.NONE { known } else { without_augment }
+        }
     }
+    let table = c.property_cache_table(t, skip_object_function_property_augment)
+    let place = c.own.table_place(p.files, table, name)
+    if place.symbol != ast.SymbolId.NONE { return place.symbol }
+    let count = c.own.table_len(table)
     let prop = c.create_union_or_intersection_property(p, t, name, skip_object_function_property_augment)
     if prop != ast.SymbolId.NONE {
-        let table = c.property_cache_table(t, skip_object_function_property_augment)
-        c.own.table_set_shared(p.files, table, name, prop)
+        // The place is right as long as the search for the property found no other ones of this type.
+        if c.own.table_len(table) == count {
+            c.own.set_place_shared(p.files, table, place, name, prop)
+        } else { c.own.table_set_shared(p.files, table, name, prop) }
     }
     prop
 }
@@ -71,6 +75,10 @@ priv struct FoundProperties {
     priv optional_flag: u32
     priv synthetic_flag: u32 = ast.CheckFlags.SyntheticMethod
     priv merged_instantiations: bool = false
+    // What the constituent before this one gave. The same again changes nothing, as for the literals of a union, which all
+    // have the same apparent type.
+    priv last_type: TypeId
+    priv last_prop: ast.SymbolId = ast.SymbolId.NONE
 }
 
 /// A list of ids from `start` to the end of `Checker.scratch`, each once.
@@ -128,6 +136,7 @@ priv fn Checker.combine_properties(
         containing_type,
         is_union,
         props: StackSet.new(start),
+        last_type: c.never_type,
         // Flags we want to propagate to the result if they exist in all source symbols
         check_flags: if is_union { 0 } else { ast.CheckFlags.Readonly },
         optional_flag: if is_union { 0 } else { ast.SymbolFlags.Optional },
@@ -169,14 +178,18 @@ priv fn Checker.find_property_in_constituent(
     skip_object_function_property_augment: bool,
 ) {
     let t = current
-    let known = c.get_value_member_of_resolved_object_type(p, current, name, skip_object_function_property_augment)
-    let prop = known ?? ast.SymbolId.NONE
-    if known.is_none() {
+    let (flags, object_flags) = c.both_flags(current)
+    if flags & TypeFlags.Object == 0 || object_flags & ObjectFlags.Mapped != 0 {
         t = c.get_apparent_type(p, current)
-        if c.is_error_type(t) || c.flags(t) & TypeFlags.Never != 0 { return }
-        prop = c.get_property_of_type_ex(p, t, name, .{ skip_object_function_property_augment })
+        if t == f.last_type || c.is_error_type(t) || c.flags(t) & TypeFlags.Never != 0 { return }
     }
-    if prop != ast.SymbolId.NONE { return c.add_found_property(p, mut f, prop) }
+    let prop = c.get_value_member_of_resolved_object_type(p, t, name, skip_object_function_property_augment) ?? c.get_property_of_type_ex(p, t, name, .{ skip_object_function_property_augment })
+    if prop != ast.SymbolId.NONE {
+        f.last_type = t
+        if prop == f.last_prop { return }
+        f.last_prop = prop
+        return c.add_found_property(p, mut f, prop)
+    }
     if !f.is_union { return }
     let index_info: Option<IndexInfoId> = if c.is_late_bound_name(p, name.id) { .None } else { c.get_applicable_index_info_for_name(p, t, name) }
     if index_info is .Some(info) {

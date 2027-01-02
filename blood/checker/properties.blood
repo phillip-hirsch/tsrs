@@ -58,7 +58,10 @@ pub fn Checker.get_properties_of_union_or_intersection_type(mut c: Checker, p: P
         c.combine_all_properties(p, t, types)
     } else if c.have_plain_members(p, types) {
         c.combine_shared_properties(p, t, types)
-    } else { c.combine_all_properties(p, t, types) }
+    } else {
+        c.add_object_flags(t, IS_UNFINISHED)
+        c.combine_all_properties(p, t, types)
+    }
     c.scratch.truncate(from)
     c.set_resolved_properties(t, result)
     result
@@ -87,14 +90,16 @@ priv fn Checker.combine_all_properties(mut c: Checker, p: Program, t: TypeId, ty
     c.new_symbols_from_scratch(from)
 }
 
-/// Whether looking up a name in each type finds what `get_properties_of_type` returns for it, and nothing else. That isn't so
-/// while the members of some type are being resolved, for a module, whose exports can be types, and for a union, which has
-/// two caches of its properties.
+/// Whether looking up a name in each type finds what `get_properties_of_type` returns for it, and nothing else, now and
+/// later. That isn't so while the members of one of them are being resolved, for a module, whose exports can be types,
+/// and for a union, which has two caches of its properties.
 priv fn Checker.have_plain_members(mut c: Checker, p: Program, types: Types) -> bool {
     if !c.resolving_object_type_stack.is_empty() { return false }
     for i in 0..types.count {
         let apparent = c.get_reduced_apparent_type(p, types.at(c, i))
         if c.flags(apparent) & TypeFlags.Union != 0 { return false }
+        if c.flags(apparent) & TypeFlags.Intersection != 0 { c.get_properties_of_union_or_intersection_type(p, apparent) }
+        if c.object_flags(apparent) & IS_UNFINISHED != 0 { return false }
         if c.flags(apparent) & TypeFlags.Object != 0 && c.at(p).symbol_flags(c.type_symbol(apparent)) & ast.SymbolFlags.ValueModule != 0 { return false }
     }
     true
@@ -105,8 +110,7 @@ priv fn Checker.have_plain_members(mut c: Checker, p: Program, types: Types) -> 
 priv fn Checker.combine_shared_properties(mut c: Checker, p: Program, t: TypeId, types: Types) -> Symbols {
     let from = c.scratch.len()
     for i in 0..types.count {
-        let list = c.get_properties_of_type(p, types.at(c, i))
-        c.push_hashed_symbols(p, list)
+        c.push_hashed_properties(p, types.at(c, i), false)
     }
     let result = c.scratch.len()
     let has_shared = c.find_shared_names(from)
@@ -129,8 +133,31 @@ priv fn Checker.combine_shared_properties(mut c: Checker, p: Program, t: TypeId,
     c.new_symbols_from_scratch(result)
 }
 
+/// Puts the hash of the name of each property of `t` on `scratch`, and the property behind it: what
+/// `get_layout_properties_of_type` returns, or `get_properties_of_type`.
+pub fn Checker.push_hashed_properties(mut c: Checker, p: Program, t: TypeId, of_layout: bool) {
+    let apparent = c.get_reduced_apparent_type(p, t)
+    let lazy = c.get_lazy_state_of_type(p, apparent)
+    if lazy == LazyStateId.NONE {
+        let list = c.get_properties_of_type(p, apparent)
+        return c.push_hashed_symbols(p, list)
+    }
+    let list = if of_layout { Symbols.NONE } else { c.get_properties(p, apparent) }
+    // The properties are in the order of the table, which has the hashes.
+    let members = c.layout_members(c.lazy_layout(lazy))
+    let a = c.own.with_forest(p.files)
+    let entries = a.table_entries(members)
+    c.scratch.reserve(entries.len())
+    for i in 0..entries.len() / 2 {
+        let (hash, entry) = (entries[2 * i], entries[2 * i + 1])
+        let symbol = if of_layout { a.table_entry_at(hash, entry).symbol.ix } else { c.words[list.start.to_u64() + i] }
+        c.scratch.push(hash)
+        c.scratch.push(symbol)
+    }
+}
+
 /// Puts the hash of the name of each symbol on `scratch`, and the symbol behind it.
-pub fn Checker.push_hashed_symbols(mut c: Checker, p: Program, symbols: Symbols) {
+priv fn Checker.push_hashed_symbols(mut c: Checker, p: Program, symbols: Symbols) {
     c.scratch.reserve(symbols.count.to_u64() * 2)
     for i in 0..symbols.count {
         let symbol = symbols.at(c, i)
