@@ -986,7 +986,7 @@ the process with the trees of all programs. Nothing was tuned on these inputs, e
 
 ## Limits of Blood 0.0.30
 
-- A view of a field of `mut p` can be used only until something writes that field, also if another method does it. A loop over the field that also writes it must go over indexes.
+- A view of a field of `mut p` can be used only until something writes that field, also if another method does it. A loop that reads the field again after such a write must go over indexes.
 - A function with `@inline` can call its callback in one place only, and `@overflow(wrap)` on it must match the caller. `for_each_child` is
   therefore no `@inline` function.
 - The length of an array must be written as a number, in the type and in `[x; n]`.
@@ -997,7 +997,7 @@ the process with the trees of all programs. Nothing was tuned on these inputs, e
 - A `?` or `fail` in a closure for `std.sync.Mutex.with` leaves the function around it, and the lock is released. `std.sync.Shared.with` has no `fails`: write `Shared.with(.., { h => try h.f() })?`.
 - There is no lock for many readers and no cell that is written once. A thread that reads shared things often keeps its own handles, as `ResultReader` does.
 - `std.hash.wyhash` reads 8 bytes in each step. `core.hash_bytes` reads 48 in three lanes and takes half the time on a path.
-- A struct with a slice field, such as `[u8]` or `view [u8]`, can't be passed as `mut` to a function value, a closure or a method of a trait ("Where the shape differs from Go"). A plain function takes it.
+- A struct with a slice field, such as `[u8]` or `view [u8]`, can't be passed as `mut` to a function value, a closure or a method of a trait ("Where the shape differs from Go"). A plain function takes it with a `[u8]`. With a `view [u8]` it can write the other fields, but a read of the view is refused.
 - A loop that goes down in a `std.json.DocNode` with `if node.get(key) is .Some(child) { node = child }` is refused if `key` is a text that gets its value in the loop, such as the variable of a `for` or a `let` in the body. Write `node.get(keys[i])`. A helper can return a node from any depth below its argument.
 - `std.sys.spawn_io` gives no descriptors, so a thread can't wait for the output of a child and for a pipe of its own at the same time. `contentmapper/process.blood` calls `std.sys.ProcSys` for that reason.
 - `let x = if c { a.big } else { b.big }` and a `match` whose arms are lists copy the whole list, also deep in a tree, and so does such an `if` as an argument. Give `x` the type of a view, return a view from a function
