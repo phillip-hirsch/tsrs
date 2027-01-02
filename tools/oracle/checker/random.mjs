@@ -1,5 +1,5 @@
 // Random programs for the comparison of the checker. `randomScenarios` writes declarations that are full of generics, mapped and indexed types, tuples,
-// unions, merged declarations and imports. `mixedScenarios` puts the files of several tests into one program, where names clash and declarations
+// unions, merged declarations and imports. `moduleScenarios` writes modules that export everything of each other. `mixedScenarios` puts the files of several tests into one program, where names clash and declarations
 // merge. The same seed gives the same programs.
 import { random } from "../../lib/cli.mjs";
 
@@ -164,6 +164,42 @@ function scenario(r, name) {
 export function randomScenarios(seed, count) {
     const r = random(seed * 6007 + 17);
     return Array.from({ length: count }, (_, i) => scenario(r, `random ${seed} ${i}`));
+}
+
+const EXPORTS = ["A", "B", "C", "x", "y", "f", "N", "E"];
+
+/// What a module has from another one.
+function reexport(r, module, i) {
+    const [name, other] = [r.choice(EXPORTS), r.choice(EXPORTS)];
+    return r.choice([
+        ...Array(3).fill(`export * from "${module}";`),
+        `export type * from "${module}";`,
+        `export * as S from "${module}";`,
+        `export { ${name} } from "${module}";`,
+        `export { ${name} as ${other} } from "${module}";`,
+        `import * as q${i} from "${module}"; export type K${i} = keyof typeof q${i}; export const v${i} = q${i}.${name};`,
+        `import { ${name} as r${i} } from "${module}"; export type U${i} = r${i}; export { r${i} as ${other} };`,
+    ]);
+}
+
+/// Long chains, circles and names that several modules export.
+function modules(r, name) {
+    const count = some(r, 0.8) ? r.int(2, 9) : r.int(18, 42);
+    const near = r.choice([0, 0.7, 0.7]); // how likely a module takes the exports of the one before it
+    const files = {};
+    for (let i = 0; i < count; i++) {
+        const own = [`export interface A { a${i}: number }`, `export type B = { b: ${i} } | Own;`, `export class C { c${i} = ${i} }`, `export const x: ${i} = ${i};`, "export let y: typeof x;", `export function f(p: ${i}): "${i}" { return "${i}" }`, `export namespace N { export const n${i} = ${i}; export interface M { m: N.M } }`, `export enum E { e${i}, z }`];
+        const exported = list(r, 1, 4, (_, j) => reexport(r, `./m${some(r, near) ? Math.max(0, i - r.int(1, 2)) : r.int(0, count - 1)}`, j));
+        files[`/.src/m${i}.ts`] = `${r.shuffle([...exported, ...r.shuffle(own).slice(0, r.int(0, 3)), `interface Own { q: ${i} }`]).join("\n")}\n`;
+    }
+    const uses = Array.from({ length: Math.min(count, 4) }, (_, i) => `import * as n${i} from "./m${count - 1 - i}"; export type K${i} = keyof typeof n${i}; export let w${i}: (typeof n${i})["${r.choice(EXPORTS)}"]; import { ${r.choice(EXPORTS)} as p${i} } from "./m${count - 1 - i}"; export let o${i}: p${i};`);
+    files["/.src/main.ts"] = `${uses.join("\n")}\nexport * from "./m0"; export * from "./m${count - 1}";\n`;
+    return { name, cwd: "/.src", caseSensitive: true, smallLibs: true, files, args: ["--noEmit", "--strict", "true", "/.src/main.ts"] };
+}
+
+export function moduleScenarios(seed, count) {
+    const r = random(seed * 5003 + 41);
+    return Array.from({ length: count }, (_, i) => modules(r, `modules ${seed} ${i}`));
 }
 
 /// The files of two or three tests as one program with the options of the first. Files of the same name become one file.

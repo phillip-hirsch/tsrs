@@ -446,7 +446,8 @@ pub fn Ast.table_symbol<S: TreeStore>(a: Ast<S>, t: TableId, i: u32) -> SymbolId
     a.symbol_of_entry(a.table_entry(t, i))
 }
 
-priv fn Ast.symbol_of_entry<S: TreeStore>(a: Ast<S>, s: SymbolId) -> SymbolId {
+/// The symbol behind the second word of an entry of `table_entries`.
+pub fn Ast.symbol_of_entry<S: TreeStore>(a: Ast<S>, s: SymbolId) -> SymbolId {
     if a.symbol_flags(s) == SymbolFlags.NameProxy { a.symbol_parent(s) } else { s }
 }
 
@@ -645,7 +646,22 @@ pub fn Ast.table_place_or_add(mut a: Ast, files: ForestReader, t: TableId, name:
 @overflow(wrap)
 pub fn Ast.add_new_entries(mut a: Ast, files: ForestReader, t: TableId, source: TableId, from: u32, stops: u32, merged: core.IdMap) -> u32 {
     if a.owns(source.ix) { return from }
-    let incoming = files.as_ast().table_entries(source)
+    let trees = files.as_ast()
+    a.add_entries(t, trees.table_entries(source), from) { _, symbol => trees.symbol_flags(SymbolId { ix: symbol }) & stops != 0 || merged.get(symbol) != 0 }
+}
+
+/// Adds the entries of `source`, a table of any kind, from entry `from` on. It stops at the first one whose name `t` may
+/// have, or whose hash is `except`, and when `t` has no room. Returns which entry that is, or how many `source` has.
+pub fn Ast.add_other_entries(mut a: Ast, files: ForestReader, t: TableId, source: TableId, from: u32, except: u32) -> u32 {
+    if !a.owns(source.ix) { return a.add_entries(t, files.as_ast().table_entries(source), from) { hash, _ => hash == except } }
+    let entries = [word for word in a.table_entries(source)]
+    a.add_entries(t, entries, from) { hash, _ => hash == except }
+}
+
+/// `stops_at` gets the two words of an entry.
+@inline(always)
+@overflow(wrap)
+priv fn Ast.add_entries(mut a: Ast, t: TableId, incoming: [u32], from: u32, stops_at: (u32, u32) -> bool from { stops_at }) -> u32 {
     let at = a.word_at(t.ix)
     let table = a.store.words[at..at + TABLE_WORDS]
     let (known_count, capacity) = (table[TABLE_COUNT].to_u64(), table[TABLE_CAPACITY].to_u64())
@@ -676,7 +692,7 @@ pub fn Ast.add_new_entries(mut a: Ast, files: ForestReader, t: TableId, source: 
             while j < end && words[j] != hash { j += ENTRY_WORDS }
             is_known = j < end
         }
-        if is_known || files.as_ast().symbol_flags(SymbolId { ix: symbol }) & stops != 0 || merged.get(symbol) != 0 { break }
+        if is_known || stops_at(hash, symbol) { break }
         let to = entries + count * ENTRY_WORDS
         words[to] = hash
         words[to + 1] = symbol
@@ -891,14 +907,14 @@ pub fn Ast.add_at_place(mut a: Ast, t: TableId, place: TablePlace, hash: u32, sy
     if capacity > LINEAR_MAX { a.store.words[a.word_at(index) + place.slot.to_u64()] = count + 1 }
 }
 
-/// Go `SymbolMap.Clone`: a copy of `t`, which may be from `files`, that can be changed. It has room for one more name,
+/// Go `SymbolMap.Clone`: a copy of `t`, which may be from `files`, that can be changed. It has room for `more` names,
 /// because a caller clones a table to add to it.
-pub fn Ast.clone_table_shared(mut a: Ast, files: ForestReader, t: TableId) -> TableId {
+pub fn Ast.clone_table_shared(mut a: Ast, files: ForestReader, t: TableId, more: u32 = 1) -> TableId {
     if t == TableId.NONE { return t }
     let count = a.with_forest(files).table_len(t)
     let from = a.with_forest(files).word(t.ix, TABLE_ENTRIES)
     let capacity = FIRST_CAPACITY
-    while capacity <= count.to_u64() { capacity *= 2 }
+    while capacity < (count + more).to_u64() { capacity *= 2 }
     let result = TableId { ix: a.next_id() }
     let w = a.take(TABLE_WORDS + capacity * ENTRY_WORDS)
     w[TABLE_COUNT] = count

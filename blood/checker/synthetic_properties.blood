@@ -41,18 +41,73 @@ pub fn Checker.get_union_or_intersection_property(
             return if known != ast.SymbolId.NONE { known } else { without_augment }
         }
     }
-    let table = c.property_cache_table(t, skip_object_function_property_augment)
-    let place = c.own.table_place(p.files, table, name)
+    let known_table = if skip_object_function_property_augment { c.property_cache_without_augment(t) } else { c.property_cache(t) }
+    let types = c.types(t)
+    if known_table == ast.TableId.NONE && types.count <= FEW_CONSTITUENTS && c.flags(t) & TypeFlags.Intersection != 0 {
+        // As fast as a look at the table, which most intersections then don't need.
+        if c.find_only_property(p, types, name, skip_object_function_property_augment) is .Some(prop) { return prop }
+    }
+    c.get_shared_property(p, t, name, skip_object_function_property_augment)
+}
+
+/// `get_union_or_intersection_property` for a name that probably more than one constituent has. The caller has looked at
+/// the other cache.
+pub fn Checker.get_shared_property(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    name: ast.Name,
+    skip_object_function_property_augment: bool,
+) -> ast.SymbolId {
+    let known_table = if skip_object_function_property_augment { c.property_cache_without_augment(t) } else { c.property_cache(t) }
+    if known_table == ast.TableId.NONE {
+        // Most constituents of a big union don't have the property, and then they need no table.
+        let prop = c.create_union_or_intersection_property(p, t, name, skip_object_function_property_augment)
+        if prop != ast.SymbolId.NONE {
+            let table = c.property_cache_table(t, skip_object_function_property_augment)
+            c.own.table_set_shared(p.files, table, name, prop)
+        }
+        return prop
+    }
+    let place = c.own.table_place(p.files, known_table, name)
     if place.symbol != ast.SymbolId.NONE { return place.symbol }
-    let count = c.own.table_len(table)
+    let count = c.own.table_len(known_table)
     let prop = c.create_union_or_intersection_property(p, t, name, skip_object_function_property_augment)
     if prop != ast.SymbolId.NONE {
         // The place is right as long as the search for the property found no other ones of this type.
-        if c.own.table_len(table) == count {
-            c.own.set_place_shared(p.files, table, place, name, prop)
-        } else { c.own.table_set_shared(p.files, table, name, prop) }
+        if c.own.table_len(known_table) == count {
+            c.own.set_place_shared(p.files, known_table, place, name, prop)
+        } else { c.own.table_set_shared(p.files, known_table, name, prop) }
     }
     prop
+}
+
+priv const FEW_CONSTITUENTS: u32 = 4
+
+/// What `create_union_or_intersection_property` gives for an intersection of plain objects if they have at most one
+/// property of this name between them. `.None` says that it takes the whole function.
+priv fn Checker.find_only_property(
+    mut c: Checker,
+    p: Program,
+    types: Types,
+    name: ast.Name,
+    skip_object_function_property_augment: bool,
+) -> Option<ast.SymbolId> {
+    let only = ast.SymbolId.NONE
+    for i in 0..types.count {
+        let t = types.at(c, i)
+        if !c.is_plain_resolved_object(p, t) { return .None }
+        let prop = c.get_member(p, t, name)
+        if prop == ast.SymbolId.NONE || c.at(p).symbol_flags(prop) & ast.SymbolFlags.Value == 0 {
+            if prop != ast.SymbolId.NONE { return .None }
+            if skip_object_function_property_augment { continue }
+            prop = c.get_augmented_property(p, t, name)
+            if prop == ast.SymbolId.NONE { continue }
+        }
+        if only != ast.SymbolId.NONE && only != prop { return .None }
+        only = prop
+    }
+    .Some(only)
 }
 
 /// Go `ast.GetSymbolTable` for one of the two caches.
@@ -82,31 +137,38 @@ priv struct FoundProperties {
 }
 
 /// A list of ids from `start` to the end of `Checker.scratch`, each once.
+@derive(Copy)
 priv struct StackSet {
     priv start: u64
     priv highest: u32 = 0
-    // One set with the first `hashed` ids, when a search in the list would take long. Most lists need none.
-    priv has: Vec<std.Set<u32>> = []
+    // A set with the first `hashed` ids, when a search in the list would take long. Most lists need none. It is the one
+    // before `set` in `Checker.id_sets`.
+    priv set: u64 = 0
     priv hashed: u64 = 0
 }
 
 priv fn StackSet.new(start: u64) -> StackSet { StackSet { start } }
 
-priv fn Checker.push_new(mut c: Checker, mut s: StackSet, id: u32) {
+priv fn Checker.is_in_set(mut c: Checker, mut s: StackSet, id: u32) -> bool {
     // The constituents are mostly in the order of their declarations, so their symbols and nodes are too.
-    if id > s.highest {
-        s.highest = id
-        return c.scratch.push(id)
-    }
+    if id > s.highest { return false }
     let count = c.scratch.len() - s.start
     if count < FEW {
-        for known in c.scratch[s.start..] { if known == id { return } }
-    } else {
-        if s.has.is_empty() { s.has.push(std.Set.new()) }
-        for i in s.hashed..count { s.has[0].insert(c.scratch[s.start + i]) }
-        s.hashed = count
-        if s.has[0].contains(id) { return }
+        for known in c.scratch[s.start..] { if known == id { return true } }
+        return false
     }
+    if s.set == 0 {
+        c.id_sets.push(std.Set.new())
+        s.set = c.id_sets.len()
+    }
+    for i in s.hashed..count { c.id_sets[s.set - 1].insert(c.scratch[s.start + i]) }
+    s.hashed = count
+    c.id_sets[s.set - 1].contains(id)
+}
+
+/// Adds an id that isn't in the set.
+priv fn Checker.push_to_set(mut c: Checker, mut s: StackSet, id: u32) {
+    s.highest = std.num.max(s.highest, id)
     c.scratch.push(id)
 }
 
@@ -117,8 +179,9 @@ pub fn Checker.create_union_or_intersection_property(
     name: ast.Name,
     skip_object_function_property_augment: bool,
 ) -> ast.SymbolId {
-    let (start, index_start) = (c.scratch.len(), c.index_scratch.len())
+    let (start, index_start, sets) = (c.scratch.len(), c.index_scratch.len(), c.id_sets.len())
     let prop = c.combine_properties(p, containing_type, name, skip_object_function_property_augment)
+    if c.id_sets.len() > sets { c.id_sets.truncate(sets) }
     c.scratch.truncate(start)
     c.index_scratch.truncate(index_start)
     prop
@@ -209,6 +272,8 @@ priv fn Checker.find_property_in_constituent(
 }
 
 priv fn Checker.add_found_property(mut c: Checker, p: Program, mut f: FoundProperties, prop: ast.SymbolId) {
+    // The same property again changes nothing.
+    if prop == f.single_prop || c.is_in_set(mut f.props, prop.ix) { return }
     let modifiers = c.get_declaration_modifier_flags_from_symbol(p, prop)
     let flags = c.at(p).symbol_flags(prop)
     // Only a setter and a property that was made have other modifiers for writing.
@@ -221,7 +286,7 @@ priv fn Checker.add_found_property(mut c: Checker, p: Program, mut f: FoundPrope
     if f.single_prop == ast.SymbolId.NONE {
         f.single_prop = prop
         f.prop_flags = if accessor != 0 { accessor } else { ast.SymbolFlags.Property }
-    } else if prop != f.single_prop {
+    } else {
         let is_instantiation = c.get_target_symbol(p, prop) == c.get_target_symbol(p, f.single_prop)
         // If the symbols are instances of one another with identical types - consider the symbols
         // equivalent and just use the first one, which thus allows us to avoid eliding private
@@ -234,8 +299,8 @@ priv fn Checker.add_found_property(mut c: Checker, p: Program, mut f: FoundPrope
             f.merged_instantiations = parent != ast.SymbolId.NONE
                 && c.get_local_type_parameters_of_class_or_interface_or_type_alias(p, parent).count != 0
         } else {
-            if c.scratch.len() == f.props.start { c.scratch.push(f.single_prop.ix) }
-            c.push_new(mut f.props, prop.ix)
+            if c.scratch.len() == f.props.start { c.push_to_set(mut f.props, f.single_prop.ix) }
+            c.push_to_set(mut f.props, prop.ix)
         }
         // classes created by mixins are represented as intersections
         // and overriding a property in a derived class redefines it completely at runtime
@@ -306,7 +371,10 @@ priv fn Checker.create_synthetic_property(mut c: Checker, p: Program, mut f: Fou
             has_non_uniform_value_declaration = true
         }
         let nodes = c.at(p).declarations(prop)
-        for j in 0..nodes.count { c.push_new(mut declaration_set, c.at(p).at(nodes, j).ix) }
+        for j in 0..nodes.count {
+            let node = c.at(p).at(nodes, j)
+            if !c.is_in_set(mut declaration_set, node.ix) { c.push_to_set(mut declaration_set, node.ix) }
+        }
     }
     let types = c.scratch.len()
     let first_type: Option<TypeId> = .None
@@ -319,7 +387,9 @@ priv fn Checker.create_synthetic_property(mut c: Checker, p: Program, mut f: Fou
             first_type = .Some(t)
             name_type = c.name_type_of_links(prop)
         }
-        let write_type = c.get_write_type_of_symbol(p, prop)
+        // An optional property can be written without `missing_type`.
+        let has_own_write = c.at(p).symbol_flags(prop) & (ast.SymbolFlags.Accessor | ast.SymbolFlags.Optional) != 0 || c.at(p).symbol_check_flags(prop) != 0
+        let write_type = if has_own_write { c.get_write_type_of_symbol(p, prop) } else { t }
         if !write_types.is_empty() || write_type != t {
             if write_types.is_empty() { for j in types..c.scratch.len() { write_types.push(c.stacked_type(j)) } }
             write_types.push(write_type)

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Checks that the checker of the Blood version (blood/) gives the same symbols and types as the pinned Go one. dump.go says what is asked about a
 // program. Each program gets three fresh checkers, which are asked in different orders. The questions that need a function that Blood doesn't have yet
-// are left out, and counted for each such function. The programs are the compiler and conformance tests, several of them put together, random ones, and
-// the library files. Needs `blood`, `go` and `ts-ref`; writes only to target/blood-oracle.
+// are left out, and counted for each such function. The programs are the compiler and conformance tests, several of them put together, random ones,
+// random modules that export each other, and the library files. Needs `blood`, `go` and `ts-ref`; writes only to target/blood-oracle.
 //
 //   node tools/oracle/checker/blood.mjs [--group tests] [--every 1] [--count 1500] [--seed 1] [--files FILE.jsonl] [--build true]
 import { createHash } from "node:crypto";
@@ -12,7 +12,7 @@ import { args, isMain, main, mapLimit, read, requireValue, ROOT, runAsync, walk,
 import { buildBlood } from "../blood.mjs";
 import { testdataScenarios } from "../program/testdata.mjs";
 import { buildGoChecker, functions } from "./overlay.mjs";
-import { mixedScenarios, randomScenarios } from "./random.mjs";
+import { mixedScenarios, moduleScenarios, randomScenarios } from "./random.mjs";
 
 const OUT = path.join(ROOT, "target/blood-oracle/checker");
 const PROCESSES = 4;
@@ -155,6 +155,7 @@ if (isMain(import.meta.url))
             groups.tests = some(tests, +options.every);
             groups.mixed = mixedScenarios(tests, +options.seed, +options.count);
             groups.random = randomScenarios(+options.seed, +options.count);
+            groups.modules = moduleScenarios(+options.seed, Math.ceil(+options.count / 4));
             groups.libs = LIBS.map((lib) => ({ name: `library ${lib}`, cwd: "/.src", caseSensitive: true, smallLibs: false, libs: true, files: { "/.src/a.ts": "" }, args: ["--lib", lib, "--strict", "true", "/.src/a.ts"] }));
         }
         let different = 0;

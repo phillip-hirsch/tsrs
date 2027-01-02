@@ -159,7 +159,7 @@ priv fn Checker.get_member_layout_key(mut c: Checker, p: Program, t: TypeId, bas
 /// A layout that is being made.
 priv struct LayoutBuilder {
     priv members: ast.TableId
-    priv base_indices: Vec<u32>
+    priv origins: Vec<MemberOrigin>
 }
 
 priv fn Checker.create_member_layout(mut c: Checker, p: Program, t: TypeId, base_types: Types) -> MemberLayoutId {
@@ -188,15 +188,17 @@ priv fn Checker.create_member_layout(mut c: Checker, p: Program, t: TypeId, base
     }
     if start == end && base_types.count == 1 && c.has_layout(base_types.at(c, 0)) {
         // A table never changes after its layout is made.
-        let base_indices: Vec<u32> = Vec.filled(count.to_u64(), 1)
-        return c.new_member_layout(c.layout_members(c.lazy_layout(c.lazy_state(base_types.at(c, 0)))), base_indices)
+        let inherited = c.layout_members(c.lazy_layout(c.lazy_state(base_types.at(c, 0))))
+        let has_places = !c.may_have_type_only_exports(p, base_types.at(c, 0))
+        let origins = [MemberOrigin.at(0, if has_places { i } else { NO_PLACE_IN_BASE }) for i in 0..count]
+        return c.new_member_layout(inherited, origins)
     }
-    let b = LayoutBuilder { members: ast.TableId.NONE, base_indices: [] }
+    let b = LayoutBuilder { members: ast.TableId.NONE, origins: [] }
     if count != 0 { b.members = c.own.new_symbol_table_with_capacity(count.to_u64()) }
-    b.base_indices.reserve(count.to_u64())
+    b.origins.reserve(count.to_u64())
     at = start
     while at < end {
-        c.add_layout_entry(p, mut b, c.scratch[at], c.scratch[at + 1], 0)
+        c.add_layout_entry(p, mut b, c.scratch[at], c.scratch[at + 1], MemberOrigin.DECLARED)
         at += 2
     }
     c.scratch.truncate(start)
@@ -205,34 +207,37 @@ priv fn Checker.create_member_layout(mut c: Checker, p: Program, t: TypeId, base
         if c.has_layout(base_type) {
             // None of them is static: the binder puts those with the exports of the class.
             let inherited = c.layout_members(c.lazy_layout(c.lazy_state(base_type)))
+            let has_places = !c.may_have_type_only_exports(p, base_type)
             for j in 0..c.own.table_len(inherited) {
                 let (hash, word) = c.own.table_entry_words(inherited, j)
-                c.add_layout_entry(p, mut b, hash, word, i + 1)
+                c.add_layout_entry(p, mut b, hash, word, MemberOrigin.at(i, if has_places { j } else { NO_PLACE_IN_BASE }))
             }
         } else {
             let inherited = c.get_properties_of_type(p, base_type)
             for j in 0..inherited.count {
                 let symbol = inherited.at(c, j)
                 if c.is_static_private_identifier_property(p, symbol) { continue }
-                c.add_layout_entry(p, mut b, c.name_of_symbol(p, symbol).hash, symbol.ix, i + 1)
+                c.add_layout_entry(p, mut b, c.name_of_symbol(p, symbol).hash, symbol.ix, MemberOrigin.at(i, NO_PLACE_IN_BASE))
             }
         }
     }
-    c.new_member_layout(b.members, b.base_indices)
+    c.new_member_layout(b.members, b.origins)
 }
 
 priv fn Checker.has_layout(c: Checker, t: TypeId) -> bool {
     c.object_flags(t) & (ObjectFlags.Reference | ObjectFlags.ClassOrInterface) != 0
 }
 
-/// Adds an entry with these two words if there is none with its name. `base` is one more than the place of its base
-/// type, or 0.
+/// If so, `get_property_of_type` may refuse a member that the layout has.
+priv fn Checker.may_have_type_only_exports(c: Checker, p: Program, t: TypeId) -> bool { c.at(p).symbol_flags(c.type_symbol(t)) & ast.SymbolFlags.ValueModule != 0 }
+
+/// Adds an entry with these two words if there is none with its name.
 @inline(always)
-priv fn Checker.add_layout_entry(mut c: Checker, p: Program, mut b: LayoutBuilder, hash: u32, word: u32, base: u32) {
+priv fn Checker.add_layout_entry(mut c: Checker, p: Program, mut b: LayoutBuilder, hash: u32, word: u32, origin: MemberOrigin) {
     let entry = ast.SymbolId { ix: word }
     let name = ast.Name { id: c.at(p).symbol_name(entry), hash }
     let place = c.own.table_place(p.files, b.members, name)
     if place.symbol != ast.SymbolId.NONE { return }
     c.own.add_at_place(b.members, place, hash, entry)
-    b.base_indices.push(base)
+    b.origins.push(origin)
 }

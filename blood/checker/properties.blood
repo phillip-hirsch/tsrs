@@ -71,7 +71,7 @@ pub fn Checker.get_properties_of_union_or_intersection_type(mut c: Checker, p: P
 priv fn Checker.combine_all_properties(mut c: Checker, p: Program, t: TypeId, types: Types) -> Symbols {
     let skips_augment = c.flags(t) & TypeFlags.Union == 0
     // The properties of one type have different names.
-    let checked = TextTable.new(if types.count > 1 { 64 } else { 1 })
+    let checked = TextTable.empty()
     let from = c.scratch.len()
     for i in 0..types.count {
         let list = c.get_properties_of_type(p, types.at(c, i))
@@ -80,7 +80,7 @@ priv fn Checker.combine_all_properties(mut c: Checker, p: Program, t: TypeId, ty
             let name = c.name_of_symbol(p, prop)
             if types.count > 1 {
                 let a = c.at(p)
-                if i > 0 && checked.find(name.hash, { ix => a.same_text(a.symbol_name(ast.SymbolId { ix }), name.id) }) != 0 { continue }
+                if !checked.is_empty() && checked.find(name.hash, { ix => a.same_text(a.symbol_name(ast.SymbolId { ix }), name.id) }) != 0 { continue }
                 if i + 1 < types.count { checked.add(name.hash, prop.ix) }
             }
             let combined = c.get_property_of_union_or_intersection_type(p, t, name, skips_augment)
@@ -113,8 +113,8 @@ priv fn Checker.combine_shared_properties(mut c: Checker, p: Program, t: TypeId,
         c.push_hashed_properties(p, types.at(c, i), false)
     }
     let result = c.scratch.len()
-    let has_shared = c.find_shared_names(from)
-    let checked = TextTable.new(if has_shared { 64 } else { 1 })
+    c.find_shared_names(from)
+    let checked = TextTable.empty()
     let at = from
     while at < result {
         let (is_shared, prop) = (c.scratch[at] != 0, c.stacked_symbol(at + 1))
@@ -125,35 +125,54 @@ priv fn Checker.combine_shared_properties(mut c: Checker, p: Program, t: TypeId,
         }
         let name = c.name_of_symbol(p, prop)
         let a = c.at(p)
-        if checked.find(name.hash, { ix => a.same_text(a.symbol_name(ast.SymbolId { ix }), name.id) }) != 0 { continue }
+        if !checked.is_empty() && checked.find(name.hash, { ix => a.same_text(a.symbol_name(ast.SymbolId { ix }), name.id) }) != 0 { continue }
         checked.add(name.hash, prop.ix)
-        let combined = c.get_property_of_union_or_intersection_type(p, t, name, true)
+        let combined = c.get_shared_property(p, t, name, true)
         if combined != ast.SymbolId.NONE { c.scratch.push(combined.ix) }
     }
     c.new_symbols_from_scratch(result)
 }
 
-/// Puts the hash of the name of each property of `t` on `scratch`, and the property behind it: what
-/// `get_layout_properties_of_type` returns, or `get_properties_of_type`.
+/// Puts the hash of the name of each property of `t` on `scratch`, and behind it the property: what
+/// `get_properties_of_type` returns, or with `of_layout` the entry (see `Ast.symbol_of_entry`) for each symbol that
+/// `get_layout_properties_of_type` returns.
 pub fn Checker.push_hashed_properties(mut c: Checker, p: Program, t: TypeId, of_layout: bool) {
     let apparent = c.get_reduced_apparent_type(p, t)
     let lazy = c.get_lazy_state_of_type(p, apparent)
     if lazy == LazyStateId.NONE {
         let list = c.get_properties_of_type(p, apparent)
+        // They are mostly the symbols of the table, in its order, and it has the hashes.
+        if c.flags(apparent) & TypeFlags.Object != 0 && c.push_entries_of(p, c.members(apparent), list) { return }
         return c.push_hashed_symbols(p, list)
     }
-    let list = if of_layout { Symbols.NONE } else { c.get_properties(p, apparent) }
+    if of_layout {
+        let entries = c.own.table_entries(c.layout_members(c.lazy_layout(lazy)))
+        c.scratch.reserve(entries.len())
+        for word in entries { c.scratch.push(word) }
+        return
+    }
+    let list = c.get_properties(p, apparent)
     // The properties are in the order of the table, which has the hashes.
     let members = c.layout_members(c.lazy_layout(lazy))
     let a = c.own.with_forest(p.files)
     let entries = a.table_entries(members)
     c.scratch.reserve(entries.len())
     for i in 0..entries.len() / 2 {
-        let (hash, entry) = (entries[2 * i], entries[2 * i + 1])
-        let symbol = if of_layout { a.table_entry_at(hash, entry).symbol.ix } else { c.words[list.start.to_u64() + i] }
-        c.scratch.push(hash)
-        c.scratch.push(symbol)
+        c.scratch.push(entries[2 * i])
+        c.scratch.push(c.words[list.start.to_u64() + i])
     }
+}
+
+/// `push_hashed_symbols` for the symbols of a table, or nothing and `false` if the list is another one.
+priv fn Checker.push_entries_of(mut c: Checker, p: Program, table: ast.TableId, symbols: Symbols) -> bool {
+    if table == ast.TableId.NONE { return false }
+    let entries = c.own.with_forest(p.files).table_entries(table)
+    let list = c.words[symbols.start.to_u64()..symbols.start.to_u64() + symbols.count.to_u64()]
+    if entries.len() != list.len() * 2 { return false }
+    for i in 0..list.len() { if entries[2 * i + 1] != list[i] { return false } }
+    c.scratch.reserve(entries.len())
+    for word in entries { c.scratch.push(word) }
+    true
 }
 
 /// Puts the hash of the name of each symbol on `scratch`, and the symbol behind it.
@@ -167,12 +186,33 @@ priv fn Checker.push_hashed_symbols(mut c: Checker, p: Program, symbols: Symbols
     }
 }
 
+/// As many names are compared with each other, which is less work than to clear the bits.
+pub const FEW_NAMES: u64 = 8
+
+/// A bit for each name whose hash another one has too.
+pub fn Checker.find_few_shared_names(c: Checker, from: u64) -> u32 {
+    let names = c.scratch[from..]
+    let count = names.len() / 2
+    let shared = 0u32
+    for i in 1..count {
+        for j in 0..i {
+            if names[2 * i] == names[2 * j] { shared |= 1u32 << i.to_u32() | 1u32 << j.to_u32() }
+        }
+    }
+    shared
+}
+
 /// How many bits of a hash `find_shared_names` looks at.
 priv const NAME_BITS: u32 = 1 << 12
 
 /// Replaces each hash that `push_hashed_symbols` put on `scratch` after `from`: by 0 if no other name of the list is the same,
 /// or by 1 if another one may be. Returns whether there is such a name.
 pub fn Checker.find_shared_names(mut c: Checker, from: u64) -> bool {
+    if c.scratch.len() - from <= FEW_NAMES * 2 {
+        let shared = c.find_few_shared_names(from)
+        for i in 0..(c.scratch.len() - from) / 2 { c.scratch[from + 2 * i] = shared >> i.to_u32() & 1 }
+        return shared != 0
+    }
     let once: [u64; 64] = [0; 64]
     let twice: [u64; 64] = [0; 64]
     let has_shared: u64 = 0
@@ -270,7 +310,7 @@ priv fn Checker.is_type_only_export(c: Checker, p: Program, symbol: ast.SymbolId
 }
 
 /// A property that every object has, or every function.
-priv fn Checker.get_augmented_property(mut c: Checker, p: Program, t: TypeId, name: ast.Name) -> ast.SymbolId {
+pub fn Checker.get_augmented_property(mut c: Checker, p: Program, t: TypeId, name: ast.Name) -> ast.SymbolId {
     let function_type: Option<TypeId> = if t == c.any_function_type {
         .Some(c.global_function_type)
     } else if c.call_signatures(t).count != 0 {
@@ -336,16 +376,22 @@ pub fn Checker.get_value_member_of_resolved_object_type(
     name: ast.Name,
     skip_object_function_property_augment: bool,
 ) -> Option<ast.SymbolId> {
-    let kinds = ObjectFlags.Mapped | ObjectFlags.MembersResolved
-    let (flags, object_flags) = c.both_flags(t)
-    if flags != TypeFlags.Object || object_flags & kinds != ObjectFlags.MembersResolved { return .None }
-    // The type of a module is an anonymous one.
-    if object_flags & ObjectFlags.Anonymous != 0 && c.at(p).symbol_flags(c.type_symbol(t)) & ast.SymbolFlags.ValueModule != 0 { return .None }
+    if !c.is_plain_resolved_object(p, t) { return .None }
     let prop = c.get_member(p, t, name)
     let is_known = if prop == ast.SymbolId.NONE {
         skip_object_function_property_augment
     } else { c.at(p).symbol_flags(prop) & ast.SymbolFlags.Value != 0 }
     if is_known { .Some(prop) } else { .None }
+}
+
+/// Whether `t` is an object type with known members that isn't a mapped type or the type of a module.
+@inline(always)
+pub fn Checker.is_plain_resolved_object(c: Checker, p: Program, t: TypeId) -> bool {
+    let kinds = ObjectFlags.Mapped | ObjectFlags.MembersResolved
+    let (flags, object_flags) = c.both_flags(t)
+    if flags != TypeFlags.Object || object_flags & kinds != ObjectFlags.MembersResolved { return false }
+    // The type of a module is an anonymous one.
+    object_flags & ObjectFlags.Anonymous == 0 || c.at(p).symbol_flags(c.type_symbol(t)) & ast.SymbolFlags.ValueModule == 0
 }
 
 /// The type of the given property in the given type, or nothing if no such property exists.

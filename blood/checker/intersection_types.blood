@@ -57,6 +57,15 @@ priv fn Checker.get_intersection_type_worker(
     alias: AliasId,
 ) -> TypeId {
     let set = c.scratch.len()
+    if set - from == 2
+        && flags & IntersectionFlags.NoConstraintReduction == 0
+        && c.stacked_type(from) != c.stacked_type(from + 1)
+        && c.is_plain_part(p, c.stacked_type(from))
+        && c.is_plain_part(p, c.stacked_type(from + 1)) {
+        // Most are of two objects, and then the rest has nothing to do.
+        let key = c.with_alias(CacheKey.of(.Intersection).with_words(c.scratch[from..]), alias)
+        return c.cached_type(key) ?? c.new_intersection(from, from, ObjectFlags.None, key, alias)
+    }
     let includes = 0u32
     for i in from..set {
         let regular = c.get_regular_type_of_literal_type(p, c.stacked_type(i))
@@ -139,18 +148,25 @@ priv fn Checker.get_intersection_type_worker(
         CacheKey.of(.Intersection, 1).with_words(c.scratch[set..])
     }
     if c.cached_type(key) is .Some(known) { return known }
-    if includes & TypeFlags.Union == 0 {
-        // The flags come from the types as they were given, not from the set.
-        let propagating = c.propagating_flags(from, set)
-        let t = c.new_type_of_stack(TypeFlags.Intersection, object_flags | propagating, set, c.scratch.len())
-        c.set_alias(t, alias)
-        c.cache.set(key, t.ix)
-        return t
-    }
+    if includes & TypeFlags.Union == 0 { return c.new_intersection(from, set, object_flags, key, alias) }
     // `error_type` stands for an intersection that is too complex, which is not kept.
     let .Some(result) = c.intersect_unions(p, set, set - from, flags, alias) else { return c.error_type }
     c.cache.set(key, result.ix)
     result
+}
+
+/// An object type that stays in an intersection as it is.
+@inline(always)
+priv fn Checker.is_plain_part(mut c: Checker, p: Program, t: TypeId) -> bool { c.flags(t) == TypeFlags.Object && !c.is_empty_anonymous_object_type(p, t) }
+
+/// The set is on the stack from `set`, and the types as they were given are from `from`, also if that is the set.
+priv fn Checker.new_intersection(mut c: Checker, from: u64, set: u64, object_flags: u32, key: CacheKey, alias: AliasId) -> TypeId {
+    // The flags come from the types as they were given, not from the set.
+    let propagating = c.propagating_flags(from, if set == from { c.scratch.len() } else { set })
+    let t = c.new_type_of_stack(TypeFlags.Intersection, object_flags | propagating, set, c.scratch.len())
+    c.set_alias(t, alias)
+    c.cache.set(key, t.ix)
+    t
 }
 
 /// Whether both a type of the kind and one that is known to be of another kind are included.
@@ -467,6 +483,7 @@ pub fn Checker.union_contains_type(c: Checker, p: Program, union: TypeId, t: Typ
 /// Pushes the intersections that the union of the cross product of the set from `set` has.
 priv fn Checker.get_cross_product_intersections(mut c: Checker, p: Program, set: u64, flags: u32) {
     let end = c.scratch.len()
+    if end - set == 2 { return c.get_intersections_of_two(p, c.stacked_type(set), c.stacked_type(set + 1), flags) }
     for i in 0..c.get_cross_product_union_size(c.scratch[set..end]) {
         let constituents = c.scratch.len()
         c.push_again(set, end)
@@ -485,6 +502,52 @@ priv fn Checker.get_cross_product_intersections(mut c: Checker, p: Program, set:
         let intersection = c.intersection_of_stack(p, constituents, flags, AliasId.NONE)
         if c.flags(intersection) & TypeFlags.Never == 0 { c.push_type(intersection) }
     }
+}
+
+/// `get_cross_product_intersections` for two types, which is the usual number. Most of a big cross product is never,
+/// because two different literals have nothing in common, and that is known here without making each intersection.
+priv fn Checker.get_intersections_of_two(mut c: Checker, p: Program, first: TypeId, second: TypeId, flags: u32) {
+    let units = c.index_scratch.len()
+    let (count1, count2) = (c.union_length(first), c.union_length(second))
+    for i in 0..count2 { c.index_scratch.push(c.plain_unit_of(c.union_part(second, i))) }
+    for i in 0..count1 {
+        let part = c.union_part(first, i)
+        let unit = c.plain_unit_of(part)
+        for j in 0..count2 {
+            let other = c.index_scratch[units + j.to_u64()]
+            if unit != other && unit != 0 && other != 0 { continue }
+            let from = c.scratch.len()
+            c.push_type(part)
+            c.push_type(c.union_part(second, j))
+            let intersection = c.intersection_of_stack(p, from, flags, AliasId.NONE)
+            if c.flags(intersection) & TypeFlags.Never == 0 { c.push_type(intersection) }
+        }
+    }
+    c.index_scratch.truncate(units)
+}
+
+/// The number of types in a union. Another type counts as a union of itself, and never as one of nothing.
+priv fn Checker.union_length(c: Checker, t: TypeId) -> u32 {
+    if c.flags(t) & TypeFlags.Union != 0 { c.types(t).count } else if c.flags(t) & TypeFlags.Never != 0 { 0 } else { 1 }
+}
+
+@inline(always)
+priv fn Checker.union_part(c: Checker, t: TypeId, i: u32) -> TypeId { if c.flags(t) & TypeFlags.Union != 0 { c.types(t).at(c, i) } else { t } }
+
+/// The regular type of a literal or a unique symbol, or of the one that an intersection has. It is 0 if there is none,
+/// and for a member of an enum, which can be equal to a plain literal.
+priv fn Checker.plain_unit_of(c: Checker, t: TypeId) -> u32 {
+    let flags = c.flags(t)
+    if flags & TypeFlags.Intersection != 0 {
+        let types = c.types(t)
+        for i in 0..types.count {
+            let unit = c.plain_unit_of(types.at(c, i))
+            if unit != 0 { return unit }
+        }
+        return 0
+    }
+    if flags & (TypeFlags.Literal | TypeFlags.UniqueESSymbol) == 0 || flags & TypeFlags.EnumLiteral != 0 { return 0 }
+    if flags & TypeFlags.Freshable != 0 { c.regular_type(t).ix } else { t.ix }
 }
 
 pub fn Checker.get_constituent_count(c: Checker, t: TypeId) -> u64 {

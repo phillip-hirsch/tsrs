@@ -20,9 +20,24 @@ priv const LAZY_RESOLVED: u64 = 3
 priv const LAZY_WORDS: u64 = 4
 
 priv const LAYOUT_MEMBERS: u64 = 0
-priv const LAYOUT_BASE_INDICES: u64 = 1 // a list; one more than the place of the base type, 0 for a member of the type itself
+priv const LAYOUT_ORIGINS: u64 = 1 // a list with a `MemberOrigin` for each member
 priv const LAYOUT_PROPERTIES: u64 = 2
 priv const LAYOUT_WORDS: u64 = 3
+
+/// Where a member of a layout comes from: 0 for the type itself, else one more than the place of the base type, and above
+/// `ORIGIN_BITS` the place of the member in the layout of that base type, or `NO_PLACE_IN_BASE`.
+@derive(Copy)
+priv struct MemberOrigin { priv word: u32 }
+
+pub const MemberOrigin.DECLARED: MemberOrigin = MemberOrigin { word: 0 }
+priv const ORIGIN_BITS: u32 = 18
+priv const NO_PLACE_IN_BASE: u32 = (1 << 32 - ORIGIN_BITS) - 1
+
+/// The origin of a member that is found in base type number `base`, at `place` of its layout.
+pub fn MemberOrigin.at(base: u32, place: u32) -> MemberOrigin {
+    assert(base + 1 < 1 << ORIGIN_BITS)
+    MemberOrigin { word: base + 1 | std.num.min(place, NO_PLACE_IN_BASE) << ORIGIN_BITS }
+}
 
 pub fn Checker.new_lazy_state(mut c: Checker, layout: MemberLayoutId, mapper: MapperId, base_types: Types) -> LazyStateId {
     let stored = c.stored(base_types.start, base_types.count)
@@ -38,26 +53,21 @@ pub fn Checker.lazy_layout(c: Checker, l: LazyStateId) -> MemberLayoutId { Membe
 pub fn Checker.lazy_mapper(c: Checker, l: LazyStateId) -> MapperId { MapperId { ix: c.word(l.ix, LAZY_MAPPER) } }
 pub fn Checker.lazy_base_types(c: Checker, l: LazyStateId) -> Types { c.types_word(l.ix, LAZY_BASE_TYPES) }
 
-/// `base_indices` has one more than the place of the base type for each member, and 0 for a member of the type itself.
-pub fn Checker.new_member_layout(mut c: Checker, members: ast.TableId, base_indices: [u32]) -> MemberLayoutId {
+pub fn Checker.new_member_layout(mut c: Checker, members: ast.TableId, origins: [MemberOrigin]) -> MemberLayoutId {
     let l = MemberLayoutId { ix: c.take(LAYOUT_WORDS).to_u32() }
     c.set_word(l.ix, LAYOUT_MEMBERS, members.ix)
-    let start = c.new_list(base_indices.len())
-    for i in 0..base_indices.len() { c.words[start + i] = base_indices[i] }
-    c.set_word(l.ix, LAYOUT_BASE_INDICES, start.to_u32())
+    let start = c.new_list(origins.len())
+    for i in 0..origins.len() { c.words[start + i] = origins[i].word }
+    c.set_word(l.ix, LAYOUT_ORIGINS, start.to_u32())
     l
 }
 
 pub fn Checker.layout_members(c: Checker, l: MemberLayoutId) -> ast.TableId { ast.TableId { ix: c.word(l.ix, LAYOUT_MEMBERS) } }
-pub fn Checker.layout_member_count(c: Checker, l: MemberLayoutId) -> u32 { c.stored_count(c.word(l.ix, LAYOUT_BASE_INDICES)) }
+pub fn Checker.layout_member_count(c: Checker, l: MemberLayoutId) -> u32 { c.stored_count(c.word(l.ix, LAYOUT_ORIGINS)) }
 pub fn Checker.layout_properties(c: Checker, l: MemberLayoutId) -> Symbols { c.symbols_word(l.ix, LAYOUT_PROPERTIES) }
 pub fn Checker.set_layout_properties(mut c: Checker, l: MemberLayoutId, v: Symbols) { c.set_symbols_word(l.ix, LAYOUT_PROPERTIES, v) }
 
-/// The place of the base type that member `i` comes from, or nothing if the type itself declares it.
-pub fn Checker.layout_base_index(c: Checker, l: MemberLayoutId, i: u32) -> Option<u32> {
-    let word = c.word(c.word(l.ix, LAYOUT_BASE_INDICES), i.to_u64())
-    if word == 0 { .None } else { .Some(word - 1) }
-}
+priv fn Checker.layout_origin(c: Checker, l: MemberLayoutId, i: u32) -> MemberOrigin { MemberOrigin { word: c.word(c.word(l.ix, LAYOUT_ORIGINS), i.to_u64()) } }
 
 /// Go `StructuredType.getLazyState`.
 pub fn Checker.get_lazy_state(c: Checker, t: TypeId) -> LazyStateId {
@@ -103,12 +113,20 @@ pub fn Checker.get_property_at(mut c: Checker, p: Program, t: TypeId, index: u32
         let known = stored.at(c, index)
         if known != ast.SymbolId.NONE { return known }
     }
-    let symbol = c.at(p).table_symbol(c.layout_members(layout), index)
-    let member = if c.layout_base_index(layout, index) is .Some(base) {
-        let name = c.name_of_symbol(p, symbol)
-        c.get_property_of_type(p, c.lazy_base_types(lazy).at(c, base), name)
-    } else {
+    let origin = c.layout_origin(layout, index)
+    let member = if origin.word == MemberOrigin.DECLARED.word {
+        let symbol = c.at(p).table_symbol(c.layout_members(layout), index)
         c.instantiate_symbol(p, symbol, c.lazy_mapper(lazy))
+    } else {
+        let base_type = c.lazy_base_types(lazy).at(c, (origin.word & (1 << ORIGIN_BITS) - 1) - 1)
+        let place = origin.word >> ORIGIN_BITS
+        // Types share a layout only if the layouts of their base types are the same too, so the place is right for all.
+        if place != NO_PLACE_IN_BASE {
+            c.get_property_at(p, base_type, place)
+        } else {
+            let name = c.name_of_symbol(p, c.at(p).table_symbol(c.layout_members(layout), index))
+            c.get_property_of_type(p, base_type, name)
+        }
     }
     c.set_property_at(t, layout, index, member)
     member

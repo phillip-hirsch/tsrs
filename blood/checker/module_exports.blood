@@ -23,17 +23,44 @@ priv fn Checker.resolve_exports_of_module(mut c: Checker, p: Program, module_sym
 
 /// What a walk over modules and their `export *` found.
 priv struct ExportWalk {
-    priv visited: Vec<ast.SymbolId> = []
+    priv visited: VisitedModules = VisitedModules {}
+    priv first_met: u64 = NEVER_MET // the first of `visited` that was met again
+    priv same_names: u64 = 0 // of all `ExportCollisions`
     /// Exports that can be used as values if they are values. Go has a set of their names.
     priv non_type_only: Vec<ast.TableId> = []
     /// The exports that came through an `export type *`, with that declaration. Go has a map of their names.
     priv type_only: Vec<(ast.TableId, ast.NodeId)> = []
 }
 
+priv const NEVER_MET: u64 = ~0
+
+priv struct VisitedModules {
+    priv list: Vec<ast.SymbolId> = []
+    priv places: core.IdMap = core.IdMap.new() // one more than the place in `list`, for the first `known` modules
+    priv known: u64 = 0
+}
+
+/// A walk over a few modules needs no map.
+priv const FEW_MODULES: u64 = 16
+
+priv fn VisitedModules.find(mut v: VisitedModules, symbol: ast.SymbolId) -> Option<u64> {
+    if v.list.len() <= FEW_MODULES {
+        for i in 0..v.list.len() { if v.list[i] == symbol { return .Some(i) } }
+        return .None
+    }
+    while v.known < v.list.len() {
+        v.known += 1
+        v.places.set(v.list[v.known - 1].ix, v.known.to_u32())
+    }
+    let place = v.places.get(symbol.ix)
+    if place == 0 { .None } else { .Some(place.to_u64() - 1) }
+}
+
 /// The `export *` of one module that export the same name. Go has a map from the name.
 priv struct ExportCollisions {
     priv first: Vec<ast.NodeId> = [] // for each entry of the table with the exports, the `export *` that it is from
     priv duplicates: Vec<(u32, ast.NodeId)> = [] // the entry, and another `export *` with its name
+    priv same_names: u64 = 0 // how often two symbols with one name were compared
 }
 
 /// The exports of a module, and for each name that is only for types the `export type *` that it came through.
@@ -48,6 +75,7 @@ pub fn Checker.get_exports_of_module_worker(mut c: Checker, p: Program, original
     if exports == ast.TableId.NONE { exports = c.own.new_symbol_table() }
     // A CommonJS module defined by an 'export=' might also export typedefs, stored on the original module
     if has_export_equals && c.at(p).table_len(original_exports) > 1 {
+        let is_copy = false
         for i in 0..c.at(p).table_len(original_exports) {
             let b = c.at(p)
             let symbol = b.table_symbol(original_exports, i)
@@ -56,7 +84,8 @@ pub fn Checker.get_exports_of_module_worker(mut c: Checker, p: Program, original
             let flags = c.get_symbol_flags(p, symbol)
             if flags & (ast.SymbolFlags.Type | ast.SymbolFlags.Namespace) == 0 || flags & ast.SymbolFlags.Value != 0 { continue }
             if c.at(p).table_get(exports, name) != ast.SymbolId.NONE { continue }
-            if !c.own.owns(exports.ix) { exports = c.own.clone_table_shared(p.files, exports) }
+            if !is_copy { exports = c.own.clone_table_shared(p.files, exports) }
+            is_copy = true
             c.own.table_set_shared(p.files, exports, name, symbol)
         }
     }
@@ -75,16 +104,31 @@ priv fn ExportWalk.visit(mut w: ExportWalk, mut c: Checker, p: Program, symbol: 
     // Add non-type-only names before checking if we've visited this module, because we might have visited it via an
     // 'export type *', and visiting again with 'export *' will override the type-onlyness of its exports.
     if !is_type_only { w.non_type_only.push(symbols) }
-    if w.visited.contains(symbol) { return ast.TableId.NONE }
-    w.visited.push(symbol)
+    if w.visited.find(symbol) is .Some(place) {
+        w.first_met = std.num.min(w.first_met, place)
+        return ast.TableId.NONE
+    }
     // All export * declarations are collected in an __export symbol by the binder
     let export_stars = a.table_get(symbols, ast.Name.EXPORT_STAR)
-    // Go always makes a copy. The table of a file never changes, so most modules can share theirs.
-    if export_stars != ast.SymbolId.NONE || c.own.owns(symbols.ix) { symbols = c.own.clone_table_shared(p.files, symbols) }
+    let key = CacheKey.of(.ModuleExports, symbol.ix)
     if export_stars != ast.SymbolId.NONE {
-        let nested_symbols = c.own.new_symbol_table()
+        let known = c.cache.get(key)
+        if known != 0 && w.take_known(c, p, known, is_type_only) {
+            let exports = ast.TableId { ix: c.word(known, KNOWN_EXPORTS) }
+            w.note_type_only(c, p, export_star, exports)
+            return exports
+        }
+    }
+    let (place, met_before, type_only_count, same_names) = (w.visited.list.len(), w.first_met, w.type_only.len(), w.same_names)
+    w.first_met = NEVER_MET
+    w.visited.list.push(symbol)
+    // Go always makes a copy. The table of a file never changes, so most modules can share theirs.
+    if export_stars == ast.SymbolId.NONE && c.own.owns(symbols.ix) { symbols = c.own.clone_table_shared(p.files, symbols) }
+    if export_stars != ast.SymbolId.NONE {
         let collisions = ExportCollisions {}
         let declarations = c.at(p).declarations(export_stars)
+        // The names of only one module don't collide, so they don't need a table of their own.
+        let nested_symbols = if declarations.count > 1 { c.own.new_symbol_table() } else { ast.TableId.NONE }
         for i in 0..declarations.count {
             let b = c.at(p)
             let node = b.at(declarations, i)
@@ -92,13 +136,58 @@ priv fn ExportWalk.visit(mut w: ExportWalk, mut c: Checker, p: Program, symbol: 
             let attributes_type = c.get_type_from_import_attributes(p, b.get_import_attributes(node))
             let resolved_module = c.resolve_external_module_name(p, node, specifier, false, attributes_type)
             let exported_symbols = w.visit(mut c, p, resolved_module, .Some(node), is_type_only || is_type_only_export)
-            c.extend_export_symbols(p, nested_symbols, exported_symbols, .Some(node), mut collisions)
+            if declarations.count == 1 {
+                symbols = c.own.clone_table_shared(p.files, symbols, c.at(p).table_len(exported_symbols) + 1)
+                c.extend_export_symbols(p, symbols, exported_symbols, .None, mut collisions)
+            } else { c.extend_export_symbols(p, nested_symbols, exported_symbols, .Some(node), mut collisions) }
         }
-        c.report_export_collisions(p, symbols, nested_symbols, collisions)
-        c.extend_export_symbols(p, symbols, nested_symbols, .None, mut collisions)
+        if declarations.count > 1 {
+            c.report_export_collisions(p, symbols, nested_symbols, collisions)
+            symbols = c.own.clone_table_shared(p.files, symbols, c.own.table_len(nested_symbols) + 1)
+            c.extend_export_symbols(p, symbols, nested_symbols, .None, mut collisions)
+            w.same_names += collisions.same_names
+        }
+        // While the files are merged, the exports of a module can still change.
+        let is_whole = w.first_met >= place && w.type_only.len() == type_only_count
+            && (w.same_names == same_names || c.type_resolutions.is_empty())
+        if is_whole && !c.remembered_names.is_empty() { c.keep_module_exports(key, symbols, w.visited.list[place..]) }
     }
-    if export_star is .Some(node) && c.at(p).is_type_only(node) { w.type_only.push((symbols, node)) }
+    w.first_met = std.num.min(w.first_met, met_before)
+    w.note_type_only(c, p, export_star, symbols)
     symbols
+}
+
+priv fn ExportWalk.note_type_only(mut w: ExportWalk, c: Checker, p: Program, export_star: Option<ast.NodeId>, exports: ast.TableId) {
+    if export_star is .Some(node) && c.at(p).is_type_only(node) { w.type_only.push((exports, node)) }
+}
+
+// Modules that export everything of others in a long chain would be walked again for each of them. So what a walk found
+// for a module with `export *` is kept with the modules below it, if the result depends on nothing else: no cycle left
+// these modules, no `export type *` is there, and no two symbols were compared while an alias was being resolved. Another
+// walk can use it if it saw none of these modules before. Errors were reported the first time.
+priv const KNOWN_EXPORTS: u64 = 0
+priv const KNOWN_MODULES: u64 = 1
+priv const KNOWN_WORDS: u64 = 2
+
+priv fn Checker.keep_module_exports(mut c: Checker, key: CacheKey, exports: ast.TableId, modules: [ast.SymbolId]) {
+    let list = c.new_symbols(modules)
+    let known = c.take(KNOWN_WORDS).to_u32()
+    c.set_word(known, KNOWN_EXPORTS, exports.ix)
+    c.set_symbols_word(known, KNOWN_MODULES, list)
+    c.cache.set(key, known)
+}
+
+/// Whether the exports that are kept at `known` are right for this walk. Then all their modules count as visited.
+priv fn ExportWalk.take_known(mut w: ExportWalk, c: Checker, p: Program, known: u32, is_type_only: bool) -> bool {
+    let modules = c.symbols_word(known, KNOWN_MODULES)
+    for i in 0..modules.count { if w.visited.find(modules.at(c, i)).is_some() { return false } }
+    for i in 0..modules.count {
+        let module = modules.at(c, i)
+        w.visited.list.push(module)
+        // Those of the first module are in the list already.
+        if i > 0 && !is_type_only { w.non_type_only.push(c.at(p).symbol_exports(module)) }
+    }
+    true
 }
 
 /// The names that only came through an `export type *`.
@@ -146,7 +235,14 @@ priv fn Checker.extend_export_symbols(
     mut collisions: ExportCollisions,
 ) {
     let default_name = ast.Name.DEFAULT
-    for i in 0..c.at(p).table_len(source) {
+    let count = c.at(p).table_len(source)
+    let next: u32 = 0
+    loop {
+        // Most names are new.
+        let i = c.own.add_other_entries(p.files, target, source, next, default_name.hash)
+        if export_node is .Some(node) { for _ in next..i { collisions.first.push(node) } }
+        if i == count { return }
+        next = i + 1
         let a = c.at(p)
         let (name, source_symbol) = (a.table_entry_name(source, i), a.table_symbol(source, i))
         if name.hash == default_name.hash && a.same_text(name.id, default_name.id) { continue }
@@ -154,7 +250,9 @@ priv fn Checker.extend_export_symbols(
         if place.symbol == ast.SymbolId.NONE {
             c.own.set_place_shared(p.files, target, place, name, source_symbol)
             if export_node is .Some(node) { collisions.first.push(node) }
-        } else if export_node is .Some(node) && c.resolve_symbol(p, place.symbol) != c.resolve_symbol(p, source_symbol) {
+        } else if export_node is .Some(node) {
+            collisions.same_names += 1
+            if c.resolve_symbol(p, place.symbol) == c.resolve_symbol(p, source_symbol) { continue }
             collisions.duplicates.push((core.unwrap(c.at(p).table_find(target, name)), node))
         }
     }
