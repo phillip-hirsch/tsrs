@@ -64,14 +64,16 @@ priv const IS_REFERENCED: u32 = 1 << 1 // no use has to be counted any more
 
 priv const NO_NAME: RememberedName = RememberedName { name: ast.Name { id: ast.NameId { ix: 0 }, hash: 0 }, scope: 0, meaning: 0, symbol: ast.SymbolId.NONE, state: 0 }
 
-priv fn remembered_place(name: ast.Name, scope: u32) -> u64 { ((name.hash ^ name.hash >> 16 ^ scope) & (REMEMBERED - 1).to_u32()).to_u64() }
+priv fn remembered_place(name: ast.Name, scope: u32, meaning: u32) -> u64 {
+    ((name.hash ^ name.hash >> 16 ^ scope ^ meaning) & (REMEMBERED - 1).to_u32()).to_u64()
+}
 
 /// What `name` means at `location`, if it was found at the top of the file before, and whether that is an alias.
 /// Otherwise `SymbolId.NONE`.
 @inline(always)
 pub fn Checker.remembered_name(mut c: Checker, p: Program, location: ast.NodeId, name: ast.Name, meaning: u32) -> (ast.SymbolId, bool) {
     if c.remembered_names.is_empty() || !c.is_at_top(p, location, name) { return (ast.SymbolId.NONE, false) }
-    let i = remembered_place(name, c.top_statement.scope)
+    let i = remembered_place(name, c.top_statement.scope, meaning)
     let known = c.remembered_names[i]
     if known.name.hash != name.hash || known.scope != c.top_statement.scope || known.meaning != meaning || !c.at(p).same_text(known.name.id, name.id) {
         return (ast.SymbolId.NONE, false)
@@ -109,8 +111,26 @@ pub fn Checker.resolve_at_top(mut c: Checker, p: Program, location: ast.NodeId, 
         if c.get_symbol_flags(p, found) == ast.SymbolFlags.All { return found }
         state |= IS_ALIAS
     }
-    c.remembered_names[remembered_place(name, scope)] = RememberedName { name, scope, meaning, symbol: found, state }
+    c.remembered_names[remembered_place(name, scope, meaning)] = RememberedName { name, scope, meaning, symbol: found, state }
     found
+}
+
+/// What the name of a type stands for if it names an alias too, or `unknown_symbol`. Each reference to the alias of a type
+/// asks for it, and nearly all names of types are of no other alias, so that answer is remembered.
+pub fn Checker.resolve_alias_name(mut c: Checker, p: Program, name: ast.NodeId) -> ast.SymbolId {
+    let options = EntityNameOptions { ignore_errors: true }
+    let a = c.at(p)
+    if a.kind(name) != .Identifier { return c.resolve_entity_name(p, name, ast.SymbolFlags.Alias, options) }
+    let text = a.identifier_name(name)
+    let (known, _) = c.remembered_name(p, name, text, ast.SymbolFlags.Alias)
+    if known != ast.SymbolId.NONE { return known }
+    let symbol = c.resolve_entity_name(p, name, ast.SymbolFlags.Alias, options)
+    if symbol == ast.SymbolId.NONE && !c.remembered_names.is_empty() && c.is_at_top(p, name, text) {
+        let scope = c.top_statement.scope
+        let unknown = RememberedName { name: text, scope, meaning: ast.SymbolFlags.Alias, symbol: c.unknown_symbol, state: IS_REFERENCED }
+        c.remembered_names[remembered_place(text, scope, ast.SymbolFlags.Alias)] = unknown
+    }
+    symbol
 }
 
 /// Whether no scope inside a statement of the file can have `name` for a type or a namespace.

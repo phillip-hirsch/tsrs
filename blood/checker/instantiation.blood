@@ -6,6 +6,14 @@ priv const MAX_INSTANTIATION_DEPTH: u64 = 100
 
 priv const MAX_INSTANTIATION_COUNT: u32 = 5_000_000
 
+/// A mapper that is being used (Go `activeMappers`). `seen` has a bit for the place of each of the first 64 sources
+/// whose type parameter was instantiated with it: for those Go has an entry in `activeTypeMappersCaches`.
+@derive(Copy)
+priv struct ActiveMapper {
+    priv mapper: MapperId
+    priv seen: u64
+}
+
 @inline(always)
 pub fn Checker.instantiate_type(mut c: Checker, p: Program, t: TypeId, m: MapperId) -> TypeId {
     if m == MapperId.NONE || !c.could_be_instantiated(p, t) { return t }
@@ -38,6 +46,10 @@ priv fn Checker.instantiate_type_with_mapper(mut c: Checker, p: Program, t: Type
     if c.instantiation_stack.len() == MAX_INSTANTIATION_DEPTH || c.instantiation_count >= MAX_INSTANTIATION_COUNT {
         return c.report_endless_instantiation(p)
     }
+    if alias == AliasId.NONE && c.flags(t) & TypeFlags.TypeParameter != 0 {
+        let source = c.get_non_distributed_type_parameter(t)
+        if c.map_by_place(m, source) is .Some((mapped, place)) { return c.instantiate_type_parameter(t, m, mapped, if source == t { place } else { NO_PLACE }) }
+    }
     let active = c.find_active_mapper(m)
     let key = CacheKey { lo: 0, hi: 0 }
     if active is .Some(index) {
@@ -55,6 +67,26 @@ priv fn Checker.instantiate_type_with_mapper(mut c: Checker, p: Program, t: Type
     if active is .Some(index) { c.active_type_mappers_caches[index].set(key, result.ix) } else { c.pop_active_mapper() }
     c.instantiation_stack.truncate(c.instantiation_stack.len() - 1)
     result
+}
+
+/// `mapped` is what `m` makes of the type parameter `t`. Nothing else is instantiated for it, so the stacks of
+/// `instantiate_type_with_mapper` stay as they are. Only the count says whether this was done before.
+@inline
+priv fn Checker.instantiate_type_parameter(mut c: Checker, t: TypeId, m: MapperId, mapped: TypeId, place: u64) -> TypeId {
+    if c.find_active_mapper(m) is .Some(index) {
+        if place < 64 {
+            let seen = c.active_mappers[index].seen
+            if seen >> place & 1 != 0 { return mapped }
+            c.active_mappers[index].seen = seen | 1 << place
+        } else {
+            let key = c.get_active_mapper_cache_key(t, AliasId.NONE)
+            if c.active_type_mappers_caches[index].get(key) != 0 { return mapped }
+            c.active_type_mappers_caches[index].set(key, mapped.ix)
+        }
+    }
+    c.total_instantiation_count += 1
+    c.instantiation_count += 1
+    mapped
 }
 
 /// We have reached 100 recursive type instantiations, or 5M type instantiations caused by the same statement
@@ -102,7 +134,7 @@ priv fn Checker.get_circular_type_names(mut c: Checker, p: Program) -> Vec<str> 
 }
 
 priv fn Checker.push_active_mapper(mut c: Checker, mapper: MapperId) {
-    c.active_mappers.push(mapper)
+    c.active_mappers.push(ActiveMapper { mapper, seen: 0 })
     // `pop_active_mapper` leaves its empty cache for the next one.
     if c.active_type_mappers_caches.len() < c.active_mappers.len() { c.active_type_mappers_caches.push(Cache.new()) }
 }
@@ -118,13 +150,16 @@ priv fn Checker.find_active_mapper(c: Checker, mapper: MapperId) -> Option<u64> 
     let i = c.active_mappers.len()
     while i > 0 {
         i -= 1
-        if c.active_mappers[i] == mapper { return .Some(i) }
+        if c.active_mappers[i].mapper == mapper { return .Some(i) }
     }
     .None
 }
 
 pub fn Checker.clear_active_mapper_caches(mut c: Checker) {
-    for i in 0..c.active_mappers.len() { c.active_type_mappers_caches[i].clear() }
+    for i in 0..c.active_mappers.len() {
+        c.active_mappers[i].seen = 0
+        c.active_type_mappers_caches[i].clear()
+    }
 }
 
 /// Whether the given type could possibly reference a type parameter for which we perform type inference (i.e. a type
@@ -188,12 +223,8 @@ priv fn Checker.instantiate_type_worker(mut c: Checker, p: Program, t: TypeId, m
         if object_flags & (ObjectFlags.Reference | ObjectFlags.Anonymous | ObjectFlags.Mapped) == 0 { return t }
         if object_flags & ObjectFlags.Reference != 0 && c.type_node(t).is_none() {
             let resolved_type_arguments = c.resolved_type_arguments(t)
-            let new_type_arguments = c.instantiate_types(p, resolved_type_arguments, m)
-            if new_type_arguments == resolved_type_arguments { return t }
-            let result = c.create_normalized_type_reference(p, c.target(t), new_type_arguments)
-            // A type that was there before has its own list.
-            if result.ix < new_type_arguments.start { c.drop_types(new_type_arguments) }
-            return result
+            let .Some(from) = c.push_instantiated_types(p, resolved_type_arguments, m) else { return t }
+            return c.normalized_type_reference_of_stack(p, c.target(t), from)
         }
         if object_flags & ObjectFlags.ReverseMapped != 0 { return c.instantiate_reverse_mapped_type(p, t, m) }
         return c.get_object_type_instantiation(p, t, m, alias)
@@ -543,26 +574,29 @@ pub fn Checker.instantiate_type_alias(mut c: Checker, p: Program, alias: AliasId
 
 /// Returns the same list if no type changed.
 pub fn Checker.instantiate_types(mut c: Checker, p: Program, types: Types, m: MapperId) -> Types {
+    let .Some(from) = c.push_instantiated_types(p, types, m) else { return types }
+    let result = c.new_types_from_scratch(from, c.scratch.len())
+    c.scratch.truncate(from)
+    result
+}
+
+/// `instantiate_types` on the stack: where the new types start, or nothing if no type changed.
+@inline
+priv fn Checker.push_instantiated_types(mut c: Checker, p: Program, types: Types, m: MapperId) -> Option<u64> {
     for i in 0..types.count {
         let t = types.at(c, i)
         let mapped = c.instantiate_type(p, t, m)
-        if mapped != t { return c.instantiate_types_from(p, types, m, i, mapped) }
+        if mapped == t { continue }
+        let from = c.scratch.len()
+        for j in 0..i { c.scratch.push(types.at(c, j).ix) }
+        c.scratch.push(mapped.ix)
+        for j in i + 1..types.count {
+            let next = c.instantiate_type(p, types.at(c, j), m)
+            c.scratch.push(next.ix)
+        }
+        return .Some(from)
     }
-    types
-}
-
-/// The rest of `instantiate_types` when the first type that changes is number `i`.
-priv fn Checker.instantiate_types_from(mut c: Checker, p: Program, types: Types, m: MapperId, i: u32, mapped: TypeId) -> Types {
-    let start = c.scratch.len()
-    for j in 0..i { c.scratch.push(types.at(c, j).ix) }
-    c.scratch.push(mapped.ix)
-    for j in i + 1..types.count {
-        let next = c.instantiate_type(p, types.at(c, j), m)
-        c.scratch.push(next.ix)
-    }
-    let result = c.new_types_from_scratch(start, c.scratch.len())
-    c.scratch.truncate(start)
-    result
+    .None
 }
 
 /// Go `instantiateList` for the list of `count` ids at `start`. Returns where the new list is on `scratch`, or nothing if no

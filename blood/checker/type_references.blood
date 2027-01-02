@@ -3,14 +3,14 @@
 namespace checker
 
 pub fn Checker.get_type_from_type_reference(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
-    if c.resolved_type_of_node(node) is .Some(known) { return known }
     // Cache both the resolved symbol and the resolved type. The resolved symbol is needed when we check the
     // type reference in `check_type_reference_node`.
     let a = c.at(p)
+    let reference = a.reference_node(node)
     // handle LS queries on the `const` in `x as const` by resolving to the type of `x`
-    let t = if a.is_const_type_reference(node) && a.is_assertion_expression(a.up(node)) {
-        c.check_expression_cached(p, core.unwrap(a.expression(a.up(node))))
-    } else if c.get_intended_type_from_jsdoc_type_reference(p, node) is .Some(intended) { intended } else {
+    let t = if a.is_assertion_expression(reference.parent) && a.is_const_type_reference(node) {
+        c.check_expression_cached(p, core.unwrap(a.expression(reference.parent)))
+    } else if reference.flags & ast.NodeFlags.JSDoc != 0 && c.get_intended_type_from_jsdoc_type_reference(p, node) is .Some(intended) { intended } else {
         let symbol = c.get_symbol_from_type_reference(p, node)
         let referenced = c.get_type_reference_type(p, node, symbol)
         c.get_distributed_type_parameter(p, node, referenced)
@@ -80,10 +80,10 @@ pub fn Checker.is_heritage_type_reference(c: Checker, p: Program, node: ast.Node
     a.kind(a.up(node)) is .HeritageClause | .JSDocAugmentsTag | .JSDocImplementsTag
 }
 
-@inline
+/// For a reference in a JSDoc comment.
 priv fn Checker.get_intended_type_from_jsdoc_type_reference(mut c: Checker, p: Program, node: ast.NodeId) -> Option<TypeId> {
     let a = c.at(p)
-    if a.flags(node) & ast.NodeFlags.JSDoc == 0 || !a.is_type_reference_node(node) || c.is_heritage_type_reference(p, node) { return .None }
+    if !a.is_type_reference_node(node) || c.is_heritage_type_reference(p, node) { return .None }
     let type_name = a.type_reference_node_type_name(node)
     if !a.is_identifier(type_name) { return .None }
     c.get_intended_type_of_name(p, node, a.identifier_text(type_name))
@@ -163,16 +163,11 @@ pub fn Checker.resolve_type_reference_name(mut c: Checker, p: Program, type_refe
 
 /// The name in a reference. We only support expressions that are simple qualified names. For other expressions this
 /// produces nothing.
-priv fn Checker.get_type_reference_name(c: Checker, p: Program, node: ast.NodeId) -> Option<ast.NodeId> {
+pub fn Checker.get_type_reference_name(c: Checker, p: Program, node: ast.NodeId) -> Option<ast.NodeId> {
     let a = c.at(p)
-    match a.kind(node) {
-        .TypeReference => .Some(a.type_reference_node_type_name(node))
-        .ExpressionWithTypeArguments => {
-            let expression = a.expression_with_type_arguments_expression(node)
-            if a.is_entity_name_expression(expression) { .Some(expression) } else { .None }
-        }
-        _ => .None
-    }
+    if !a.is_type_reference_type(node) { return .None }
+    let reference = a.reference_node(node)
+    if reference.kind == .TypeReference || a.is_entity_name_expression(reference.name) { .Some(reference.name) } else { .None }
 }
 
 /// A symbol that stands for a name which doesn't exist. There is one for each path, which here is the symbol for what is
@@ -222,8 +217,9 @@ pub fn Checker.get_type_from_class_or_interface_reference(mut c: Checker, p: Pro
     let t = c.get_declared_type_of_class_or_interface(p, merged)
     let type_parameters = c.local_type_parameters(t)
     if type_parameters.count == 0 { return if c.check_no_type_arguments(p, node, symbol) { t } else { c.error_type } }
+    let (kind, flags) = c.at(p).kind_and_flags(node)
     let type_argument_nodes = c.at(p).type_arguments(node)
-    let is_js = c.at(p).is_in_js_file(node)
+    let is_js = flags & ast.NodeFlags.JavaScriptFile != 0
     let is_js_implicit_any = !c.no_implicit_any && is_js
     if !is_js_implicit_any && !c.takes_type_arguments(p, type_parameters, type_argument_nodes.count) {
         c.report_type_argument_count(p, node, t, c.get_min_type_argument_count(p, type_parameters))
@@ -231,7 +227,7 @@ pub fn Checker.get_type_from_class_or_interface_reference(mut c: Checker, p: Pro
         // editing `fill_missing_type_arguments`).
         if !is_js { return c.error_type }
     }
-    if c.at(p).kind(node) == .TypeReference && c.is_deferred_type_reference_node(p, node, type_argument_nodes.count != type_parameters.count) {
+    if kind == .TypeReference && c.is_deferred_type_reference_node(p, node, type_argument_nodes.count != type_parameters.count) {
         return c.create_deferred_type_reference(p, t, node, MapperId.NONE, AliasId.NONE)
     }
     // In a type reference, the outer type parameters of the referenced class or interface are automatically

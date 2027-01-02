@@ -106,10 +106,27 @@ priv fn instantiation_key(owner: u32, arguments: [u32], alias: ast.SymbolId, ali
     if alias == ast.SymbolId.NONE { key } else { key.with_words(alias_arguments) }
 }
 
-/// A hash table from keys to numbers that are never 0. An entry is two words: the low half of the key, then 32 bits of
-/// the high half and the number.
+/// The low half of a key, then 32 bits of the high half and the number, which is never 0.
+@derive(Copy)
+priv struct CacheEntry {
+    priv lo: u64
+    priv value: u64
+}
+
+priv const NO_ENTRY: CacheEntry = CacheEntry { lo: 0, value: 0 }
+
+@inline(always)
+priv fn CacheEntry.of(k: CacheKey, number: u32) -> CacheEntry { CacheEntry { lo: k.lo, value: k.hi >> 32 << 32 | number.to_u64() } }
+
+@inline(always)
+priv fn CacheEntry.is_for(e: CacheEntry, k: CacheKey) -> bool { e.lo == k.lo && (e.value ^ k.hi) >> 32 == 0 }
+
+@inline(always)
+priv fn CacheEntry.number(e: CacheEntry) -> u32 { (e.value & 0xFFFF_FFFF).to_u32() }
+
+/// A hash table from keys to numbers that are never 0.
 priv struct Cache {
-    priv entries: Vec<u64>
+    priv entries: Vec<CacheEntry>
     priv count: u64
     priv shift: u32 // leaves the bits of a place
 }
@@ -118,50 +135,50 @@ priv const FIRST_ENTRIES: u64 = 16
 priv const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15
 
 pub fn Cache.new(size: u64 = FIRST_ENTRIES) -> Cache {
-    Cache { entries: Vec.filled(size * 2, 0u64), count: 0, shift: 64 - size.trailing_zeros().to_u32() }
-}
-
-/// Where the entry of `k` is, or the free one where it belongs.
-@inline(always)
-@overflow(wrap)
-priv fn Cache.find(h: Cache, k: CacheKey) -> u64 {
-    let mask = h.entries.len() - 1
-    let at = (k.lo * SPREAD >> h.shift.to_u64()) * 2
-    loop {
-        let value = h.entries[at + 1]
-        if value == 0 || h.entries[at] == k.lo && value >> 32 == k.hi >> 32 { return at }
-        at = at + 2 & mask
-    }
+    Cache { entries: Vec.filled(size, NO_ENTRY), count: 0, shift: 64 - size.trailing_zeros().to_u32() }
 }
 
 /// The number, or 0 if there is none.
 @inline(always)
-pub fn Cache.get(h: Cache, k: CacheKey) -> u32 { (h.entries[h.find(k) + 1] & 0xFFFF_FFFF).to_u32() }
+@overflow(wrap)
+pub fn Cache.get(h: Cache, k: CacheKey) -> u32 {
+    let mask = h.entries.len() - 1
+    let at = k.lo * SPREAD >> h.shift.to_u64()
+    loop {
+        let entry = h.entries[at]
+        if entry.value == 0 || entry.is_for(k) { return entry.number() }
+        at = at + 1 & mask
+    }
+}
 
+@overflow(wrap)
 pub fn Cache.set(mut h: Cache, k: CacheKey, value: u32) {
     assert(value != 0)
-    if (h.count + 1) * 8 > h.entries.len() * 3 { h.grow() }
-    let at = h.find(k)
-    if h.entries[at + 1] == 0 { h.count += 1 }
-    h.entries[at] = k.lo
-    h.entries[at + 1] = k.hi >> 32 << 32 | value.to_u64()
+    if (h.count + 1) * 4 > h.entries.len() * 3 { h.grow() }
+    let mask = h.entries.len() - 1
+    let at = k.lo * SPREAD >> h.shift.to_u64()
+    loop {
+        let entry = h.entries[at]
+        if entry.value == 0 { h.count += 1 }
+        if entry.value == 0 || entry.is_for(k) {
+            h.entries[at] = CacheEntry.of(k, value)
+            return
+        }
+        at = at + 1 & mask
+    }
 }
 
 @cold
 @overflow(wrap)
 priv fn Cache.grow(mut h: Cache) {
-    let old = std.mem.replace(mut h.entries, Vec.filled(h.entries.len() * 2, 0u64))
+    let old = std.mem.replace(mut h.entries, Vec.filled(h.entries.len() * 2, NO_ENTRY))
     h.shift -= 1
     let mask = h.entries.len() - 1
-    let i: u64 = 0
-    while i < old.len() {
-        if old[i + 1] != 0 {
-            let at = (old[i] * SPREAD >> h.shift.to_u64()) * 2
-            while h.entries[at + 1] != 0 { at = at + 2 & mask }
-            h.entries[at] = old[i]
-            h.entries[at + 1] = old[i + 1]
-        }
-        i += 2
+    for entry in old {
+        if entry.value == 0 { continue }
+        let at = entry.lo * SPREAD >> h.shift.to_u64()
+        while h.entries[at].value != 0 { at = at + 1 & mask }
+        h.entries[at] = entry
     }
 }
 
@@ -169,35 +186,30 @@ priv fn Cache.grow(mut h: Cache) {
 pub fn Cache.clear(mut h: Cache) {
     if h.count == 0 { return }
     h.count = 0
-    if h.entries.len() > FIRST_ENTRIES * 8 {
-        h.entries = Vec.filled(FIRST_ENTRIES * 2, 0u64)
+    if h.entries.len() > FIRST_ENTRIES * 4 {
+        h.entries = Vec.filled(FIRST_ENTRIES, NO_ENTRY)
         h.shift = 64 - FIRST_ENTRIES.trailing_zeros().to_u32()
         return
     }
     let all = h.entries.slice_mut(0, h.entries.len())
-    all.fill(0)
+    all.fill(NO_ENTRY)
 }
 
 /// Remembers the last numbers for `RECENT` places. A new key takes the place of an older one.
-priv struct RecentCache { priv entries: Vec<u64> }
+priv struct RecentCache { priv entries: Vec<CacheEntry> }
 
 priv const RECENT: u64 = 1 << 10
 
-pub fn RecentCache.new() -> RecentCache { RecentCache { entries: Vec.filled(RECENT * 2, 0u64) } }
+pub fn RecentCache.new() -> RecentCache { RecentCache { entries: Vec.filled(RECENT, NO_ENTRY) } }
 
 /// The number, or 0 if it isn't known any more.
 @inline(always)
 pub fn RecentCache.get(h: RecentCache, k: CacheKey) -> u32 {
-    let at = (k.lo & (RECENT - 1)) * 2
-    let value = h.entries[at + 1]
-    if h.entries[at] == k.lo && value >> 32 == k.hi >> 32 { (value & 0xFFFF_FFFF).to_u32() } else { 0 }
+    let entry = h.entries[k.lo & (RECENT - 1)]
+    if entry.is_for(k) { entry.number() } else { 0 }
 }
 
-pub fn RecentCache.set(mut h: RecentCache, k: CacheKey, value: u32) {
-    let at = (k.lo & (RECENT - 1)) * 2
-    h.entries[at] = k.lo
-    h.entries[at + 1] = k.hi >> 32 << 32 | value.to_u64()
-}
+pub fn RecentCache.set(mut h: RecentCache, k: CacheKey, value: u32) { h.entries[k.lo & (RECENT - 1)] = CacheEntry.of(k, value) }
 
 @inline(always)
 pub fn Checker.cached_type(c: Checker, k: CacheKey) -> Option<TypeId> { TypeId.from_word(c.cache.get(k)) }

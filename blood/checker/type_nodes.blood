@@ -8,17 +8,47 @@ pub fn Checker.try_get_type_from_type_node(mut c: Checker, p: Program, node: ast
     .Some(c.get_type_from_type_node(p, type_node))
 }
 
+/// Half of all calls are for a node whose type is known or for a keyword. They need none of the worker's registers.
 pub fn Checker.get_type_from_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
-    let t = c.get_type_from_type_node_worker(p, node)
+    let (kind, flags) = c.at(p).kind_and_flags(node)
+    let known = if kind >= .TypePredicate && kind <= .ImportType || kind == .ExpressionWithTypeArguments {
+        c.resolved_type_of_node(node)
+    } else { c.type_of_keyword(kind) }
     // A node that the reparser or a factory made may lack the flag of what is around it.
-    if c.at(p).flags(node) & (ast.NodeFlags.InConstrainingType | ast.NodeFlags.Reparsed | ast.NodeFlags.Synthesized) == 0 { return t }
+    if flags & (ast.NodeFlags.InConstrainingType | ast.NodeFlags.Reparsed | ast.NodeFlags.Synthesized) == 0 {
+        return known ?? c.get_type_from_type_node_worker(p, node, kind)
+    }
+    let t = known ?? c.get_type_from_type_node_worker(p, node, kind)
     c.get_conditional_flow_type_of_type(p, t, node)
 }
 
-priv fn Checker.get_type_from_type_node_worker(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+@inline(always)
+priv fn Checker.type_of_keyword(c: Checker, kind: ast.Kind) -> Option<TypeId> {
+    match kind {
+        .AnyKeyword => .Some(c.any_type)
+        .UnknownKeyword => .Some(c.unknown_type)
+        .StringKeyword => .Some(c.string_type)
+        .NumberKeyword => .Some(c.number_type)
+        .BigIntKeyword => .Some(c.bigint_type)
+        .BooleanKeyword => .Some(c.boolean_type)
+        .SymbolKeyword => .Some(c.es_symbol_type)
+        .VoidKeyword => .Some(c.void_type)
+        .UndefinedKeyword => .Some(c.undefined_type)
+        .NullKeyword => .Some(c.null_type)
+        .NeverKeyword => .Some(c.never_type)
+        .ObjectKeyword => .Some(c.non_primitive_type)
+        .IntrinsicKeyword => .Some(c.intrinsic_marker_type)
+        _ => .None
+    }
+}
+
+/// The type of a node that isn't a keyword. `get_type_from_type_node` has seen that it isn't known yet, so the functions
+/// for the kinds don't look again.
+@inline(never)
+priv fn Checker.get_type_from_type_node_worker(mut c: Checker, p: Program, node: ast.NodeId, kind: ast.Kind) -> TypeId {
     let a = c.at(p)
-    match a.kind(node) {
-        .AnyKeyword | .JSDocAllType => c.any_type
+    match kind {
+        .JSDocAllType => c.any_type
         .JSDocNonNullableType => c.get_type_from_type_node(p, a.jsdoc_non_nullable_type_type(node))
         .JSDocNullableType => {
             let t = c.get_type_from_type_node(p, a.jsdoc_nullable_type_type(node))
@@ -32,18 +62,6 @@ priv fn Checker.get_type_from_type_node_worker(mut c: Checker, p: Program, node:
             let t = c.get_type_from_type_node(p, a.jsdoc_optional_type_type(node))
             c.add_optionality(p, t)
         }
-        .UnknownKeyword => c.unknown_type
-        .StringKeyword => c.string_type
-        .NumberKeyword => c.number_type
-        .BigIntKeyword => c.bigint_type
-        .BooleanKeyword => c.boolean_type
-        .SymbolKeyword => c.es_symbol_type
-        .VoidKeyword => c.void_type
-        .UndefinedKeyword => c.undefined_type
-        .NullKeyword => c.null_type
-        .NeverKeyword => c.never_type
-        .ObjectKeyword => c.non_primitive_type
-        .IntrinsicKeyword => c.intrinsic_marker_type
         .ThisType | .ThisKeyword => c.get_type_from_this_type_node(p, node)
         .LiteralType => c.get_type_from_literal_type_node(p, node)
         .TypeReference | .ExpressionWithTypeArguments => c.get_type_from_type_reference(p, node)
@@ -103,7 +121,6 @@ pub fn Checker.get_this_type(mut c: Checker, p: Program, node: ast.NodeId) -> Ty
 priv fn Checker.get_type_from_literal_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
     let literal = c.at(p).literal_type_node_literal(node)
     if c.at(p).kind(literal) == .NullKeyword { return c.null_type }
-    if c.resolved_type_of_node(node) is .Some(known) { return known }
     let checked = c.check_expression(p, literal)
     let t = c.get_regular_type_of_literal_type(p, checked)
     c.set_resolved_type_of_node(node, t)
@@ -112,7 +129,6 @@ priv fn Checker.get_type_from_literal_type_node(mut c: Checker, p: Program, node
 
 /// The members are found later, by `resolve_structured_type_members`.
 priv fn Checker.get_type_from_type_literal_or_function_or_constructor_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
-    if c.resolved_type_of_node(node) is .Some(known) { return known }
     let alias = c.get_alias_for_type_node(p, node)
     let symbol = c.at(p).symbol(node)
     let t = if symbol == ast.SymbolId.NONE || c.has_no_members(p, symbol) && alias == AliasId.NONE {
@@ -132,7 +148,6 @@ priv fn Checker.has_no_members(mut c: Checker, p: Program, symbol: ast.SymbolId)
 }
 
 priv fn Checker.get_type_from_indexed_access_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
-    if c.resolved_type_of_node(node) is .Some(known) { return known }
     let object_type = c.get_type_from_type_node(p, c.at(p).indexed_access_type_node_object_type(node))
     let index_type = c.get_type_from_type_node(p, c.at(p).indexed_access_type_node_index_type(node))
     let potential_alias = c.get_alias_for_type_node(p, node)
@@ -142,7 +157,6 @@ priv fn Checker.get_type_from_indexed_access_type_node(mut c: Checker, p: Progra
 }
 
 priv fn Checker.get_type_from_type_operator_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
-    if c.resolved_type_of_node(node) is .Some(known) { return known }
     let a = c.at(p)
     let arg_type = a.type_operator_node_type(node)
     let t = match a.type_operator_node_operator(node) {
@@ -181,7 +195,6 @@ pub fn Checker.get_es_symbol_like_type_for_node(mut c: Checker, p: Program, node
 /// The type of `typeof x`. The expression is processed as an identifier expression (section 4.3 of the TypeScript 1.0
 /// spec, 3.6.3) or property access expression (section 4.10), the widened type (section 3.9) of which becomes the result.
 priv fn Checker.get_type_from_type_query_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
-    if c.resolved_type_of_node(node) is .Some(known) { return known }
     let checked = c.check_expression_with_type_arguments(p, node)
     let widened = c.get_widened_type(p, checked)
     let t = c.get_regular_type_of_literal_type(p, widened)
@@ -190,7 +203,6 @@ priv fn Checker.get_type_from_type_query_node(mut c: Checker, p: Program, node: 
 }
 
 priv fn Checker.get_type_from_union_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
-    if c.resolved_type_of_node(node) is .Some(known) { return known }
     let alias = c.get_alias_for_type_node(p, node)
     let from = c.scratch.len()
     c.push_types_of_nodes(p, c.at(p).nodes_of(c.at(p).union_type_node_types(node)))
@@ -208,7 +220,6 @@ pub fn Checker.push_types_of_nodes(mut c: Checker, p: Program, nodes: ast.Nodes)
 }
 
 priv fn Checker.get_type_from_intersection_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
-    if c.resolved_type_of_node(node) is .Some(known) { return known }
     let alias = c.get_alias_for_type_node(p, node)
     let from = c.scratch.len()
     c.push_types_of_nodes(p, c.at(p).nodes_of(c.at(p).intersection_type_node_types(node)))
@@ -234,7 +245,6 @@ priv fn Checker.is_kept_beside_empty_type_literal(c: Checker, t: TypeId) -> bool
 }
 
 priv fn Checker.get_type_from_template_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
-    if c.resolved_type_of_node(node) is .Some(known) { return known }
     let spans = c.at(p).nodes_of(c.at(p).template_literal_type_node_template_spans(node))
     let texts: Vec<ast.NameId> = [c.at(p).text(c.at(p).template_literal_type_node_head(node))]
     let types: Vec<TypeId> = []
@@ -262,7 +272,6 @@ pub fn Checker.get_type_from_mapped_type_node(mut c: Checker, p: Program, node: 
 }
 
 priv fn Checker.get_type_from_infer_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
-    if c.resolved_type_of_node(node) is .Some(known) { return known }
     let symbol = c.get_symbol_of_declaration(p, c.at(p).infer_type_node_type_parameter(node))
     let t = c.get_declared_type_of_type_parameter(symbol)
     c.set_resolved_type_of_node(node, t)
