@@ -936,21 +936,24 @@ the process with the trees of all programs. Nothing was tuned on these inputs, e
 
 | Work | ms, 1 thread | ms, 4 threads | Million instructions | MB, 1 thread | MB, 4 threads | PGO: ms, 1 thread | PGO: ms, 4 threads | PGO: million instructions |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| New checkers, 391 tests, kept apart | 46 / 23 | 14 / 6.81 | 408 / 268 | 2,579 / 2,376 | 2,581 / 2,379 | 41 / 22 | 13 / 6.62 | 373 / 248 |
-| New checkers, library files, kept apart | 0.06 / 0.04 | 0.06 / 0.05 | 0.92 / 0.86 | 13 / 11 | 14 / 13 | 0.05 / 0.04 | 0.05 / 0.05 | 0.84 / 0.79 |
-| New checkers, random modules | 6.42 / 3.72 | 1.89 / 1.03 | 85 / 64 | 460 / 418 | 462 / 420 | 5.35 / 3.56 | 1.73 / 0.97 | 78 / 59 |
-| All questions, 196 tests, kept apart | 236 / 169 | 151 / 107 | 4,036 / 3,493 | 1,323 / 1,235 | 1,327 / 1,240 | 175 / 136 | 109 / 83 | 3,422 / 2,869 |
-| All questions, 391 tests, kept apart | 270 / 198 | 86 / 64 | 4,075 / 3,530 | 2,593 / 2,392 | 2,599 / 2,396 | 212 / 168 | 67 / 54 | 3,459 / 3,002 |
-| All questions, library files | 9.32 / 7.35 | 8.01 / 5.91 | 145 / 124 | 25 / 21 | 29 / 26 | 6.98 / 6.47 | 5.85 / 5.11 | 115 / 103 |
-| All questions, library files, kept apart | 4.55 / 3.73 | 4.43 / 2.97 | 71 / 62 | 16 / 14 | 20 / 17 | 3.41 / 3.29 | 3.28 / 2.62 | 56 / 52 |
-| All questions, mapped types | 11 / 7.90 | 4.41 / 2.86 | 199 / 164 | 32 / 30 | 35 / 34 | 8.18 / 6.64 | 3.25 / 2.46 | 166 / 140 |
-| All questions, large unions | 15 / 12 | 4.75 / 3.48 | 261 / 232 | 39 / 33 | 42 / 37 | 12 / 10 | 3.61 / 2.98 | 222 / 190 |
-| All questions, deep instantiations | 4.18 / 3.30 | 1.71 / 1.33 | 72 / 63 | 24 / 22 | 28 / 26 | 2.97 / 2.83 | 1.24 / 1.14 | 59 / 55 |
-| All questions, plain code | 12 / 9.06 | 4.22 / 3.27 | 185 / 156 | 41 / 37 | 45 / 42 | 8.92 / 7.76 | 3.15 / 2.82 | 150 / 132 |
-| All questions, random programs | 80 / 62 | 24 / 18 | 1,118 / 1,008 | 419 / 381 | 424 / 387 | 66 / 56 | 19 / 16 | 964 / 844 |
-| All questions, random modules | 45 / 31 | 13 / 8.20 | 695 / 554 | 462 / 419 | 465 / 423 | 34 / 25 | 9.22 / 6.75 | 581 / 466 |
+| New checkers, 391 tests, kept apart | 47 / 23 | 14 / 6.71 | 408 / 270 | 2,579 / 2,377 | 2,581 / 2,379 | 41 / 22 | 13 / 6.46 | 373 / 251 |
+| New checkers, library files, kept apart | 0.06 / 0.05 | 0.06 / 0.05 | 0.92 / 0.87 | 13 / 11 | 14 / 13 | 0.05 / 0.04 | 0.05 / 0.05 | 0.84 / 0.80 |
+| New checkers, random modules | 6.62 / 3.77 | 2.04 / 1.04 | 85 / 65 | 460 / 418 | 462 / 420 | 5.45 / 3.59 | 1.76 / 0.99 | 78 / 61 |
+| All questions, 196 tests, kept apart | 242 / 169 | 151 / 106 | 4,045 / 3,504 | 1,323 / 1,235 | 1,327 / 1,241 | 183 / 146 | 112 / 91 | 3,525 / 3,105 |
+| All questions, 391 tests, kept apart | 278 / 201 | 86 / 64 | 4,093 / 3,536 | 2,593 / 2,392 | 2,599 / 2,397 | 222 / 173 | 70 / 57 | 3,650 / 3,208 |
+| All questions, library files | 9.47 / 7.40 | 8.06 / 5.94 | 146 / 125 | 25 / 21 | 29 / 26 | 7.17 / 6.70 | 6.02 / 5.39 | 120 / 114 |
+| All questions, library files, kept apart | 4.63 / 3.78 | 4.41 / 3.00 | 71 / 63 | 16 / 14 | 20 / 17 | 3.52 / 3.40 | 3.31 / 2.67 | 59 / 58 |
+| All questions, mapped types | 11 / 7.85 | 4.40 / 2.89 | 199 / 165 | 32 / 30 | 35 / 34 | 8.58 / 7.26 | 3.31 / 2.61 | 174 / 155 |
+| All questions, large unions | 15 / 12 | 4.71 / 3.49 | 261 / 233 | 39 / 33 | 42 / 37 | 12 / 11 | 3.66 / 3.16 | 226 / 211 |
+| All questions, deep instantiations | 4.28 / 3.31 | 1.73 / 1.35 | 72 / 64 | 24 / 22 | 28 / 26 | 3.10 / 2.96 | 1.29 / 1.19 | 62 / 60 |
+| All questions, plain code | 12 / 9.09 | 4.19 / 3.28 | 186 / 157 | 41 / 37 | 45 / 43 | 9.06 / 8.09 | 3.22 / 2.93 | 156 / 145 |
+| All questions, random programs | 82 / 64 | 24 / 18 | 1,124 / 1,018 | 419 / 381 | 425 / 386 | 67 / 57 | 19 / 16 | 1,004 / 906 |
+| All questions, random modules | 46 / 30 | 12 / 8.19 | 699 / 548 | 462 / 419 | 465 / 423 | 35 / 26 | 9.56 / 6.96 | 612 / 488 |
 
 - Rust makes up to 0.3% fewer types than Go in some of these programs, and Blood as many as Go.
+- Blood wins every row of time and instructions, also of the sets that are not in the table and against `--fast` of Rust. The closest are library files with PGO: 0.96 of the time and 0.98 of the instructions on one thread for those kept apart, and 0.99 of the instructions on four threads for the first row.
+- The PGO builds of both are trained on other sets, except for that first library row, and on loading them. A whole process of the benchmark also loads the programs and lists the questions, and with PGO it takes up to 1.18 times the instructions of Rust. The list makes the difference, and only the benchmark has it: without questions the process takes 0.91 to 0.93 of the
+  instructions and 0.80 to 0.82 of the cycles.
 
 ## Speed
 
