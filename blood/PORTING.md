@@ -66,12 +66,16 @@ repository root:
   `--count N` choose the random ones, and `--project CONFIG` loads an installed project. Go walks some maps in random order. Where Blood differs in fewer than 50 projects, Go runs 100 times more, and one of its answers has to match.
 - `node tools/oracle/contentmapper/blood.mjs` starts content mappers that answer, fail, are slow, send broken messages, print too much or end early, and compares each result and error. It also compares
   random span maps, messages and frames. It takes about a minute and leaves no process behind. `--group NAME` and `--name TEXT` select scenarios.
+- `node tools/oracle/checker/blood.mjs` asks three fresh checkers for each program about all symbols, types, signatures and errors, each in another order, and compares the answers (`tools/oracle/checker/dump.go` says what is asked). Its groups are `tests` (the 15,547
+  compiler and conformance scenarios), `mixed` (several tests put together), `random`, `modules` (random modules that export each other) and `libs`. `--group NAME` runs one, `--every N --from N` a part of the tests, `--count N` and `--seed N` choose the mixed and random ones, and `--files FILE` runs the
+  scenarios in a file. A question that reaches a function of a later part is left out, and the output counts these for each function. Read the lines with `===` and not only the counts: a program that differs in one of three orders is a real difference.
+  Go overflows its stack on a few random programs, and those are left out too.
 
 To fuzz, point `ORACLE_GO` and `ORACLE_RS` at the two binaries that a script builds in `target/blood-oracle/bin` and run
 `node tools/fuzz/parser.mjs`. Rerun a finding a few times: Go picks spelling suggestions in random order, so it
 can differ from itself.
 
-`gen-blood.mjs` in `tools/gen-ast`, `tools/gen-tsoptions`, `tools/gen-locale`, `tools/gen-libs` and `tools/gen-contentmapper` writes the generated files, which start with `Code generated`. Never edit those.
+`gen-blood.mjs` in `tools/gen-ast`, `tools/gen-tsoptions`, `tools/gen-locale`, `tools/gen-libs`, `tools/gen-contentmapper` and `tools/gen-checker` writes the generated files, which start with `Code generated`. Never edit those.
 `tools/gen-check.sh` runs all of them, too: it writes the files and fails if one has changed. With `--check` they only compare.
 
 ## Layout
@@ -86,7 +90,7 @@ A generated file is known by its first line, `Code generated`, and not by its na
 named after what is in them, such as `ast/kind.blood`.
 
 The programs in `oracle/` print what the comparisons need: `oracle.parser`, `oracle.binder`, `oracle.module`, `oracle.tsoptions`, `oracle.program`,
-`oracle.contentmapper`, `oracle.sourcemap`, `oracle.printer`, `oracle.modulespecifiers`, `oracle.astnav` and `oracle.pseudochecker`. All but the first and `oracle.contentmapper` also measure (see their `main.blood`).
+`oracle.contentmapper`, `oracle.sourcemap`, `oracle.printer`, `oracle.modulespecifiers`, `oracle.astnav`, `oracle.pseudochecker` and `oracle.checker`. All but the first and `oracle.contentmapper` also measure (see their `main.blood`).
 `oracle.binder` takes a mode (`parse`, `both`, `bind`, `load`, `resolve`, `visit`, `climb` or `containers`), rounds and threads, and
 `crates/tsrs_binder/examples/binder_oracle.rs` does the same work in Rust.
 
@@ -265,7 +269,7 @@ fills and that all threads read later.
 
 The rules that follow for the checker:
 
-- `Checker` is one struct and its functions are methods with `mut c: Checker`. The program is a second parameter, `p: ForestReader`, and not a
+- `Checker` is one struct and its functions are methods with `mut c: Checker`. The program is a second parameter, `p: Program`, and not a
   field, because Blood does not let a function change `c` while it reads through a view in `c`. `c.at(p)` makes the reader for one expression.
 - A callback that needs the checker gets it as an argument: `{ mut c, node => ... }`. Collect the children of a node first if the callback changes
   `c`, as `binder/checker_tests.blood` does. That test is a small checker with all of this in it.
@@ -337,8 +341,9 @@ work left: other forms of it, with one check for all words, with the parent in t
 the `src` folder of VS Code (12,032 files) spends 3% of its samples in all functions that go up from a node, and 2% in the name resolver.
 `resolve` takes up to 1.2 times the instructions of Rust, in fewer cycles on the tests.
 
-The user accepted the slower walks up (`climb` and `containers`) for now, on 2026-12-30. Part 2d must measure them again in the real checker. If they cost too much
-there, two ways are left to try: a table per file with the container of each node, which takes memory and code, or raw pointers from `std.Unsafe`, which have no safety checks.
+The user accepted the slower walks up (`climb` and `containers`) for now, on 2026-12-30.
+The checker of part 2d1 as a whole is faster than Rust ("Numbers for the checker"). Measure again in part 2e2, when narrowing and statements walk more. One way is left to try: a table per file with the container of each node, which takes memory and code. Raw pointers from `std.Unsafe` are not
+possible, because Blood accepts them only in functions that hand nothing out.
 
 85 more inputs have one kind of code each, such as decorators, long strings, deep nesting or JavaScript assignments. With the plain build Blood is faster on
 all of them that take longer than 0.01 ms, in parsing, in binding and in both together, with one thread and with four. `load` needs less memory on all of them with one thread.
@@ -368,6 +373,8 @@ the memory of the last one. A whole process with one round takes 0.92 times as m
 - A `view` of the program inside `Checker`, or a `Shared` handle in it: Blood refuses the first, and the second needs a closure at every read.
 - Clearing the words of an `Ast` in steps of 32 kB as nodes need them, instead of asking for zero pages: up to 30% fewer instructions in repeated rounds, but 9% more time,
   also in a process with one round.
+- For the checker: one vector for the trees of all files (no gain, three times the memory for a moment), accessors that read several words with one look (the binder and the printer got slower), reads of the checker's own words put inline,
+  a choice of the tree without a branch (20% more instructions), LLVM 23 instead of the one that Blood has, and pages of `core.IdMap` with all slots (up to 1% more instructions and 5% more memory for the library files).
 - Searching for the end of a comment in blocks of 64 bytes instead of 16: 2% fewer instructions on the libraries and no less time.
 
 ## Nodes made by code
@@ -389,7 +396,7 @@ The checker, the transformers and the language service make nodes that don't com
 - A copy of a `SourceFile` starts without diagnostics. `e.at(f).found_lists_of(copy)` has the ones that it gets, and `lists_of(file)` what it shares with the original, such as its references.
 - `e.deep_clone_node(f, node)` is Go's `DeepCloneNode`, `e.clone_node(f, node)` its `node.Clone`. The second one costs little: it copies the words.
 
-What a checker (2d) must do:
+What the node builder (2d2) must do:
 
 - Go's node builder makes its nodes in an `EmitContext` that its caller passes, or in a new one. Do the same: `mut e: EmitContext` is a parameter of the node builder. The checker owns one for texts in diagnostics. For the declarations of
   a file, the transformer passes its own, because the nodes end up in its tree.
@@ -656,9 +663,9 @@ p.release()
 - All errors outside a tree are `ast.FileDiagnostic`, which replaces 2b2's `tsoptions.Diagnostic`. It names its file where Go points to it. `Ast.file_diagnostic` makes one of a `Diagnostic` in a tree.
 - The errors of loading (`p.program_diagnostics`, `include_diagnostics` and those of content mappers) are worked out once in `Program.new`. Go does it when somebody asks.
 
-### For part 2d
+### For later parts
 
-- `program.go` has more that belongs to later parts. Checker (2d): the pool, `GetSemanticDiagnostics` and its neighbors,
+- `program.go` has more that belongs to later parts. Checker (2e2): the pool, `GetSemanticDiagnostics` and its neighbors,
   `applyContentMapperDiagnosticDirectives`, and the filter for `ReportsUnnecessary` in `filterAndSortDiagnostics`. Emit (3a, 3b): `Emit`, `GetDeclarationDiagnostics`, `HandleNoEmitOptions`.
 - The lines about `@ts-ignore` and `@ts-expect-error` are ported (`Program.get_diagnostics_with_preceding_directives`), since errors about includes need them.
 - A checker shares the trees as a `Forest` ("Threads and checkers"). `p.trees` has one `Ast` or more for each thread that loaded, and one more for each edited file.
@@ -738,7 +745,7 @@ std.sync.Shared.with(data, { d => o.with_module_specifier_host(d, { host =>
 - A relative name is made only if there is no better one. Nearly all `exports` are ruled out by their text (`Target.may_be_below`) before a path is made, since packages with thousands of them exist.
 - `OpenProgram.package_names` and `ModuleSpecifierData.symlinks` are Go's `collectPackageNames` and `GetSymlinkCache`. Both are made at the first question, behind a lock.
 - `autoImportSpecifierExcludeRegexes` run in the package `regex`, which Blood's author keeps, pinned in `package.blood`. `modulespecifiers/exclude_patterns.blood` first translates a pattern from Go's syntax (RE2), or refuses it where Go reports an error.
-- The checker implements `CheckerShape` to find the names of ambient modules. The comparison has only a small one that can't follow an alias in the way the real one does, so compare this again with the checker (2d).
+- The checker implements `CheckerShape` to find the names of ambient modules. The comparison has only a small one that can't follow an alias in the way the real one does, so compare this again when the node builder (2d2) asks for the names of modules.
 
 ### Not the same as Go
 
@@ -772,7 +779,7 @@ only as a part of "first time", and package names weren't measured.
 
 - `astnav.Navigator` has the functions of Go's `astnav`. One thread has one, with what Go keeps on the source file: the tokens that it made and the parser for JSDoc. The new nodes go into `own`, which every function takes. It must always be the same
   `Ast`, with a range of ids of its own and `set_adopts(false)`. `Navigator.reset` belongs to an `own` that starts again.
-- The checker (2d) should have one `Navigator` and use its `parser` for all JSDoc that it asks for. With a second parser there are two copies of each comment, and of the text of its file.
+- `Checker.parser` parses all JSDoc that the checker asks for. When the services (2e2) need a `Navigator`, let it use that parser: with a second one there are two copies of each comment, and of the text of its file.
 - Go's nil for a start node or a container is the file.
 - `PseudoChecker` gives a `Type`, which is a value and not an object. Its parts are in the lists of `PseudoChecker.parts`. Take `parts.mark()` before the first question and call `parts.reset_to(mark)` when the answer is used up. The type parameters of a signature are those of
   its node. `MaybeConstLocation` makes its two types when asked.
@@ -805,7 +812,7 @@ tokens that the first round made. "Types" asks for the type of each declaration 
 | Types, library files | 0.13 / 0.06 | 0.09 / 0.05 | 2.07 / 1.68 | 12 / 9 | 15 / 10 | 0.12 / 0.05 | 0.08 / 0.04 | 1.78 / 1.4 |
 | Types, large files | 9.71 / 5.87 | 4.37 / 2.41 | 103 / 93 | 187 / 154 | 198 / 154 | 7.88 / 4.85 | 3.44 / 1.81 | 88 / 75 |
 
-- Tokens in library files take 1 MB more than in Rust with one thread, because `own` gets a copy of the text of each file whose JSDoc is asked for. Measure this again with the checker (2d).
+- Tokens in library files take 1 MB more than in Rust with one thread, because `own` gets a copy of the text of each file whose JSDoc is asked for.
 - The PGO build of Rust is slow on tokens in large files (490 ms, and 62 ms without PGO). This is one program of Rust's compiler that turned out badly, so compare those rows with the plain build.
 
 ## Content mappers
@@ -851,6 +858,98 @@ A file through a mapper that answers at once, Rust / Blood. Medians of 7 runs th
 - `json.skip_unique_value` checks the syntax and looks for names that are there twice in one go. That saves about 20% of the instructions.
 - Without gain: to read or write again some times before the next `poll`.
 
+## Checker
+
+The namespace `checker` has Go's `checker` package. Part 2d1 ported what the types and symbols of a program need, with expressions only as far as an initializer or a `typeof` leads to them. `stubs_later.blood` has one function for each Go function that is missing and that the
+ported code calls. It stops the program with `unported("goName")`: never let one return a value, since the comparison leaves out exactly the questions that stop.
+
+### Types
+
+- **A type is a run of words.** All types, lists, mappers, aliases, signatures and index infos of a checker are in one vector, `Checker.words`. An id is the place of the first word, so a type that was made first has the smaller id, as in Go. The fields that several kinds share are at
+  the same place in all of them (`types.blood`), and a kind takes only the words that it needs. 0 is Go's nil.
+- **A list** (`Types`, `Symbols`, `Signatures`, `IndexInfos`) is a place and a count, and a part of a list is a list too. A record stores only the place, because the word before the first item has the count. Lists that Go shares are shared, so never write to a list after it is made.
+- **What the checker knows about a symbol that it made itself** is in words beside the symbol in its `Ast` (`links.blood`). For a symbol of a file it is in the same words behind a `core.IdMap`. What it knows about a node is in an `IdMap` or a `LinkStore`.
+- Write all fields of a new record through one slice: `take_record`, `head_to_fill` or `new_shared_data_symbol`. One slice has one bounds check, and a call for each field costs two or three times as much. Blood refuses to lend `c` for the slice and to read `c.field` in the same call, so read the field into a local first.
+- **Lists that are being made are on `c.scratch`** (`type_stack.blood`). Remember its length, push, make the list and cut the stack back. A `Vec` for each short list cost up to 10%. `type_reference_of_stack`, `union_of_stack` and `intersection_of_stack` look first whether the type is there, so a known one takes no memory.
+- **`c.cache`** is the one table for all maps of Go that find a type by what it was made from. A key has 128 bits, and its first word says which map it belongs to. A type reference saves itself under `CacheKey.of(.Instantiation, target).with_words(type arguments)`. All functions that make references must agree on that.
+- `boolean` and enums are unions with a second flag. "Is a plain union" is `flags == TypeFlags.Union`.
+
+### Names and members
+
+Most of the time goes into finding things again, so several answers are remembered. None of them is in Go, and each has a rule that keeps it right:
+
+- `remembered_names.blood` keeps what a name of a type or a namespace means at the top of a file. It holds because tables and globals don't change after `Checker.new`. A statement that declares types inside itself has a filter of their names, and namespaces, enums and JavaScript go the long way.
+- `resolved_names` keeps the symbol of the last type names, by their identifier. **The symbol of a type reference isn't always in `resolved_symbols`.** Where Go uses `getResolvedSymbolOrNil` on a type node (checker.go:3098 and 17703), call `resolved_symbol_of_type_node` after the type of the node is known. For an expression (checker.go:10248, services.go:829) `resolved_symbol` is right.
+- A small table has a filter of its names in the word where a large one has its index (`ast.NameFilter`), and `table_surely_lacks` answers from it. String literal types keep the hash of their text, and `name_at` the hashes of the last names.
+- All instantiations of a class or an interface share one table that gives each name its number (`member_layouts.blood`), and the symbol of a member is made when somebody asks for it. A symbol without data of its own is a copy of the declared one: a later change to the original doesn't reach it.
+- The properties of an intersection whose constituents have all their members are found in one pass (`synthetic_properties.blood`). If a constituent is still being resolved, Go's answer depends on how far it is. So a type has `IS_UNFINISHED` while its members are being resolved, and an anonymous type until its signatures are in. An intersection that kept a property or a list of properties in that time keeps the flag. For both, the slow way of Go answers.
+- `recent_unions` finds a union by the types that it was made from, before they are sorted.
+- A walk over `export *` is kept with the modules that it met (`keep_module_exports`), if its result depends on nothing else. The comment there has the conditions. Without this a chain of N modules costs N² copies of symbols, as in Go.
+- An inherited member remembers its place in the layout of the base type (`MemberOrigin`), so that it is found there without its name.
+- An intersection of at most four plain objects has no table for a property that only one of them has (`find_only_property`), and a union has none for a name that it lacks.
+- Two different literals or unique symbols have no intersection, so `get_intersections_of_two` skips such pairs of two unions. Go makes `never` for each and drops it.
+- Object flag bits 30 and 31 (`IS_UNFINISHED`, `IS_MARKED`) and node flag bit 30 (`InConstrainingType`) are ours. The comparison masks them. If Go gets a flag there, move ours.
+- A type parameter that a mapper only looks up goes on no stack (`instantiate_type_parameter`), and a bit says whether Go would count it.
+
+### Not the same as Go
+
+- When all other rules for the order of two symbols fail, Go compares the numbers that it gave them. Go's binder numbers a class with private names early. Here it is the order in which the symbols were made. The Go program of the comparison numbers symbols in that order too.
+- Deferred diagnostics are data and not callbacks (`DeferredDiagnostic`). Yield expressions are collected before they are visited.
+- Upper and lower case come from tables of Go's Unicode version (15.1), since Blood's library has a newer one.
+- The same error found twice at one place is kept once.
+- Call `c.suggest_import_extensions(p)` before you sort or print the errors of a checker: Go adds these at the end of a file.
+- Copied from Go though it looks wrong: `resolveAliasWithDeprecationCheck` can loop forever if a target has no declarations, `module.exports` starts a type resolution that never ends, a circular `accessor` property is reported at a setter that may not exist, and an entry for a type alias is saved under a key that nobody looks up.
+
+### For parts 2d2 and 2e
+
+- `is_type_related_to` has only Go's simple rules and its identity test. 2d2 must add the look at known relation results, the reliability flags and the error reporter. `recent_unions` leaves out subtype reduction.
+- `instantiate_type_with_single_generic_call_signature` and `get_narrowed_type_of_contextual_parameter` stop where the inference context starts.
+- `KEY_TYPE` and `SYNTHETIC_ORIGIN` of mapped symbols are in an extra record of 5 words. Spread types and the services (checker.go:13863 and 13893, flow.go:2178, services.go:448) need them for other symbols.
+- `get_exports_of_module` returns the table of the file itself if there is no `export *`. Never write to a table that a function returned.
+- The comparison has never run these, because Go needs a missing function first: the choice of message in `implicit_any.blood`, widening with a context in `widening.blood`, suggestions of exported names, and in `declared_before_use.blood` decorators, functions that are called at once, static blocks and `this.x`. They were only read. Compare them as soon as `typeToString`, `symbolToString` and `checkObjectLiteral` are there.
+- When the text of an error in a content-mapped file has source text in it, `Ast.show_original_names` must run on it as Go's `displayMessageArgs` does.
+- `FileDiagnostic` has no `skipped_on_no_emit` and `Resolution` no `IsCustomResolution` yet.
+- These functions of Go had no caller and have no stub: `resolveExternalModuleTypeByLiteral`, `getExternalModuleFileFromDeclaration`, `GetAmbientModules`, `ResolveAlias`, `GetTypeAliasTypeParameters`, `getNonDistributedConditionalType`, `parseBigIntLiteralType`, `isUnitLikeType`, `extractUnitType`,
+  `getBaseTypeOfLiteralTypeForComparison`, `everyContainedType`, `getSuggestedTypeForNonexistentStringLiteralType`, `isUniformUnionType`, `getNormalizedType`, `removeDefinitelyFalsyTypes`, `getRegularTypeOfObjectLiteral`, `getRestOrAnyTypeAtPosition`, `getNonArrayRestType`, `isInstantiatedGenericParameter`,
+  `getContextFreeTypeOfExpression` and `checkNonNullNonVoidType`.
+- A checker needs `checker.OWN_IDS` ids for the symbols, tables and nodes that it makes, and one that needs more stops with a trap. All checkers of a program use the same range of the `IdSpace`, because none sees what another one made. When the program starts its checkers (2e2), give that range all ids that the files leave. If checkers ever share symbols (2f), each needs its own.
+- `FIRST_WORDS` and `FIRST_OWN_WORDS` reserve 80 MB of addresses. A page costs memory only once it is written, and no list has to move while it grows.
+
+### Why types are words
+
+A stand-in checker did the same work with each layout: 1.2 million types of the mix that the test suite makes, and then reads of their fields.
+
+| Layout of the types | ps for each read | Million instructions | MB |
+| --- | --- | --- | --- |
+| Words, as above | 1,157 | 3,171 | 6.6 |
+| One record for all kinds | 1,187 | 3,235 | 9.0 |
+| A vector for each field | 1,395 | 3,803 | 9.0 |
+
+Links beside the symbols that a checker makes took 1,012 ps, 565 million instructions and 5.7 MB. A `LinkStore` for all symbols took 2,460 to 2,960 ps, 1,551 million instructions and 6.2 MB.
+
+### Numbers for the checker
+
+Rust / Blood, the least of runs that took turns, on an M-series Mac, for one round. A round makes a new checker for each program and asks it for the types of all symbols, declarations and type nodes, and for the members, signatures and constraints of those types, without the questions that need a later part. The memory is the peak of
+the process with the trees of all programs. Nothing was tuned on these inputs, except for the first library row.
+
+| Work | ms, 1 thread | ms, 4 threads | Million instructions | MB, 1 thread | MB, 4 threads | PGO: ms, 1 thread | PGO: ms, 4 threads | PGO: million instructions |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| New checkers, 391 tests, kept apart | 46 / 23 | 14 / 6.81 | 408 / 268 | 2,579 / 2,376 | 2,581 / 2,379 | 41 / 22 | 13 / 6.62 | 373 / 248 |
+| New checkers, library files, kept apart | 0.06 / 0.04 | 0.06 / 0.05 | 0.92 / 0.86 | 13 / 11 | 14 / 13 | 0.05 / 0.04 | 0.05 / 0.05 | 0.84 / 0.79 |
+| New checkers, random modules | 6.42 / 3.72 | 1.89 / 1.03 | 85 / 64 | 460 / 418 | 462 / 420 | 5.35 / 3.56 | 1.73 / 0.97 | 78 / 59 |
+| All questions, 196 tests, kept apart | 236 / 169 | 151 / 107 | 4,036 / 3,493 | 1,323 / 1,235 | 1,327 / 1,240 | 175 / 136 | 109 / 83 | 3,422 / 2,869 |
+| All questions, 391 tests, kept apart | 270 / 198 | 86 / 64 | 4,075 / 3,530 | 2,593 / 2,392 | 2,599 / 2,396 | 212 / 168 | 67 / 54 | 3,459 / 3,002 |
+| All questions, library files | 9.32 / 7.35 | 8.01 / 5.91 | 145 / 124 | 25 / 21 | 29 / 26 | 6.98 / 6.47 | 5.85 / 5.11 | 115 / 103 |
+| All questions, library files, kept apart | 4.55 / 3.73 | 4.43 / 2.97 | 71 / 62 | 16 / 14 | 20 / 17 | 3.41 / 3.29 | 3.28 / 2.62 | 56 / 52 |
+| All questions, mapped types | 11 / 7.90 | 4.41 / 2.86 | 199 / 164 | 32 / 30 | 35 / 34 | 8.18 / 6.64 | 3.25 / 2.46 | 166 / 140 |
+| All questions, large unions | 15 / 12 | 4.75 / 3.48 | 261 / 232 | 39 / 33 | 42 / 37 | 12 / 10 | 3.61 / 2.98 | 222 / 190 |
+| All questions, deep instantiations | 4.18 / 3.30 | 1.71 / 1.33 | 72 / 63 | 24 / 22 | 28 / 26 | 2.97 / 2.83 | 1.24 / 1.14 | 59 / 55 |
+| All questions, plain code | 12 / 9.06 | 4.22 / 3.27 | 185 / 156 | 41 / 37 | 45 / 42 | 8.92 / 7.76 | 3.15 / 2.82 | 150 / 132 |
+| All questions, random programs | 80 / 62 | 24 / 18 | 1,118 / 1,008 | 419 / 381 | 424 / 387 | 66 / 56 | 19 / 16 | 964 / 844 |
+| All questions, random modules | 45 / 31 | 13 / 8.20 | 695 / 554 | 462 / 419 | 465 / 423 | 34 / 25 | 9.22 / 6.75 | 581 / 466 |
+
+- Rust makes up to 0.3% fewer types than Go in some of these programs, and Blood as many as Go.
+
 ## Speed
 
 - Compare with `blood build oracle.binder.main --release --lto full` and `cargo build --release --example binder_oracle -p tsrs_binder`.
@@ -870,6 +969,11 @@ A file through a mapper that answers at once, Rust / Blood. Medians of 7 runs th
 - A program that parses many times in one process gets used memory back from the allocator, which then has to clear all that `Ast.reserve` asks for. The repeated rounds
   of `oracle.binder` pay for that and a normal run does not, so compare whole runs with one round too. A language server that parses one file again must
   reserve for that file only.
+- A loop that keeps the count and the slices of a table in locals and has no call in it takes a fraction of the time of one call for each entry (`Ast.add_new_entries`). Measure cycles there and not only instructions: one form of that loop had fewer instructions and took 20% more time.
+- One look at each symbol of a large table of a file costs more than everything else that is done with the table, because those symbols are far apart and not in the processor's cache. `add_new_locals` needs no look, and a new checker takes 36% less time. Few instructions per cycle (below 3) point to such a place.
+- A function whose usual answer is known or trivial should be a small one that calls the large one. In the PGO build everything else is put inline into it, and then each call saves and restores all registers (`get_type_from_type_node`).
+- A table that is an argument, such as the one of `climb`, is copied to the stack if the function goes inline into a large one. Keep such a `climb` in a function of its own with `@inline(never)`.
+- The first round of a program costs more than the next ones. Compare several rounds with two rounds, and not with one.
 - `load` with one round is what a user gets: each thread reads its files into its tree. All other modes read the files first and keep them,
   so the text is in memory twice.
 
