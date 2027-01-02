@@ -1,5 +1,6 @@
 // Random programs for the comparison of the checker. `randomScenarios` writes declarations that are full of generics, mapped and indexed types, tuples,
-// unions, merged declarations and imports. `moduleScenarios` writes modules that export everything of each other. `mixedScenarios` puts the files of several tests into one program, where names clash and declarations
+// unions, merged declarations and imports. `moduleScenarios` writes modules that export everything of each other. `circleScenarios` writes small programs whose types
+// need each other before they are finished. `mixedScenarios` puts the files of several tests into one program, where names clash and declarations
 // merge. The same seed gives the same programs.
 import { random } from "../../lib/cli.mjs";
 
@@ -100,6 +101,48 @@ function type(r, scope, depth) {
     }
 }
 
+/// The names that a destructuring declaration takes out of something.
+function pattern(r, scope, depth) {
+    const element = (i) => {
+        const name = depth > 0 && some(r, 0.25) ? pattern(r, scope, depth - 1) : `p${depth}${i}`;
+        const value = some(r, 0.3) ? ` = ${r.choice(["1", "'s'", "missing", "null", "p00", "v", "-1", "true", "undefined", "1n"])}` : "";
+        return { name, value };
+    };
+    const count = r.int(0, 3);
+    if (some(r, 0.5)) {
+        const parts = Array.from({ length: count }, (_, i) => {
+            const { name, value } = element(i);
+            return `${some(r, 0.5) && name.startsWith("p") ? "" : `${r.choice(KEYS)}: `}${name}${value}`;
+        });
+        if (some(r, 0.4)) parts.push(`...e${depth}${some(r, 0.2) ? " = missing" : ""}`);
+        return `{ ${parts.join(", ")} }`;
+    }
+    const parts = Array.from({ length: count }, (_, i) => (some(r, 0.15) ? "" : Object.values(element(i)).join("")));
+    if (some(r, 0.4)) parts.push(`...${some(r, 0.8) ? `e${depth}` : pattern(r, scope, 0)}`);
+    return `[${parts.join(", ")}]`;
+}
+
+/// A JavaScript file, where assignments and comments declare things.
+function javascript(r, scope) {
+    const value = () => r.choice(["1", "'s'", "null", "undefined", "true", "1n", "-1", "`t`"]);
+    const comment = () => (some(r, 0.5) ? `/** @type {${type(r, { ...scope, types: [...scope.types, "Void", "Null", "Object", "String", "Number", "Function", "Object<string, number>", "Array"] }, 2)}} */ ` : "");
+    const key = () => r.choice(["a", "b", "length", "c"]);
+    const access = (name) => (some(r, 0.8) ? `${name}.${key()}` : `${name}["${key()}"]`);
+    const line = () =>
+        r.choice([
+            () => `${comment()}exports.${key()} = ${value()};`,
+            () => `${comment()}module.exports.${key()} = ${value()};`,
+            () => `class ${r.choice(scope.own)} { constructor() { ${list(r, 0, 3, () => `${comment()}${access("this")} = ${value()};`).join(" ")} } m() { ${comment()}${access("this")} = ${value()}; } }`,
+            () => `function ${r.choice(scope.values)}(x) { ${comment()}${access("this")} = ${value()}; }`,
+            () => `${comment()}${r.choice(scope.values)}.${key()} = ${value()};`,
+            () => `${comment()}var ${r.choice(scope.values)} = ${r.choice([value(), "{}", "function () {}"])};`,
+            () => `/** @typedef {${type(r, scope, 2)}} ${r.choice(scope.own)} */`,
+            () => `/** @template T\n * @typedef {${type(r, { ...scope, parameters: ["T"] }, 2)}} ${r.choice(scope.own)} */`,
+            () => `/** @param {${type(r, scope, 1)}} x @param {${type(r, scope, 1)}} [y] @returns {${type(r, scope, 1)}} */ function ${r.choice(scope.values)}(x, y) { return null; }`,
+        ])();
+    return `${list(r, 3, 8, line).join("\n")}\n`;
+}
+
 function classMember(r, scope) {
     const kind = r();
     const key = r.choice(KEYS);
@@ -120,7 +163,9 @@ function declaration(r, scope, isModule) {
     const { text, inner } = typeParameters(r, scope, true);
     const name = r.choice(scope.own);
     const exported = isModule && some(r, 0.7) ? "export " : "";
-    switch (r.int(0, 13)) {
+    switch (r.int(0, 15)) {
+        case 14: return `${exported}function ${r.choice(scope.values)}${text}(${list(r, 1, 2, () => `${pattern(r, inner, 1)}: ${type(r, inner, 2)}`).join(", ")}) { }`;
+        case 15: return `${exported}declare const ${pattern(r, scope, 1)}: ${type(r, scope, 2)};`;
         case 0: case 1: case 2: return `${exported}interface ${name}${text}${heritage(r, inner, 0.5)} { ${members(r, inner, 2)} }`;
         case 3: case 4: case 5: case 6: return `${exported}type ${name}${text} = ${type(r, inner, 3)};`;
         case 7: case 8: return `${exported}${some(r, 0.2) ? "abstract " : ""}class ${name}${text}${heritage(r, inner, 0.4)}${some(r, 0.2) ? ` implements ${named(r, inner)}` : ""} { ${list(r, 0, 4, () => classMember(r, inner)).join(" ")} }`;
@@ -157,6 +202,10 @@ function scenario(r, name) {
         lines.push("declare const key: unique symbol;");
         for (let j = r.int(3, 9); j > 0; j--) lines.push(declaration(r, scope, isModule));
         files[`/.src/f${i}.ts`] = `${lines.join("\n")}\n`;
+        if (i === 0 && some(r, 0.15)) {
+            files["/.src/j.js"] = javascript(r, { ...scope, types: own });
+            args.push("--allowJs", "true", "--checkJs", some(r, 0.8) ? "true" : "false");
+        }
     }
     return { name, cwd: "/.src", caseSensitive: true, smallLibs: false, files, args: [...args, ...Object.keys(files)] };
 }
@@ -200,6 +249,59 @@ function modules(r, name) {
 export function moduleScenarios(seed, count) {
     const r = random(seed * 5003 + 41);
     return Array.from({ length: count }, (_, i) => modules(r, `modules ${seed} ${i}`));
+}
+
+const CIRCLE_TYPES = ["A", "B", "C", "D"];
+const CIRCLE_KEYS = ["k", "a", "b", "late"];
+const CIRCLE_LITERALS = ["\"late\"", "\"late\"", "\"k\"", "\"a\"", "number", "string", "boolean"];
+
+/// What a type of such a program takes from another one. It has no kind of type that Blood can't answer yet: each of those costs a whole new round.
+function circleType(r, chance) {
+    if (!some(r, chance)) return r.choice(CIRCLE_LITERALS);
+    const key = r.choice(CIRCLE_KEYS);
+    const name = r.choice(CIRCLE_TYPES);
+    const t = () => circleType(r, chance / 2);
+    return r.choice([
+        ...Array(5).fill(`typeof ${r.choice(["v", "w"])}.${key}`),
+        `typeof s${name}.${key}`,
+        `typeof s${name}`,
+        ...Array(3).fill(`${name}["${key}"]`),
+        `(${name} & ${r.choice(CIRCLE_TYPES)})["${key}"]`,
+        `(${t()}) & ${t()}`,
+        `(${t()}) | ${t()}`,
+        `keyof ${name}`,
+        name,
+        `(p: ${t()}) => ${t()}`,
+    ]);
+}
+
+function circleMembers(r, prefix = "") {
+    return list(r, 1, 3, () => {
+        const name = some(r, 0.3) ? `[${r.choice(["v", "w"])}.${r.choice(CIRCLE_KEYS)}]` : r.choice(CIRCLE_KEYS);
+        if (!prefix && some(r, 0.15)) return `[x: string]: ${circleType(r, 0.5)};`;
+        if (!prefix && some(r, 0.1)) return `(p: ${circleType(r, 0.5)}): ${circleType(r, 0.5)};`;
+        return `${prefix && some(r, 0.5) ? prefix : ""}${some(r, 0.15) ? "readonly " : ""}${name}${some(r, 0.15) ? "?" : ""}: ${circleType(r, 0.35)};`;
+    }).join(" ");
+}
+
+function circle(r, name) {
+    const other = (i) => r.choice(CIRCLE_TYPES.filter((_, j) => j < i || some(r, 0.1)).concat("Object"));
+    const part = (i) => (some(r, 0.5) ? other(i) : `{ ${circleMembers(r)} }`);
+    const lines = CIRCLE_TYPES.flatMap((type, i) => {
+        const kind = r();
+        const value = (text) => `declare const s${type}: ${text};`;
+        if (kind < 0.45) return [`interface ${type}${some(r, 0.7) ? ` extends ${other(i)}` : ""} { ${circleMembers(r)} }`, value(`{ new (): ${type}; ${circleMembers(r)} }`)];
+        if (kind < 0.75) return [`type ${type} = ${list(r, 1, 3, () => part(i)).join(some(r, 0.85) ? " & " : " | ")};`, value(type)];
+        return [`declare class ${type} { ${circleMembers(r, "static ")} ${some(r, 0.4) ? `constructor(p: ${circleType(r, 0.6)});` : ""} }`, value(`typeof ${type}${some(r, 0.5) ? ` & ${part(4)}` : ""}`)];
+    });
+    for (const value of ["v", "w"]) lines.push(`declare const ${value}: ${list(r, 1, 3, () => part(4)).join(" & ")};`);
+    lines.push(...list(r, 1, 3, (_, i) => `declare const u${i}: ${circleType(r, 1)};`));
+    return { name, cwd: "/.src", caseSensitive: true, smallLibs: true, files: { "/.src/a.ts": `${r.shuffle(lines).join("\n")}\n` }, args: ["--noEmit", "--strict", some(r, 0.8) ? "true" : "false", "/.src/a.ts"] };
+}
+
+export function circleScenarios(seed, count) {
+    const r = random(seed * 9001 + 53);
+    return Array.from({ length: count }, (_, i) => circle(r, `circles ${seed} ${i}`));
 }
 
 /// The files of two or three tests as one program with the options of the first. Files of the same name become one file.

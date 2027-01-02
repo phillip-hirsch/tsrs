@@ -12,9 +12,8 @@ pub fn Checker.initialize_checker(mut c: Checker, p: Program) {
         if !files.is_external_or_common_js_module(root) { c.merge_locals_of_script(p, files.locals(root), global_this, mut ambient_module_symbols) }
         let file: view ast.FileInfo = files.file(root)
         if file.script_kind is .JS | .JSX { c.has_javascript = true }
-        let lists: view ast.FileLists = files.lists_of(file)
-        for module in file.pattern_ambient_modules.of(lists.pattern_ambient_modules) { c.pattern_ambient_modules.push(module) }
-        for augmentation in file.module_augmentations.of(lists.module_augmentations) { augmentations.push(augmentation) }
+        for module in file.pattern_ambient_modules.of(files.found_lists_of(root).pattern_ambient_modules) { c.pattern_ambient_modules.push(module) }
+        for augmentation in file.module_augmentations.of(files.lists_of(file).module_augmentations) { augmentations.push(augmentation) }
         if files.symbol(root) != ast.SymbolId.NONE {
             // Merge in UMD exports with first-in-wins semantics (see #9771)
             let exports = file.global_exports
@@ -92,8 +91,8 @@ priv fn Checker.merge_locals_of_script(mut c: Checker, p: Program, locals: ast.T
     let count = files.table_len(locals)
     let i: u32 = 0
     loop {
-        // Most names are new.
-        i = c.own.add_new_entries(p.files, c.globals, locals, i, ast.SymbolFlags.Module | ast.SymbolFlags.NameProxy, c.merged_symbols)
+        // Most names are new, and only a table that was added to `globals` has merged symbols.
+        i = c.own.add_new_locals(p.files, c.globals, locals, i)
         if i == count { return }
         let entry = files.entry_of_table(locals, i)
         let name = if entry.is_own_name { entry.name } else { files.name_at(files.symbol_name(entry.symbol)) }
@@ -114,22 +113,32 @@ priv fn Checker.merge_global_symbol(mut c: Checker, p: Program, name: ast.Name, 
     if merged != place.symbol { c.own.set_place_shared(p.files, c.globals, place, name, merged) }
 }
 
+priv const NO_GROUP: u64 = u64.MAX
+
 /// Pattern ambient modules are merged together if they have the same pattern and identical import attributes type.
 priv fn Checker.merge_pattern_ambient_modules(mut c: Checker, p: Program) {
+    if c.pattern_ambient_modules.is_empty() { return }
     let grouped: Vec<ast.PatternAmbientModule> = []
+    // The first group of each pattern, and for each group the next one with its pattern.
+    let first_of_pattern: core.ByteMap<u64> = core.ByteMap.new()
+    let next_of_pattern: Vec<u64> = []
     for i in 0..c.pattern_ambient_modules.len() {
         let module = c.pattern_ambient_modules[i]
         let attributes_type = c.get_type_of_module_import_attributes(p, module.symbol)
-        let group: Option<u64> = .None
-        for j in 0..grouped.len() {
-            if !c.at(p).same_text(grouped[j].text, module.text) { continue }
-            let type_of_group = c.get_type_of_module_import_attributes(p, grouped[j].symbol)
-            if c.is_type_identical_to(p, attributes_type, type_of_group) {
-                group = .Some(j)
-                break
-            }
+        let text = c.at(p).bytes(module.text)
+        let count = grouped.len()
+        let group = count
+        if first_of_pattern.find(text) is .Some(entry) { group = first_of_pattern.value_at(entry) } else { first_of_pattern.insert(text, count) }
+        while group < count {
+            let type_of_group = c.get_type_of_module_import_attributes(p, grouped[group].symbol)
+            if c.is_type_identical_to(p, attributes_type, type_of_group) { break }
+            if next_of_pattern[group] == NO_GROUP { next_of_pattern[group] = count }
+            group = next_of_pattern[group]
         }
-        if group is .Some(j) { grouped[j].symbol = c.merge_symbol(p, grouped[j].symbol, module.symbol, false) } else { grouped.push(module) }
+        if group < count { grouped[group].symbol = c.merge_symbol(p, grouped[group].symbol, module.symbol, false) } else {
+            grouped.push(module)
+            next_of_pattern.push(NO_GROUP)
+        }
     }
     for i in 0..c.pattern_ambient_modules.len() {
         let symbol = c.pattern_ambient_modules[i].symbol

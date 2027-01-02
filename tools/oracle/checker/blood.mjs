@@ -2,9 +2,9 @@
 // Checks that the checker of the Blood version (blood/) gives the same symbols and types as the pinned Go one. dump.go says what is asked about a
 // program. Each program gets three fresh checkers, which are asked in different orders. The questions that need a function that Blood doesn't have yet
 // are left out, and counted for each such function. The programs are the compiler and conformance tests, several of them put together, random ones,
-// random modules that export each other, and the library files. Needs `blood`, `go` and `ts-ref`; writes only to target/blood-oracle.
+// random modules that export each other, small programs whose types need each other before they are finished, and the library files. Needs `blood`, `go` and `ts-ref`; writes only to target/blood-oracle.
 //
-//   node tools/oracle/checker/blood.mjs [--group tests] [--every 1] [--count 1500] [--seed 1] [--files FILE.jsonl] [--build true]
+//   node tools/oracle/checker/blood.mjs [--group tests] [--every 1] [--count 1500] [--seed 1] [--files FILE.jsonl] [--build true] [--binary BLOOD]
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -12,7 +12,7 @@ import { args, isMain, main, mapLimit, read, requireValue, ROOT, runAsync, walk,
 import { buildBlood } from "../blood.mjs";
 import { testdataScenarios } from "../program/testdata.mjs";
 import { buildGoChecker, functions } from "./overlay.mjs";
-import { mixedScenarios, moduleScenarios, randomScenarios } from "./random.mjs";
+import { circleScenarios, mixedScenarios, moduleScenarios, randomScenarios } from "./random.mjs";
 
 const OUT = path.join(ROOT, "target/blood-oracle/checker");
 const PROCESSES = 4;
@@ -137,7 +137,7 @@ async function show(go, blood, name, run) {
 
 if (isMain(import.meta.url))
     main(async () => {
-        const options = args("Compare the checker of Blood with Go", { group: [], every: 1, from: 0, count: 1500, seed: 1, files: [], shown: 5, build: "true" });
+        const options = args("Compare the checker of Blood with Go", { group: [], every: 1, from: 0, count: 1500, seed: 1, files: [], shown: 5, build: "true", binary: "" });
         const missing = unported();
         const known = new Set(functions().map((f) => f.name));
         const stops = new Set([...missing.values()].filter((name) => known.has(name)));
@@ -145,7 +145,7 @@ if (isMain(import.meta.url))
         const go = { binary: path.join(OUT, "tsrs-oracle-checker") };
         if (options.build === "true") buildGoChecker(go.binary, { stops });
         go.hash = createHash("sha256").update(fs.readFileSync(go.binary)).digest("hex");
-        const blood = options.build === "true" ? buildBlood("tsrs-blood-checker", "oracle.checker") : path.join(ROOT, "target/blood-oracle/bin/tsrs-blood-checker");
+        const blood = options.build === "true" ? buildBlood("tsrs-blood-checker", "oracle.checker") : options.binary || path.join(ROOT, "target/blood-oracle/bin/tsrs-blood-checker");
         console.log(`${stops.size} functions are missing in Blood`);
         const groups = {};
         for (const file of options.files) groups[path.basename(file, ".jsonl")] = parse(read(file));
@@ -156,6 +156,7 @@ if (isMain(import.meta.url))
             groups.mixed = mixedScenarios(tests, +options.seed, +options.count);
             groups.random = randomScenarios(+options.seed, +options.count);
             groups.modules = moduleScenarios(+options.seed, Math.ceil(+options.count / 4));
+            groups.circles = circleScenarios(+options.seed, +options.count);
             groups.libs = LIBS.map((lib) => ({ name: `library ${lib}`, cwd: "/.src", caseSensitive: true, smallLibs: false, libs: true, files: { "/.src/a.ts": "" }, args: ["--lib", lib, "--strict", "true", "/.src/a.ts"] }));
         }
         let different = 0;

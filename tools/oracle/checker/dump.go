@@ -41,6 +41,7 @@ type oracle struct {
 	symbols map[*ast.Symbol]int
 	asked   map[*ast.Symbol]bool
 	path    string
+	found   int // how many types this question put into the queue
 	depth   int
 	crashed string
 	hit     func(key string)
@@ -120,7 +121,7 @@ func (o *oracle) ask(key string, question func() string) (ok bool) {
 			}
 		}
 	}()
-	o.path = key
+	o.path, o.found = key, 0
 	if o.c != nil {
 		o.c.instantiationCount = 0
 	}
@@ -160,7 +161,8 @@ func (o *oracle) t(t *Type) string {
 		n = len(o.types)
 		o.types[t] = n
 		if o.depth < oracleDepth {
-			o.queue = append(o.queue, oracleType{t, "t" + o.path, o.depth + 1})
+			o.queue = append(o.queue, oracleType{t, "t" + o.path + ":" + strconv.Itoa(o.found), o.depth + 1})
+			o.found++
 		}
 		return "+t" + strconv.Itoa(n)
 	}
@@ -181,7 +183,7 @@ func (o *oracle) s(s *ast.Symbol) string {
 	}
 	n := len(o.symbols)
 	o.symbols[s] = n
-	return fmt.Sprintf("s%d(%s %d %d %s %s)", n, oracleName(s.Name()), s.Flags(), s.CheckFlags(), o.nodes(s.Declarations()), o.s(s.Parent()))
+	return fmt.Sprintf("s%d(%s %d %d %s %s %s)", n, oracleName(s.Name()), s.Flags(), s.CheckFlags(), o.nodes(s.Declarations()), o.n(s.ValueDeclaration()), o.s(s.Parent()))
 }
 
 func (o *oracle) ss(list []*ast.Symbol, limit int) string {
@@ -483,7 +485,7 @@ func (o *oracle) diagnostics() {
 	for _, d := range o.c.suggestionDiagnostics.GetDiagnostics() {
 		o.diagnostic("suggestion", d)
 	}
-	o.lines = append(o.lines, fmt.Sprint("types ", o.c.TypeCount, " signatures ", o.c.SignatureCount, " instantiations ", o.c.TotalInstantiationCount))
+	o.lines = append(o.lines, fmt.Sprint("types ", o.c.TypeCount, " signatures ", o.c.SignatureCount, " instantiations ", o.c.TotalInstantiationCount, " deferred ", len(o.c.deferredDiagnosticCallbacks)))
 }
 
 func (o *oracle) diagnostic(name string, d *ast.Diagnostic) {

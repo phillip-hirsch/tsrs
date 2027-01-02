@@ -167,11 +167,18 @@ priv fn ExportWalk.note_type_only(mut w: ExportWalk, c: Checker, p: Program, exp
 // walk can use it if it saw none of these modules before. Errors were reported the first time.
 priv const KNOWN_EXPORTS: u64 = 0
 priv const KNOWN_MODULES: u64 = 1
-priv const KNOWN_WORDS: u64 = 2
+priv const KNOWN_COUNT: u64 = 2 // how many modules there are, with those of KNOWN_REST
+priv const KNOWN_REST: u64 = 3 // where the exports of the second module are kept, if the other modules are the ones of it
+priv const KNOWN_WORDS: u64 = 4
 
 priv fn Checker.keep_module_exports(mut c: Checker, key: CacheKey, exports: ast.TableId, modules: [ast.SymbolId]) {
-    let list = c.new_symbols(modules)
+    // In a long chain, each module would list all of those below it.
+    let rest = if modules.len() > 1 { c.cache.get(CacheKey.of(.ModuleExports, modules[1].ix)) } else { 0 }
+    if rest != 0 && c.word(rest, KNOWN_COUNT).to_u64() != modules.len() - 1 { rest = 0 }
+    let list = c.new_symbols(if rest == 0 { modules } else { modules[..1] })
     let known = c.take(KNOWN_WORDS).to_u32()
+    c.set_word(known, KNOWN_COUNT, modules.len().to_u32())
+    c.set_word(known, KNOWN_REST, rest)
     c.set_word(known, KNOWN_EXPORTS, exports.ix)
     c.set_symbols_word(known, KNOWN_MODULES, list)
     c.cache.set(key, known)
@@ -179,13 +186,22 @@ priv fn Checker.keep_module_exports(mut c: Checker, key: CacheKey, exports: ast.
 
 /// Whether the exports that are kept at `known` are right for this walk. Then all their modules count as visited.
 priv fn ExportWalk.take_known(mut w: ExportWalk, c: Checker, p: Program, known: u32, is_type_only: bool) -> bool {
-    let modules = c.symbols_word(known, KNOWN_MODULES)
-    for i in 0..modules.count { if w.visited.find(modules.at(c, i)).is_some() { return false } }
-    for i in 0..modules.count {
-        let module = modules.at(c, i)
-        w.visited.list.push(module)
-        // Those of the first module are in the list already.
-        if i > 0 && !is_type_only { w.non_type_only.push(c.at(p).symbol_exports(module)) }
+    let part = known
+    while part != 0 {
+        let modules = c.symbols_word(part, KNOWN_MODULES)
+        for i in 0..modules.count { if w.visited.find(modules.at(c, i)).is_some() { return false } }
+        part = c.word(part, KNOWN_REST)
+    }
+    part = known
+    while part != 0 {
+        let modules = c.symbols_word(part, KNOWN_MODULES)
+        for i in 0..modules.count {
+            let module = modules.at(c, i)
+            w.visited.list.push(module)
+            // Those of the first module are in the list already.
+            if (i > 0 || part != known) && !is_type_only { w.non_type_only.push(c.at(p).symbol_exports(module)) }
+        }
+        part = c.word(part, KNOWN_REST)
     }
     true
 }
@@ -236,10 +252,13 @@ priv fn Checker.extend_export_symbols(
 ) {
     let default_name = ast.Name.DEFAULT
     let count = c.at(p).table_len(source)
+    if count == 0 { return }
+    let copied: Vec<u32> = if c.own.owns(source.ix) { c.own.table_entries(source).to_vec() } else { [] }
+    let entries = if copied.is_empty() { p.files.as_ast().table_entries(source) } else { copied.view_of() }
     let next: u32 = 0
     loop {
         // Most names are new.
-        let i = c.own.add_other_entries(p.files, target, source, next, default_name.hash)
+        let i = c.own.add_other_entries(target, entries, next, default_name.hash)
         if export_node is .Some(node) { for _ in next..i { collisions.first.push(node) } }
         if i == count { return }
         next = i + 1

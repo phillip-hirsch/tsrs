@@ -421,32 +421,40 @@ priv fn Checker.find_outer_type_parameters(mut c: Checker, p: Program, t: TypeId
 
 /// The type parameters that one of the nodes possibly references.
 pub fn Checker.filter_possibly_referenced(mut c: Checker, p: Program, type_parameters: Types, nodes: [ast.NodeId]) -> Types {
-    if type_parameters.count == 0 { return type_parameters }
-    let sites: Vec<Vec<ast.NodeId>> = []
-    for node in nodes { sites.push(reference_sites(c.at(p), node)) }
-    let kept: Vec<TypeId> = []
-    for i in 0..type_parameters.count {
-        let parameter = type_parameters.at(c, i)
-        for j in 0..nodes.len() {
-            if c.is_type_parameter_possibly_referenced_at(p, parameter, nodes[j], sites[j]) {
-                kept.push(parameter)
-                break
+    let count = type_parameters.count.to_u64()
+    let is_kept: Vec<bool> = Vec.filled(count, false)
+    let missing = count
+    for node in nodes {
+        if missing == 0 { break }
+        for i in 0..count {
+            if !is_kept[i] && c.is_possibly_referenced_around(p, type_parameters.at(c, i.to_u32()), node) {
+                is_kept[i] = true
+                missing -= 1
+            }
+        }
+        // Go walks through the node once for each type parameter.
+        let walk = SiteWalk.new(node)
+        while missing > 0 && walk.next(c.at(p)) is .Some(site) {
+            for i in 0..count {
+                if !is_kept[i] && c.is_reference_to(p, type_parameters.at(c, i.to_u32()), site) {
+                    is_kept[i] = true
+                    missing -= 1
+                }
             }
         }
     }
-    if kept.len() == type_parameters.count.to_u64() { type_parameters } else { c.new_types(kept) }
+    if missing == 0 { type_parameters } else { c.new_types([type_parameters.at(c, i.to_u32()) for i in 0..count if is_kept[i]]) }
 }
 
 pub fn Checker.is_type_parameter_possibly_referenced(mut c: Checker, p: Program, parameter: TypeId, node: ast.NodeId) -> bool {
-    let sites = reference_sites(c.at(p), node)
-    c.is_type_parameter_possibly_referenced_at(p, parameter, node, sites)
+    c.is_possibly_referenced_around(p, parameter, node) || c.contains_reference(p, parameter, node)
 }
 
 /// If the type parameter doesn't have exactly one declaration, if there are intervening statement blocks
 /// between the node and the type parameter declaration, if the node contains actual references to the
 /// type parameter, or if the node contains type queries that we can't prove couldn't contain references to the type parameter,
-/// we consider the type parameter possibly referenced.
-priv fn Checker.is_type_parameter_possibly_referenced_at(mut c: Checker, p: Program, parameter: TypeId, node: ast.NodeId, sites: [ast.NodeId]) -> bool {
+/// we consider the type parameter possibly referenced. This looks at all but the node itself.
+priv fn Checker.is_possibly_referenced_around(mut c: Checker, p: Program, parameter: TypeId, node: ast.NodeId) -> bool {
     let a = c.at(p)
     let declarations = a.declarations(c.type_symbol(parameter))
     if declarations.count != 1 { return true }
@@ -455,52 +463,61 @@ priv fn Checker.is_type_parameter_possibly_referenced_at(mut c: Checker, p: Prog
     while n != container {
         let here = c.at(p)
         if n == ast.NodeId.NONE || here.is_block(n) { return true }
-        if here.is_conditional_type_node(n) {
-            let extends_sites = reference_sites(here, here.conditional_type_node_extends_type(n))
-            if c.any_site_references(p, parameter, extends_sites) { return true }
-        }
+        if here.is_conditional_type_node(n) && c.contains_reference(p, parameter, here.conditional_type_node_extends_type(n)) { return true }
         n = c.at(p).up(n)
     }
-    c.any_site_references(p, parameter, sites)
+    false
 }
 
-/// The nodes in `node` that decide whether it contains a reference to a type parameter, in the order in which Go's
-/// `containsReference` comes to them. They are the same for each type parameter.
-priv fn reference_sites<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> Vec<ast.NodeId> {
-    let sites: Vec<ast.NodeId> = []
-    add_reference_sites(a, node, mut sites)
-    sites
+/// Go `containsReference`.
+priv fn Checker.contains_reference(mut c: Checker, p: Program, parameter: TypeId, node: ast.NodeId) -> bool {
+    let walk = SiteWalk.new(node)
+    while walk.next(c.at(p)) is .Some(site) { if c.is_reference_to(p, parameter, site) { return true } }
+    false
 }
 
-priv fn add_reference_sites<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId, mut sites: Vec<ast.NodeId>) {
-    match a.kind(node) {
-        .ThisType => sites.push(node)
-        .TypeQuery => {
-            sites.push(node)
-            for ix in a.view_nodes(a.type_arguments(node)) { add_reference_sites(a, ast.NodeId { ix }, mut sites) }
-        }
-        .MethodDeclaration | .MethodSignature => {
-            let return_type = a.type_node(node)
-            if return_type.is_none() && a.body(node).is_some() { sites.push(node) }
-            for ix in a.view_nodes(a.type_parameters(node)) { add_reference_sites(a, ast.NodeId { ix }, mut sites) }
-            for ix in a.view_nodes(a.parameters(node)) { add_reference_sites(a, ast.NodeId { ix }, mut sites) }
-            if return_type is .Some(t) { add_reference_sites(a, t, mut sites) }
-        }
-        _ => {
-            if a.kind(node) == .TypeReference { sites.push(node) }
-            let _ = a.for_each_child(node) { child =>
-                add_reference_sites(a, child, mut sites)
-                false
+/// Finds the nodes that decide whether a node contains a reference to a type parameter, in the order of Go's
+/// `containsReference`. They are the same for each type parameter. The walk goes only as far as somebody asks: in types
+/// inside each other that all use a type parameter, a whole walk for each of them would take a time that grows with the
+/// square of their depth.
+priv struct SiteWalk { priv rest: Vec<ast.NodeId> } // the next one is the last
+
+priv fn SiteWalk.new(node: ast.NodeId) -> SiteWalk { SiteWalk { rest: [node] } }
+
+priv fn SiteWalk.next<S: ast.TreeStore>(mut w: SiteWalk, a: ast.Ast<S>) -> Option<ast.NodeId> {
+    while w.rest.try_pop() is .Some(node) {
+        let from = w.rest.len()
+        let kind = a.kind(node)
+        let is_site = match kind {
+            .ThisType => { return .Some(node) }
+            .TypeQuery => {
+                for ix in a.view_nodes(a.type_arguments(node)) { w.rest.push(ast.NodeId { ix }) }
+                true
+            }
+            .MethodDeclaration | .MethodSignature => {
+                let return_type = a.type_node(node)
+                for ix in a.view_nodes(a.type_parameters(node)) { w.rest.push(ast.NodeId { ix }) }
+                for ix in a.view_nodes(a.parameters(node)) { w.rest.push(ast.NodeId { ix }) }
+                if return_type is .Some(t) { w.rest.push(t) }
+                return_type.is_none() && a.body(node).is_some()
+            }
+            _ => {
+                let _ = a.for_each_child(node) { child =>
+                    w.rest.push(child)
+                    false
+                }
+                kind == .TypeReference
             }
         }
+        let (low, high) = (from, w.rest.len())
+        while low + 1 < high {
+            high -= 1
+            w.rest.swap(low, high)
+            low += 1
+        }
+        if is_site { return .Some(node) }
     }
-}
-
-priv fn Checker.any_site_references(mut c: Checker, p: Program, parameter: TypeId, sites: [ast.NodeId]) -> bool {
-    for site in sites {
-        if c.is_reference_to(p, parameter, site) { return true }
-    }
-    false
+    .None
 }
 
 priv fn Checker.is_reference_to(mut c: Checker, p: Program, parameter: TypeId, site: ast.NodeId) -> bool {
