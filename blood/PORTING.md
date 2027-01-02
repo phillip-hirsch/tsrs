@@ -17,7 +17,7 @@ diagnostics. This file covers what is different in Blood.
 
 ## Commands
 
-`package.blood` pins Blood 0.0.30. A computer with a newer default needs `BLOOD_TOOLCHAIN=0.0.30` in front of each command. On arm64, except on Windows, Blood needs clang 18, or 17 from Apple. Run these in `blood/`:
+`package.blood` pins Blood 0.0.30. If a newer default refuses this pin, put `BLOOD_TOOLCHAIN=0.0.30` in front of each command. To build for arm64, except for Windows, Blood needs clang 18 or newer, or Apple's clang 17 or newer. Run these in `blood/`:
 
 ```sh
 blood check --all-errors
@@ -160,7 +160,7 @@ speed, then style. Before you write a helper, search the standard library: `bloo
 Each was tried and measured in instructions, and `Loaded.redirect` in memory. Leave the longer form, or measure again with a newer Blood. A small change in one file can also change what the compiler puts inline in another
 file. So look at the machine code of the slower function before you blame a line. And the time of a short loop can change by up to a third with about the same instructions when other
 code in the program changes. In the one case that we followed, the processor read a value back right after storing it. It guesses by the address of the code whether it has to wait, and a wrong guess
-throws the work away ([Speed](#speed)). That is why instructions decide, and not time. The numbers are from 0.0.29. 0.0.30 makes the same programs from the code that is here ([Speed](#speed)).
+throws the work away ([Speed](#speed)). That is why instructions decide, and not time. The numbers are from 0.0.29. They were not measured again with 0.0.30, which makes the same programs from the code that is here, except for one of our test programs ([Speed](#speed)).
 
 | Where | The form that would be usual | Cost |
 | --- | --- | --- |
@@ -964,8 +964,8 @@ the process with the trees of all programs. Nothing was tuned on these inputs, e
   branch, one slice for several words of a node, and `@overflow(wrap)` where a bounds check follows anyway.
 - A new version of Blood can choose other functions to put inline. With 0.0.29, `MappingsDecoder.decode_long` and `Parser.with_jsdoc` were no longer inline, and that cost 7% to 9% and 0.8% until each said so itself. Compare the
   functions of two builds with `--symbols` to find such a case.
-- After a move to a new version, compare the files of the programs first, because the same file needs no measuring. 0.0.30 makes the same files as 0.0.29 for 11 of the 12 programs in `oracle/`, also with PGO (`oracle.contentmapper` was built only without). In the release build of
-  `oracle.modulespecifiers` only the function `answer` differs, which reads the questions and isn't part of the port. So the numbers in this guide hold for 0.0.30.
+- After a move to a new version, compare the files of the programs first, because the same file needs no measuring. 0.0.30 makes the same files as 0.0.29 for 11 of the 12 release programs in `oracle/`, and for 10 of the 11 with PGO from the same profiles (`oracle.contentmapper` has
+  none). The other one is `oracle.modulespecifiers`. In its release build only the function `answer` differs, which reads the questions and isn't part of the port. Its instructions, over whole runs with five rounds, stayed within 0.5% with and without PGO. So the numbers from 0.0.29 were not measured again.
 - Several `push` in a row to a list in a field each wait for the length that the one before stored. `sourcemap.Generator` collects the characters of a mapping in a number and pushes them together, which takes 28%
   less time on a file with one line.
 - A large value that is stored and read back at once, such as an `Option` that a function returns and the caller takes apart, can cost a wrong guess of the processor each time. `evaluate` of plain expressions took a third more
@@ -998,7 +998,7 @@ the process with the trees of all programs. Nothing was tuned on these inputs, e
 - There is no lock for many readers and no cell that is written once. A thread that reads shared things often keeps its own handles, as `ResultReader` does.
 - `std.hash.wyhash` reads 8 bytes in each step. `core.hash_bytes` reads 48 in three lanes and takes half the time on a path.
 - A struct with a slice field, such as `[u8]` or `view [u8]`, can't be passed as `mut` to a function value, a closure or a method of a trait ("Where the shape differs from Go"). A plain function takes it.
-- A loop can't go down in a `std.json.DocNode` with `node = child`, because `child` borrows the local `node`. Write a function that calls itself with the child. A helper can return a node from any depth below its argument.
+- A loop that goes down in a `std.json.DocNode` with `if node.get(key) is .Some(child) { node = child }` is refused if `key` is a text that gets its value in the loop, such as the variable of a `for` or a `let` in the body. Write `node.get(keys[i])`. A helper can return a node from any depth below its argument.
 - `std.sys.spawn_io` gives no descriptors, so a thread can't wait for the output of a child and for a pipe of its own at the same time. `contentmapper/process.blood` calls `std.sys.ProcSys` for that reason.
 - `let x = if c { a.big } else { b.big }` and a `match` whose arms are lists copy the whole list, also deep in a tree, and so does such an `if` as an argument. Give `x` the type of a view, return a view from a function
   (`made_by` in `program/files_parser.blood`), or index inside each arm. Find such copies with `blood profile NAMESPACE.main --release --alloc -- ARGS`.
