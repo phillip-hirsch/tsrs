@@ -448,7 +448,7 @@ func (o *oracle) describe(entry oracleType) {
 			})
 		}
 		for i, p := range properties[:min(len(properties), oracleProperties)] {
-			o.ask(key+"."+strconv.Itoa(i), func() string { return o.t(c.getTypeOfSymbol(p)) })
+			o.ask(key+"."+strconv.Itoa(i), func() string { return o.t(c.getTypeOfSymbol(p)) + " " + o.t(c.getWriteTypeOfSymbol(p)) })
 		}
 		for i, s := range signatures[:min(len(signatures), oracleSignatures)] {
 			o.ask(key+".return"+strconv.Itoa(i), func() string { return o.t(c.getReturnTypeOfSignature(s)) + " " + o.predicate(c.getTypePredicateOfSignature(s)) })

@@ -41,7 +41,8 @@ async function answersOfGo(go, name, part, full) {
     const answers = [];
     for (let rest = part; rest.length; ) {
         write(file, lines(rest));
-        const { code, stdout, stderr } = await runAsync([go.binary, "-orders", ORDERS.join(","), ...(full ? ["-full"] : [])], { check: false, stdio: [fs.openSync(file), "pipe", "pipe"], timeout: 900, env: { ...process.env, GOMEMLIMIT: "1GiB", GOMAXPROCS: "2" } });
+        const input = fs.openSync(file);
+        const { code, stdout, stderr } = await runAsync([go.binary, "-orders", ORDERS.join(","), ...(full ? ["-full"] : [])], { check: false, stdio: [input, "pipe", "pipe"], timeout: 900, env: { ...process.env, GOMEMLIMIT: "1GiB", GOMAXPROCS: "2" } }).finally(() => fs.closeSync(input));
         answers.push(...parse(stdout));
         if (code === 0) break;
         // A few random programs make Go call itself without an end, or take too much memory. A new process goes on after such a program.
@@ -85,7 +86,7 @@ function reason(stderr, code) {
 /// Compares the answers about `scenarios`, and returns how many runs differ.
 async function compare(go, blood, name, scenarios, shown) {
     const parts = Array.from({ length: Math.ceil(scenarios.length / PART) }, (_, i) => scenarios.slice(i * PART, (i + 1) * PART));
-    const totals = { runs: 0, questions: 0, left: new Map(), refused: new Map(), stopped: new Map() };
+    const totals = { runs: 0, questions: 0, left: new Map(), refused: new Map(), silent: new Map(), stopped: new Map() };
     const count = (map, key, n = 1) => map.set(key, (map.get(key) ?? 0) + n);
     const different = [];
     await mapLimit(parts, PROCESSES, async (part, i) => {
@@ -104,9 +105,14 @@ async function compare(go, blood, name, scenarios, shown) {
         }
         const found = await answersOfBlood(blood, `${name}-${i}`, runs, false);
         for (const [j, run] of runs.entries()) {
-            totals.runs++;
             totals.questions += run.count;
             for (const [key, n] of Object.entries(run.stops)) count(totals.left, key, n);
+            // If a new checker needs a missing function, nothing else can be asked.
+            if (run.count === run.skip.length && found[j].hash === run.hash) {
+                count(totals.silent, Object.keys(run.stops).join(" and "));
+                continue;
+            }
+            totals.runs++;
             if (found[j].hash === run.hash) continue;
             if (found[j].stopped) count(totals.stopped, found[j].stopped);
             different.push({ run, stopped: found[j].stopped });
@@ -116,13 +122,15 @@ async function compare(go, blood, name, scenarios, shown) {
     const left = [...totals.left.values()].reduce((a, b) => a + b, 0);
     console.log(`${name}: ${totals.runs - different.length}/${totals.runs} identical, ${totals.questions} questions, ${left} left out (${((left / (totals.questions || 1)) * 100).toFixed(2)}%)`);
     if (left) console.log(`  left out, since Blood doesn't have: ${list(totals.left).join(", ")}`);
+    for (const line of list(totals.silent)) console.log(`  runs without any answer, since a new checker needs ${line}`);
     for (const line of list(totals.refused)) console.log(`  Go stops: ${line}`);
     for (const line of list(totals.stopped).slice(0, 40)) console.log(`  Blood stops: ${line}`);
-    if (!different.length) return 0;
+    const panics = [...totals.refused].reduce((sum, [key, n]) => (key.startsWith("panic: ") ? sum + n : sum), 0);
+    if (!different.length) return panics;
     write(path.join(OUT, `${name}.different.jsonl`), lines([...new Set(different.map(({ run }) => run.scenario))]));
     for (const { run } of different.filter((d) => !d.stopped).slice(0, shown)) await show(go, blood, name, run);
     for (const { run } of different.filter((d) => d.stopped).slice(0, shown)) await show(go, blood, name, run);
-    return different.length;
+    return different.length + panics;
 }
 
 /// Prints the first line that differs.
@@ -156,10 +164,10 @@ if (isMain(import.meta.url))
             groups.mixed = mixedScenarios(tests, +options.seed, +options.count);
             groups.random = randomScenarios(+options.seed, +options.count);
             groups.modules = moduleScenarios(+options.seed, Math.ceil(+options.count / 4));
-            groups.circles = circleScenarios(+options.seed, +options.count);
+            groups.circles = circleScenarios(+options.seed, Math.ceil(+options.count / 2)); // Go needs many rounds for them
             groups.libs = LIBS.map((lib) => ({ name: `library ${lib}`, cwd: "/.src", caseSensitive: true, smallLibs: false, libs: true, files: { "/.src/a.ts": "" }, args: ["--lib", lib, "--strict", "true", "/.src/a.ts"] }));
         }
         let different = 0;
         for (const [name, scenarios] of Object.entries(groups)) if (!options.group.length || options.group.includes(name)) different += await compare(go, blood, name, scenarios, +options.shown);
-        requireValue(different === 0, `${different} runs differ from Go; the scenarios are in ${OUT}`);
+        requireValue(different === 0, `${different} runs differ from Go, or Go panics; the scenarios are in ${OUT}`);
     });

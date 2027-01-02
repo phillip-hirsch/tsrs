@@ -125,6 +125,8 @@ func load(s *scenario) *compiler.Program {
 }
 
 // ask asks again until a pass has no question that stops.
+const most = 1000 // rounds
+
 func ask(program *compiler.Program, files []*ast.SourceFile, order string, full bool) output {
 	o := output{Order: order, Stops: map[string]int{}, Skip: []int{}}
 	skip := map[string]string{}
@@ -138,12 +140,16 @@ func ask(program *compiler.Program, files []*ast.SourceFile, order string, full 
 		}
 		for key, name := range result.Fresh {
 			skip[key] = name
-			if strings.HasPrefix(name, "panic: ") && os.Getenv("ORACLE_STACK") != "" {
-				fmt.Fprintln(os.Stderr, result.Crashed)
+			if strings.HasPrefix(name, "panic: ") { // not one of ours, so Go has no answer
+				if os.Getenv("ORACLE_STACK") != "" {
+					fmt.Fprintln(os.Stderr, result.Crashed)
+				}
+				o.Error = name
+				return o
 			}
 		}
 		if len(result.Fresh) > 0 {
-			if round == 200 {
+			if round == most {
 				o.Error = "too many rounds"
 				return o
 			}
@@ -215,7 +221,7 @@ func main() {
 					if os.Getenv("ORACLE_STACK") != "" {
 						debug.PrintStack()
 					}
-					results = []output{{Error: fmt.Sprint(err)}}
+					results = []output{{Error: fmt.Sprint("panic: ", err)}}
 				}
 			}()
 			program := load(&s)
