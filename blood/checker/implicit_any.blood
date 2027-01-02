@@ -1,0 +1,104 @@
+/// The errors about types that are `any` without saying so (Go checker.go, `reportImplicitAny`).
+namespace checker
+
+pub fn Checker.report_implicit_any(
+    mut c: Checker,
+    p: Program,
+    declaration: ast.NodeId,
+    t: TypeId,
+    widening_kind: WideningKind,
+) {
+    if c.at(p).is_in_js_file(declaration) {
+        // Only report implicit any errors/suggestions in TS and ts-check JS files
+        let root = core.unwrap(c.at(p).get_source_file_of_node(declaration))
+        if !program.is_check_js_enabled_for_file(c.at(p).file(root), p.options()) { return }
+    }
+    let type_as_string = c.type_to_string(p, c.get_widened_type(p, t))
+    let message = match c.at(p).kind(declaration) {
+        .BinaryExpression | .PropertyDeclaration | .PropertySignature => if c.no_implicit_any {
+            diagnostics.MEMBER_0_IMPLICITLY_HAS_AN_1_TYPE
+        } else { diagnostics.MEMBER_0_IMPLICITLY_HAS_AN_1_TYPE_BUT_A_BETTER_TYPE_MAY_BE_INFERRED_FROM_USAGE }
+        .Parameter => {
+            if c.reports_parameter_that_looks_like_type(p, declaration) { return }
+            let is_rest = c.at(p).parameter_declaration_dot_dot_dot_token(declaration).is_some()
+            implicit_any_of_parameter(is_rest, c)
+        }
+        .BindingElement => {
+            // Don't issue a suggestion for binding elements since the codefix doesn't yet support them.
+            if !c.no_implicit_any { return }
+            diagnostics.BINDING_ELEMENT_0_IMPLICITLY_HAS_AN_1_TYPE
+        }
+        .FunctionDeclaration | .MethodDeclaration | .MethodSignature | .GetAccessor | .SetAccessor | .FunctionExpression | .ArrowFunction => {
+            return c.report_implicit_any_return_type(p, declaration, move type_as_string, widening_kind)
+        }
+        .MappedType => {
+            if c.no_implicit_any { let _ = c.error(p, .Some(declaration), diagnostics.MAPPED_OBJECT_TYPE_IMPLICITLY_HAS_AN_ANY_TEMPLATE_TYPE, []) }
+            return
+        }
+        _ => if c.no_implicit_any {
+            diagnostics.VARIABLE_0_IMPLICITLY_HAS_AN_1_TYPE
+        } else { diagnostics.VARIABLE_0_IMPLICITLY_HAS_AN_1_TYPE_BUT_A_BETTER_TYPE_MAY_BE_INFERRED_FROM_USAGE }
+    }
+    let name = c.declaration_name(p, c.at(p).get_name_of_declaration(declaration))
+    c.error_or_suggestion(p, c.no_implicit_any, .Some(declaration), message, [name, type_as_string])
+}
+
+priv fn implicit_any_of_parameter(is_rest: bool, c: Checker) -> diagnostics.Message {
+    if is_rest {
+        if c.no_implicit_any { return diagnostics.REST_PARAMETER_0_IMPLICITLY_HAS_AN_ANY_TYPE }
+        return diagnostics.REST_PARAMETER_0_IMPLICITLY_HAS_AN_ANY_TYPE_BUT_A_BETTER_TYPE_MAY_BE_INFERRED_FROM_USAGE
+    }
+    if c.no_implicit_any { return diagnostics.PARAMETER_0_IMPLICITLY_HAS_AN_1_TYPE }
+    diagnostics.PARAMETER_0_IMPLICITLY_HAS_AN_1_TYPE_BUT_A_BETTER_TYPE_MAY_BE_INFERRED_FROM_USAGE
+}
+
+/// Reports the parameter of a signature or a function type whose name is the one of a type, as in `(string) => void`.
+/// Returns false if the parameter isn't like that.
+priv fn Checker.reports_parameter_that_looks_like_type(mut c: Checker, p: Program, declaration: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let name = core.unwrap(a.name(declaration))
+    let parent = a.up(declaration)
+    if a.kind(name) != .Identifier || !(a.kind(parent) is .CallSignature | .MethodSignature | .FunctionType) { return false }
+    let .Some(index) = a.view_nodes(a.parameters(parent)).find_index({ ix => ix == declaration.ix }) else { return false }
+    let text = a.identifier_text(name)
+    let is_type = ast.is_type_node_kind(scanner.get_identifier_token(a.bytes(text)))
+        || c.resolve_name(p, declaration, c.at(p).name_at(text), ast.SymbolFlags.Type, .None, .{ is_use: true }) != ast.SymbolId.NONE
+    if !is_type { return false }
+    let is_rest = c.at(p).parameter_declaration_dot_dot_dot_token(declaration).is_some()
+    let text_of_name = c.declaration_name(p, .Some(name))
+    let type_name = if is_rest { "${text_of_name}[]" } else { text_of_name }
+    let message = diagnostics.PARAMETER_HAS_A_NAME_BUT_NO_TYPE_DID_YOU_MEAN_0_COLON_1
+    c.error_or_suggestion(p, c.no_implicit_any, .Some(declaration), message, ["arg${index}", type_name])
+    true
+}
+
+priv fn Checker.report_implicit_any_return_type(
+    mut c: Checker,
+    p: Program,
+    declaration: ast.NodeId,
+    move type_as_string: str,
+    widening_kind: WideningKind,
+) {
+    let is_yield = widening_kind == .GeneratorYield
+    if c.no_implicit_any && c.at(p).name(declaration) is .None {
+        let message = if is_yield {
+            diagnostics.GENERATOR_IMPLICITLY_HAS_YIELD_TYPE_0_CONSIDER_SUPPLYING_A_RETURN_TYPE_ANNOTATION
+        } else { diagnostics.FUNCTION_EXPRESSION_WHICH_LACKS_RETURN_TYPE_ANNOTATION_IMPLICITLY_HAS_AN_0_RETURN_TYPE }
+        let _ = c.error(p, .Some(declaration), message, [type_as_string])
+        return
+    }
+    let name = c.declaration_name(p, c.at(p).get_name_of_declaration(declaration))
+    let message = if !c.no_implicit_any {
+        diagnostics.X_0_IMPLICITLY_HAS_AN_1_RETURN_TYPE_BUT_A_BETTER_TYPE_MAY_BE_INFERRED_FROM_USAGE
+    } else if c.at(p).flags(declaration) & ast.NodeFlags.Reparsed != 0 {
+        if name.is_empty() {
+            let overload_message = diagnostics.THIS_OVERLOAD_IMPLICITLY_RETURNS_THE_TYPE_0_BECAUSE_IT_LACKS_A_RETURN_TYPE_ANNOTATION
+            let _ = c.error(p, .Some(declaration), overload_message, [type_as_string])
+            return
+        }
+        diagnostics.X_0_WHICH_LACKS_RETURN_TYPE_ANNOTATION_IMPLICITLY_HAS_AN_1_RETURN_TYPE
+    } else if is_yield {
+        diagnostics.X_0_WHICH_LACKS_RETURN_TYPE_ANNOTATION_IMPLICITLY_HAS_AN_1_YIELD_TYPE
+    } else { diagnostics.X_0_WHICH_LACKS_RETURN_TYPE_ANNOTATION_IMPLICITLY_HAS_AN_1_RETURN_TYPE }
+    c.error_or_suggestion(p, c.no_implicit_any, .Some(declaration), message, [name, type_as_string])
+}

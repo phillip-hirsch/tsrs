@@ -44,7 +44,6 @@ pub fn Forest.into_trees(move f: Forest) -> Vec<Ast> {
 /// look at a table, and the size and the owner of the `Ast` do not matter. The tables take 96 kB, and each thread makes
 /// its own.
 pub struct ForestReader {
-    priv forest: view Forest
     priv blocks: [Block; 4096] // `BLOCKS` of them
     priv holders: [Holder; 4096]
 }
@@ -56,25 +55,26 @@ priv struct Block { priv words: [u32] } // up to the end of the `Ast`, because a
 @derive(Copy)
 priv struct Holder { priv trees: view Trees }
 
-pub fn Forest.open(f: Forest) -> ForestReader {
+pub fn Forest.open(f: Forest) -> ForestReader { ForestReader.of(f.trees) }
+
+/// Reads trees that are not in a `Forest`, such as the ones that a program owns.
+pub fn ForestReader.of(trees: [Ast]) -> ForestReader {
     // Id 0 and the internal names are in the first words of every tree. The blocks of ids that no tree has are empty.
-    let blocks: [Block; 4096] = [f.words_of(0, 0, 0); 4096]
-    blocks[0] = f.words_of(0, 0, f.trees[0].store.start)
-    let holders: [Holder; 4096] = [Holder { trees: f.trees[0].store }; 4096]
-    for i in 0..f.trees.len() {
-        let used = f.trees[i].store.used
+    let blocks: [Block; 4096] = [block_of(trees[0], 0, 0); 4096]
+    blocks[0] = block_of(trees[0], 0, trees[0].store.start)
+    let holders: [Holder; 4096] = [Holder { trees: trees[0].store }; 4096]
+    for i in 0..trees.len() {
+        let used = trees[i].store.used
         for block in 0..(used >> BLOCK_BITS) + 1 {
-            let at = ((f.trees[i].store.base >> BLOCK_BITS) + block).to_u64()
-            blocks[at] = f.words_of(i, block << BLOCK_BITS, used)
-            holders[at] = Holder { trees: f.trees[i].store }
+            let at = ((trees[i].store.base >> BLOCK_BITS) + block).to_u64()
+            blocks[at] = block_of(trees[i], block << BLOCK_BITS, used)
+            holders[at] = Holder { trees: trees[i].store }
         }
     }
-    ForestReader { forest: f, blocks, holders }
+    ForestReader { blocks, holders }
 }
 
-priv fn Forest.words_of(f: Forest, i: u64, start: u32, end: u32) -> Block {
-    Block { words: f.trees[i].store.words.view_of()[start.to_u64()..end.to_u64()] }
-}
+priv fn block_of(tree: Ast, start: u32, end: u32) -> Block { Block { words: tree.store.words.view_of()[start.to_u64()..end.to_u64()] } }
 
 @inline(always)
 priv fn ForestReader.words_near(f: ForestReader, ix: u32) -> [u32] { f.blocks[(ix >> BLOCK_BITS).to_u64()].words }
@@ -151,6 +151,25 @@ impl TreeStore for Both {
         if start < words.len() { return words[start..words.len()] }
         s.own_words_from(ix)
     }
+
+    @inline(always)
+    @overflow(wrap)
+    fn symbol_word(s: Self, ix: u32, offset: u64) -> u32 {
+        let words = s.forest.words_near(ix)
+        let at = in_block(ix) + offset
+        if at < words.len() { words[at] } else { s.own.store.word(ix, offset) }
+    }
+
+    @inline(always)
+    @overflow(wrap)
+    fn view_symbol_words(s: Self, ix: u32, count: u64) -> [u32] {
+        let words = s.forest.words_near(ix)
+        let start = in_block(ix)
+        if start + count <= words.len() { words[start..start + count] } else { s.own.store.view_words(ix, count) }
+    }
+
+    @inline(always)
+    fn shared_words(s: Self, ix: u32) -> [u32] { s.forest.words_after(ix) }
 }
 
 /// What a program without a checker reads.
@@ -189,4 +208,7 @@ impl TreeStore for InForest {
         let words = s.forest.words_near(ix)
         words[in_block(ix)..words.len()]
     }
+
+    @inline(always)
+    fn shared_words(s: Self, ix: u32) -> [u32] { s.forest.words_after(ix) }
 }

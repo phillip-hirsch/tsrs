@@ -511,6 +511,10 @@ function genNodes() {
     for (const [name, field] of [["NAME_SLOT", "name"], ["MODIFIERS_SLOT", "modifiers"]]) {
         out.push(...table(name, "u8", offsetTable((n) => (n.name === "SourceFile" ? undefined : layouts.get(n.name).byName.get(field)?.slot))));
     }
+    // Go's `Type()` has no case for two JSDoc kinds, and it returns another field for a JSDoc parameter tag.
+    const typeField = (n) => (["JSDocVariadicType", "JSDocSignature"].includes(n.name) ? undefined : n.name === "JSDocParameterOrPropertyTag" ? "TypeExpression" : "Type");
+    out.push("/// The slot of what Go's `Type()` returns, `NO_SLOT` in a kind without it.");
+    out.push(...table("TYPE_SLOT", "u8", offsetTable((n) => layouts.get(n.name).byName.get(typeField(n))?.slot)));
     for (const key of BASE_ACCESSORS) {
         const base = layoutOf(key, api.getBase(key).fields.filter((m) => isStored(m)), api.getBase(key).extendsKeys);
         const prefix = snake(key).replace(/_base$/, ""), upper = screamingSnakeCase(key);
@@ -690,6 +694,28 @@ function genUnicode() {
     write("stringutil/unicode.blood", out);
 }
 
+/// The casing of JavaScript strings, which is of one Unicode version everywhere.
+function genCase() {
+    const src = read("stringutil/js_case_generated.go");
+    const out = ["namespace stringutil", "", "// Each range is three numbers: first, last and stride, as in Go's `unicode.RangeTable`.", ""];
+    for (const [name, go] of [["CASED", "unicodeCasedRanges"], ["CASE_IGNORABLE", "unicodeCaseIgnorableRanges"]]) {
+        const body = src.slice(src.indexOf(`var ${go} = `)).split("\n}\n")[0];
+        out.push(...table(name, "u32", [...body.matchAll(/\{(0x\w+), (0x\w+), (\d+)\}/g)].flatMap((m) => [m[1], m[2], m[3]])));
+    }
+    const long = [];
+    const value = (text) => {
+        const runes = [...text.matchAll(/\\[uU]([0-9A-F]+)/g)].map((m) => parseInt(m[1], 16));
+        if (runes.length === 1) return `0x${runes[0].toString(16).toUpperCase()}`;
+        long.push(`"${runes.map((r) => `\\u{${r.toString(16).toUpperCase()}}`).join("")}"`);
+        return `0x${(0x80000000 + long.length - 1).toString(16).toUpperCase()}`;
+    };
+    const mappings = [...goBody(src, "specialCasingMappings").matchAll(/(0x\w+):\s*\{lower: "([^"]*)", upper: "([^"]*)"/g)];
+    out.push("/// Each mapping is three numbers: the rune, its lowercase and its uppercase. One of several runes is the place in", "/// `LONG_CASES` with the highest bit set. The final sigma is not here.");
+    out.push(...table("CASE_MAPPINGS", "u32", mappings.sort((a, b) => a[1] - b[1]).flatMap((m) => [m[1], value(m[2]), value(m[3])])));
+    out.push(...table("LONG_CASES", "str", long));
+    write("stringutil/case_tables.blood", out);
+}
+
 function genNodeModules() {
     const src = read("core/nodemodules.go");
     const out = ["namespace core", ""];
@@ -706,6 +732,7 @@ genOracleFields();
 genDiagnostics();
 genScannerTables();
 genUnicode();
+genCase();
 genNodeModules();
 if (stale) {
     console.error("run node tools/gen-ast/gen-blood.mjs");

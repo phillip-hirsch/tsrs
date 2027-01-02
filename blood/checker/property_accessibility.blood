@@ -1,0 +1,246 @@
+/// Whether a property may be used at a place, and the classes that declare it (Go checker.go).
+namespace checker
+
+/// Whether the requested property access is valid. `t` is the type of the object whose property is being accessed, not the
+/// type of the property.
+pub fn Checker.check_property_accessibility(
+    mut c: Checker,
+    p: Program,
+    node: ast.NodeId,
+    access: PropertyAccess,
+    t: TypeId,
+    prop: ast.SymbolId,
+) -> bool { c.check_property_accessibility_ex(p, node, access, t, prop, true) }
+
+pub fn Checker.check_property_accessibility_ex(
+    mut c: Checker,
+    p: Program,
+    node: ast.NodeId,
+    access: PropertyAccess,
+    t: TypeId,
+    prop: ast.SymbolId,
+    report_error: bool,
+) -> bool {
+    let a = c.at(p)
+    let error_node: Option<ast.NodeId> = if !report_error {
+        .None
+    } else {
+        match a.kind(node) {
+            .QualifiedName => .Some(a.qualified_name_right(node))
+            .ImportType => .Some(node)
+            .BindingElement => .Some(a.property_name_or_name(node))
+            _ => a.name(node)
+        }
+    }
+    c.check_property_accessibility_at_location(p, node, access, .Some(t), prop, error_node)
+}
+
+/// Whether the requested property can be accessed at the requested location. `containing_type` is the type of the object
+/// whose property is being accessed, and `error_node` the place of an error, if there should be one.
+pub fn Checker.check_property_accessibility_at_location(
+    mut c: Checker,
+    p: Program,
+    location: ast.NodeId,
+    access: PropertyAccess,
+    containing_type: Option<TypeId>,
+    prop: ast.SymbolId,
+    error_node: Option<ast.NodeId>,
+) -> bool {
+    let flags = c.get_declaration_modifier_flags_from_symbol_ex(p, prop, access.writing)
+    if access.is_super && !c.check_access_through_super(p, prop, flags, error_node) { return false }
+    // Referencing abstract properties within their own constructors is not allowed
+    if flags & ast.ModifierFlags.Abstract != 0 && c.is_abstract_property_of_this(p, location, prop) {
+        let parent_symbol = c.get_parent_of_symbol(p, prop)
+        if c.at(p).symbol_flags(parent_symbol) & ast.SymbolFlags.Class != 0 && c.is_node_used_during_class_initialization(p, location) {
+            if error_node.is_some() {
+                let names = [c.symbol_to_string(p, prop), c.symbol_to_string(p, parent_symbol)]
+                c.error(p, error_node, diagnostics.ABSTRACT_PROPERTY_0_IN_CLASS_1_CANNOT_BE_ACCESSED_IN_THE_CONSTRUCTOR, names)
+            }
+            return false
+        }
+    }
+    // Public properties are otherwise accessible.
+    if flags & ast.ModifierFlags.NonPublicAccessibilityModifier == 0 { return true }
+    // Property is known to be private or protected at this point
+    // Private property is accessible if the property is within the declaring class
+    if flags & ast.ModifierFlags.Private != 0 {
+        let parent = c.get_parent_of_symbol(p, prop)
+        if c.at(p).get_class_like_declaration_of_symbol(parent) is .Some(declaration) && c.is_node_within_class(p, location, declaration) {
+            return true
+        }
+        if error_node.is_some() {
+            let names = c.names_of_property_and_class(p, prop, containing_type)
+            c.error(p, error_node, diagnostics.PROPERTY_0_IS_PRIVATE_AND_ONLY_ACCESSIBLE_WITHIN_CLASS_1, names)
+        }
+        return false
+    }
+    // Property is known to be protected at this point
+    // All protected properties of a supertype are accessible in a super access
+    if access.is_super { return true }
+    // A protected property is accessible if the property is within the declaring class or classes derived from it
+    let is_static = flags & ast.ModifierFlags.Static != 0
+    let enclosing_class = c.get_enclosing_class_derived_from(p, location, prop, access.writing)
+    if enclosing_class.is_none() {
+        // allow PropertyAccessibility if context is in function with this parameter
+        // static member access is disallowed
+        if c.get_enclosing_class_from_this_parameter(p, location) is .Some(class_type)
+            && c.is_class_derived_from_declaring_classes(p, class_type, prop, access.writing) { enclosing_class = .Some(class_type) }
+        if is_static || enclosing_class.is_none() {
+            if error_node.is_some() {
+                let names = c.names_of_property_and_class(p, prop, containing_type)
+                c.error(p, error_node, diagnostics.PROPERTY_0_IS_PROTECTED_AND_ONLY_ACCESSIBLE_WITHIN_CLASS_1_AND_ITS_SUBCLASSES, names)
+            }
+            return false
+        }
+    }
+    // No further restrictions for static properties
+    if is_static { return true }
+    let class_type = enclosing_class ?? core.unreachable()
+    let .Some(object_type) = c.get_type_behind_type_parameter(p, containing_type ?? core.unreachable()) else { return false }
+    if c.has_base_type(p, object_type, class_type) { return true }
+    if error_node.is_some() {
+        let names = [c.symbol_to_string(p, prop), c.type_to_string(p, class_type), c.type_to_string(p, object_type)]
+        c.error(p, error_node, diagnostics.PROPERTY_0_IS_PROTECTED_AND_ONLY_ACCESSIBLE_THROUGH_AN_INSTANCE_OF_CLASS_1_THIS_IS_AN_INSTANCE_OF_CLASS_2, names)
+    }
+    false
+}
+
+/// TS 1.0 spec (April 2014): 4.8.2
+/// - In a constructor, instance member function, instance member accessor, or
+///   instance member variable initializer where this references a derived class instance,
+///   a super property access is permitted and must specify a public instance member function of the base class.
+/// - In a static member function or static member accessor
+///   where this references the constructor function object of a derived class,
+///   a super property access is permitted and must specify a public static member function of the base class.
+priv fn Checker.check_access_through_super(mut c: Checker, p: Program, prop: ast.SymbolId, flags: u32, error_node: Option<ast.NodeId>) -> bool {
+    if flags & ast.ModifierFlags.Abstract != 0 {
+        // A method cannot be accessed in a super property access if the method is abstract.
+        // This error could mask a private property access error. But, a member
+        // cannot simultaneously be private and abstract, so this will trigger an
+        // additional error elsewhere.
+        if error_node.is_some() {
+            let names = c.names_of_property_and_class(p, prop, .None)
+            c.error(p, error_node, diagnostics.ABSTRACT_METHOD_0_IN_CLASS_1_CANNOT_BE_ACCESSED_VIA_SUPER_EXPRESSION, names)
+        }
+        return false
+    }
+    // A class field cannot be accessed via super.* from a derived class.
+    // This is true for both [[Set]] (old) and [[Define]] (ES spec) semantics.
+    if flags & ast.ModifierFlags.Static != 0 { return true }
+    let a = c.at(p)
+    if !a.view_nodes(a.declarations(prop)).any({ ix => c.is_class_instance_property(p, ast.NodeId { ix }) }) { return true }
+    if error_node.is_some() {
+        let name = c.symbol_to_string(p, prop)
+        c.error(p, error_node, diagnostics.CLASS_FIELD_0_DEFINED_BY_THE_PARENT_CLASS_IS_NOT_ACCESSIBLE_IN_THE_CHILD_CLASS_VIA_SUPER, [name])
+    }
+    false
+}
+
+priv fn Checker.names_of_property_and_class(mut c: Checker, p: Program, prop: ast.SymbolId, containing_type: Option<TypeId>) -> Vec<str> {
+    let class_type = c.get_declaring_class(p, prop) ?? (containing_type ?? core.unreachable())
+    [c.symbol_to_string(p, prop), c.type_to_string(p, class_type)]
+}
+
+/// Whether `location` reads a property of `this` that isn't a method.
+priv fn Checker.is_abstract_property_of_this(mut c: Checker, p: Program, location: ast.NodeId, prop: ast.SymbolId) -> bool {
+    if !c.symbol_has_non_method_declaration(p, prop) { return false }
+    let parent = c.at(p).up(location)
+    c.is_this_property(p, location)
+        || c.is_this_initialized_object_binding_expression(p, location)
+        || c.at(p).is_object_binding_pattern(parent) && c.is_this_initialized_declaration(p, c.at(p).up(parent))
+}
+
+/// The first enclosing class that has the declaring classes of the protected constituents of the property as base classes.
+priv fn Checker.get_enclosing_class_derived_from(
+    mut c: Checker,
+    p: Program,
+    location: ast.NodeId,
+    prop: ast.SymbolId,
+    writing: bool,
+) -> Option<TypeId> {
+    let container = c.at(p).get_containing_class(location)
+    while container is .Some(declaration) {
+        let class_type = c.get_declared_type_of_symbol(p, c.get_symbol_of_declaration(p, declaration))
+        if c.is_class_derived_from_declaring_classes(p, class_type, prop, writing) { return .Some(class_type) }
+        container = c.at(p).get_containing_class(declaration)
+    }
+    .None
+}
+
+/// The original type, represented as the type constraint of the 'this' type.
+priv fn Checker.get_type_behind_type_parameter(mut c: Checker, p: Program, t: TypeId) -> Option<TypeId> {
+    if c.flags(t) & TypeFlags.TypeParameter == 0 { return .Some(t) }
+    if c.is_this_type(t) { c.get_constraint_of_type_parameter(p, t) } else { c.get_base_constraint_of_type(p, t) }
+}
+
+priv fn Checker.symbol_has_non_method_declaration(mut c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    c.for_each_property(p, symbol) { mut c, prop => c.at(p).symbol_flags(prop) & ast.SymbolFlags.Method == 0 }
+}
+
+/// Calls the callback for each underlying property symbol of the given symbol until it returns true.
+pub fn Checker.for_each_property(mut c: Checker, p: Program, prop: ast.SymbolId, callback: (mut Checker, ast.SymbolId) -> bool) -> bool {
+    let a = c.at(p)
+    if a.symbol_check_flags(prop) & ast.CheckFlags.Synthetic == 0 { return callback(mut c, prop) }
+    let name = a.name_at(a.symbol_name(prop))
+    let types = c.types(c.containing_type(prop) ?? core.unreachable())
+    for i in 0..types.count {
+        let found = c.get_property_of_type(p, types.at(c, i), name)
+        if found != ast.SymbolId.NONE && c.for_each_property(p, found, callback) { return true }
+    }
+    false
+}
+
+/// The declaring class type of a property or `.None` if property not declared in class
+pub fn Checker.get_declaring_class(mut c: Checker, p: Program, prop: ast.SymbolId) -> Option<TypeId> {
+    let a = c.at(p)
+    if a.symbol_flags(a.symbol_parent(prop)) & ast.SymbolFlags.Class == 0 { return .None }
+    let parent = c.get_parent_of_symbol(p, prop)
+    .Some(c.get_declared_type_of_symbol(p, parent))
+}
+
+pub fn Checker.is_node_used_during_class_initialization(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let at = node
+    while at != ast.NodeId.NONE {
+        if a.is_property_declaration(at) || a.is_constructor_declaration(at) && a.node_is_present(a.body(at)) { return true }
+        if a.is_class_like(at) || a.is_function_like_declaration(at) { return false }
+        at = a.up(at)
+    }
+    false
+}
+
+/// Go `isNodeWithinClass`.
+pub fn Checker.is_node_within_class(c: Checker, p: Program, node: ast.NodeId, class_declaration: ast.NodeId) -> bool {
+    c.for_each_enclosing_class(p, node) { declaration => declaration == class_declaration }
+}
+
+pub fn Checker.for_each_enclosing_class(c: Checker, p: Program, node: ast.NodeId, callback: ast.NodeId -> bool) -> bool {
+    let a = c.at(p)
+    let containing_class = a.get_containing_class(node)
+    while containing_class is .Some(declaration) {
+        if callback(declaration) { return true }
+        containing_class = a.get_containing_class(declaration)
+    }
+    false
+}
+
+/// Whether the given class derives from each of the declaring classes of the protected constituents of the given property.
+pub fn Checker.is_class_derived_from_declaring_classes(mut c: Checker, p: Program, check_class: TypeId, prop: ast.SymbolId, writing: bool) -> bool {
+    !(c.for_each_property(p, prop) { mut c, found =>
+        if c.get_declaration_modifier_flags_from_symbol_ex(p, found, writing) & ast.ModifierFlags.Protected == 0 {
+            false
+        } else if c.get_declaring_class(p, found) is .Some(declaring) { !c.has_base_type(p, check_class, declaring) } else { true }
+    })
+}
+
+pub fn Checker.is_property_declared_in_ancestor_class(mut c: Checker, p: Program, prop: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    let parent = a.symbol_parent(prop)
+    if a.symbol_flags(parent) & ast.SymbolFlags.Class == 0 { return false }
+    let class_type = c.get_declared_type_of_symbol(p, parent)
+    let base_types = c.get_base_types(p, class_type)
+    if base_types.count == 0 { return false }
+    let b = c.at(p)
+    let super_property = c.get_property_of_type(p, base_types.at(c, 0), b.name_at(b.symbol_name(prop)))
+    c.at(p).value_declaration(super_property).is_some()
+}

@@ -1,0 +1,320 @@
+/// Sorts the types of a union and the properties of a type.
+namespace checker
+
+/// The most items that `sort_types` puts in their places one by one.
+priv const FEW_UNSORTED: u64 = 8
+
+/// Runs of fewer items grow by insertion before they are merged.
+priv const SHORT_RUN: u64 = 8
+
+/// Lists with more types are sorted by the first bytes of what decides their order.
+priv const LONG_LIST: u64 = 24
+
+/// At most one type in so many can be without a place.
+priv const LEAST_PLACED: u64 = 16
+
+/// The places of a list must be among so many times as many, for a table of them.
+priv const MOST_PLACES: u64 = 4
+
+/// A type or a symbol with the first bytes of what decides its order, so that few comparisons have to look at more.
+@derive(Copy)
+priv struct SortItem {
+    priv prefix: u64
+    priv flags: u32
+    priv ix: u32
+}
+
+/// Which of Go's orders counts.
+@derive(Copy, Eq)
+priv enum SortOrder { Types, Symbols }
+
+/// Sorts the list from `start` and drops what is in it twice. Most lists are sorted already, or are a sorted one with a
+/// few types behind it. The caller knows that the first `first_run` types are sorted.
+pub fn Checker.sort_types(mut c: Checker, p: Program, start: u64, first_run: u64 = 1) {
+    let end = c.scratch.len()
+    let sorted = start + first_run
+    if end > sorted + LONG_LIST { return c.sort_many_types(p, start) }
+    while sorted < end && c.order_of(p, c.stacked_type(sorted - 1), c.stacked_type(sorted)) == .Less { sorted += 1 }
+    if sorted >= end { return }
+    if end - sorted > FEW_UNSORTED { return c.sort_many_types(p, start) }
+    c.insert_last_types(p, start, sorted)
+}
+
+/// Inserts the types from `first` on into the sorted ones before them. A type that is there already goes.
+priv fn Checker.insert_last_types(mut c: Checker, p: Program, start: u64, first: u64) {
+    let sorted = first
+    for i in first..c.scratch.len() {
+        let t = c.stacked_type(i)
+        if c.order_of(p, c.stacked_type(sorted - 1), t) == .Less {
+            c.scratch[sorted] = t.ix
+            sorted += 1
+            continue
+        }
+        let (place, known) = c.find_sorted(p, c.scratch[start..sorted], t)
+        if known { continue }
+        let at = start + place
+        c.scratch.copy_within(at + 1, at, sorted - at)
+        c.scratch[at] = t.ix
+        sorted += 1
+    }
+    c.scratch.truncate(sorted)
+}
+
+/// `merge_types` for a second list that is much shorter. Each type behind the place of a new one moves once.
+priv fn Checker.insert_sorted_types(mut c: Checker, p: Program, start: u64, middle: u64) {
+    let end = c.scratch.len()
+    // The places of the new types, each with the type
+    let low = start
+    for i in middle..end {
+        let t = c.stacked_type(i)
+        let (place, known) = c.find_sorted(p, c.scratch[low..middle], t)
+        low += place
+        if known { continue }
+        c.scratch.push(low.to_u32())
+        c.push_type(t)
+    }
+    let count = (c.scratch.len() - end) / 2
+    let upper = middle
+    for i in 0..count {
+        let (from, shift) = (c.scratch.len() - 2, count - i)
+        let (place, t) = (c.scratch[from].to_u64(), c.stacked_type(from + 1))
+        c.scratch.copy_within(place + shift, place, upper - place)
+        c.scratch[place + shift - 1] = t.ix
+        upper = place
+        c.scratch.truncate(from)
+    }
+    c.scratch.truncate(middle + count)
+}
+
+/// `sort_types` for two sorted lists without a type twice: the one from `start` and the one from `middle`.
+pub fn Checker.merge_types(mut c: Checker, p: Program, start: u64, middle: u64) {
+    let end = c.scratch.len()
+    let (short, long) = (std.num.min(middle - start, end - middle), std.num.max(middle - start, end - middle))
+    if short * (64 - long.leading_zeros()) * 2 < long + FEW_UNSORTED {
+        // A search for each type of the shorter list needs fewer comparisons than a merge.
+        if middle - start == short {
+            c.push_again(start, middle)
+            c.scratch.copy_within(start, middle, end - start)
+            c.scratch.truncate(end)
+        }
+        return c.insert_sorted_types(p, start, start + long)
+    }
+    c.scratch.reserve(end - start)
+    let (left, right) = (start, middle)
+    while left < middle && right < end {
+        let (a, b) = (c.stacked_type(left), c.stacked_type(right))
+        let order = c.order_of(p, a, b)
+        c.push_type(if order == .Greater { b } else { a })
+        if order != .Greater { left += 1 }
+        if order != .Less { right += 1 }
+    }
+    c.push_again(left, middle)
+    c.push_again(right, end)
+    let count = c.scratch.len() - end
+    c.scratch.copy_within(start, end, count)
+    c.scratch.truncate(start + count)
+}
+
+priv fn Checker.sort_many_types(mut c: Checker, p: Program, start: u64) {
+    if c.sort_by_places(p, start) { return }
+    let items = c.sorted_items(p, .Types, [c.sort_item(p, TypeId { ix }) for ix in c.scratch[start..]])
+    c.scratch.truncate(start)
+    let last = 0u32
+    for item in items {
+        if item.ix != last { c.scratch.push(item.ix) }
+        last = item.ix
+    }
+    c.remember_places(start)
+}
+
+// A program makes many unions of the same strings, such as what is left of a union without some of its types. So each
+// string literal type remembers its place in the last long list that was sorted by text. A list whose types were in the
+// same one is sorted by these numbers.
+
+/// The string literal types of the list from `start` get new places.
+priv fn Checker.remember_places(mut c: Checker, start: u64) {
+    c.sorted_lists += 1
+    for i in start..c.scratch.len() {
+        let t = c.stacked_type(i)
+        if c.get_sort_order_flags(t) != TypeFlags.StringLiteral { continue }
+        c.set_word(t.ix, SORTED_LIST, c.sorted_lists)
+        c.set_word(t.ix, SORTED_PLACE, (i - start).to_u32())
+    }
+}
+
+/// The place of `t` in the last long list that it was sorted in, and which list that was. The list is 0 if there was none.
+@inline(always)
+priv fn Checker.sorted_place(c: Checker, t: TypeId) -> (u32, u32) {
+    if c.get_sort_order_flags(t) != TypeFlags.StringLiteral { return (0, 0) }
+    (c.word(t.ix, SORTED_LIST), c.word(t.ix, SORTED_PLACE))
+}
+
+/// Sorts the list from `start` if nearly all of its types have a place in the same list, and returns whether it did.
+priv fn Checker.sort_by_places(mut c: Checker, p: Program, start: u64) -> bool {
+    let end = c.scratch.len()
+    let list = 0u32
+    let (low, high) = (~0u32, 0u32)
+    let others: u64 = 0
+    for i in start..end {
+        let (own, place) = c.sorted_place(c.stacked_type(i))
+        if list == 0 { list = own }
+        if own == 0 || own != list {
+            others += 1
+            if others * LEAST_PLACED > end - start { return false }
+            continue
+        }
+        low = std.num.min(low, place)
+        high = std.num.max(high, place)
+    }
+    if list == 0 || (high - low).to_u64() > (end - start) * MOST_PLACES { return false }
+    // Each type goes to its place in a table behind the list.
+    let table = c.scratch.len()
+    c.scratch.reserve((high - low).to_u64() + 1)
+    for _ in low..high + 1 { c.scratch.push(0) }
+    let unplaced: Vec<u32> = []
+    for i in start..end {
+        let t = c.stacked_type(i)
+        let (own, place) = c.sorted_place(t)
+        if own == list { c.scratch[table + (place - low).to_u64()] = t.ix } else { unplaced.push(t.ix) }
+    }
+    c.scratch.copy_within(start, table, c.scratch.len() - table)
+    c.scratch.truncate(start + c.scratch.len() - table)
+    c.drop_zeros(start)
+    if unplaced.is_empty() { return true }
+    let middle = c.scratch.len()
+    for ix in unplaced { c.scratch.push(ix) }
+    c.sort_types(p, middle)
+    c.merge_types(p, start, middle)
+    true
+}
+
+/// Go `sortSymbols` for the list from `start` on the stack.
+pub fn Checker.sort_symbols(mut c: Checker, p: Program, start: u64) {
+    if c.scratch.len() == start { return }
+    let siblings = Siblings { parent: ast.NodeId.NONE, file: 0 }
+    let before = c.symbol_sort_item(p, c.stacked_symbol(start), mut siblings)
+    let sorted = start + 1
+    while sorted < c.scratch.len() {
+        let item = c.symbol_sort_item(p, c.stacked_symbol(sorted), mut siblings)
+        if c.is_before(p, .Symbols, item, before) { break }
+        before = item
+        sorted += 1
+    }
+    if sorted == c.scratch.len() { return }
+    let items = c.sorted_items(p, .Symbols, [c.symbol_sort_item(p, ast.SymbolId { ix }, mut siblings) for ix in c.scratch[start..]])
+    c.scratch.truncate(start)
+    for item in items { c.scratch.push(item.ix) }
+}
+
+/// A merge sort that starts with the sorted runs in the list. The names of the properties of a type with base types,
+/// for example, are a few of them.
+priv fn Checker.sorted_items(c: Checker, p: Program, order: SortOrder, move unsorted: Vec<SortItem>) -> Vec<SortItem> {
+    let items = unsorted
+    let runs: Vec<u64> = [0]
+    for i in 1..items.len() {
+        let item = items[i]
+        if !c.is_before(p, order, item, items[i - 1]) { continue }
+        let first = runs[runs.len() - 1]
+        if i - first >= SHORT_RUN {
+            runs.push(i)
+            continue
+        }
+        let at = i
+        while at > first && c.is_before(p, order, item, items[at - 1]) {
+            items[at] = items[at - 1]
+            at -= 1
+        }
+        items[at] = item
+    }
+    while runs.len() > 1 {
+        let (merged, starts) = c.merge_runs(p, order, items, runs)
+        items = merged
+        runs = starts
+    }
+    items
+}
+
+/// Merges each run with the next one. `runs` has the first place of each.
+priv fn Checker.merge_runs(c: Checker, p: Program, order: SortOrder, items: [SortItem], runs: [u64]) -> (Vec<SortItem>, Vec<u64>) {
+    let merged: Vec<SortItem> = Vec.with_capacity(items.len())
+    let starts: Vec<u64> = []
+    let n: u64 = 0
+    while n < runs.len() {
+        starts.push(merged.len())
+        let left = runs[n]
+        let middle = if n + 1 < runs.len() { runs[n + 1] } else { items.len() }
+        let right = middle
+        let end = if n + 2 < runs.len() { runs[n + 2] } else { items.len() }
+        while left < middle && right < end {
+            let (a, b) = (items[left], items[right])
+            // No branch, because which one is first is hard to predict.
+            let takes_right = c.is_before(p, order, b, a)
+            merged.push(if takes_right { b } else { a })
+            right += if takes_right { 1 } else { 0 }
+            left += if takes_right { 0 } else { 1 }
+        }
+        for i in left..middle { merged.push(items[i]) }
+        for i in right..end { merged.push(items[i]) }
+        n += 2
+    }
+    (merged, starts)
+}
+
+@inline
+priv fn Checker.is_before(c: Checker, p: Program, order: SortOrder, a: SortItem, b: SortItem) -> bool {
+    if a.flags != b.flags { return a.flags < b.flags }
+    if a.prefix != b.prefix { return a.prefix < b.prefix }
+    if a.ix == b.ix { return false }
+    match order {
+        .Types => c.compare_types(p, .Some(TypeId { ix: a.ix }), .Some(TypeId { ix: b.ix })) == .Less
+        .Symbols => c.compare_symbols_worker(p, ast.SymbolId { ix: a.ix }, ast.SymbolId { ix: b.ix }) == .Less
+    }
+}
+
+priv fn Checker.sort_item(c: Checker, p: Program, t: TypeId) -> SortItem {
+    let flags = c.get_sort_order_flags(t)
+    if flags == TypeFlags.StringLiteral { return SortItem { prefix: c.text_start(t), flags, ix: t.ix } }
+    let a = c.at(p)
+    let symbol = c.get_type_name_symbol(t)
+    let prefix = if symbol != ast.SymbolId.NONE {
+        first_bytes(a.bytes(a.symbol_name(symbol)))
+    } else if flags == TypeFlags.NumberLiteral {
+        ordered_bits(c.number_value(t))
+    } else {
+        // Types without a name come last. No text has such bytes.
+        std.u64.MAX
+    }
+    SortItem { prefix, flags, ix: t.ix }
+}
+
+/// The place of the file of the nodes with this parent. Most declarations of the properties of a type have the same one.
+@derive(Copy)
+priv struct Siblings {
+    priv parent: ast.NodeId
+    priv file: u32
+}
+
+/// By the place of the first declaration, as in `compare_nodes`. A symbol without one comes last.
+@inline
+priv fn Checker.symbol_sort_item(c: Checker, p: Program, s: ast.SymbolId, mut siblings: Siblings) -> SortItem {
+    let a = c.at(p)
+    let .Some(declaration) = a.first(a.view_symbol(s).declarations()) else { return SortItem { prefix: std.u64.MAX, flags: std.u32.MAX, ix: s.ix } }
+    let parent = a.up(declaration)
+    if parent != siblings.parent || parent == ast.NodeId.NONE { siblings = Siblings { parent, file: c.file_index(a.get_source_file_of_node(declaration)) } }
+    SortItem { prefix: place_of(a.pos(declaration)).to_u64(), flags: siblings.file, ix: s.ix }
+}
+
+/// A number that is less for a text that comes first, and the same for texts with the same start.
+pub fn first_bytes(text: [u8]) -> u64 {
+    if text.len() >= 8 { return std.bytes.load_u64_be(text, 0) }
+    let bits: u64 = 0
+    for byte in text { bits = bits << 8 | byte.to_u64() }
+    if text.is_empty() { 0 } else { bits << (8 - text.len()) * 8 }
+}
+
+/// A number in the order of `compare_numbers`: NaN first, and -0 as 0.
+priv fn ordered_bits(value: f64) -> u64 {
+    if value.is_nan() { return 0 }
+    let bits = if value == 0.0 { 0 } else { value.to_bits() }
+    if bits >> 63 != 0 { ~bits } else { bits | 1 << 63 }
+}

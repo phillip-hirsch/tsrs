@@ -1,0 +1,306 @@
+/// The types of variables, parameters and properties from their annotation or initializer (Go checker.go, from
+/// `getWidenedTypeForVariableLikeDeclaration` to `getWidenedLiteralTypeForInitializer`, and `isNullOrUndefined`,
+/// `isGlobalSymbolConstructor` and `widenTypeForVariableLikeDeclaration`).
+namespace checker
+
+/// Return the type associated with a variable, parameter, or property declaration. In the simple case this is the type
+/// specified in a type annotation or inferred from an initializer. However, in the case of a destructuring declaration
+/// it is a bit more involved. For example:
+///
+///     var [x, s = ""] = [1, "one"];
+///
+/// Here, the array literal [1, "one"] is contextually typed by the type [any, string], which is the implied type of the
+/// binding pattern [x, s = ""]. Because the contextual type is a tuple type, the resulting type of [1, "one"] is the
+/// tuple type [number, string]. Thus, the type inferred for 'x' is number and the type inferred for 's' is string.
+pub fn Checker.get_widened_type_for_variable_like_declaration(
+    mut c: Checker,
+    p: Program,
+    declaration: ast.NodeId,
+    report_errors: bool,
+) -> TypeId {
+    let t = c.get_type_for_variable_like_declaration(p, declaration, true, CheckMode.Normal)
+    c.widen_type_for_variable_like_declaration(p, t, declaration, report_errors)
+}
+
+/// Return the inferred type for a variable, parameter, or property declaration
+pub fn Checker.get_type_for_variable_like_declaration(
+    mut c: Checker,
+    p: Program,
+    declaration: ast.NodeId,
+    include_optionality: bool,
+    check_mode: u32,
+) -> Option<TypeId> {
+    let a = c.at(p)
+    let kind = a.kind(declaration)
+    if kind == .VariableDeclaration {
+        // A variable declared in a for..in statement is of type string, or of type keyof T when the right hand
+        // expression is of a type parameter type.
+        let grandparent = a.up(a.up(declaration))
+        if a.kind(grandparent) == .ForInStatement { return .Some(c.get_type_of_for_in_variable(p, grandparent, check_mode)) }
+        // check_right_hand_side_of_for_of will return undefined if the for-of expression type was missing
+        // properties/signatures required to get its iteratedType (like [Symbol.iterator] or next). This may be because
+        // we accessed properties from anyType, or it may have led to an error inside getElementTypeOfIterable.
+        if a.kind(grandparent) == .ForOfStatement { return .Some(c.check_right_hand_side_of_for_of(p, grandparent)) }
+    } else if kind == .BindingElement { return c.get_type_for_binding_element(p, declaration) }
+    let is_property = kind == .PropertyDeclaration && !a.has_accessor_modifier(declaration) || kind == .PropertySignature
+    let is_optional = include_optionality && c.is_optional_declaration(p, declaration)
+    // Use type from type annotation if one is present
+    let declared_type = c.try_get_type_from_type_node(p, declaration)
+    if c.at(p).is_catch_clause_variable_declaration_or_binding_element(declaration) {
+        // If the catch clause is explicitly annotated with any or unknown, accept it, otherwise error.
+        if declared_type is .Some(t) { return .Some(if c.flags(t) & TypeFlags.AnyOrUnknown != 0 { t } else { c.error_type }) }
+        // If the catch clause is not explicitly annotated, treat it as though it were explicitly annotated with unknown
+        // or any, depending on useUnknownInCatchVariables.
+        return .Some(if c.use_unknown_in_catch_variables { c.unknown_type } else { c.any_type })
+    }
+    if declared_type is .Some(t) { return .Some(c.add_optionality_ex(p, t, .{ is_property, is_optional })) }
+    if c.no_implicit_any && kind == .VariableDeclaration && c.get_auto_type_of_variable(p, declaration) is .Some(t) { return .Some(t) }
+    if kind == .Parameter {
+        // parameters of function types defined in JSDoc in TS files don't have symbols
+        if c.at(p).symbol(declaration) == ast.SymbolId.NONE { return .None }
+        if c.get_type_of_parameter_from_function(p, declaration, is_optional) is .Some(t) { return .Some(t) }
+    }
+    // Use the type of the initializer expression if one is present and the declaration is not a parameter of a
+    // contextually typed function
+    if c.at(p).initializer(declaration).is_some() {
+        let t = c.widen_type_inferred_from_initializer(p, declaration, c.check_declaration_initializer(p, declaration, check_mode, .None))
+        return .Some(c.add_optionality_ex(p, t, .{ is_property, is_optional }))
+    }
+    if c.no_implicit_any && kind == .PropertyDeclaration {
+        let .Some(t) = c.get_type_of_assigned_property(p, declaration) else { return .None }
+        return .Some(c.add_optionality_ex(p, t, .{ is_property: true, is_optional }))
+    }
+    // if JSX attribute doesn't have initializer, by default the attribute will have boolean value of true.
+    // I.e <Elem attr /> is sugar for <Elem attr={true} />
+    if kind == .JsxAttribute { return .Some(c.true_type) }
+    // If the declaration specifies a binding pattern and is not a parameter of a contextually typed function, use the
+    // type implied by the binding pattern
+    let name = core.unwrap(c.at(p).name(declaration))
+    if c.at(p).is_binding_pattern(name) { return .Some(c.get_type_from_binding_pattern(p, name, .{ report_errors: true })) }
+    // No type specified and nothing can be inferred
+    .None
+}
+
+priv fn Checker.get_type_of_for_in_variable(
+    mut c: Checker,
+    p: Program,
+    statement: ast.NodeId,
+    check_mode: u32,
+) -> TypeId {
+    let expression = core.unwrap(c.at(p).expression(statement))
+    let object_type = c.get_non_nullable_type_if_needed(p, c.check_expression_ex(p, expression, check_mode))
+    let index_type = c.get_index_type(p, object_type)
+    if c.flags(index_type) & (TypeFlags.TypeParameter | TypeFlags.Index) != 0 { c.get_extract_string_type(p, index_type) } else { c.string_type }
+}
+
+/// If --noImplicitAny is on or the declaration is in a Javascript file, use control flow tracked 'any' type for
+/// non-ambient, non-exported var or let variables with no initializer or a 'null' or 'undefined' initializer, and
+/// control flow tracked 'any[]' type for such variables with an empty array literal initializer.
+priv fn Checker.get_auto_type_of_variable(mut c: Checker, p: Program, declaration: ast.NodeId) -> Option<TypeId> {
+    if c.at(p).is_binding_pattern(core.unwrap(c.at(p).name(declaration))) { return .None }
+    if c.get_combined_modifier_flags_cached(p, declaration) & ast.ModifierFlags.Export != 0 { return .None }
+    if c.at(p).flags(declaration) & ast.NodeFlags.Ambient != 0 { return .None }
+    let initializer = c.at(p).initializer(declaration)
+    if c.get_combined_node_flags_cached(p, declaration) & ast.NodeFlags.Constant == 0 {
+        let .Some(value) = initializer else { return .Some(c.auto_type) }
+        if c.is_null_or_undefined(p, value) { return .Some(c.auto_type) }
+    }
+    if initializer is .Some(value) && c.is_empty_array_literal(p, value) { .Some(c.auto_array_type) } else { .None }
+}
+
+priv fn Checker.is_null_or_undefined(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let expression = c.at(p).skip_parentheses(node)
+    match c.at(p).kind(expression) {
+        .NullKeyword => true
+        .Identifier => c.get_resolved_symbol(p, expression) == c.undefined_symbol
+        _ => false
+    }
+}
+
+/// The type of a parameter without an annotation that comes from the function it belongs to: from the getter of a
+/// setter, from the full signature, or from the context.
+priv fn Checker.get_type_of_parameter_from_function(
+    mut c: Checker,
+    p: Program,
+    declaration: ast.NodeId,
+    is_optional: bool,
+) -> Option<TypeId> {
+    let function = c.at(p).up(declaration)
+    // For a parameter of a set accessor, use the type of the get accessor if one is present
+    if c.at(p).kind(function) == .SetAccessor && c.has_bindable_name(p, function) {
+        let symbol = c.get_symbol_of_declaration(p, function)
+        if c.at(p).get_declaration_of_kind(symbol, .GetAccessor) is .Some(getter) {
+            let getter_signature = c.get_signature_from_declaration(p, getter)
+            // Use the type from the *getter*
+            let is_this_parameter = c.get_accessor_this_parameter(p, function) == .Some(declaration)
+            return .Some(if is_this_parameter {
+                c.get_type_of_symbol(p, c.this_parameter(getter_signature))
+            } else { c.get_return_type_of_signature(p, getter_signature) })
+        }
+    }
+    if c.get_parameter_type_of_full_signature(p, function, declaration) is .Some(t) { return .Some(t) }
+    // Use contextual parameter type if one is available
+    let a = c.at(p)
+    let is_this = a.same_text(a.symbol_name(a.symbol(declaration)), ast.NameId.THIS)
+    let contextual_type = if is_this {
+        c.get_contextual_this_parameter_type(p, function)
+    } else { c.get_contextually_typed_parameter_type(p, declaration) }
+    let .Some(t) = contextual_type else { return .None }
+    .Some(c.add_optionality_ex(p, t, .{ is_optional }))
+}
+
+/// We have a property declaration with no type annotation or initializer, in noImplicitAny mode or a .js file.
+/// Use control flow analysis of this.xxx assignments in the constructor or static block to determine the type of the
+/// property.
+priv fn Checker.get_type_of_assigned_property(mut c: Checker, p: Program, declaration: ast.NodeId) -> Option<TypeId> {
+    let a = c.at(p)
+    let (symbol, class) = (a.symbol(declaration), a.up(declaration))
+    let is_ambient = a.modifier_flags(declaration) & ast.ModifierFlags.Ambient != 0
+    if a.has_static_modifier(declaration) {
+        let members = [ast.NodeId { ix } for ix in a.view_nodes(a.members(class))]
+        let static_blocks = [member for member in members if a.kind(member) == .ClassStaticBlockDeclaration]
+        if !static_blocks.is_empty() { return c.get_flow_type_in_static_blocks(p, symbol, static_blocks) }
+    } else if a.find_constructor_declaration(class) is .Some(constructor) { return c.get_flow_type_in_constructor(p, symbol, constructor) }
+    if is_ambient { c.get_type_of_property_in_base_class(p, symbol) } else { .None }
+}
+
+pub fn Checker.check_declaration_initializer(
+    mut c: Checker,
+    p: Program,
+    declaration: ast.NodeId,
+    check_mode: u32,
+    contextual_type: Option<TypeId>,
+) -> TypeId {
+    let initializer = core.unwrap(c.at(p).initializer(declaration))
+    let t = c.get_quick_type_of_expression(p, initializer) ?? match contextual_type {
+        .Some(context) => c.check_expression_with_contextual_type(p, initializer, context, .None, check_mode)
+        .None => c.check_expression_cached_ex(p, initializer, check_mode)
+    }
+    let a = c.at(p)
+    if a.kind(a.get_root_declaration(declaration)) != .Parameter { return t }
+    let name = core.unwrap(a.name(declaration))
+    match a.kind(name) {
+        .ObjectBindingPattern => if c.is_object_literal_type(t) { c.pad_object_literal_type(p, t, name) } else { t }
+        .ArrayBindingPattern => if c.is_tuple_type(t) { c.pad_tuple_type(p, t, name) } else { t }
+        _ => t
+    }
+}
+
+priv fn Checker.pad_object_literal_type(mut c: Checker, p: Program, t: TypeId, pattern: ast.NodeId) -> TypeId {
+    let missing_elements: Vec<(ast.NodeId, ast.Name)> = []
+    let elements = c.at(p).elements(pattern)
+    for i in 0..elements.count {
+        let e = c.at(p).at(elements, i)
+        if c.at(p).initializer(e) is .None { continue }
+        let .Some(name) = c.get_property_name_from_binding_element(p, e) else { continue }
+        if c.get_property_of_type(p, t, name) == ast.SymbolId.NONE { missing_elements.push((e, name)) }
+    }
+    if missing_elements.is_empty() { return t }
+    let members = c.own.new_symbol_table()
+    let properties = c.get_properties_of_object_type(p, t)
+    for i in 0..properties.count {
+        let property = properties.at(c, i)
+        c.own.table_set_shared(p.files, members, c.name_of_symbol(p, property), property)
+    }
+    for (e, name) in missing_elements {
+        let symbol = c.new_symbol(ast.SymbolFlags.Property | ast.SymbolFlags.Optional, name.id)
+        let element_type = c.get_type_from_binding_element(p, e, .{})
+        c.set_resolved_type_of_symbol(symbol, element_type)
+        c.own.table_set_shared(p.files, members, name, symbol)
+    }
+    let index_infos = c.get_index_infos_of_type(p, t)
+    let result = c.new_anonymous_type(p, c.type_symbol(t), members, Signatures.NONE, Signatures.NONE, index_infos)
+    c.set_object_flags(result, c.object_flags(t))
+    result
+}
+
+/// Go returns `ast.InternalSymbolNameMissing` where this returns nothing.
+pub fn Checker.get_property_name_from_binding_element(mut c: Checker, p: Program, e: ast.NodeId) -> Option<ast.Name> {
+    let expression_type = c.get_literal_type_from_property_name(p, c.at(p).property_name_or_name(e))
+    if c.is_type_usable_as_property_name(expression_type) { .Some(c.get_property_name_from_type(p, expression_type)) } else { .None }
+}
+
+priv fn Checker.pad_tuple_type(mut c: Checker, p: Program, t: TypeId, pattern: ast.NodeId) -> TypeId {
+    let target = c.target(t)
+    let pattern_elements = c.at(p).elements(pattern)
+    let arity = c.get_type_reference_arity(t)
+    if c.combined_flags(target) & ElementFlags.Variable != 0 || arity >= pattern_elements.count { return t }
+    let element_types = c.get_element_types(p, t).to_vec(c)
+    let element_infos = c.element_infos(target)
+    for i in arity..pattern_elements.count {
+        let e = c.at(p).at(pattern_elements, i)
+        let is_rest = c.at(p).kind(e) == .BindingElement && c.has_dot_dot_dot_token(p, e)
+        if i == pattern_elements.count - 1 && is_rest { continue }
+        let is_omitted = c.at(p).kind(e) == .OmittedExpression
+        let has_default = !is_omitted && c.has_default_value(p, e)
+        element_types.push(if has_default { c.get_type_from_binding_element(p, e, .{}) } else { c.any_type })
+        element_infos.push(TupleElementInfo { flags: ElementFlags.Optional, labeled_declaration: .None })
+        if !is_omitted && !has_default {
+            let any_type = c.any_type
+            c.report_implicit_any(p, e, any_type, .Normal)
+        }
+    }
+    c.create_tuple_type_ex(p, c.new_types(element_types), element_infos, c.is_readonly(target))
+}
+
+pub fn Checker.widen_type_inferred_from_initializer(
+    mut c: Checker,
+    p: Program,
+    declaration: ast.NodeId,
+    t: TypeId,
+) -> TypeId {
+    let widened = c.get_widened_literal_type_for_initializer(p, declaration, t)
+    if !c.at(p).is_in_js_file(declaration) { return widened }
+    let implicit = if c.is_empty_literal_type(widened) {
+        c.any_type
+    } else if c.is_empty_array_literal_type(p, widened) { c.any_array_type } else { return widened }
+    c.report_implicit_any(p, declaration, implicit, .Normal)
+    implicit
+}
+
+pub fn Checker.get_widened_literal_type_for_initializer(
+    mut c: Checker,
+    p: Program,
+    declaration: ast.NodeId,
+    t: TypeId,
+) -> TypeId {
+    if c.get_combined_node_flags_cached(p, declaration) & ast.NodeFlags.Constant != 0 || c.is_declaration_readonly(p, declaration) { return t }
+    c.get_widened_literal_type(p, t)
+}
+
+priv fn Checker.is_global_symbol_constructor(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let symbol = c.get_symbol_of_node(p, node)
+    let global_symbol = c.global_symbol(p, .ESSymbolConstructorTypeSymbolOrNil)
+    global_symbol != ast.SymbolId.NONE && symbol == global_symbol
+}
+
+pub fn Checker.widen_type_for_variable_like_declaration(
+    mut c: Checker,
+    p: Program,
+    t: Option<TypeId>,
+    declaration: ast.NodeId,
+    report_errors: bool,
+) -> TypeId {
+    let .Some(inferred) = t else {
+        // Rest parameters default to type any[], other parameters default to type any
+        let is_rest = c.at(p).kind(declaration) == .Parameter && c.at(p).parameter_declaration_dot_dot_dot_token(declaration).is_some()
+        let default_type = if is_rest { c.any_array_type } else { c.any_type }
+        // Report implicit any errors unless this is a private property within an ambient declaration
+        if report_errors && !c.declaration_belongs_to_private_ambient_member(p, declaration) {
+            c.report_implicit_any(p, declaration, default_type, .Normal)
+        }
+        return default_type
+    }
+    // This special case is required for backwards compatibility with libraries that merge a `symbol` property into
+    // `SymbolConstructor`. See https://github.com/microsoft/TypeScript/tsc/issues/1212
+    if c.flags(inferred) & TypeFlags.ESSymbol != 0 && c.is_global_symbol_constructor(p, c.at(p).up(declaration)) {
+        inferred = c.get_es_symbol_like_type_for_node(p, declaration)
+    }
+    if report_errors { c.report_errors_from_widening(p, declaration, inferred, .Normal) }
+    // always widen a 'unique symbol' type if the type was created for a different declaration.
+    if c.flags(inferred) & TypeFlags.UniqueESSymbol != 0 {
+        let has_no_annotation = c.at(p).kind(declaration) == .BindingElement || c.at(p).type_node(declaration) is .None
+        if has_no_annotation && c.type_symbol(inferred) != c.get_symbol_of_declaration(p, declaration) { inferred = c.es_symbol_type }
+    }
+    c.get_widened_type(p, inferred)
+}

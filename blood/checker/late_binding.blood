@@ -1,0 +1,216 @@
+/// Finds the members and exports of a symbol, those with computed names too (Go checker.go).
+namespace checker
+
+/// The exports of a symbol, those of its `export *` and its static members with computed names too.
+@inline(always)
+pub fn Checker.get_exports_of_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> ast.TableId {
+    let a = c.at(p)
+    let flags = a.symbol_flags(symbol)
+    if flags & ast.SymbolFlags.LateBindingContainer != 0 { return c.get_resolved_members_or_exports_of_symbol(p, symbol, .ResolvedExports) }
+    if flags & ast.SymbolFlags.Module != 0 { return c.get_exports_of_module(p, symbol) }
+    a.symbol_exports(symbol)
+}
+
+/// Gets a table containing both the early- and late-bound members of a symbol. For a description of late-binding, see
+/// `late_bind_member`.
+@inline(always)
+pub fn Checker.get_members_of_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> ast.TableId {
+    let a = c.at(p)
+    if a.symbol_flags(symbol) & ast.SymbolFlags.LateBindingContainer != 0 { return c.get_resolved_members_or_exports_of_symbol(p, symbol, .ResolvedMembers) }
+    a.symbol_members(symbol)
+}
+
+/// `TableId.NONE` if the symbol has none. Nobody may change the table, because it can be the one of a file.
+@inline(always)
+pub fn Checker.get_resolved_members_or_exports_of_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId, resolution_kind: MembersOrExportsResolutionKind) -> ast.TableId {
+    let known = c.members_or_exports(symbol, resolution_kind)
+    if known != ast.TableId.NONE { return known }
+    c.resolve_members_or_exports_of_symbol(p, symbol, resolution_kind)
+}
+
+priv fn Checker.resolve_members_or_exports_of_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId, resolution_kind: MembersOrExportsResolutionKind) -> ast.TableId {
+    let is_static = resolution_kind == .ResolvedExports
+    let a = c.at(p)
+    let (declarations, exports) = (a.declarations(symbol), a.symbol_exports(symbol))
+    let early_symbols = if !is_static {
+        a.symbol_members(symbol)
+    } else if a.symbol_flags(symbol) & ast.SymbolFlags.Module != 0 {
+        let (resolved, _) = c.get_exports_of_module_worker(p, symbol)
+        resolved
+    } else {
+        exports
+    }
+    c.set_members_or_exports(symbol, resolution_kind, early_symbols)
+    // fill in any as-yet-unresolved late-bound members.
+    let late_symbols = ast.TableId.NONE
+    for i in 0..declarations.count {
+        let members = c.at(p).members_of_declaration(c.at(p).at(declarations, i))
+        for j in 0..members.count {
+            let member = c.at(p).at(members, j)
+            if c.at(p).has_static_modifier(member) != is_static { continue }
+            if c.has_late_bindable_name(p, member) {
+                if late_symbols == ast.TableId.NONE { late_symbols = c.own.new_symbol_table() }
+                c.late_bind_member(p, symbol, early_symbols, late_symbols, member)
+            } else if c.has_late_bindable_index_signature(p, member) {
+                if late_symbols == ast.TableId.NONE { late_symbols = c.own.new_symbol_table() }
+                c.late_bind_index_signature(p, early_symbols, late_symbols, member)
+            }
+        }
+    }
+    if is_static {
+        let assignment_symbol = c.at(p).table_get(exports, ast.Name.ASSIGNMENT_DECLARATION)
+        let members = c.at(p).declarations(assignment_symbol)
+        for i in 0..members.count {
+            let member = c.at(p).at(members, i)
+            if !c.has_late_bindable_name(p, member) { continue }
+            if late_symbols == ast.TableId.NONE { late_symbols = c.own.new_symbol_table() }
+            c.late_bind_member(p, symbol, early_symbols, late_symbols, member)
+        }
+    }
+    if late_symbols == ast.TableId.NONE { return early_symbols }
+    let resolved = c.combine_symbol_tables(p, early_symbols, late_symbols)
+    c.set_members_or_exports(symbol, resolution_kind, resolved)
+    resolved
+}
+
+/// Go `getMembersOfDeclaration`.
+priv fn ast.Ast.members_of_declaration<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> ast.Nodes {
+    match a.kind(node) {
+        .InterfaceDeclaration | .ClassDeclaration | .ClassExpression | .TypeLiteral => a.members(node)
+        .ObjectLiteralExpression => a.properties(node)
+        _ => ast.Nodes.EMPTY
+    }
+}
+
+/// Performs late-binding of a dynamic member. This performs the same function for late-bound members that
+/// `declare_symbol` in the binder performs for early-bound members.
+///
+/// If a symbol is a dynamic name from a computed property, we perform an additional "late" binding phase to attempt to
+/// resolve the name for the symbol from the type of the computed property's expression. If the type of the expression is
+/// a string-literal, numeric-literal, or unique symbol type, we can use that type as the name of the symbol.
+///
+/// For example, given:
+///
+///     const x = Symbol();
+///
+///     interface I {
+///       [x]: number;
+///     }
+///
+/// The binder gives the property `[x]: number` a special symbol with the name "__computed". In the late-binding phase we
+/// can type-check the expression `x` and see that it has a unique symbol type which we can then use as the name of the
+/// member. This allows users to define custom symbols that can be used in the members of an object type.
+///
+/// `parent` is the symbol that contains the member. `early_symbols` and `late_symbols` are its early-bound and
+/// late-bound symbols. Returns the symbol of `declaration`.
+pub fn Checker.late_bind_member(
+    mut c: Checker,
+    p: Program,
+    parent: ast.SymbolId,
+    early_symbols: ast.TableId,
+    late_symbols: ast.TableId,
+    declaration: ast.NodeId,
+) -> ast.SymbolId {
+    let known = c.resolved_symbol(declaration)
+    if known != ast.SymbolId.NONE { return known }
+    let a = c.at(p)
+    let member_symbol = a.symbol(declaration)
+    assert(member_symbol != ast.SymbolId.NONE)
+    // In the event we attempt to resolve the late-bound name of this member recursively, fall back to the early-bound
+    // name of this member.
+    c.set_resolved_symbol(declaration, member_symbol)
+    let b = c.at(p)
+    let declaration_name = if b.is_binary_expression(declaration) { b.binary_expression_left(declaration) } else { core.unwrap(b.name(declaration)) }
+    let t = if b.is_element_access_expression(declaration_name) {
+        c.check_expression_cached(p, b.element_access_expression_argument_expression(declaration_name))
+    } else {
+        c.check_computed_property_name(p, declaration_name)
+    }
+    if !c.is_type_usable_as_property_name(t) { return c.resolved_symbol(declaration) }
+    let member_name = c.get_property_name_from_type(p, t)
+    let symbol_flags = c.at(p).symbol_flags(member_symbol)
+    // Get or add a late-bound symbol for the member. This allows us to merge late-bound accessor declarations.
+    let late_symbol = c.at(p).table_get(late_symbols, member_name)
+    if late_symbol == ast.SymbolId.NONE {
+        late_symbol = c.new_symbol_ex(ast.SymbolFlags.None, member_name.id, ast.CheckFlags.Late)
+        c.own.table_set_shared(p.files, late_symbols, member_name, late_symbol)
+    }
+    // Report an error if there's a symbol declaration with the same name and conflicting flags.
+    if c.at(p).symbol_flags(late_symbol) & get_excluded_symbol_flags(symbol_flags) != 0 {
+        let name = if c.flags(t) & TypeFlags.UniqueESSymbol != 0 { c.declaration_name(p, .Some(declaration_name)) } else { c.display_name(p, member_name.id) }
+        // If we have an existing early-bound member, combine its declarations so that we can report an error at each
+        // declaration.
+        let early_symbol = c.at(p).table_get(early_symbols, member_name)
+        c.report_duplicate_declarations(p, early_symbol, name)
+        c.report_duplicate_declarations(p, late_symbol, name)
+        c.error(p, .Some(declaration_name), diagnostics.DUPLICATE_IDENTIFIER_0, [move name])
+        let accessors = c.at(p).symbol_flags(late_symbol) & ast.SymbolFlags.Accessor
+        if accessors != 0 && accessors != symbol_flags & ast.SymbolFlags.Accessor { c.own.add_symbol_flags(late_symbol, ast.SymbolFlags.Accessor) }
+        late_symbol = c.new_symbol_ex(ast.SymbolFlags.None, member_name.id, ast.CheckFlags.Late)
+    }
+    c.set_name_type_of_links(late_symbol, .Some(t))
+    c.add_declaration_to_late_bound_symbol(p, late_symbol, declaration, symbol_flags)
+    if c.at(p).symbol_parent(late_symbol) == ast.SymbolId.NONE { c.own.set_symbol_parent(late_symbol, parent) }
+    c.set_resolved_symbol(declaration, late_symbol)
+    late_symbol
+}
+
+/// Reports each declaration of `symbol`, which may be `SymbolId.NONE`, as a duplicate.
+priv fn Checker.report_duplicate_declarations(mut c: Checker, p: Program, symbol: ast.SymbolId, name: str) {
+    let declarations = c.at(p).declarations(symbol)
+    for i in 0..declarations.count {
+        let declaration = c.at(p).at(declarations, i)
+        let location = c.at(p).get_name_of_declaration(declaration) ?? declaration
+        c.error(p, .Some(location), diagnostics.DUPLICATE_IDENTIFIER_0, [name.clone()])
+    }
+}
+
+/// Adds the index signature that a computed name such as `[key: string]` stands for.
+pub fn Checker.late_bind_index_signature(mut c: Checker, p: Program, early_symbols: ast.TableId, late_symbols: ast.TableId, declaration: ast.NodeId) {
+    // First, late bind the index symbol itself, if needed
+    let index_name = ast.Name.INDEX
+    let index_symbol = c.at(p).table_get(late_symbols, index_name)
+    if index_symbol == ast.SymbolId.NONE {
+        let early = c.at(p).table_get(early_symbols, index_name)
+        if early == ast.SymbolId.NONE {
+            index_symbol = c.new_symbol_ex(ast.SymbolFlags.None, ast.NameId.INDEX, ast.CheckFlags.Late)
+        } else {
+            index_symbol = c.clone_symbol(p, early)
+            let check_flags = c.at(p).symbol_check_flags(index_symbol)
+            c.own.set_symbol_check_flags(index_symbol, check_flags | ast.CheckFlags.Late)
+        }
+        c.own.table_set_shared(p.files, late_symbols, index_name, index_symbol)
+    }
+    // Then just add the computed name as a late bound declaration. Unlike `add_declaration_to_late_bound_symbol` we do
+    // not set a late symbol for the symbol of the declaration, since that would point at an index symbol and not a single
+    // property symbol, like most consumers would expect.
+    if c.at(p).declarations(index_symbol).is_empty() || is_not_replacable_by_method(c.at(p), declaration) { c.own.add_declaration(index_symbol, declaration) }
+}
+
+priv fn is_not_replacable_by_method<S: ast.TreeStore>(a: ast.Ast<S>, declaration: ast.NodeId) -> bool { a.symbol_flags(a.symbol(declaration)) & ast.SymbolFlags.ReplaceableByMethod == 0 }
+
+/// Adds a declaration to a late-bound dynamic member. This performs the same function for late-bound members that
+/// `add_declaration_to_symbol` in the binder performs for early-bound members.
+pub fn Checker.add_declaration_to_late_bound_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId, member: ast.NodeId, symbol_flags: u32) {
+    let a = c.at(p)
+    assert(a.symbol_check_flags(symbol) & ast.CheckFlags.Late != 0)
+    let member_symbol = a.symbol(member)
+    let (flags, member_flags, declarations) = (a.symbol_flags(symbol), a.symbol_flags(member_symbol), a.declarations(symbol))
+    c.set_late_symbol(member_symbol, symbol)
+    if declarations.is_empty() || member_flags & ast.SymbolFlags.ReplaceableByMethod == 0 {
+        c.own.add_symbol_flags(symbol, symbol_flags)
+        c.own.add_declaration(symbol, member)
+    } else if flags & ast.SymbolFlags.ReplaceableByMethod != 0 && member_flags & ast.SymbolFlags.Method != 0 {
+        // Remove all replacable-by-method members, along with their flags.
+        let b = c.at(p)
+        let kept = [b.at(declarations, i) for i in 0..declarations.count if is_not_replacable_by_method(b, b.at(declarations, i))]
+        kept.push(member)
+        let new_flags = ast.SymbolFlags.Transient
+        if flags & ast.SymbolFlags.Accessor != 0 { new_flags |= ast.SymbolFlags.Accessor }
+        for declaration in kept { new_flags |= b.symbol_flags(b.symbol(declaration)) }
+        c.own.set_symbol_flags(symbol, new_flags)
+        c.own.remove_declarations(symbol)
+        for declaration in kept { c.own.add_declaration(symbol, declaration) }
+    }
+    if symbol_flags & ast.SymbolFlags.Value != 0 && binder.replaces_value_declaration(c.at(p), c.at(p).value_declaration(symbol), member) { c.own.set_value_declaration(symbol, member) }
+}

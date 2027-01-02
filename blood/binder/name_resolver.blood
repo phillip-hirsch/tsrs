@@ -11,6 +11,14 @@ pub struct NameResolverOptions {
     pub emit_script_target: core.ScriptTarget = core.ScriptTarget.ES2026
 }
 
+/// What to report when a name isn't found. Most names are found, so for the text of a node the resolver finds the
+/// message in `on_failed_to_resolve_symbol`.
+@derive(Copy)
+pub enum NotFoundMessage {
+    Message(diagnostics.Message)
+    ForNode(ast.NodeId)
+}
+
 /// Go `NameResolver`. Its optional functions are the methods here, and a method that is left out does what Go does
 /// without the function. `P` is what the resolver only reads, in a checker the program: a method gets it as an
 /// argument, because a value that is changed cannot also hold a view of it.
@@ -19,6 +27,9 @@ pub trait NameResolver<P> {
     fn compiler_options(r: Self, p: P) -> NameResolverOptions
     fn globals(r: Self, p: P) -> ast.TableId
     fn arguments_symbol(mut r: Self, p: P) -> ast.SymbolId
+
+    /// Whether `lookup` also finds a name that is only close.
+    fn finds_close_names(r: Self, p: P) -> bool { false }
 
     fn require_symbol(r: Self, p: P) -> ast.SymbolId { ast.SymbolId.NONE }
 
@@ -36,6 +47,11 @@ pub trait NameResolver<P> {
         if a.symbol_flags(symbol) & meaning != 0 { symbol } else { ast.SymbolId.NONE }
     }
 
+    /// `lookup` for a caller that knows what `symbols` has for `name`: `found`, which is not nil.
+    fn lookup_again(mut r: Self, p: P, symbols: ast.TableId, name: ast.Name, meaning: u32, found: ast.SymbolId) -> ast.SymbolId {
+        r.lookup(p, symbols, name, meaning)
+    }
+
     fn symbol_referenced(mut r: Self, p: P, symbol: ast.SymbolId, meaning: u32) {}
     fn set_requires_scope_change_cache(mut r: Self, node: ast.NodeId, value: core.Tristate) {}
     fn get_requires_scope_change_cache(r: Self, node: ast.NodeId) -> core.Tristate { .Unknown }
@@ -51,7 +67,7 @@ pub trait NameResolver<P> {
         false
     }
 
-    fn on_failed_to_resolve_symbol(mut r: Self, p: P, location: ast.NodeId, name: ast.Name, meaning: u32, name_not_found_message: diagnostics.Message) {}
+    fn on_failed_to_resolve_symbol(mut r: Self, p: P, location: ast.NodeId, name: ast.Name, meaning: u32, name_not_found_message: NotFoundMessage) {}
 
     /// `associated_declaration` is Go's `associatedDeclarationForContainingInitializerOrBindingName`.
     fn on_successfully_resolved_symbol(
@@ -90,7 +106,7 @@ pub fn resolve<P, R: NameResolver<P>>(
     location: ast.NodeId,
     name: ast.Name,
     meaning: u32,
-    name_not_found_message: Option<diagnostics.Message>,
+    name_not_found_message: Option<NotFoundMessage>,
     options: ResolveOptions,
 ) -> ast.SymbolId {
     let w = Walk {
@@ -196,7 +212,6 @@ priv fn steps_of(kind: ast.Kind) -> u8 {
     steps
 }
 
-priv const DEFAULT: ast.Name = ast.Name { id: ast.NameId.DEFAULT, hash: ast.hash_name("default") }
 priv const CONST_HASH: u32 = ast.hash_name("const")
 priv const ARGUMENTS_HASH: u32 = ast.hash_name("arguments")
 
@@ -213,7 +228,7 @@ priv fn walk_up<P, R: NameResolver<P>>(
     original_location: ast.NodeId,
     name: ast.Name,
     meaning: u32,
-    name_not_found_message: Option<diagnostics.Message>,
+    name_not_found_message: Option<NotFoundMessage>,
 ) -> bool {
     let location = original_location
     let name_is_const = is_word(r.at(p), name, "const", CONST_HASH)
@@ -365,7 +380,7 @@ priv fn resolve_in_container<P, R: NameResolver<P>>(
     kind: ast.Kind,
     name: ast.Name,
     meaning: u32,
-    name_not_found_message: Option<diagnostics.Message>,
+    name_not_found_message: Option<NotFoundMessage>,
     is_module_attributes: bool,
 ) -> Step {
     let location = start
@@ -376,10 +391,11 @@ priv fn resolve_in_container<P, R: NameResolver<P>>(
             if module_symbol == ast.SymbolId.NONE { return .Next(location) }
             let a = r.at(p)
             let module_exports = a.symbol_exports(module_symbol)
+            let module_export = ast.SymbolId.NONE
             if kind == .SourceFile || a.flags(location) & ast.NodeFlags.Ambient != 0 && !a.is_global_scope_augmentation(location) {
                 // It's an external module. First see if the module has an export default and if the local
                 // name of that export default matches.
-                let result = a.table_get(module_exports, DEFAULT)
+                let result = if a.table_surely_lacks(module_exports, ast.Name.DEFAULT) { ast.SymbolId.NONE } else { a.table_get(module_exports, ast.Name.DEFAULT) }
                 if result != ast.SymbolId.NONE {
                     let local_symbol = get_local_symbol_for_export_default(a, result)
                     if local_symbol != ast.SymbolId.NONE
@@ -401,18 +417,21 @@ priv fn resolve_in_container<P, R: NameResolver<P>>(
                 //     2. We check === SymbolFlags.Alias in order to check that the symbol is *purely*
                 //        an alias. If we used &, we'd be throwing out symbols that have non alias aspects,
                 //        which is not the desired behavior.
-                let module_export = a.table_get(module_exports, name)
+                module_export = a.table_get(module_exports, name)
+                if module_export == ast.SymbolId.NONE && !r.finds_close_names(p) { return .Next(location) } // `lookup` would search the same table
                 if a.symbol_flags(module_export) == ast.SymbolFlags.Alias
                     && (a.get_declaration_of_kind(module_export, .ExportSpecifier).is_some()
                         || a.get_declaration_of_kind(module_export, .NamespaceExport).is_some())
                 {
                     return .Next(location)
                 }
-                if module_export == ast.SymbolId.NONE { return .Next(location) } // `lookup` would search the same table
             }
-            if name.hash == DEFAULT.hash && a.same_text(name.id, DEFAULT.id) { return .Next(location) }
+            if name.hash == ast.Name.DEFAULT.hash && a.same_text(name.id, ast.Name.DEFAULT.id) { return .Next(location) }
             let is_common_js = kind == .SourceFile && a.file(location).common_js_module_indicator.is_some()
-            let result = r.lookup(p, module_exports, name, meaning & ast.SymbolFlags.ModuleMember)
+            let module_meaning = meaning & ast.SymbolFlags.ModuleMember
+            let result = if module_export == ast.SymbolId.NONE {
+                r.lookup(p, module_exports, name, module_meaning)
+            } else { r.lookup_again(p, module_exports, name, module_meaning, module_export) }
             if result != ast.SymbolId.NONE && !(is_common_js && r.at(p).symbol_flags(result) & ast.SymbolFlags.Type == 0) {
                 w.result = result
                 return .Found

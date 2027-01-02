@@ -1,0 +1,81 @@
+/// Finds types that depend on themselves (Go `checker.go`). What is being resolved is on a stack, so that a question that
+/// comes back to it can be answered without an end.
+namespace checker
+
+/// Pushes an entry on the type resolution stack. If an entry with the given target and the given property name
+/// is already on the stack, and no entries in between already have a type, then a circularity has occurred.
+/// In this case, the result values of the existing entry and all entries pushed after it are changed to false,
+/// and the result is false. Otherwise, the new entry is just pushed onto the stack, and the result is true.
+/// In order to see if the same query has already been done before, the target object and the property name both
+/// must match the one passed in. `target` is a symbol, a type, a signature or a node.
+pub fn Checker.push_type_resolution(mut c: Checker, target: u32, property_name: TypeSystemPropertyName) -> bool {
+    if c.find_resolution_cycle_start_index(target, property_name) is .Some(start) {
+        // A cycle was found
+        for i in start..c.type_resolutions.len() { c.type_resolutions[i].result = false }
+        return false
+    }
+    c.type_resolutions.push(TypeResolution { target, property_name, result: true })
+    true
+}
+
+/// Pops an entry from the type resolution stack and returns its result value, which is true if no circularities
+/// were detected.
+pub fn Checker.pop_type_resolution(mut c: Checker) -> bool {
+    let last = c.type_resolutions.len() - 1
+    let result = c.type_resolutions[last].result
+    c.type_resolutions.truncate(last)
+    result
+}
+
+pub fn Checker.find_resolution_cycle_start_index(c: Checker, target: u32, property_name: TypeSystemPropertyName) -> Option<u64> {
+    let i = c.type_resolutions.len()
+    while i > c.resolution_start {
+        i -= 1
+        let resolution = c.type_resolutions[i]
+        if c.type_resolution_has_property(resolution) { return .None }
+        if resolution.target == target && resolution.property_name == property_name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Checker.type_resolution_has_property(c: Checker, r: TypeResolution) -> bool {
+    let t = TypeId { ix: r.target }
+    let symbol = ast.SymbolId { ix: r.target }
+    match r.property_name {
+        .Type => c.resolved_type_of_symbol(symbol).is_some()
+        .DeclaredType => c.type_alias_links.values[c.type_alias_links.find(r.target)].declared_type.is_some()
+        .ResolvedTypeArguments => !c.resolved_type_arguments(t).is_nil()
+        .ResolvedBaseTypes => c.base_types_resolved(t)
+        .ResolvedBaseConstructorType => c.resolved_base_constructor_type(t).is_some()
+        .ResolvedReturnType => c.resolved_return_type(SignatureId { ix: r.target }).is_some()
+        .ResolvedBaseConstraint => c.resolved_base_constraint(t).is_some()
+        .InitializerIsUndefined => c.node_check_flags(ast.NodeId { ix: r.target }) & NodeCheckFlags.InitializerIsUndefinedComputed != 0
+        .WriteType => c.write_type_of_links(symbol).is_some()
+        .AliasTarget => c.alias_symbol_links.values[c.alias_symbol_links.find(r.target)].alias_target != ast.SymbolId.NONE
+    }
+}
+
+pub fn Checker.report_circularity_error(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    if c.at(p).value_declaration(symbol) is .Some(declaration) {
+        // Check if variable has type annotation that circularly references the variable itself
+        if c.at(p).type_node(declaration).is_some() {
+            let args = [c.symbol_to_string(p, symbol)]
+            let message = diagnostics.X_0_IS_REFERENCED_DIRECTLY_OR_INDIRECTLY_IN_ITS_OWN_TYPE_ANNOTATION
+            c.error(p, .Some(declaration), message, args)
+            return c.error_type
+        }
+        // Check if variable has initializer that circularly references the variable itself
+        if c.no_implicit_any && (c.at(p).kind(declaration) != .Parameter || c.at(p).initializer(declaration).is_some()) {
+            let args = [c.symbol_to_string(p, symbol)]
+            let message = diagnostics.X_0_IMPLICITLY_HAS_TYPE_ANY_BECAUSE_IT_DOES_NOT_HAVE_A_TYPE_ANNOTATION_AND_IS_REFERENCED_DIRECTLY_OR_INDIRECTL_7022
+            c.error(p, .Some(declaration), message, args)
+        }
+    } else if c.at(p).symbol_flags(symbol) & ast.SymbolFlags.Alias != 0 && c.get_declaration_of_alias_symbol(p, symbol) is .Some(node) {
+        let args = [c.symbol_to_string(p, symbol)]
+        c.error(p, .Some(node), diagnostics.CIRCULAR_DEFINITION_OF_IMPORT_ALIAS_0, args)
+    }
+    // Circularities could also result from parameters in function expressions that end up
+    // having themselves as contextual types following type argument inference. In those cases
+    // we have already reported an implicit any error so we don't report anything here.
+    c.any_type
+}

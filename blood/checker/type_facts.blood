@@ -1,0 +1,182 @@
+/// What is known about the values of a type: which comparisons with `typeof`, `undefined` and `null` can be true (Go
+/// checker.go, from `getTypeFacts` to `convertAutoToAny`).
+namespace checker
+
+pub fn Checker.get_type_facts(mut c: Checker, p: Program, t: TypeId, mask: u32) -> u32 { c.get_type_facts_worker(p, t, mask) & mask }
+
+pub fn Checker.has_type_facts(mut c: Checker, p: Program, t: TypeId, mask: u32) -> bool { c.get_type_facts(p, t, mask) != 0 }
+
+/// `caller_only_needs` are the facts that the caller looks at. Others can be missing in the result.
+priv fn Checker.get_type_facts_worker(mut c: Checker, p: Program, of: TypeId, caller_only_needs: u32) -> u32 {
+    let t = of
+    if c.flags(t) & (TypeFlags.Intersection | TypeFlags.Instantiable) != 0 { t = c.get_base_constraint_of_type(p, t) ?? c.unknown_type }
+    let flags = c.flags(t)
+    let is_strict = c.strict_null_checks
+    if flags & (TypeFlags.String | TypeFlags.StringMapping) != 0 {
+        return if is_strict { TypeFacts.StringStrictFacts } else { TypeFacts.StringFacts }
+    }
+    if flags & (TypeFlags.StringLiteral | TypeFlags.TemplateLiteral) != 0 {
+        if flags & TypeFlags.StringLiteral != 0 && c.at(p).bytes(c.string_value(t)).is_empty() {
+            return if is_strict { TypeFacts.EmptyStringStrictFacts } else { TypeFacts.EmptyStringFacts }
+        }
+        return if is_strict { TypeFacts.NonEmptyStringStrictFacts } else { TypeFacts.NonEmptyStringFacts }
+    }
+    if flags & (TypeFlags.Number | TypeFlags.Enum) != 0 {
+        return if is_strict { TypeFacts.NumberStrictFacts } else { TypeFacts.NumberFacts }
+    }
+    if flags & TypeFlags.NumberLiteral != 0 {
+        if c.number_value(t) == 0.0 { return if is_strict { TypeFacts.ZeroNumberStrictFacts } else { TypeFacts.ZeroNumberFacts } }
+        return if is_strict { TypeFacts.NonZeroNumberStrictFacts } else { TypeFacts.NonZeroNumberFacts }
+    }
+    if flags & TypeFlags.BigInt != 0 { return if is_strict { TypeFacts.BigIntStrictFacts } else { TypeFacts.BigIntFacts } }
+    if flags & TypeFlags.BigIntLiteral != 0 {
+        if c.is_zero_big_int(t) { return if is_strict { TypeFacts.ZeroBigIntStrictFacts } else { TypeFacts.ZeroBigIntFacts } }
+        return if is_strict { TypeFacts.NonZeroBigIntStrictFacts } else { TypeFacts.NonZeroBigIntFacts }
+    }
+    if flags & TypeFlags.Boolean != 0 { return if is_strict { TypeFacts.BooleanStrictFacts } else { TypeFacts.BooleanFacts } }
+    if flags & TypeFlags.BooleanLike != 0 {
+        if t == c.false_type || t == c.regular_false_type { return if is_strict { TypeFacts.FalseStrictFacts } else { TypeFacts.FalseFacts } }
+        return if is_strict { TypeFacts.TrueStrictFacts } else { TypeFacts.TrueFacts }
+    }
+    if flags & TypeFlags.Object != 0 { return c.get_object_type_facts(p, t, caller_only_needs) }
+    if flags & TypeFlags.Void != 0 { return TypeFacts.VoidFacts }
+    if flags & TypeFlags.Undefined != 0 { return TypeFacts.UndefinedFacts }
+    if flags & TypeFlags.Null != 0 { return TypeFacts.NullFacts }
+    if flags & TypeFlags.ESSymbolLike != 0 { return if is_strict { TypeFacts.SymbolStrictFacts } else { TypeFacts.SymbolFacts } }
+    if flags & TypeFlags.NonPrimitive != 0 { return if is_strict { TypeFacts.ObjectStrictFacts } else { TypeFacts.ObjectFacts } }
+    if flags & TypeFlags.Never != 0 { return TypeFacts.None }
+    if flags & TypeFlags.Union != 0 {
+        let types = c.types(t)
+        let facts = TypeFacts.None
+        for i in 0..types.count { facts |= c.get_type_facts_worker(p, types.at(c, i), caller_only_needs) }
+        return facts
+    }
+    if flags & TypeFlags.Intersection != 0 { return c.get_intersection_type_facts(p, t, caller_only_needs) }
+    TypeFacts.UnknownFacts
+}
+
+priv fn Checker.get_object_type_facts(mut c: Checker, p: Program, t: TypeId, caller_only_needs: u32) -> u32 {
+    let is_strict = c.strict_null_checks
+    let possible_facts = if is_strict {
+        TypeFacts.EmptyObjectStrictFacts | TypeFacts.FunctionStrictFacts | TypeFacts.ObjectStrictFacts
+    } else { TypeFacts.EmptyObjectFacts | TypeFacts.FunctionFacts | TypeFacts.ObjectFacts }
+    // If the caller doesn't care about any of the facts that we could possibly produce,
+    // return zero so we can skip resolving members.
+    if caller_only_needs & possible_facts == 0 { return TypeFacts.None }
+    if c.object_flags(t) & ObjectFlags.Anonymous != 0 && c.is_empty_object_type(p, t) {
+        return if is_strict { TypeFacts.EmptyObjectStrictFacts } else { TypeFacts.EmptyObjectFacts }
+    }
+    if c.is_function_object_type(p, t) { return if is_strict { TypeFacts.FunctionStrictFacts } else { TypeFacts.FunctionFacts } }
+    if is_strict { TypeFacts.ObjectStrictFacts } else { TypeFacts.ObjectFacts }
+}
+
+priv fn Checker.get_intersection_type_facts(mut c: Checker, p: Program, t: TypeId, caller_only_needs: u32) -> u32 {
+    // When an intersection contains a primitive type we ignore object type constituents as they are
+    // presumably type tags. For example, in string & { __kind__: "name" } we ignore the object type.
+    let ignore_objects = c.maybe_type_of_kind(t, TypeFlags.Primitive)
+    // When computing the type facts of an intersection type, certain type facts are computed as `and`
+    // and others are computed as `or`.
+    let ored_facts = TypeFacts.None
+    let anded_facts = TypeFacts.All
+    let types = c.types(t)
+    for i in 0..types.count {
+        let s = types.at(c, i)
+        if ignore_objects && c.flags(s) & TypeFlags.Object != 0 { continue }
+        let facts = c.get_type_facts_worker(p, s, caller_only_needs)
+        ored_facts |= facts
+        anded_facts &= facts
+    }
+    ored_facts & TypeFacts.OrFactsMask | anded_facts & TypeFacts.AndFactsMask
+}
+
+pub fn Checker.is_zero_big_int(c: Checker, t: TypeId) -> bool {
+    let value = c.get_big_int_literal_value(t)
+    !value.negative && value.base10_value.is_empty()
+}
+
+pub fn Checker.is_function_object_type(mut c: Checker, p: Program, t: TypeId) -> bool {
+    if c.object_flags(t) & ObjectFlags.EvolvingArray != 0 { return false }
+    // We do a quick check for a "bind" property before performing the more expensive subtype
+    // check. This gives us a quicker out in the common case where an object type is not a function.
+    c.resolve_structured_type_members(p, t)
+    if c.signatures(t).count != 0 { return true }
+    let bind = c.intern("bind")
+    if c.get_member(p, t, bind) == ast.SymbolId.NONE { return false }
+    let function_type = c.global_function_type
+    c.is_type_subtype_of(p, t, function_type)
+}
+
+pub fn Checker.get_type_with_facts(mut c: Checker, p: Program, t: TypeId, include: u32) -> TypeId {
+    c.filter_type(p, t) { mut c, s => c.has_type_facts(p, s, include) }
+}
+
+/// This function is similar to get_type_with_facts, except that in strictNullChecks mode it replaces type
+/// unknown with the union {} | null | undefined (and reduces that accordingly), and it intersects remaining
+/// instantiable types with {}, {} | null, or {} | undefined in order to remove null and/or undefined.
+pub fn Checker.get_adjusted_type_with_facts(mut c: Checker, p: Program, t: TypeId, facts: u32) -> TypeId {
+    let is_strict = c.strict_null_checks
+    let source = if is_strict && c.flags(t) & TypeFlags.Unknown != 0 { c.unknown_union_type } else { t }
+    let reduced = c.recombine_unknown_type(c.get_type_with_facts(p, source, facts))
+    if !is_strict { return reduced }
+    if facts == TypeFacts.NEUndefined {
+        return c.remove_nullable_by_intersection(p, reduced, .{
+            target_facts: TypeFacts.EQUndefined,
+            other_facts: TypeFacts.EQNull,
+            other_includes_facts: TypeFacts.IsNull,
+            other_type: c.null_type,
+        })
+    }
+    if facts == TypeFacts.NENull {
+        return c.remove_nullable_by_intersection(p, reduced, .{
+            target_facts: TypeFacts.EQNull,
+            other_facts: TypeFacts.EQUndefined,
+            other_includes_facts: TypeFacts.IsUndefined,
+            other_type: c.undefined_type,
+        })
+    }
+    if facts != TypeFacts.NEUndefinedOrNull && facts != TypeFacts.Truthy { return reduced }
+    c.map_type(p, reduced) { mut c, s =>
+        if c.has_type_facts(p, s, TypeFacts.EQUndefinedOrNull) { c.get_global_non_nullable_type_instantiation(p, s) } else { s }
+    }
+}
+
+/// The one of `undefined` and `null` that goes, and what is asked about the other one, which stays.
+@derive(Copy)
+priv struct RemovedNullable {
+    priv target_facts: u32
+    priv other_facts: u32
+    priv other_includes_facts: u32
+    priv other_type: TypeId
+}
+
+priv fn Checker.remove_nullable_by_intersection(mut c: Checker, p: Program, t: TypeId, r: RemovedNullable) -> TypeId {
+    let facts = c.get_type_facts(p, t, TypeFacts.EQUndefined | TypeFacts.EQNull | TypeFacts.IsUndefined | TypeFacts.IsNull)
+    // Simply return the type if it never compares equal to the target nullable.
+    if facts & r.target_facts == 0 { return t }
+    // By default we intersect with a union of {} and the opposite nullable.
+    let empty_and_other_union = c.get_union_type(p, [c.empty_object_type, r.other_type])
+    // For each constituent type that can compare equal to the target nullable, intersect with the above union
+    // if the type doesn't already include the opposite nullable and the constituent can compare equal to the
+    // opposite nullable; otherwise, just intersect with {}.
+    c.map_type(p, t) { mut c, s =>
+        if c.has_type_facts(p, s, r.target_facts) {
+            if facts & r.other_includes_facts == 0 && c.has_type_facts(p, s, r.other_facts) {
+                c.get_intersection_type(p, [s, empty_and_other_union])
+            } else { c.get_intersection_type(p, [s, c.empty_object_type]) }
+        } else { s }
+    }
+}
+
+pub fn Checker.recombine_unknown_type(c: Checker, t: TypeId) -> TypeId { if t == c.unknown_union_type { c.unknown_type } else { t } }
+
+pub fn Checker.get_global_non_nullable_type_instantiation(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let alias = c.global_symbol(p, .NonNullableTypeAliasOrNil)
+    if alias == ast.SymbolId.NONE { return c.get_intersection_type(p, [t, c.empty_object_type]) }
+    let type_arguments = c.new_types([t])
+    c.get_type_alias_instantiation(p, alias, type_arguments, AliasId.NONE)
+}
+
+pub fn Checker.convert_auto_to_any(c: Checker, t: TypeId) -> TypeId {
+    if t == c.auto_type { return c.any_type }
+    if t == c.auto_array_type { c.any_array_type } else { t }
+}

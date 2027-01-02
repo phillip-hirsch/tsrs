@@ -6,6 +6,37 @@ pub fn Ast.kind<S: TreeStore>(a: Ast<S>, n: NodeId) -> Kind { Kind.from_u32(a.wo
 @inline(always)
 pub fn Ast.kind_number<S: TreeStore>(a: Ast<S>, n: NodeId) -> u32 { a.word(n.ix, KIND) & KIND_MASK }
 
+/// Both with one look at the tree.
+@inline(always)
+pub fn Ast.kind_and_flags<S: TreeStore>(a: Ast<S>, n: NodeId) -> (Kind, u32) {
+    let header = a.view_words(n.ix, HEADER)
+    (Kind.from_u32(header[KIND] & KIND_MASK), header[FLAGS])
+}
+
+/// The fields of a `TypeReference` or an `ExpressionWithTypeArguments`, whose layouts agree.
+@derive(Copy)
+pub struct ReferenceNode {
+    pub kind: Kind
+    pub flags: u32
+    pub parent: NodeId
+    pub name: NodeId
+    pub type_arguments: Option<ListId>
+}
+
+@inline(always)
+pub fn Ast.reference_node<S: TreeStore>(a: Ast<S>, n: NodeId) -> ReferenceNode {
+    let w = a.view_words(n.ix, HEADER + 2)
+    let kind = Kind.from_u32(w[KIND] & KIND_MASK)
+    assert(kind is .TypeReference | .ExpressionWithTypeArguments)
+    ReferenceNode { kind, flags: w[FLAGS], parent: NodeId { ix: w[PARENT] }, name: NodeId { ix: w[HEADER] }, type_arguments: ListId.from_slot(w[HEADER + 1]) }
+}
+
+/// Not in Go: the node was parsed in the true branch of a conditional type or in the type of a mapped type. Only there
+/// can something around a type say more about it, so the checker goes up from no other type to look.
+pub const NodeFlags.InConstrainingType: u32 = 1 << 30
+/// All flags that Go has too, for a comparison with it.
+pub const NodeFlags.OfGo: u32 = ~NodeFlags.InConstrainingType
+
 pub fn Ast.flags<S: TreeStore>(a: Ast<S>, n: NodeId) -> u32 { a.word(n.ix, FLAGS) }
 pub fn Ast.pos<S: TreeStore>(a: Ast<S>, n: NodeId) -> u32 { a.word(n.ix, POS) }
 
@@ -388,22 +419,30 @@ pub fn Ast.node_in(a: Ast, place: u64) -> NodeId { NodeId { ix: a.store.words[pl
 @inline(always)
 pub fn Ast.text_is<S: TreeStore>(a: Ast<S>, t: NameId, s: str) -> bool { a.text_len(t).to_u64() == s.len() && a.bytes(t).eq(s) }
 
+/// Whether two names are the same text.
+@inline(always)
+pub fn Ast.same_text<S: TreeStore>(a: Ast<S>, t: NameId, u: NameId) -> bool { t == u || a.same_text_of_others(t, u) }
+
+/// Most names have at most eight bytes and come from files, and mostly the text goes on after them. That case needs no
+/// stack frame.
 @inline(never)
 @overflow(wrap)
-pub fn Ast.same_text<S: TreeStore>(a: Ast<S>, t: NameId, u: NameId) -> bool {
-    if t == u { return true }
-    let (x, y) = (a.view_words(t.ix, 2), a.view_words(u.ix, 2))
+priv fn Ast.same_text_of_others<S: TreeStore>(a: Ast<S>, t: NameId, u: NameId) -> bool {
+    let (x, y) = (a.store.shared_words(t.ix), a.store.shared_words(u.ix))
+    if x.len() < 2 || y.len() < 2 { return a.same_long_text(t, u) }
     let count = x[1]
     if count != y[1] { return false }
-    let (s, r) = (a.holder(t.ix).text_store(x[0]), a.holder(u.ix).text_store(y[0]))
+    if count > 8 { return a.same_long_text(t, u) }
+    let s = a.holder(t.ix).text_store(x[0])
+    let r = if (t.ix ^ u.ix) & ~NEARBY == 0 && (x[0] ^ y[0]) & core.Text.POOLED == 0 { s } else { a.holder(u.ix).text_store(y[0]) }
     let (i, j) = ((x[0] & ~core.Text.POOLED).to_u64(), (y[0] & ~core.Text.POOLED).to_u64())
-    // Most names have at most eight bytes, and mostly the text goes on after them.
-    if count < 8 && i + 8 <= s.len() && j + 8 <= r.len() {
-        let mask: u64 = (1 << (count * 8).to_u64()) - 1
-        return (std.bytes.load_u64_le(s, i) ^ std.bytes.load_u64_le(r, j)) & mask == 0
-    }
-    s[i..i + count.to_u64()].eq(r[j..j + count.to_u64()])
+    if i + 8 > s.len() || j + 8 > r.len() { return a.same_long_text(t, u) }
+    let unlike = std.bytes.load_u64_le(s, i) ^ std.bytes.load_u64_le(r, j)
+    count == 0 || unlike << (64 - count * 8).to_u64() == 0
 }
+
+@inline(never)
+priv fn Ast.same_long_text<S: TreeStore>(a: Ast<S>, t: NameId, u: NameId) -> bool { a.bytes(t).eq(a.bytes(u)) }
 
 /// Go `list.Nodes = append(list.Nodes, more...)` for a list of `owner`. A list cannot grow in place, so `owner` gets a
 /// copy. The caller must call `set_parent_in_children(owner)` after it, as the reparser does through

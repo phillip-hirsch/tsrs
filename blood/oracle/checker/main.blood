@@ -1,0 +1,140 @@
+/// Compares the checker with Go:
+///
+///     tsrs-blood-checker FILE [full|counts]    print the answers about the programs of the scenarios in FILE, in the format of
+///                                       tools/oracle/checker/main.go. A scenario names an order and has the numbers of
+///                                       the questions to leave out.
+///     tsrs-blood-checker bench FILE THREADS ROUNDS [new]    measure the time of the questions, or of new checkers alone
+namespace oracle.checker
+
+pub fn main() needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads, std.sys.Clock } {
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "bench" && args.len() < 4 { return std.sys.Stdio.eprintln("usage: tsrs-blood-checker FILE [full|counts] | bench FILE THREADS ROUNDS [new]") }
+    match std.sys.Thread.spawn(args, .{ stack_bytes: .Some(program.STACK_BYTES) }, run) {
+        .Ok(t) => std.sys.Thread.join(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg: _, error: _ } = move e
+            assert(false) // cannot start a thread
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Output {
+    priv name: str
+    priv order: str
+    priv hash: str
+    priv count: u64
+    priv lines: Vec<str>
+}
+
+priv const READER: oracle.tsoptions.Reader = oracle.tsoptions.Reader { latin1: false }
+
+priv fn run(move args: Vec<str>) needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads } {
+    try { provide { std.tasks.PoolTasks } {
+        if args[0] == "bench" {
+            bench(args[1], std.text.parse_u64(args[2])?, std.text.parse_u64(args[3])?, args.len() > 4)?
+        } else { run_file(args[0], if args.len() > 1 { args[1] } else { "" })? }
+    } } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("cannot read or write $path")
+            assert(false)
+        }
+        std.json.Bad { .. } => assert(false)
+        std.Malformed { .. } => assert(false)
+        std.Overflow { .. } => assert(false)
+    }
+}
+
+priv fn run_file(file: str, mode: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let input = std.sys.Fs.read(file)?
+    let at: u64 = 0
+    while at < input.len() {
+        let end = input.view_of().find_byte(at, input.len(), '\n')
+        let doc = std.json.Doc.parse_bytes(input[at..end])?
+        at = end + 1
+        let n = doc.root()
+        let .Some(p) = load(n)? else { return std.sys.Stdio.eprintln("a config can't be read") } // Go reads it
+        let printed = ""
+        for run in runs_of(n) {
+            let (text, count) = p.open { o => ask_program(o, p, n, run, mode == "counts") }
+            let output = Output {
+                name: core.display(READER.text(n, "name")),
+                order: run.name.clone(),
+                hash: std.text.fmt_hex_u64(std.hash.fnv1a(text), 16),
+                count,
+                lines: if !mode.is_empty() { [line.clone() for line in std.text.split(core.display(text), "\n")] } else { [] },
+            }
+            let line = std.json.encode(output)
+            printed.push(line)
+            printed.push("\n")
+        }
+        p.release()
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(printed)?
+    }
+}
+
+/// One order, with the numbers of the questions that are left out.
+priv struct Run {
+    priv name: str
+    priv skip: Vec<u64>
+    // Only the files whose number leaves `part` when it is divided by `parts`, or all if that is 0. For measurements.
+    priv part: u64
+    priv parts: u64
+}
+
+priv fn runs_of(n: std.json.DocNode) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let .Some(list) = n.get("runs") else { return runs }
+    let at = list.elems()
+    while at.next(list) is .Some(run) {
+        let skip: Vec<u64> = []
+        if run.get("skip") is .Some(numbers) { for i in 0..numbers.len() { skip.push((core.unwrap(numbers.at(i)).as_i64() ?? 0).to_u64()) } }
+        runs.push(Run { name: core.display(READER.text(run, "order")), skip, part: number(run, "part"), parts: number(run, "parts") })
+    }
+    runs
+}
+
+priv fn number(n: std.json.DocNode, key: str) -> u64 { if n.get(key) is .Some(found) { (found.as_i64() ?? 0).to_u64() } else { 0 } }
+
+priv fn ask_program(o: program.OpenProgram, p: program.Program, n: std.json.DocNode, run: Run, counts: bool) -> (Vec<u8>, u64) needs { std.os.Libc } {
+    let order: Order = match run.name {
+        "backwards" => .Backwards
+        "types" => .TypesFirst
+        _ => .Source
+    }
+    let with_libs = oracle.tsoptions.flag(n, "libs")
+    let all = [file.root for file in o.program.files if with_libs || !file.is_default_library()]
+    let (part, parts) = (number(n, "part"), number(n, "parts"))
+    let files = [all[i] for i in 0..all.len() if parts == 0 || i % parts == part]
+    let trees = ast.ForestReader.of(p.trees)
+    ask_all(checker.Program { files: trees, open: o }, files, order, run.skip.clone(), counts, core.unwrap(p.ids.take(checker.OWN_IDS)))
+}
+
+/// The program that `tsc` makes of a scenario.
+priv fn load(n: std.json.DocNode) -> Option<program.Program> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads, std.tasks.Tasks } fails { std.sys.IoError } {
+    let cwd = READER.text(n, "cwd")
+    if cwd.is_empty() { cwd.push('/') }
+    let case_sensitivity: tspath.CaseSensitivity = if oracle.tsoptions.flag(n, "caseSensitive") { .CaseSensitive } else { .CaseInsensitive }
+    let files: Vec<vfs.MapFile> = []
+    READER.files(n, "files", mut files)
+    let fs = vfs.FS.with_bundled(if oracle.tsoptions.flag(n, "disk") { vfs.FS.os()? } else { vfs.FS.from_map(files, case_sensitivity) })
+    let parsed = tsoptions.parse_command_line(READER.list(n, "args") ?? [], fs, cwd)
+    let config = READER.text(n, "config")
+    if config.len() > 0 {
+        let raw: core.ByteMap<tsoptions.Value> = core.ByteMap.new()
+        raw.insert("compilerOptions", parsed.raw.clone())
+        match tsoptions.get_parsed_command_line_of_config_file(tspath.to_rooted_path(config, cwd), parsed.compiler_options, .Object(raw), tsoptions.ParseConfigHost { fs }, .None) {
+            .Err(_) => {
+                fs.release()
+                return .None
+            }
+            .Ok(p) => parsed = p
+        }
+    }
+    .Some(program.Program.new(program.Options {
+        host: program.CompilerHost.new(move fs, vfs.BUNDLED_LIB_PATH, .None),
+        config: std.sync.Shared.new(parsed),
+        single_threaded: .True,
+        threads: 1,
+    }))
+}

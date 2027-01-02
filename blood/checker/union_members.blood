@@ -1,0 +1,385 @@
+/// The signatures and index infos of unions and intersections (Go `checker.go`).
+namespace checker
+
+/// The properties of a union are not made here. To get all of them use `get_properties_of_type` (only the language
+/// service does).
+pub fn Checker.resolve_union_type_members(mut c: Checker, p: Program, t: TypeId) {
+    let types = c.types(t)
+    let lists: Vec<Signatures> = []
+    for i in 0..types.count {
+        let constituent = types.at(c, i)
+        let list = if constituent == c.global_function_type {
+            c.new_signatures([c.unknown_signature])
+        } else { c.get_signatures_of_type(p, constituent, .Call) }
+        lists.push(list)
+    }
+    let call_signatures = c.get_union_signatures(p, lists)
+    if call_signatures.count == 0 { call_signatures = c.get_array_member_call_signatures(p, t) }
+    lists.clear()
+    for i in 0..types.count { lists.push(c.get_signatures_of_type(p, types.at(c, i), .Construct)) }
+    let construct_signatures = c.get_union_signatures(p, lists)
+    let index_infos = c.get_union_index_infos(p, types.to_vec(c))
+    c.set_structured_type_members(p, t, ast.TableId.NONE, call_signatures, construct_signatures, index_infos)
+}
+
+priv fn Checker.get_array_member_call_signatures(mut c: Checker, p: Program, t: TypeId) -> Signatures {
+    // Check if union is exclusively instantiations of a member of the global Array or ReadonlyArray type.
+    let types = c.types(t)
+    let member_name = ast.NameId.EMPTY
+    for i in 0..types.count {
+        let member = types.at(c, i)
+        let symbol = c.type_symbol(member)
+        let parent = c.at(p).symbol_parent(symbol)
+        if c.object_flags(member) & ObjectFlags.Instantiated == 0 || !c.is_array_or_tuple_symbol(p, parent) { return Signatures.NONE }
+        let name = c.at(p).symbol_name(symbol)
+        if i == 0 { member_name = name } else if !c.at(p).same_text(member_name, name) { return Signatures.NONE }
+    }
+    // Transform the type from `(A[] | B[])["member"]` to `(A | B)[]["member"]` (since we pretend array is covariant anyway).
+    let array_arg = c.map_type(p, t) { mut c, member =>
+        let parent = c.at(p).symbol_parent(c.type_symbol(member))
+        let array = if c.is_readonly_array_symbol(p, parent) { c.global_readonly_array_type } else { c.global_array_type }
+        let parameter = c.all_type_parameters(array).at(c, 0)
+        c.get_mapped_type(p, parameter, c.mapper(member))
+    }
+    let is_readonly = c.some_type(t) { mut c, member => c.is_readonly_array_symbol(p, c.at(p).symbol_parent(c.type_symbol(member))) }
+    let array_type = c.create_array_type_ex(array_arg, is_readonly)
+    let name = c.at(p).name_at(member_name)
+    let member_type = core.unwrap(c.get_type_of_property_of_type(p, array_type, name))
+    c.get_signatures_of_type(p, member_type, .Call)
+}
+
+pub fn Checker.is_array_or_tuple_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    let array = c.type_symbol(c.global_array_type)
+    let readonly_array = c.type_symbol(c.global_readonly_array_type)
+    if symbol == ast.SymbolId.NONE || array == ast.SymbolId.NONE || readonly_array == ast.SymbolId.NONE { return false }
+    c.get_symbol_if_same_reference(p, symbol, array) != ast.SymbolId.NONE
+        || c.get_symbol_if_same_reference(p, symbol, readonly_array) != ast.SymbolId.NONE
+}
+
+pub fn Checker.is_readonly_array_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    let readonly_array = c.type_symbol(c.global_readonly_array_type)
+    if symbol == ast.SymbolId.NONE || readonly_array == ast.SymbolId.NONE { return false }
+    c.get_symbol_if_same_reference(p, symbol, readonly_array) != ast.SymbolId.NONE
+}
+
+/// The signatures of a union type are those signatures that are present in each of the constituent types.
+/// Generic signatures must match exactly, but non-generic signatures are allowed to have extra optional
+/// parameters and may differ in return types. When signatures differ in return types, the resulting return
+/// type is the union of the constituent return types.
+pub fn Checker.get_union_signatures(mut c: Checker, p: Program, signature_lists: [Signatures]) -> Signatures {
+    let result: Vec<SignatureId> = []
+    let index_with_length_over_one: u64 = 0
+    let count_length_over_one: u64 = 0
+    for i in 0..signature_lists.len() {
+        let list = signature_lists[i]
+        if list.count == 0 { return Signatures.NONE }
+        if list.count > 1 {
+            index_with_length_over_one = i
+            count_length_over_one += 1
+        }
+        for j in 0..list.count {
+            let signature = list.at(c, j)
+            // Only process signatures with parameter lists that aren't already in the result list
+            if c.has_matching_signature(p, result, signature) { continue }
+            let union_signatures = c.find_matching_signatures(p, signature_lists, signature, i)
+            if union_signatures.is_empty() { continue }
+            // Union the result types when more than one signature matches
+            result.push(if union_signatures.len() > 1 { c.unite_signatures(p, signature, union_signatures) } else { signature })
+        }
+    }
+    if result.is_empty() && count_length_over_one <= 1 { return c.combine_overloads(p, signature_lists, index_with_length_over_one) }
+    if result.is_empty() { Signatures.NONE } else { c.new_signatures(result) }
+}
+
+/// Go `findMatchingSignature` for an exact match that may have another return type.
+priv fn Checker.has_matching_signature(mut c: Checker, p: Program, signatures: [SignatureId], signature: SignatureId) -> bool {
+    for s in signatures {
+        if c.compare_signatures_identical(p, s, signature, .{ ignore_return_types: true }, { mut c, s, t => c.compare_types_identical(p, s, t) }) != .False {
+            return true
+        }
+    }
+    false
+}
+
+priv fn Checker.unite_signatures(mut c: Checker, p: Program, signature: SignatureId, union_signatures: [SignatureId]) -> SignatureId {
+    let this_parameter = c.this_parameter(signature)
+    let first_this_parameter = ast.SymbolId.NONE
+    let this_types: Vec<TypeId> = []
+    for s in union_signatures {
+        let parameter = c.this_parameter(s)
+        if parameter == ast.SymbolId.NONE { continue }
+        if first_this_parameter == ast.SymbolId.NONE { first_this_parameter = parameter }
+        this_types.push(c.get_type_of_symbol(p, parameter))
+    }
+    if first_this_parameter != ast.SymbolId.NONE {
+        let this_type = c.get_intersection_type(p, this_types)
+        this_parameter = c.create_symbol_with_type(p, first_this_parameter, .Some(this_type))
+    }
+    let united = c.create_union_signature(signature, union_signatures)
+    c.set_this_parameter(united, this_parameter)
+    united
+}
+
+/// No sufficiently similar signature existed to subsume all the other signatures in the union - time to see if we can
+/// make a single signature that handles all of them. We only do this when there are overloads in only one constituent.
+/// (Overloads are conditional in nature and having overloads in multiple constituents would necessitate making a power
+/// set of signatures from the type, whose ordering would be non-obvious)
+priv fn Checker.combine_overloads(mut c: Checker, p: Program, signature_lists: [Signatures], index_with_length_over_one: u64) -> Signatures {
+    if signature_lists.is_empty() { return Signatures.NONE }
+    let master_list = signature_lists[index_with_length_over_one]
+    let results = master_list.to_vec(c)
+    for signatures in signature_lists {
+        if signatures == master_list { continue }
+        let signature = signatures.at(c, 0)
+        let type_parameters = c.signature_type_parameters(signature)
+        if type_parameters.count != 0 {
+            for s in results {
+                let others = c.signature_type_parameters(s)
+                if others.count != 0 && !c.compare_type_parameters_identical(p, type_parameters, others) { return Signatures.NONE }
+            }
+        }
+        for i in 0..results.len() {
+            let combined = c.combine_union_or_intersection_member_signatures(p, results[i], signature, true)
+            results[i] = combined
+        }
+    }
+    c.new_signatures(results)
+}
+
+pub fn Checker.combine_union_or_intersection_member_signatures(
+    mut c: Checker,
+    p: Program,
+    left: SignatureId,
+    right: SignatureId,
+    is_union: bool,
+) -> SignatureId {
+    let left_type_parameters = c.signature_type_parameters(left)
+    let right_type_parameters = c.signature_type_parameters(right)
+    let type_parameters = if left_type_parameters.count == 0 { right_type_parameters } else { left_type_parameters }
+    let param_mapper = MapperId.NONE
+    if left_type_parameters.count != 0 && right_type_parameters.count != 0 {
+        // We just use the type parameter defaults from the first signature
+        param_mapper = c.new_type_mapper(right_type_parameters, left_type_parameters)
+    }
+    let flags = (c.signature_flags(left) | c.signature_flags(right)) & SignatureFlags.PropagatingFlags & ~SignatureFlags.HasRestParameter
+    let parameters = c.combine_union_or_intersection_parameters(p, left, right, param_mapper, is_union)
+    if parameters.count != 0 {
+        let last = parameters.at(c, parameters.count - 1)
+        if c.own.symbol_check_flags(last) & ast.CheckFlags.RestParameter != 0 { flags |= SignatureFlags.HasRestParameter }
+    }
+    let (left_this, right_this) = (c.this_parameter(left), c.this_parameter(right))
+    let this_parameter = c.combine_union_or_intersection_this_param(p, left_this, right_this, param_mapper, is_union)
+    let result = c.new_signature(flags, .{
+        declaration: c.signature_declaration(left),
+        type_parameters,
+        this_parameter,
+        parameters,
+        min_argument_count: std.num.max(c.min_argument_count(left), c.min_argument_count(right)),
+    })
+    let composite = c.composite(left)
+    let signatures = if composite is .Some(known) && known.is_union { known.signatures.to_vec(c) } else { [left].to_vec() }
+    signatures.push(right)
+    let list = c.new_signatures(signatures)
+    c.set_composite(result, .Some(Composite { signatures: list, is_union }))
+    let is_same_kind = composite is .Some(known) && known.is_union == is_union
+    let left_mapper = c.signature_mapper(left)
+    if param_mapper != MapperId.NONE {
+        let mapper = if is_same_kind { c.combine_type_mappers(left_mapper, param_mapper) } else { param_mapper }
+        c.set_signature_mapper(result, mapper)
+    } else if is_same_kind {
+        c.set_signature_mapper(result, left_mapper)
+    }
+    result
+}
+
+priv fn Checker.combine_union_or_intersection_parameters(
+    mut c: Checker,
+    p: Program,
+    left: SignatureId,
+    right: SignatureId,
+    mapper: MapperId,
+    is_union: bool,
+) -> Symbols {
+    let left_count = c.get_parameter_count(p, left)
+    let right_count = c.get_parameter_count(p, right)
+    let is_left_longest = left_count >= right_count
+    let longest_count = if is_left_longest { left_count } else { right_count }
+    let (longest, shorter) = if is_left_longest { (left, right) } else { (right, left) }
+    let either_has_effective_rest = c.has_effective_rest_parameter(p, left) || c.has_effective_rest_parameter(p, right)
+    let needs_extra_rest_element = either_has_effective_rest && !c.has_effective_rest_parameter(p, longest)
+    let params: Vec<ast.SymbolId> = []
+    for i in 0..longest_count {
+        let longest_param_type = core.unwrap(c.try_get_type_at_position(p, longest, i))
+        if longest == right { longest_param_type = c.instantiate_type(p, longest_param_type, mapper) }
+        let shorter_param_type = c.try_get_type_at_position(p, shorter, i) ?? c.unknown_type
+        if shorter == right { shorter_param_type = c.instantiate_type(p, shorter_param_type, mapper) }
+        let combined_param_type = c.get_union_or_intersection_type(p, [longest_param_type, shorter_param_type], !is_union, .Literal)
+        let is_rest_param = either_has_effective_rest && !needs_extra_rest_element && i == longest_count - 1
+        let is_optional = i >= c.get_min_argument_count(p, longest) && i >= c.get_min_argument_count(p, shorter)
+        // The name that both have, or the one of the longer signature if the other one has no parameter here.
+        let left_name = if i < left_count { c.get_parameter_name_at_position(p, left, i).id } else { ast.NameId.EMPTY }
+        let right_name = if i < right_count { c.get_parameter_name_at_position(p, right, i).id } else { ast.NameId.EMPTY }
+        let a = c.at(p)
+        let name = if a.same_text(left_name, right_name) || a.bytes(right_name).is_empty() {
+            left_name
+        } else if a.bytes(left_name).is_empty() { right_name } else { ast.NameId.EMPTY }
+        if a.bytes(name).is_empty() { name = c.intern("arg${i}").id }
+        let flags = ast.SymbolFlags.FunctionScopedVariable | (if is_optional && !is_rest_param { ast.SymbolFlags.Optional } else { 0 })
+        let check_flags = if is_rest_param { ast.CheckFlags.RestParameter } else if is_optional { ast.CheckFlags.OptionalParameter } else { 0 }
+        let param_symbol = c.new_symbol_ex(flags, name, check_flags)
+        let param_type = if is_rest_param { c.create_array_type(combined_param_type) } else { combined_param_type }
+        c.set_resolved_type_of_symbol(param_symbol, param_type)
+        params.push(param_symbol)
+    }
+    if needs_extra_rest_element {
+        let name = c.intern("args").id
+        let rest_param_symbol = c.new_symbol_ex(ast.SymbolFlags.FunctionScopedVariable, name, ast.CheckFlags.RestParameter)
+        let element_type = c.get_type_at_position(p, shorter, longest_count)
+        let rest_type = c.create_array_type(element_type)
+        if shorter == right { rest_type = c.instantiate_type(p, rest_type, mapper) }
+        c.set_resolved_type_of_symbol(rest_param_symbol, rest_type)
+        params.push(rest_param_symbol)
+    }
+    c.new_symbols(params)
+}
+
+priv fn Checker.combine_union_or_intersection_this_param(
+    mut c: Checker,
+    p: Program,
+    left: ast.SymbolId,
+    right: ast.SymbolId,
+    mapper: MapperId,
+    is_union: bool,
+) -> ast.SymbolId {
+    if left == ast.SymbolId.NONE { return right }
+    if right == ast.SymbolId.NONE { return left }
+    // A signature `this` type might be a read or a write position... It's very possible that it should be invariant
+    // and we should refuse to merge signatures if there are `this` types and they do not match. However, so as to be
+    // permissive when calling, for now, we'll intersect the `this` types just like we do for param types in union signatures.
+    let left_type = c.get_type_of_symbol(p, left)
+    let right_type = c.instantiate_type(p, c.get_type_of_symbol(p, right), mapper)
+    let this_type = c.get_union_or_intersection_type(p, [left_type, right_type], !is_union, .Literal)
+    c.create_symbol_with_type(p, left, .Some(this_type))
+}
+
+/// The properties of an intersection are not made here, as for unions.
+pub fn Checker.resolve_intersection_type_members(mut c: Checker, p: Program, t: TypeId) {
+    if c.have_only_properties(p, c.types(t)) {
+        return c.set_intersection_members(p, t, Signatures.NONE, Signatures.NONE, IndexInfos.NONE)
+    }
+    let call_signatures: Vec<SignatureId> = []
+    let construct_signatures: Vec<SignatureId> = []
+    let index_infos: Vec<IndexInfoId> = []
+    let types = c.types(t)
+    let (mixin_flags, mixin_count) = c.find_mixins(p, types)
+    for i in 0..types.count {
+        let constituent = types.at(c, i)
+        // When an intersection type contains mixin constructor types, the construct signatures from
+        // those types are discarded and their return types are mixed into the return types of all
+        // other construct signatures in the intersection type. For example, the intersection type
+        // '{ new(...args: any[]) => A } & { new(s: string) => B }' has a single construct signature
+        // 'new(s: string) => A & B'.
+        if !mixin_flags[i.to_u64()] {
+            let signatures = c.get_signatures_of_type(p, constituent, .Construct)
+            if signatures.count != 0 && mixin_count > 0 {
+                let clones: Vec<SignatureId> = []
+                for j in 0..signatures.count {
+                    let s = signatures.at(c, j)
+                    let clone = c.clone_signature(s)
+                    let return_type = c.get_return_type_of_signature(p, s)
+                    let mixed = c.include_mixin_type(p, return_type, types, mixin_flags, i)
+                    c.set_resolved_return_type(clone, mixed)
+                    clones.push(clone)
+                }
+                signatures = c.new_signatures(clones)
+            }
+            c.append_signatures(p, mut construct_signatures, signatures)
+        }
+        let calls = c.get_signatures_of_type(p, constituent, .Call)
+        c.append_signatures(p, mut call_signatures, calls)
+        let infos = c.get_index_infos_of_type(p, constituent)
+        for j in 0..infos.count { c.append_index_info(p, mut index_infos, infos.at(c, j), false) }
+    }
+    let call_list = if call_signatures.is_empty() { Signatures.NONE } else { c.new_signatures(call_signatures) }
+    let construct_list = if construct_signatures.is_empty() { Signatures.NONE } else { c.new_signatures(construct_signatures) }
+    let infos = if index_infos.is_empty() { IndexInfos.NONE } else { c.new_index_infos(index_infos) }
+    c.set_intersection_members(p, t, call_list, construct_list, infos)
+}
+
+priv fn Checker.set_intersection_members(mut c: Checker, p: Program, t: TypeId, calls: Signatures, constructs: Signatures, index_infos: IndexInfos) {
+    // The mark of an intersection is about its properties, and stays.
+    let mark = c.object_flags(t) & IS_UNFINISHED
+    c.set_structured_type_members(p, t, ast.TableId.NONE, calls, constructs, index_infos)
+    if mark != 0 { c.add_object_flags(t, mark) }
+}
+
+/// Whether all types are objects, not mapped ones, without signatures of any kind, as most are.
+priv fn Checker.have_only_properties(mut c: Checker, p: Program, types: Types) -> bool {
+    for i in 0..types.count {
+        let t = types.at(c, i)
+        let (flags, object_flags) = c.both_flags(t)
+        if flags != TypeFlags.Object || object_flags & (ObjectFlags.Mapped | ObjectFlags.ReverseMapped) != 0 { return false }
+        c.resolve_structured_type_members(p, t)
+        if c.call_signatures(t).count + c.construct_signatures(t).count + c.index_infos(t).count != 0 { return false }
+    }
+    true
+}
+
+/// Adds the signatures that differ from all in `signatures`.
+priv fn Checker.append_signatures(mut c: Checker, p: Program, mut signatures: Vec<SignatureId>, new_signatures: Signatures) {
+    for i in 0..new_signatures.count {
+        let signature = new_signatures.at(c, i)
+        for s in signatures {
+            if c.compare_signatures_identical(p, s, signature, .{}, { mut c, s, t => c.compare_types_identical(p, s, t) }) != .False { break }
+        } else { signatures.push(signature) }
+    }
+}
+
+/// Adds an index info, or joins it with the one that has the same key.
+pub fn Checker.append_index_info(mut c: Checker, p: Program, mut index_infos: Vec<IndexInfoId>, new_info: IndexInfoId, is_union: bool) {
+    for i in 0..index_infos.len() {
+        let info = c.index_info(index_infos[i])
+        let added = c.index_info(new_info)
+        if info.key_type != added.key_type { continue }
+        let values = [info.value_type, added.value_type]
+        let value_type = if is_union { c.get_union_type(p, values) } else { c.get_intersection_type(p, values) }
+        let is_readonly = if is_union { info.is_readonly || added.is_readonly } else { info.is_readonly && added.is_readonly }
+        index_infos[i] = c.new_index_info(.{ key_type: info.key_type, value_type, is_readonly })
+        return
+    }
+    index_infos.push(new_info)
+}
+
+/// Which of the types are mixin constructor types, and how many. If all constructor types are, the first one isn't.
+priv fn Checker.find_mixins(mut c: Checker, p: Program, types: Types) -> (Vec<bool>, u32) {
+    let mixin_flags: Vec<bool> = []
+    for i in 0..types.count { mixin_flags.push(c.is_mixin_constructor_type(p, types.at(c, i))) }
+    let constructor_type_count = 0u32
+    let mixin_count = 0u32
+    let first_mixin: Option<u64> = .None
+    for i in 0..types.count {
+        if c.get_signatures_of_type(p, types.at(c, i), .Construct).count > 0 { constructor_type_count += 1 }
+        if mixin_flags[i.to_u64()] {
+            if first_mixin.is_none() { first_mixin = .Some(i.to_u64()) }
+            mixin_count += 1
+        }
+    }
+    if constructor_type_count == mixin_count && first_mixin is .Some(first) {
+        mixin_flags[first] = false
+        mixin_count -= 1
+    }
+    (mixin_flags, mixin_count)
+}
+
+priv fn Checker.include_mixin_type(mut c: Checker, p: Program, t: TypeId, types: Types, mixin_flags: [bool], index: u32) -> TypeId {
+    let mixed_types: Vec<TypeId> = []
+    for i in 0..types.count {
+        if i == index {
+            mixed_types.push(t)
+        } else if mixin_flags[i.to_u64()] {
+            let signature = c.get_signatures_of_type(p, types.at(c, i), .Construct).at(c, 0)
+            mixed_types.push(c.get_return_type_of_signature(p, signature))
+        }
+    }
+    c.get_intersection_type(p, mixed_types)
+}

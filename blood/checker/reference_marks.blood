@@ -1,0 +1,199 @@
+/// Marks what is referenced, so that an unused import can be left out and an unused private member reported
+/// (Go checker.go, `markPropertyAsReferenced` and from `markLinkedReferences` to `markAliasSymbolAsReferenced`).
+namespace checker
+
+/// Go's `markPropertyAsReferenced`.
+pub fn Checker.mark_property_as_referenced(
+    mut c: Checker,
+    p: Program,
+    prop: ast.SymbolId,
+    node_for_check_write_only: Option<ast.NodeId>,
+    is_self_type_access: bool,
+) {
+    let a = c.at(p)
+    let flags = a.symbol_flags(prop)
+    if flags & ast.SymbolFlags.ClassMember == 0 { return }
+    let .Some(declaration) = a.value_declaration(prop) else { return }
+    let has_private_identifier = a.name(declaration) is .Some(name) && a.kind(name) == .PrivateIdentifier
+    if a.modifier_flags(declaration) & ast.ModifierFlags.Private == 0 && !has_private_identifier { return }
+    if node_for_check_write_only is .Some(node) {
+        if a.is_write_only_access(node) && flags & ast.SymbolFlags.SetAccessor == 0 { return }
+        if is_self_type_access {
+            // Find any function-like declaration because those create a new 'this' binding. But this should only matter
+            // for methods (or getters/setters).
+            let containing_method = a.find_ancestor(node) { n, _ => a.is_function_like_declaration(n) }
+            if containing_method is .Some(method) && a.symbol(method) == prop { return }
+        }
+    }
+    let target = if a.symbol_check_flags(prop) & ast.CheckFlags.Instantiated != 0 { c.symbol_target(prop) } else { prop }
+    c.symbol_reference_links.set(target.ix, ast.SymbolFlags.All)
+}
+
+/// Go `markLinkedReferences` with the hints that the checker gives for an identifier and a property. The others come
+/// from the emitter and from statements, which later parts port.
+pub fn Checker.mark_linked_references(
+    mut c: Checker,
+    p: Program,
+    location: ast.NodeId,
+    hint: ReferenceHint,
+    prop_symbol: ast.SymbolId,
+    parent_type: Option<TypeId>,
+) {
+    if !c.can_collect_symbol_alias_accessibility_data { return }
+    if c.at(p).flags(location) & ast.NodeFlags.Ambient != 0 && !(c.at(p).kind(location) is .PropertySignature | .PropertyDeclaration) {
+        // References within types and declaration files are never going to contribute to retaining a JS import,
+        // except for properties (which can be decorated).
+        return
+    }
+    match hint {
+        .Identifier => c.mark_identifier_alias_referenced(p, location)
+        .Property => c.mark_property_alias_referenced(p, location, prop_symbol, parent_type)
+        .ExportAssignment => unported("markExportAssignmentAliasReferenced")
+        .Jsx => unported("markJsxAliasReferenced")
+        .ExportImportEquals => unported("markImportEqualsAliasReferenced")
+        .ExportSpecifier => unported("markExportSpecifierAliasReferenced")
+        .Decorator => unported("markDecoratorAliasReferenced")
+        .Unspecified => unported("MarkLinkedReferencesRecursively")
+    }
+}
+
+priv fn Checker.is_export_or_export_expression(c: Checker, p: Program, location: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.find_ancestor(location) { n, _ =>
+        let parent = a.up(n)
+        match a.kind(parent) {
+            .ExportAssignment => a.export_assignment_expression(parent) == n && a.is_entity_name_expression(n)
+            .ExportSpecifier => a.name(parent) == .Some(n) || a.property_name(parent) == .Some(n)
+            _ => false
+        }
+    }.is_some()
+}
+
+pub fn Checker.is_internal_module_import_equals_declaration(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.kind(node) == .ImportEqualsDeclaration
+        && a.kind(a.import_equals_declaration_module_reference(node)) != .ExternalModuleReference
+}
+
+priv fn Checker.mark_identifier_alias_referenced(mut c: Checker, p: Program, location: ast.NodeId) {
+    if c.at(p).is_this_in_type_query(location) { return }
+    let symbol = c.get_resolved_symbol(p, location)
+    if symbol == ast.SymbolId.NONE || symbol == c.arguments_symbol || symbol == c.unknown_symbol { return }
+    c.mark_alias_referenced(p, symbol, location)
+}
+
+/// `location` is a property access or a qualified name.
+priv fn Checker.mark_property_alias_referenced(
+    mut c: Checker,
+    p: Program,
+    location: ast.NodeId,
+    prop_symbol: ast.SymbolId,
+    parent_type: Option<TypeId>,
+) {
+    if c.is_part_of_import_equals_module_reference(p, location) { return }
+    let a = c.at(p)
+    let is_access = a.kind(location) == .PropertyAccessExpression
+    let left = if is_access { a.property_access_expression_expression(location) } else { a.qualified_name_left(location) }
+    if a.kind(left) != .Identifier || a.is_this_identifier(left) { return }
+    let parent_symbol = c.get_resolved_symbol(p, left)
+    if parent_symbol == ast.SymbolId.NONE || parent_symbol == c.unknown_symbol { return }
+    // In `Foo.Bar.Baz`, 'Foo' is not referenced if 'Bar' is a const enum or a module containing only const enums.
+    // `Foo` is also not referenced in `enum FooCopy { Bar = Foo.Bar }`, because the enum member value gets inlined
+    // here even if `Foo` is not a const enum.
+    //
+    // The exceptions are:
+    //   1. if 'isolatedModules' is enabled, because the const enum value will not be inlined, and
+    //   2. if 'preserveConstEnums' is enabled and the expression is itself an export, e.g. `export = Foo.Bar.Baz`.
+    //
+    // The property lookup is deferred as much as possible, in as many situations as possible, to avoid alias marking
+    // pulling on types/symbols it doesn't strictly need to.
+    if c.keeps_const_enums(p, location) { return c.mark_alias_referenced(p, parent_symbol, location) }
+    // Hereafter, this relies on type checking - but every check prior to this only used symbol information
+    let left_type = match parent_type {
+        .Some(t) => t
+        .None => c.check_expression_cached(p, left)
+    }
+    if c.is_type_any(left_type) || left_type == c.silent_never_type {
+        return c.mark_alias_referenced(p, parent_symbol, location)
+    }
+    let prop = prop_symbol
+    if prop == ast.SymbolId.NONE && parent_type.is_none() { prop = c.get_accessed_property(p, location, left_type) }
+    let is_inlined = prop != ast.SymbolId.NONE
+        && (c.is_const_enum_or_const_enum_only_module(p, prop)
+            || c.at(p).symbol_flags(prop) & ast.SymbolFlags.EnumMember != 0 && c.at(p).kind(c.at(p).up(location)) == .EnumMember)
+    if !is_inlined { c.mark_alias_referenced(p, parent_symbol, location) }
+}
+
+/// Whether the value of a const enum isn't written in place of `location`.
+priv fn Checker.keeps_const_enums(c: Checker, p: Program, location: ast.NodeId) -> bool {
+    let options = p.options()
+    options.get_isolated_modules() || options.should_preserve_const_enums() && c.is_export_or_export_expression(p, location)
+}
+
+/// The property that `location` finds in an object of type `left_type`.
+priv fn Checker.get_accessed_property(mut c: Checker, p: Program, location: ast.NodeId, left_type: TypeId) -> ast.SymbolId {
+    let a = c.at(p)
+    let right = if a.kind(location) == .PropertyAccessExpression { a.property_access_expression_name(location) } else { a.qualified_name_right(location) }
+    let name = a.identifier_name(right)
+    let is_private = a.kind(right) == .PrivateIdentifier
+    let lexically_scoped_symbol = ast.SymbolId.NONE
+    if is_private { lexically_scoped_symbol = c.lookup_symbol_for_private_identifier_declaration(p, name, right) }
+    let object_type = left_type
+    if c.get_assignment_target_kind(p, location) != .Unset || c.is_method_access_for_call(p, location) { object_type = c.get_widened_type(p, left_type) }
+    let apparent_type = c.get_apparent_type(p, object_type)
+    if !is_private { return c.get_property_of_type(p, apparent_type, name) }
+    if lexically_scoped_symbol == ast.SymbolId.NONE { return ast.SymbolId.NONE }
+    c.get_private_identifier_property_of_type(p, apparent_type, lexically_scoped_symbol)
+}
+
+priv fn Checker.is_part_of_import_equals_module_reference(c: Checker, p: Program, location: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let .Some(import_equals) = a.find_ancestor(location) { _, kind => kind == .ImportEqualsDeclaration } else { return false }
+    let reference = a.import_equals_declaration_module_reference(import_equals)
+    a.find_ancestor(location) { n, _ => n == reference || n == import_equals } == .Some(reference)
+}
+
+pub fn Checker.mark_alias_referenced(mut c: Checker, p: Program, symbol: ast.SymbolId, location: ast.NodeId) {
+    if !c.can_collect_symbol_alias_accessibility_data { return }
+    if !c.at(p).is_non_local_alias(symbol, ast.SymbolFlags.Value) || c.is_in_type_query(p, location) { return }
+    let target = c.resolve_alias(p, symbol)
+    if c.get_symbol_flags_ex(p, symbol, .{ type_only: true }) & (ast.SymbolFlags.Value | ast.SymbolFlags.ExportValue) == 0 { return }
+    // An alias resolving to a const enum cannot be elided if (1) 'isolatedModules' is enabled
+    // (because the const enum value will not be inlined), or if (2) the alias is an export
+    // of a const enum declaration that will be preserved.
+    if c.keeps_const_enums(p, location)
+        || !c.is_const_enum_or_const_enum_only_module(p, c.get_export_symbol_of_value_symbol_if_exported(p, target)) {
+        c.mark_alias_symbol_as_referenced(p, symbol)
+    }
+}
+
+/// When an alias symbol is referenced, we need to mark the entity it references as referenced and in turn repeat that
+/// until we reach a non-alias or an exported entity (which is always considered referenced). We do this by checking the
+/// target of the alias as an expression (which recursively takes us back here if the target references another alias).
+pub fn Checker.mark_alias_symbol_as_referenced(mut c: Checker, p: Program, symbol: ast.SymbolId) {
+    let place = c.alias_symbol_links.get(symbol.ix)
+    if c.alias_symbol_links.values[place].referenced { return }
+    c.alias_symbol_links.values[place].referenced = true
+    let node = core.unwrap(c.get_declaration_of_alias_symbol(p, symbol))
+    // We defer checking of the reference of an `import =` until the import itself is referenced,
+    // This way a chain of imports can be elided if ultimately the final input is only used in a type
+    // position.
+    if !c.is_internal_module_import_equals_declaration(p, node) { return }
+    let resolved = c.resolve_symbol(p, symbol)
+    if c.get_symbol_flags(p, resolved) & ast.SymbolFlags.Value == 0 { return }
+    // import foo = <symbol>
+    let left = c.at(p).get_first_identifier(c.at(p).import_equals_declaration_module_reference(node))
+    c.mark_identifier_alias_referenced(p, left)
+}
+
+/// Whether the identifier `node` marks the alias that it stands for, and nothing else does it for it.
+pub fn Checker.should_mark_identifier_alias_referenced(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let parent = a.up(node)
+    // A property access expression LHS? check_property_access_expression will handle that.
+    if a.is_property_access_expression(parent) && a.expression(parent) == .Some(node) { return false }
+    // The next one and the last one look for an identifier inside a type only export.
+    if a.is_export_specifier(parent) && a.is_type_only(parent) { return false }
+    let great_grandparent = a.up(a.up(parent))
+    !a.is_export_declaration(great_grandparent) || !a.is_type_only(great_grandparent)
+}

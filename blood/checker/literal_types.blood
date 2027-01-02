@@ -1,0 +1,237 @@
+/// Literal and enum literal types (Go checker.go, from `getRegularTypeOfLiteralType` to `isLiteralOfContextualType`).
+namespace checker
+
+pub fn Checker.get_regular_type_of_literal_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let flags = c.flags(t)
+    if flags & TypeFlags.Freshable != 0 { return c.regular_type(t) }
+    if flags & TypeFlags.Union == 0 { return t }
+    if c.union_regular_type(t) is .Some(known) { return known }
+    let regular = c.map_type(p, t) { mut c, s => c.get_regular_type_of_literal_type(p, s) }
+    c.set_union_regular_type(t, regular)
+    regular
+}
+
+pub fn Checker.get_fresh_type_of_literal_type(mut c: Checker, t: TypeId) -> TypeId {
+    if c.flags(t) & TypeFlags.Freshable == 0 { return t }
+    if c.fresh_type(t) is .Some(known) { return known }
+    let fresh = c.new_literal_type(c.flags(t), c.literal_value(t), .Some(t))
+    c.set_type_symbol(fresh, c.type_symbol(t))
+    if c.flags(t) == TypeFlags.StringLiteral { c.set_text_start(fresh, c.text_start(t)) }
+    c.set_fresh_type(fresh, fresh)
+    c.set_fresh_type(t, fresh)
+    fresh
+}
+
+@inline(always)
+pub fn Checker.is_fresh_literal_type(c: Checker, t: TypeId) -> bool {
+    c.flags(t) & TypeFlags.Freshable != 0 && c.word(t.ix, FRESH_TYPE) == t.ix
+}
+
+// The literal types by their values
+
+pub fn Checker.get_string_literal_type(mut c: Checker, p: Program, value: ast.Name) -> TypeId {
+    if c.known_string_literal_type(p, value) is .Some(known) { return known }
+    c.new_string_literal_type(value, first_bytes(c.at(p).bytes(value.id)))
+}
+
+/// `get_string_literal_type` for a text that may have no name yet.
+pub fn Checker.string_literal_type_of(mut c: Checker, p: Program, text: [u8]) -> TypeId {
+    let hash = ast.hash_name(text)
+    let a = c.at(p)
+    let known = c.string_literals.find(hash, { ix => a.bytes(c.string_value(TypeId { ix })).eq(text) })
+    if known != 0 { return TypeId { ix: known } }
+    c.new_string_literal_type(c.own.new_name(text), first_bytes(text))
+}
+
+priv fn Checker.new_string_literal_type(mut c: Checker, value: ast.Name, start: u64) -> TypeId {
+    let t = c.new_literal_type(TypeFlags.StringLiteral, .String(value), .None)
+    c.set_text_start(t, start)
+    c.string_literals.add(value.hash, t.ix)
+    t
+}
+
+priv fn Checker.known_string_literal_type(c: Checker, p: Program, value: ast.Name) -> Option<TypeId> {
+    let a = c.at(p)
+    TypeId.from_word(c.string_literals.find(value.hash, { ix => a.same_text(c.string_value(TypeId { ix }), value.id) }))
+}
+
+pub fn Checker.get_number_literal_type(mut c: Checker, value: f64) -> TypeId {
+    let key = CacheKey.of(.NumberLiteral).with_number(value)
+    if c.cached_type(key) is .Some(known) { return known }
+    let t = c.new_literal_type(TypeFlags.NumberLiteral, .Number(value), .None)
+    c.cache.set(key, t.ix)
+    t
+}
+
+/// The key with a number. 0 and -0 are the same one, and so are all kinds of NaN.
+priv fn CacheKey.with_number(k: CacheKey, value: f64) -> CacheKey {
+    let bits = if value == 0.0 { 0 } else if value.is_nan() { std.f64.NAN.to_bits() } else { value.to_bits() }
+    k.with((bits & 0xFFFF_FFFF).to_u32(), (bits >> 32).to_u32())
+}
+
+pub fn Checker.get_big_int_literal_type(mut c: Checker, move value: jsnum.PseudoBigInt) -> TypeId {
+    let key = CacheKey.of(.BigIntLiteral, if value.negative { 1 } else { 0 }).with_bytes(value.base10_value)
+    if c.cached_type(key) is .Some(known) { return known }
+    let place = c.big_ints.len().to_u32()
+    c.big_ints.push(value)
+    let t = c.new_literal_type(TypeFlags.BigIntLiteral, .BigInt(place), .None)
+    c.cache.set(key, t.ix)
+    t
+}
+
+pub fn Checker.get_string_literal_value(c: Checker, t: TypeId) -> ast.NameId {
+    assert(c.flags(t) & TypeFlags.StringLiteral != 0)
+    c.string_value(t)
+}
+
+pub fn Checker.get_number_literal_value(c: Checker, t: TypeId) -> f64 {
+    assert(c.flags(t) & TypeFlags.NumberLiteral != 0)
+    c.number_value(t)
+}
+
+pub fn Checker.get_big_int_literal_value(c: Checker, t: TypeId) -> view jsnum.PseudoBigInt {
+    assert(c.flags(t) & TypeFlags.BigIntLiteral != 0)
+    c.big_ints[c.word(t.ix, LITERAL_VALUE).to_u64()]
+}
+
+pub fn Checker.get_boolean_literal_value(c: Checker, t: TypeId) -> bool {
+    assert(c.flags(t) & TypeFlags.BooleanLiteral != 0)
+    c.word(t.ix, LITERAL_VALUE) != 0
+}
+
+/// Two enums have different types for the same value. `value` is a text or a number.
+pub fn Checker.get_enum_literal_type(
+    mut c: Checker,
+    p: Program,
+    value: LiteralValue,
+    enum_symbol: ast.SymbolId,
+    symbol: ast.SymbolId,
+) -> TypeId {
+    let (kind, key): (u32, CacheKey) = match value {
+        .String(name) => (TypeFlags.StringLiteral, CacheKey.of(.EnumLiteral, enum_symbol.ix).with(1).with_bytes(c.at(p).bytes(name.id)))
+        .Number(number) => (TypeFlags.NumberLiteral, CacheKey.of(.EnumLiteral, enum_symbol.ix).with(0).with_number(number))
+        _ => core.unreachable<(u32, CacheKey)>()
+    }
+    if c.cached_type(key) is .Some(known) { return known }
+    let t = c.new_literal_type(TypeFlags.EnumLiteral | kind, value, .None)
+    c.set_type_symbol(t, symbol)
+    c.cache.set(key, t.ix)
+    t
+}
+
+/// The plain literal type with the value of a member of an enum. It makes no new type.
+pub fn Checker.get_matching_non_enum_literal(c: Checker, p: Program, t: TypeId) -> Option<TypeId> {
+    let flags = c.flags(t)
+    if flags & TypeFlags.EnumLiteral == 0 { return .None }
+    if flags & TypeFlags.StringLiteral != 0 { return c.known_string_literal_type(p, c.string_name(t)) }
+    if flags & TypeFlags.NumberLiteral == 0 { return .None }
+    // Go looks a number up in a map, which never finds NaN.
+    let value = c.number_value(t)
+    if value.is_nan() { .None } else { c.cached_type(CacheKey.of(.NumberLiteral).with_number(value)) }
+}
+
+// Tests of literal types, and what they widen to
+
+pub fn Checker.is_literal_type(c: Checker, t: TypeId) -> bool {
+    let flags = c.flags(t)
+    if flags & TypeFlags.Boolean != 0 { return true }
+    if flags & TypeFlags.Union == 0 { return c.is_unit_type(t) }
+    if flags & TypeFlags.EnumLiteral != 0 { return true }
+    let types = c.types(t)
+    for i in 0..types.count { if !c.is_unit_type(types.at(c, i)) { return false } }
+    true
+}
+
+@inline(always)
+pub fn Checker.is_unit_type(c: Checker, t: TypeId) -> bool { c.flags(t) & TypeFlags.Unit != 0 }
+
+pub fn Checker.get_base_type_of_literal_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let flags = c.flags(t)
+    if flags & TypeFlags.EnumLike != 0 { return c.get_base_type_of_enum_like_type(p, t) }
+    if flags & (TypeFlags.StringLiteral | TypeFlags.TemplateLiteral | TypeFlags.StringMapping) != 0 {
+        return c.string_type
+    }
+    if flags & TypeFlags.NumberLiteral != 0 { return c.number_type }
+    if flags & TypeFlags.BigIntLiteral != 0 { return c.bigint_type }
+    if flags & TypeFlags.BooleanLiteral != 0 { return c.boolean_type }
+    if flags & TypeFlags.Union != 0 { return c.get_base_type_of_literal_type_union(p, t) }
+    t
+}
+
+pub fn Checker.get_base_type_of_enum_like_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if c.flags(t) & TypeFlags.EnumLike == 0 { return t }
+    let symbol = c.type_symbol(t)
+    if symbol == ast.SymbolId.NONE || c.at(p).symbol_flags(symbol) & ast.SymbolFlags.EnumMember == 0 { return t }
+    c.get_declared_type_of_symbol(p, c.get_parent_of_symbol(p, symbol))
+}
+
+pub fn Checker.get_base_type_of_literal_type_union(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let key = CacheKey.of(.Cached, t.ix).with(CachedTypeKind.LiteralUnionBaseType.tag().to_u32())
+    if c.cached_type(key) is .Some(known) { return known }
+    let result = c.map_type(p, t) { mut c, s => c.get_base_type_of_literal_type(p, s) }
+    c.cache.set(key, result.ix)
+    result
+}
+
+pub fn Checker.get_widened_literal_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let flags = c.flags(t)
+    if c.is_fresh_literal_type(t) {
+        if flags & TypeFlags.EnumLike != 0 { return c.get_base_type_of_enum_like_type(p, t) }
+        if flags & TypeFlags.StringLiteral != 0 { return c.string_type }
+        if flags & TypeFlags.NumberLiteral != 0 { return c.number_type }
+        if flags & TypeFlags.BigIntLiteral != 0 { return c.bigint_type }
+        if flags & TypeFlags.BooleanLiteral != 0 { return c.boolean_type }
+    }
+    if flags & TypeFlags.Union != 0 { return c.map_type(p, t) { mut c, s => c.get_widened_literal_type(p, s) } }
+    t
+}
+
+pub fn Checker.get_widened_unique_es_symbol_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let flags = c.flags(t)
+    if flags & TypeFlags.UniqueESSymbol != 0 { return c.es_symbol_type }
+    if flags & TypeFlags.Union != 0 { return c.map_type(p, t) { mut c, s => c.get_widened_unique_es_symbol_type(p, s) } }
+    t
+}
+
+pub fn Checker.get_widened_literal_like_type_for_contextual_type(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    contextual_type: Option<TypeId>,
+) -> TypeId {
+    let widened = t
+    if !c.is_literal_of_contextual_type(p, t, contextual_type) {
+        widened = c.get_widened_unique_es_symbol_type(p, c.get_widened_literal_type(p, t))
+    }
+    c.get_regular_type_of_literal_type(p, widened)
+}
+
+pub fn Checker.is_literal_of_contextual_type(
+    mut c: Checker,
+    p: Program,
+    candidate_type: TypeId,
+    contextual_type: Option<TypeId>,
+) -> bool {
+    let .Some(contextual) = contextual_type else { return false }
+    let flags = c.flags(contextual)
+    if flags & TypeFlags.UnionOrIntersection != 0 {
+        return c.some_of(c.types(contextual)) { mut c, t => c.is_literal_of_contextual_type(p, candidate_type, .Some(t)) }
+    }
+    if flags & TypeFlags.InstantiableNonPrimitive != 0 {
+        // If the contextual type is a type variable whose constraint is a primitive type, this is a literal context for
+        // literals of that primitive type. So for `T extends string` string literal types are inferred.
+        let constraint = c.get_base_constraint_of_type(p, contextual) ?? c.unknown_type
+        return c.maybe_type_of_kind(constraint, TypeFlags.String) && c.maybe_type_of_kind(candidate_type, TypeFlags.StringLiteral)
+            || c.maybe_type_of_kind(constraint, TypeFlags.Number) && c.maybe_type_of_kind(candidate_type, TypeFlags.NumberLiteral)
+            || c.maybe_type_of_kind(constraint, TypeFlags.BigInt) && c.maybe_type_of_kind(candidate_type, TypeFlags.BigIntLiteral)
+            || c.maybe_type_of_kind(constraint, TypeFlags.ESSymbol) && c.maybe_type_of_kind(candidate_type, TypeFlags.UniqueESSymbol)
+            || c.is_literal_of_contextual_type(p, candidate_type, .Some(constraint))
+    }
+    // If the contextual type is a literal of a primitive type, this is a literal context for all literals of that type.
+    flags & (TypeFlags.StringLiteral | TypeFlags.Index | TypeFlags.TemplateLiteral | TypeFlags.StringMapping) != 0
+        && c.maybe_type_of_kind(candidate_type, TypeFlags.StringLiteral)
+        || flags & TypeFlags.NumberLiteral != 0 && c.maybe_type_of_kind(candidate_type, TypeFlags.NumberLiteral)
+        || flags & TypeFlags.BigIntLiteral != 0 && c.maybe_type_of_kind(candidate_type, TypeFlags.BigIntLiteral)
+        || flags & TypeFlags.BooleanLiteral != 0 && c.maybe_type_of_kind(candidate_type, TypeFlags.BooleanLiteral)
+        || flags & TypeFlags.UniqueESSymbol != 0 && c.maybe_type_of_kind(candidate_type, TypeFlags.UniqueESSymbol)
+}

@@ -1,0 +1,47 @@
+/// Whether an expression is read or written where it stands (Go utilities.go, `accessKind`).
+namespace ast
+
+/// Go `AccessKind`.
+@derive(Copy, Eq)
+priv enum AccessKind {
+    Read // Only reads from a variable
+    Write // Only writes to a variable without ever reading it, e.g. `x=1;`
+    ReadWrite // Reads from and writes to a variable, e.g. `f(x++);`, `x/=1;`
+}
+
+pub fn Ast.is_write_only_access<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.access_kind(node) == .Write }
+
+pub fn Ast.is_write_access<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool { a.access_kind(node) != .Read }
+
+priv fn Ast.access_kind<S: TreeStore>(a: Ast<S>, node: NodeId) -> AccessKind {
+    let parent = a.up(node)
+    match a.kind(parent) {
+        .ParenthesizedExpression | .ArrayLiteralExpression => a.access_kind(parent)
+        .PrefixUnaryExpression => access_of_unary(a.prefix_unary_expression_operator(parent))
+        .PostfixUnaryExpression => access_of_unary(a.postfix_unary_expression_operator(parent))
+        .BinaryExpression => {
+            let operator = a.kind(a.binary_expression_operator_token(parent))
+            if a.binary_expression_left(parent) != node || !is_assignment_operator(operator) { return .Read }
+            if operator == .EqualsToken { .Write } else { .ReadWrite }
+        }
+        .PropertyAccessExpression => if a.property_access_expression_name(parent) == node { a.access_kind(parent) } else { .Read }
+        .PropertyAssignment => {
+            let parent_access = a.access_kind(a.up(parent))
+            if a.name(parent) != .Some(node) { return parent_access }
+            // In `({ x: varname }) = { x: 1 }`, the left `x` is a read, the right `x` is a write.
+            match parent_access {
+                .Read => .Write
+                .Write => .Read
+                .ReadWrite => .ReadWrite
+            }
+        }
+        // Assume it's the local variable being accessed, since public properties aren't checked for --noUnusedLocals.
+        .ShorthandPropertyAssignment => {
+            if a.shorthand_property_assignment_object_assignment_initializer(parent) == .Some(node) { .Read } else { a.access_kind(a.up(parent)) }
+        }
+        .ForInStatement | .ForOfStatement => if a.for_in_or_of_statement_initializer(parent) == node { .Write } else { .Read }
+        _ => .Read
+    }
+}
+
+priv fn access_of_unary(operator: Kind) -> AccessKind { if operator is .PlusPlusToken | .MinusMinusToken { .ReadWrite } else { .Read } }

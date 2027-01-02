@@ -1,0 +1,241 @@
+/// The type of a symbol when it is read and when it is written (Go checker.go, from `getTypeOfSymbolWithDeferredType`
+/// to `getTypeOfVariableOrParameterOrPropertyWorker`, and `getTypeOfFuncClassEnumModule`, `getTypeOfEnumMember` and
+/// `getTypeOfAlias`).
+namespace checker
+
+/// The checker calls this more than any other function. Every kind of symbol has the answer in the same link, and a
+/// symbol without a type never gets one there, so the link comes before Go's tests of the flags.
+@inline
+pub fn Checker.get_type_of_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    if c.resolved_type_of_symbol(symbol) is .Some(known) { known } else { c.resolve_type_of_symbol(p, symbol) }
+}
+
+priv fn Checker.resolve_type_of_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    let check_flags = c.at(p).symbol_check_flags(symbol)
+    if check_flags & ast.CheckFlags.DeferredType != 0 { return c.get_type_of_symbol_with_deferred_type(p, symbol) }
+    if check_flags & ast.CheckFlags.Instantiated != 0 { return c.get_type_of_instantiated_symbol(p, symbol) }
+    if check_flags & ast.CheckFlags.Mapped != 0 { return c.get_type_of_mapped_symbol(p, symbol) }
+    if check_flags & ast.CheckFlags.ReverseMapped != 0 { return c.get_type_of_reverse_mapped_symbol(p, symbol) }
+    let flags = c.at(p).symbol_flags(symbol)
+    if flags & ast.SymbolFlags.Accessor != 0 { return c.get_type_of_accessors(p, symbol) }
+    if flags & (ast.SymbolFlags.Variable | ast.SymbolFlags.Property) != 0 {
+        return c.get_type_of_variable_or_parameter_or_property(p, symbol)
+    }
+    let func_class_enum_module = ast.SymbolFlags.Function
+        | ast.SymbolFlags.Method
+        | ast.SymbolFlags.Class
+        | ast.SymbolFlags.Enum
+        | ast.SymbolFlags.ValueModule
+    if flags & func_class_enum_module != 0 { return c.get_type_of_func_class_enum_module(p, symbol) }
+    if flags & ast.SymbolFlags.EnumMember != 0 { return c.get_type_of_enum_member(p, symbol) }
+    if flags & ast.SymbolFlags.Alias != 0 { return c.get_type_of_alias(p, symbol) }
+    c.error_type
+}
+
+pub fn Checker.get_non_missing_type_of_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    let t = c.get_type_of_symbol(p, symbol)
+    c.remove_missing_type(p, t, c.at(p).symbol_flags(symbol) & ast.SymbolFlags.Optional != 0)
+}
+
+priv fn Checker.get_type_of_symbol_with_deferred_type(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    if c.resolved_type_of_symbol(symbol) is .Some(known) { return known }
+    let deferred = c.deferred_symbol_links.values[c.deferred_symbol_links.find(symbol.ix)]
+    let t = c.combine_deferred_types(p, core.unwrap(deferred.parent), deferred.constituents)
+    c.set_resolved_type_of_symbol(symbol, t)
+    t
+}
+
+/// The union or intersection of the types of a property, as `parent` is one or the other.
+priv fn Checker.combine_deferred_types(mut c: Checker, p: Program, parent: TypeId, constituents: Types) -> TypeId {
+    let types = constituents.to_vec(c)
+    if c.flags(parent) & TypeFlags.Union != 0 { c.get_union_type(p, types) } else { c.get_intersection_type(p, types) }
+}
+
+priv fn Checker.get_type_of_instantiated_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    let declared = c.get_type_of_symbol(p, c.symbol_target(symbol))
+    let t = c.instantiate_type(p, declared, c.symbol_mapper(symbol))
+    c.set_resolved_type_of_symbol(symbol, t)
+    t
+}
+
+/// Distinct write types come only from set accessors, but synthetic union and intersection properties deriving from set
+/// accessors will either pre-compute or defer the union or intersection of the write types of their constituents.
+pub fn Checker.get_write_type_of_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    let check_flags = c.at(p).symbol_check_flags(symbol)
+    if check_flags & ast.CheckFlags.SyntheticProperty != 0 {
+        if check_flags & ast.CheckFlags.DeferredType != 0 { return c.get_write_type_of_symbol_with_deferred_type(p, symbol) }
+        return c.write_type_of_links(symbol) ?? core.unwrap(c.resolved_type_of_symbol(symbol))
+    }
+    let flags = c.at(p).symbol_flags(symbol)
+    if flags & ast.SymbolFlags.Property != 0 { return c.get_non_missing_type_of_symbol(p, symbol) }
+    if flags & ast.SymbolFlags.Accessor != 0 {
+        if check_flags & ast.CheckFlags.Instantiated != 0 { return c.get_write_type_of_instantiated_symbol(p, symbol) }
+        return c.get_write_type_of_accessors(p, symbol)
+    }
+    c.get_type_of_symbol(p, symbol)
+}
+
+priv fn Checker.get_write_type_of_symbol_with_deferred_type(
+    mut c: Checker,
+    p: Program,
+    symbol: ast.SymbolId,
+) -> TypeId {
+    if c.write_type_of_links(symbol) is .Some(known) { return known }
+    let deferred = c.deferred_symbol_links.values[c.deferred_symbol_links.find(symbol.ix)]
+    let t = if deferred.write_constituents.count != 0 {
+        c.combine_deferred_types(p, core.unwrap(deferred.parent), deferred.write_constituents)
+    } else { c.get_type_of_symbol_with_deferred_type(p, symbol) }
+    c.set_write_type_of_links(symbol, .Some(t))
+    t
+}
+
+priv fn Checker.get_write_type_of_instantiated_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    if c.write_type_of_links(symbol) is .Some(known) { return known }
+    let declared = c.get_write_type_of_symbol(p, c.symbol_target(symbol))
+    let t = c.instantiate_type(p, declared, c.symbol_mapper(symbol))
+    c.set_write_type_of_links(symbol, .Some(t))
+    t
+}
+
+// Variables, parameters and properties
+
+priv fn Checker.get_type_of_variable_or_parameter_or_property(
+    mut c: Checker,
+    p: Program,
+    symbol: ast.SymbolId,
+) -> TypeId {
+    let t = c.get_type_of_variable_or_parameter_or_property_worker(p, symbol)
+    // For a contextually typed parameter it is possible that a type has already been assigned (in
+    // assignTypeToParameterAndFixTypeParameters), and we want to preserve this type. In fact, we need to _prefer_ that
+    // type, but it won't be assigned until contextual typing is complete, so we need to defer in cases where contextual
+    // typing may take place.
+    if c.resolved_type_of_symbol(symbol) is .None && !c.is_parameter_of_context_sensitive_signature(p, symbol) {
+        c.set_resolved_type_of_symbol(symbol, t)
+    }
+    t
+}
+
+priv fn Checker.is_parameter_of_context_sensitive_signature(mut c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    let .Some(declaration) = a.value_declaration(symbol) else { return false }
+    let root = a.get_root_declaration(declaration)
+    a.kind(root) == .Parameter && c.is_context_sensitive_function_or_object_literal_method(p, a.up(root))
+}
+
+priv fn Checker.get_type_of_variable_or_parameter_or_property_worker(
+    mut c: Checker,
+    p: Program,
+    symbol: ast.SymbolId,
+) -> TypeId {
+    let a = c.at(p)
+    // Handle prototype property
+    if a.symbol_flags(symbol) & ast.SymbolFlags.Prototype != 0 { return c.get_type_of_prototype_property(p, symbol) }
+    // CommonsJS require and module both have type any.
+    if symbol == c.require_symbol { return c.any_type }
+    let declaration = core.unwrap(a.value_declaration(symbol))
+    if a.kind(declaration) == .SourceFile && a.is_json_source_file(declaration) {
+        let statements = a.nodes_of(a.source_file_statements(declaration))
+        if statements.count == 0 { return c.empty_object_type }
+        let t = c.check_expression(p, core.unwrap(a.expression(a.at(statements, 0))))
+        return c.get_widened_type(p, c.get_widened_literal_type(p, t))
+    }
+    // Handle variable, parameter or property
+    if !c.push_type_resolution(symbol.ix, .Type) { return c.report_circularity_error(p, symbol) }
+    if c.at(p).symbol_flags(symbol) & ast.SymbolFlags.ModuleExports != 0 {
+        // Go returns here too without `popTypeResolution`.
+        if c.at(p).same_text(c.at(p).symbol_name(symbol), ast.NameId.EXPORTS) {
+            return c.get_type_of_symbol(p, c.resolve_external_module_symbol(p, c.at(p).symbol(declaration), false))
+        }
+        return c.new_anonymous_type(p, symbol, c.at(p).symbol_members(symbol), Signatures.NONE, Signatures.NONE, IndexInfos.NONE)
+    }
+    let t = c.get_type_of_value_declaration(p, symbol, declaration)
+    if c.pop_type_resolution() { t } else { c.report_circularity_error(p, symbol) }
+}
+
+priv fn Checker.get_type_of_value_declaration(
+    mut c: Checker,
+    p: Program,
+    symbol: ast.SymbolId,
+    declaration: ast.NodeId,
+) -> TypeId {
+    match c.at(p).kind(declaration) {
+        .Parameter | .PropertyDeclaration | .PropertySignature | .VariableDeclaration | .BindingElement => {
+            // only report diagnostics for context-insensitive parameters - context-sensitive ones may have their type
+            // fixed to something else
+            let report_errors = !c.is_parameter_of_context_sensitive_signature(p, symbol)
+            c.get_widened_type_for_variable_like_declaration(p, declaration, report_errors)
+        }
+        .PropertyAssignment => c.check_property_assignment(p, declaration, CheckMode.Normal)
+        .ShorthandPropertyAssignment => c.check_shorthand_property_assignment(p, declaration, true, CheckMode.Normal)
+        .MethodDeclaration => c.check_object_literal_method(p, declaration, CheckMode.Normal)
+        .ExportAssignment => {
+            if c.at(p).type_node(declaration) is .Some(node) { return c.get_type_from_type_node(p, node) }
+            let t = c.check_expression_cached(p, core.unwrap(c.at(p).expression(declaration)))
+            c.widen_type_for_variable_like_declaration(p, .Some(t), declaration, false)
+        }
+        .BinaryExpression | .CallExpression => c.get_widened_type_for_assignment_declaration(p, symbol)
+        .JsxAttribute => c.check_jsx_attribute(p, declaration, CheckMode.Normal)
+        .EnumMember => c.get_type_of_enum_member(p, symbol)
+        _ => core.unreachable()
+    }
+}
+
+/// Every class automatically contains a static property member named 'prototype', the type of which is an instantiation
+/// of the class type with type Any supplied as a type argument for each type parameter.
+priv fn Checker.get_type_of_prototype_property(mut c: Checker, p: Program, prototype: ast.SymbolId) -> TypeId {
+    let class_type = c.get_declared_type_of_symbol(p, c.get_parent_of_symbol(p, prototype))
+    let count = c.interface_type_parameters(class_type).count
+    if count == 0 { return class_type }
+    let type_arguments = c.new_types(Vec.filled(count.to_u64(), c.any_type))
+    c.create_type_reference(class_type, type_arguments)
+}
+
+// Functions, classes, enums, modules, enum members and aliases
+
+priv fn Checker.get_type_of_func_class_enum_module(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    let t = c.get_type_of_func_class_enum_module_worker(p, symbol)
+    c.set_resolved_type_of_symbol(symbol, t)
+    t
+}
+
+priv fn Checker.get_type_of_func_class_enum_module_worker(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    let a = c.at(p)
+    let flags = a.symbol_flags(symbol)
+    if flags & ast.SymbolFlags.Module != 0 && c.is_shorthand_ambient_module_symbol(p, symbol) { return c.any_type }
+    let is_common_js_module = flags & ast.SymbolFlags.ValueModule != 0 && a.value_declaration(symbol) is .Some(file)
+        && a.kind(file) == .SourceFile && a.file(file).common_js_module_indicator.is_some()
+    if is_common_js_module {
+        let resolved_module = c.resolve_external_module_symbol(p, symbol, false)
+        if resolved_module != symbol { return c.get_type_of_symbol(p, resolved_module) }
+    }
+    let t = c.new_object_type(ObjectFlags.Anonymous, symbol)
+    if flags & ast.SymbolFlags.Class != 0 {
+        let .Some(base_type_variable) = c.get_base_type_variable_of_class(p, symbol) else { return t }
+        return c.get_intersection_type(p, [t, base_type_variable])
+    }
+    if c.strict_null_checks && flags & ast.SymbolFlags.Optional != 0 { c.get_optional_type(p, t, true) } else { t }
+}
+
+priv fn Checker.get_type_of_enum_member(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    if c.resolved_type_of_symbol(symbol) is .Some(known) { return known }
+    let t = c.get_declared_type_of_enum_member(p, symbol)
+    c.set_resolved_type_of_symbol(symbol, t)
+    t
+}
+
+priv fn Checker.get_type_of_alias(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    if !c.push_type_resolution(symbol.ix, .Type) { return c.error_type }
+    let target_symbol = c.resolve_alias(p, symbol)
+    let export_symbol = c.get_target_of_alias_declaration(p, c.get_declaration_of_alias_symbol(p, symbol), false)
+    // It only makes sense to get the type of a value symbol. If the result of resolving the alias is not a value, then
+    // it has no type. To get the type associated with a type symbol, call getDeclaredTypeOfSymbol.
+    // This check is important because without it, a call to getTypeOfSymbol could end up recursively calling
+    // getTypeOfAlias, causing a stack overflow.
+    if c.resolved_type_of_symbol(symbol) is .None {
+        let is_value = c.get_symbol_flags(p, target_symbol) & ast.SymbolFlags.Value != 0
+        let t = if is_value { c.get_type_of_symbol(p, target_symbol) } else { c.error_type }
+        c.set_resolved_type_of_symbol(symbol, t)
+    }
+    if !c.pop_type_resolution() { c.report_circularity_error(p, if export_symbol == ast.SymbolId.NONE { symbol } else { export_symbol }) }
+    core.unwrap(c.resolved_type_of_symbol(symbol))
+}

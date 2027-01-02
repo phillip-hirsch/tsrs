@@ -1,0 +1,231 @@
+/// Widened types: what an inferred type becomes when a variable or a property gets it (Go checker.go, from
+/// `getWidenedType` to `getUndefinedProperty`).
+namespace checker
+
+/// Go `WideningContext`: the union whose types are widened together, or a property in its types. The types of a union
+/// get the properties of each other, as in `[{ a: 1 }, { b: 2 }]`.
+///
+/// `Checker.widening_cache` has Go's `childContexts` and `widenedTypes` of all contexts.
+@derive(Copy)
+priv struct WideningContext {
+    priv parent: Option<WideningContextId> = .None
+    priv property_name: ast.Name = ast.Name { id: ast.NameId.EMPTY, hash: 0 } // what the context is for in `parent`
+    priv siblings: Types = Types.NONE
+    priv resolved_properties: Symbols = Symbols.NONE
+}
+
+@inline
+pub fn Checker.get_widened_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if c.object_flags(t) & ObjectFlags.RequiresWidening == 0 { t } else { c.get_widened_type_with_context(p, t, .None) }
+}
+
+priv fn Checker.get_widened_type_with_context(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    context: Option<WideningContextId>,
+) -> TypeId {
+    if c.object_flags(t) & ObjectFlags.RequiresWidening == 0 { return t }
+    if context.is_some() { return c.compute_widened_type(p, t, context) }
+    let key = CacheKey.cached(.Widened, t)
+    if c.cached_type(key) is .Some(known) { return known }
+    let result = c.compute_widened_type(p, t, .None)
+    c.cache.set(key, result.ix)
+    result
+}
+
+priv fn Checker.compute_widened_type(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    context: Option<WideningContextId>,
+) -> TypeId {
+    let flags = c.flags(t)
+    if flags & (TypeFlags.Any | TypeFlags.Nullable) != 0 { return c.any_type }
+    if c.is_object_literal_type(t) { return c.get_widened_type_of_object_literal(p, t, context) }
+    if flags & TypeFlags.Union != 0 {
+        if context is .Some(id) { return c.get_widened_union(p, c.types(t), id) }
+        // Nothing refers to a context when the first union that made one is done.
+        let first = c.widening_contexts.len()
+        c.widening_contexts.push(WideningContext { siblings: c.types(t) })
+        let result = c.get_widened_union(p, c.types(t), WideningContextId { ix: first.to_u32() })
+        if first == 0 {
+            c.widening_contexts.clear()
+            c.widening_cache.clear()
+        }
+        return result
+    }
+    if flags & TypeFlags.Intersection != 0 { return c.get_intersection_type(p, c.get_widened_types(p, c.types(t)).to_vec(c)) }
+    if c.is_array_or_tuple_type(t) {
+        let type_arguments = c.get_widened_types(p, c.get_type_arguments(p, t))
+        return c.create_type_reference(c.target(t), type_arguments)
+    }
+    t
+}
+
+priv fn Checker.get_widened_union(mut c: Checker, p: Program, types: Types, context: WideningContextId) -> TypeId {
+    let from = c.scratch.len()
+    for i in 0..types.count {
+        let t = types.at(c, i)
+        let widened = if c.flags(t) & TypeFlags.Nullable != 0 { t } else { c.get_widened_type_with_context(p, t, .Some(context)) }
+        c.push_type(widened)
+    }
+    // Widening an empty object literal transitions from a highly restrictive type to a highly inclusive one. For that
+    // reason we perform subtype reduction here if the union includes empty object types (e.g. reducing {} | string to
+    // just {}).
+    let reduction: UnionReduction = .Literal
+    for at in from..from + types.count.to_u64() {
+        if c.is_empty_object_type(p, c.stacked_type(at)) {
+            reduction = .Subtype
+            break
+        }
+    }
+    c.union_of_stack(p, from, reduction, AliasId.NONE, .None)
+}
+
+/// Returns the same list if no type changed.
+priv fn Checker.get_widened_types(mut c: Checker, p: Program, types: Types) -> Types {
+    let from = c.scratch.len()
+    let has_changed = false
+    for i in 0..types.count {
+        let t = types.at(c, i)
+        let widened = c.get_widened_type(p, t)
+        if widened != t { has_changed = true }
+        c.push_type(widened)
+    }
+    let result = if has_changed { c.new_types_from_scratch(from, c.scratch.len()) } else { types }
+    c.scratch.truncate(from)
+    result
+}
+
+priv fn Checker.get_widened_type_of_object_literal(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    context: Option<WideningContextId>,
+) -> TypeId {
+    if context is .Some(id) && TypeId.from_word(c.widening_cache.get(widened_key(id, t))) is .Some(known) { return known }
+    let members = c.own.new_symbol_table()
+    let properties = c.get_properties_of_object_type(p, t)
+    for i in 0..properties.count {
+        let property = properties.at(c, i)
+        let widened = c.get_widened_property(p, property, context)
+        c.own.table_set_shared(p.files, members, c.name_of_symbol(p, property), widened)
+    }
+    if context is .Some(id) {
+        let all_properties = c.get_properties_of_context(p, id)
+        for i in 0..all_properties.count {
+            let property = all_properties.at(c, i)
+            let name = c.name_of_symbol(p, property)
+            if c.at(p).table_get(members, name) != ast.SymbolId.NONE { continue }
+            let missing = c.get_undefined_property(p, property)
+            c.own.table_set_shared(p.files, members, name, missing)
+        }
+    }
+    let index_infos = c.get_widened_index_infos(p, c.get_index_infos_of_type(p, t))
+    let result = c.new_anonymous_type(p, c.type_symbol(t), members, Signatures.NONE, Signatures.NONE, index_infos)
+    // Retain js literal flag through widening
+    c.add_object_flags(result, c.object_flags(t) & (ObjectFlags.JSLiteral | ObjectFlags.NonInferrableType))
+    // Only cache in child contexts since the root context never widens a particular object literal type more than once
+    if context is .Some(id) && c.widening_contexts[id.ix.to_u64()].parent.is_some() { c.widening_cache.set(widened_key(id, t), result.ix) }
+    result
+}
+
+/// The key of Go's `widenedTypes[t]` of a context.
+priv fn widened_key(context: WideningContextId, t: TypeId) -> CacheKey { CacheKey.of(.WidenedInContext, context.ix).with(t.ix) }
+
+priv fn Checker.get_widened_index_infos(mut c: Checker, p: Program, infos: IndexInfos) -> IndexInfos {
+    if infos.count == 0 { return infos }
+    let widened: Vec<IndexInfoId> = []
+    for i in 0..infos.count {
+        let info = c.index_info(infos.at(c, i))
+        info.value_type = c.get_widened_type(p, info.value_type)
+        let components = c.index_components(infos.at(c, i))
+        widened.push(c.new_index_info(info, components))
+    }
+    c.new_index_infos(widened)
+}
+
+priv fn Checker.get_widened_property(
+    mut c: Checker,
+    p: Program,
+    prop: ast.SymbolId,
+    context: Option<WideningContextId>,
+) -> ast.SymbolId {
+    // Since get accessors already widen their return value there is no need to widen accessor based properties here.
+    if c.at(p).symbol_flags(prop) & ast.SymbolFlags.Property == 0 { return prop }
+    let original = c.get_type_of_symbol(p, prop)
+    if c.object_flags(original) & ObjectFlags.RequiresWidening == 0 { return prop }
+    let property_context: Option<WideningContextId> = match context {
+        .Some(id) => .Some(c.get_child_context(p, id, c.name_of_symbol(p, prop)))
+        .None => .None
+    }
+    let widened = c.get_widened_type_with_context(p, original, property_context)
+    if widened == original { prop } else { c.create_symbol_with_type(p, prop, .Some(widened)) }
+}
+
+/// The context of the property `property_name` in the types of `parent`.
+priv fn Checker.get_child_context(
+    mut c: Checker,
+    p: Program,
+    parent: WideningContextId,
+    property_name: ast.Name,
+) -> WideningContextId {
+    let key = CacheKey.of(.ChildContext, parent.ix).with_bytes(c.at(p).bytes(property_name.id))
+    // A child is never the first context, so its place is not 0.
+    let known = c.widening_cache.get(key)
+    if known != 0 { return WideningContextId { ix: known } }
+    let ix = c.widening_contexts.len().to_u32()
+    c.widening_contexts.push(WideningContext { parent: .Some(parent), property_name })
+    c.widening_cache.set(key, ix)
+    WideningContextId { ix }
+}
+
+/// The properties of all object literals among the siblings, the last one of each name.
+priv fn Checker.get_properties_of_context(mut c: Checker, p: Program, context: WideningContextId) -> Symbols {
+    let known = c.widening_contexts[context.ix.to_u64()].resolved_properties
+    if !known.is_nil() { return known }
+    let names: core.ByteMap<ast.SymbolId> = core.ByteMap.new()
+    let siblings = c.get_siblings_of_context(p, context)
+    for i in 0..siblings.count {
+        let t = siblings.at(c, i)
+        if !c.is_object_literal_type(t) || c.object_flags(t) & ObjectFlags.ContainsSpread != 0 { continue }
+        let properties = c.get_properties_of_type(p, t)
+        for at in 0..properties.count {
+            let property = properties.at(c, at)
+            names.insert(c.at(p).bytes(c.at(p).symbol_name(property)), property)
+        }
+    }
+    let resolved_properties = c.new_symbols([names.value_at(i).to_owned() for i in 0..names.len()])
+    c.widening_contexts[context.ix.to_u64()].resolved_properties = resolved_properties
+    resolved_properties
+}
+
+/// The types of the property that the context is for, in the types of its parent. The first context has the types of
+/// its union.
+priv fn Checker.get_siblings_of_context(mut c: Checker, p: Program, id: WideningContextId) -> Types {
+    let context = c.widening_contexts[id.ix.to_u64()]
+    if !context.siblings.is_nil() { return context.siblings }
+    let found: Vec<TypeId> = []
+    let parent_siblings = c.get_siblings_of_context(p, core.unwrap(context.parent))
+    for i in 0..parent_siblings.count {
+        let t = parent_siblings.at(c, i)
+        if !c.is_object_literal_type(t) { continue }
+        let property = c.get_property_of_object_type(p, t, context.property_name)
+        if property != ast.SymbolId.NONE { found.append_copy(c.distributed(c.get_type_of_symbol(p, property))) }
+    }
+    let siblings = c.new_types(found)
+    c.widening_contexts[id.ix.to_u64()].siblings = siblings
+    siblings
+}
+
+priv fn Checker.get_undefined_property(mut c: Checker, p: Program, prop: ast.SymbolId) -> ast.SymbolId {
+    let key = CacheKey.of(.UndefinedProperty, prop.ix)
+    let known = c.cache.get(key)
+    if known != 0 { return ast.SymbolId { ix: known } }
+    let undefined_type = c.undefined_or_missing_type
+    let result = c.create_symbol_with_type(p, prop, .Some(undefined_type))
+    c.own.set_symbol_flags(result, c.own.symbol_flags(result) | ast.SymbolFlags.Optional)
+    c.cache.set(key, result.ix)
+    result
+}

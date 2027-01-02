@@ -1,0 +1,439 @@
+/// The questions that `tools/oracle/checker/dump.go` asks Go's checker, in the same order and with the same text for the
+/// answers. That file says what they are.
+namespace oracle.checker
+
+// The limits of dump.go
+priv const DEPTH: u32 = 3
+priv const TYPES: u64 = 400
+priv const PROPERTIES: u32 = 24
+priv const SIGNATURES: u32 = 6
+priv const PAIRS: u32 = 60
+
+@derive(Copy, Eq)
+priv enum Order {
+    Source
+    Backwards
+    TypesFirst
+}
+
+priv struct Oracle {
+    priv c: checker.Checker
+    priv skip: Vec<u64> // the numbers of the questions at which Go stops, sorted
+    priv next_skip: u64 = 0
+    priv lines: u64 = 0
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv types: core.IdMap // from a type to one more than its number
+    priv type_count: u32 = 0
+    priv queue: Vec<QueuedType> = []
+    priv symbols: core.IdMap
+    priv known_symbols: u32 = 0
+    priv asked: core.IdMap
+    priv key: str = "" // of the question that is being answered
+    priv found: u32 = 0 // how many types this question put into the queue
+    priv depth: u32 = 0
+    priv counts: bool // adds to each answer how many types, signatures and instantiations there are then
+}
+
+priv struct QueuedType {
+    priv t: checker.TypeId
+    priv path: str
+    priv depth: u32
+}
+
+/// Asks a fresh checker. Returns the answers, one to a line, and how many there are.
+priv fn ask_all(p: checker.Program, files: [ast.NodeId], order: Order, move skip: Vec<u64>, counts: bool, range: ast.IdRange) -> (Vec<u8>, u64) needs { std.os.Libc } {
+    if skip.len() > 0 && skip[0] == 0 { return (std.bytes.of_str("-\n"), 1) } // no checker
+    let c = checker.Checker.new(p, range)
+    let o = Oracle { c, skip, types: core.IdMap.new(), symbols: core.IdMap.new(), asked: core.IdMap.new(), counts }
+    if o.begin("new") {
+        o.out.push_str(" ${o.c.type_count} ${o.c.symbol_count} ${o.c.signature_count}")
+        o.end()
+    }
+    if o.begin("globals") {
+        o.int(o.c.at(p).table_len(o.c.globals))
+        let (c, types): (view checker.Checker, Vec<checker.TypeId>) = (o.c, [])
+        types.append_copy([c.global_array_type, c.global_object_type, c.global_function_type, c.global_string_type, c.global_reg_exp_type, c.any_array_type, c.auto_array_type, c.global_this_type])
+        o.type_list(types)
+        o.end()
+    }
+    for i in 0..files.len() {
+        match order {
+            .Source => o.file(p, i, files[i], .{ types: true, symbols: true })
+            .Backwards => o.file(p, i, files[files.len() - 1 - i], .{ types: true, symbols: true })
+            .TypesFirst => {
+                o.file(p, i, files[i], .{ types: true })
+                o.file(p, i, files[i], .{ symbols: true })
+            }
+        }
+    }
+    let i: u64 = 0
+    while i < o.queue.len() && i < TYPES {
+        let QueuedType { t, path, depth } = o.queue[i].clone()
+        o.depth = depth
+        o.describe(p, t, path)
+        i += 1
+    }
+    o.c.suggest_import_extensions(p)
+    o.diagnostics()
+    (o.out.into_vec(), o.lines)
+}
+
+/// Starts the line of a question, unless it is one that is left out.
+pub fn Oracle.begin(mut o: Oracle, key: str) -> bool {
+    if o.next_skip < o.skip.len() && o.skip[o.next_skip] == o.lines {
+        o.next_skip += 1
+        o.lines += 1
+        o.out.push_str("-\n")
+        return false
+    }
+    o.key = key.clone()
+    o.found = 0
+    o.c.instantiation_count = 0
+    o.out.push_str(key)
+    true
+}
+
+pub fn Oracle.end(mut o: Oracle) {
+    if o.counts { o.out.push_str("\t${o.c.type_count} ${o.c.signature_count} ${o.c.total_instantiation_count}") }
+    o.out.push_byte('\n')
+    o.lines += 1
+}
+
+// Every part of an answer starts with a space, except after a bracket.
+pub fn Oracle.space(mut o: Oracle) {
+    let last = o.out.view_of().last()
+    if last != .Some('[') && last != .Some('(') { o.out.push_byte(' ') }
+}
+
+pub fn Oracle.word(mut o: Oracle, text: str) {
+    o.space()
+    o.out.push_str(text)
+}
+
+pub fn Oracle.int(mut o: Oracle, n: u32) {
+    o.space()
+    o.out.push_u64(n.to_u64())
+}
+
+pub fn Oracle.bool(mut o: Oracle, b: bool) { o.word(if b { "true" } else { "false" }) }
+
+/// What isn't a printable ASCII character is written as the numbers of its bytes.
+pub fn Oracle.quote(mut o: Oracle, text: [u8]) {
+    o.word("\"")
+    for b in text {
+        if b < ' ' || b > '~' || b == '"' || b == '\\' {
+            o.out.push_str("\\x")
+            o.out.push_hex(b.to_u64(), 2, .Lower)
+        } else { o.out.push_byte(b) }
+    }
+    o.out.push_byte('"')
+}
+
+/// Leaves out the ids that are in the names of some symbols. Go counts the ones of all checkers together.
+pub fn Oracle.symbol_name(mut o: Oracle, name: [u8]) {
+    if name.is_empty() || name[0] != ast.INTERNAL_SYMBOL_NAME_PREFIX { return o.quote(name) }
+    let rest = name[1..]
+    let text: Vec<u8> = []
+    if rest.starts_with("#") {
+        let digits = digits_at(rest, 1)
+        if digits > 0 && 1 + digits < rest.len() && rest[1 + digits] == '@' {
+            text.push('#')
+            rest = rest[1 + digits..]
+        }
+    }
+    let end = rest.len()
+    while end > 0 && rest[end - 1] >= '0' && rest[end - 1] <= '9' { end -= 1 }
+    if end > 0 && end < rest.len() && rest[end - 1] == '@' { rest = rest[0..end] }
+    text.push_bytes(rest)
+    o.word("internal")
+    o.quote(text)
+}
+
+priv fn digits_at(text: [u8], from: u64) -> u64 {
+    let end = from
+    while end < text.len() && text[end] >= '0' && text[end] <= '9' { end += 1 }
+    end - from
+}
+
+/// The number of a type. The first time the type is put into the queue of types to describe.
+pub fn Oracle.type_number(mut o: Oracle, t: Option<checker.TypeId>) {
+    let .Some(type_id) = t else { return o.word("nil") }
+    let number = o.types.get(type_id.ix)
+    if number == 0 {
+        o.type_count += 1
+        number = o.type_count
+        o.types.set(type_id.ix, number)
+        if o.depth < DEPTH {
+            o.queue.push(QueuedType { t: type_id, path: "t${o.key}:${o.found}", depth: o.depth + 1 })
+            o.found += 1
+        }
+        o.word("+t")
+    } else { o.word("t") }
+    o.out.push_u64(number.to_u64() - 1)
+}
+
+priv fn Oracle.type_list(mut o: Oracle, types: [checker.TypeId]) {
+    o.word("[")
+    for t in types { o.type_number(.Some(t)) }
+    o.out.push_byte(']')
+}
+
+pub fn Oracle.list(mut o: Oracle, types: checker.Types) { o.type_list(types.to_vec(o.c)) }
+
+/// The number of a symbol, and what it is the first time.
+pub fn Oracle.symbol_number(mut o: Oracle, p: checker.Program, s: ast.SymbolId) {
+    if s == ast.SymbolId.NONE { return o.word("nil") }
+    let number = o.symbols.get(s.ix)
+    o.word("s")
+    if number != 0 { return o.out.push_u64(number.to_u64() - 1) }
+    o.known_symbols += 1
+    o.symbols.set(s.ix, o.known_symbols)
+    o.out.push_u64(o.known_symbols.to_u64() - 1)
+    o.out.push_byte('(')
+    let a = o.c.at(p)
+    let (name, flags, check_flags, parent) = (a.bytes(a.symbol_name(s)).to_vec(), a.symbol_flags(s), a.symbol_check_flags(s), a.symbol_parent(s))
+    let (declarations, value_declaration) = (a.view_nodes(a.declarations(s)).to_vec(), a.value_declaration(s))
+    o.symbol_name(name)
+    o.int(flags)
+    o.int(check_flags)
+    o.nodes(p, [ast.NodeId { ix } for ix in declarations])
+    o.node(p, value_declaration)
+    o.symbol_number(p, parent)
+    o.out.push_byte(')')
+}
+
+pub fn Oracle.symbol_list(mut o: Oracle, p: checker.Program, symbols: [ast.SymbolId], limit: u32) {
+    o.int(symbols.len().to_u32())
+    o.out.push_byte('[')
+    for i in 0..std.num.min(symbols.len(), limit.to_u64()) { o.symbol_number(p, symbols[i]) }
+    o.out.push_byte(']')
+}
+
+pub fn Oracle.node(mut o: Oracle, p: checker.Program, node: Option<ast.NodeId>) {
+    let .Some(n) = node else { return o.word("nil") }
+    let a = o.c.at(p)
+    let (loc, kind) = (a.loc(n), a.kind(n).to_u32())
+    let .Some(root) = a.get_source_file_of_node(n) else {
+        o.word("?:")
+        return o.out.push_u64(kind.to_u64())
+    }
+    o.int(o.c.file_index_map.get(root.ix) - 1)
+    for part in [loc.pos, loc.end, kind] {
+        o.out.push_byte(':')
+        if part == core.NO_POS { o.out.push_str("-1") } else { o.out.push_u64(part.to_u64()) }
+    }
+}
+
+priv fn Oracle.nodes(mut o: Oracle, p: checker.Program, nodes: [ast.NodeId]) {
+    o.word("[")
+    for n in nodes { o.node(p, .Some(n)) }
+    o.out.push_byte(']')
+}
+
+priv fn Oracle.signature(mut o: Oracle, p: checker.Program, signature: Option<checker.SignatureId>) {
+    let .Some(s) = signature else { return o.word("nil") }
+    o.word("sig(")
+    o.int(o.c.signature_flags(s))
+    o.int(o.c.min_argument_count(s))
+    if o.c.resolved_min_argument_count(s) is .Some(count) { o.int(count) } else { o.word("-1") }
+    o.node(p, o.c.signature_declaration(s))
+    o.list(o.c.signature_type_parameters(s))
+    o.symbol_number(p, o.c.this_parameter(s))
+    o.symbol_list(p, o.c.parameters(s).to_vec(o.c), PROPERTIES)
+    o.word(if o.c.signature_target(s).is_some() { "target)" } else { "-)" })
+}
+
+pub fn Oracle.signatures(mut o: Oracle, p: checker.Program, list: checker.Signatures) {
+    o.int(list.count)
+    o.out.push_byte('[')
+    for i in 0..std.num.min(list.count, SIGNATURES) { o.signature(p, .Some(list.at(o.c, i))) }
+    o.out.push_byte(']')
+}
+
+pub fn Oracle.index_infos(mut o: Oracle, p: checker.Program, list: checker.IndexInfos) {
+    o.word("[")
+    for i in 0..list.count {
+        let id = list.at(o.c, i)
+        let info = o.c.index_info(id)
+        o.word("(")
+        o.type_number(.Some(info.key_type))
+        o.type_number(.Some(info.value_type))
+        o.bool(info.is_readonly)
+        o.node(p, info.declaration)
+        o.int(o.c.index_components(id).len().to_u32())
+        o.out.push_byte(')')
+    }
+    o.out.push_byte(']')
+}
+
+pub fn Oracle.predicate(mut o: Oracle, p: checker.Program, id: Option<checker.PredicateId>) {
+    let .Some(known) = id else { return o.word("nil") }
+    let predicate = o.c.predicate(known)
+    o.int(predicate.kind.tag().to_u32())
+    if predicate.parameter_index is .Some(i) { o.int(i) } else { o.word("-1") }
+    let name = o.c.at(p).bytes(predicate.parameter_name).to_vec()
+    o.quote(name)
+    o.type_number(predicate.type_id)
+}
+
+/// What `file` asks about.
+@derive(Copy)
+priv struct About {
+    priv types: bool = false
+    priv symbols: bool = false
+}
+
+priv fn Oracle.file(mut o: Oracle, p: checker.Program, index: u64, root: ast.NodeId, about: About) {
+    o.depth = 0
+    let prefix = "f$index."
+    let module = p.files.as_ast().symbol(root)
+    if about.symbols && module != ast.SymbolId.NONE { o.symbol(p, "${prefix}module", module) }
+    let (count, pairs): (u32, u32) = (0, 0)
+    let last: Option<checker.TypeId> = .None
+    // A stack, since a tree can be deep.
+    let stack = p.files.as_ast().children_of(root)
+    stack.reverse()
+    while stack.len() > 0 {
+        let n = stack.pop() ?? return
+        count += 1
+        let key = "$prefix$count"
+        let a = p.files.as_ast()
+        if about.symbols {
+            let s = a.symbol(n)
+            if s != ast.SymbolId.NONE && a.is_declaration(n) { o.symbol(p, key, s) }
+            if a.is_function_like(n) { o.function(p, key, n) }
+        }
+        if about.types && a.is_part_of_type_node(n) {
+            let found: Option<checker.TypeId> = .None
+            if o.begin("$key.type") {
+                let t = o.c.get_type_from_type_node(p, n)
+                o.node(p, .Some(n))
+                o.type_number(.Some(t))
+                o.end()
+                found = .Some(t)
+            }
+            if found is .Some(t) {
+                if last is .Some(before) && t != before && pairs < PAIRS {
+                    pairs += 1
+                    o.pair(p, key, before, t)
+                }
+                last = found
+            }
+        }
+        let children = a.children_of(n)
+        children.reverse()
+        stack.append_copy(children)
+    }
+}
+
+priv fn Oracle.function(mut o: Oracle, p: checker.Program, key: str, n: ast.NodeId) {
+    if o.begin("$key.signature") {
+        let s = o.c.get_signature_from_declaration(p, n)
+        o.signature(p, .Some(s))
+        o.end()
+    }
+    if o.begin("$key.return") {
+        let s = o.c.get_signature_from_declaration(p, n)
+        let t = o.c.get_return_type_of_signature(p, s)
+        o.type_number(.Some(t))
+        o.end()
+    }
+    if o.begin("$key.predicate") {
+        let s = o.c.get_signature_from_declaration(p, n)
+        let predicate = o.c.get_type_predicate_of_signature(p, s)
+        o.predicate(p, predicate)
+        o.end()
+    }
+}
+
+priv fn Oracle.pair(mut o: Oracle, p: checker.Program, key: str, a: checker.TypeId, b: checker.TypeId) {
+    if o.begin("$key.union") {
+        let t = o.c.get_union_type(p, [a, b])
+        o.type_number(.Some(t))
+        o.end()
+    }
+    if o.begin("$key.intersection") {
+        let t = o.c.get_intersection_type(p, [a, b])
+        o.type_number(.Some(t))
+        o.end()
+    }
+    if o.begin("$key.access") {
+        let t = o.c.get_indexed_access_type_or_undefined(p, a, b, 0, .None, checker.AliasId.NONE)
+        o.type_number(t)
+        o.end()
+    }
+}
+
+priv fn Oracle.symbol(mut o: Oracle, p: checker.Program, key: str, given: ast.SymbolId) {
+    if o.asked.get(given.ix) != 0 { return }
+    o.asked.set(given.ix, 1)
+    if o.begin("$key.symbol") {
+        o.symbol_number(p, given)
+        o.symbol_number(p, o.c.get_merged_symbol(p, given))
+        o.symbol_number(p, o.c.get_export_symbol_of_value_symbol_if_exported(p, given))
+        o.end()
+    }
+    let s = o.c.get_merged_symbol(p, given)
+    let flags = o.c.at(p).symbol_flags(s)
+    if flags & ast.SymbolFlags.Alias != 0 {
+        if o.begin("$key.alias") {
+            let target = o.c.resolve_alias(p, s)
+            o.symbol_number(p, target)
+            o.end()
+        }
+        if o.begin("$key.typeOnly") {
+            let n = o.c.get_type_only_alias_declaration(p, s)
+            o.node(p, n)
+            o.end()
+        }
+    }
+    if flags & ast.SymbolFlags.Type != 0 && o.begin("$key.declared") {
+        let t = o.c.get_declared_type_of_symbol(p, s)
+        o.type_number(.Some(t))
+        o.end()
+    }
+    if flags & (ast.SymbolFlags.Value | ast.SymbolFlags.Alias) != 0 && o.begin("$key.typeOf") {
+        let t = o.c.get_type_of_symbol(p, s)
+        o.type_number(.Some(t))
+        o.end()
+    }
+    if flags & ast.SymbolFlags.Accessor != 0 && o.begin("$key.write") {
+        let t = o.c.get_write_type_of_symbol(p, s)
+        o.type_number(.Some(t))
+        o.end()
+    }
+    if flags & (ast.SymbolFlags.Module | ast.SymbolFlags.Class | ast.SymbolFlags.Enum) != 0 && o.begin("$key.exports") {
+        let table = o.c.get_exports_of_symbol(p, s)
+        o.table(p, table)
+        o.end()
+    }
+    if flags & (ast.SymbolFlags.Class | ast.SymbolFlags.Interface | ast.SymbolFlags.TypeLiteral) != 0 && o.begin("$key.members") {
+        let table = o.c.get_members_of_symbol(p, s)
+        o.table(p, table)
+        o.end()
+    }
+}
+
+priv fn Oracle.table(mut o: Oracle, p: checker.Program, table: ast.TableId) {
+    let a = o.c.at(p)
+    let symbols = [a.table_symbol(table, i) for i in 0..a.table_len(table)]
+    o.symbol_list(p, symbols, 2 * PROPERTIES)
+}
+
+priv fn Oracle.diagnostics(mut o: Oracle) {
+    for d in o.c.diagnostics.sorted() { o.diagnostic("diagnostic", d) }
+    for d in o.c.suggestion_diagnostics.sorted() { o.diagnostic("suggestion", d) }
+    o.out.push_str("types ${o.c.type_count} signatures ${o.c.signature_count} instantiations ${o.c.total_instantiation_count} deferred ${o.c.deferred_diagnostics.len()}")
+    o.end()
+}
+
+priv fn Oracle.diagnostic(mut o: Oracle, name: str, d: ast.FileDiagnostic) {
+    o.out.push_str(name)
+    o.quote(d.file)
+    for position in [d.loc.pos, d.loc.end] { if position == core.NO_POS { o.word("-1") } else { o.int(position) } }
+    o.out.push_str(" ${d.code()}")
+    o.quote(d.text())
+    o.end()
+    for chain in d.message_chain { o.diagnostic("$name chain", chain) }
+    for related in d.related_information { o.diagnostic("$name related", related) }
+}

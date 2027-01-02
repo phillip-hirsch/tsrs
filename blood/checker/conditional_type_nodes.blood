@@ -1,0 +1,144 @@
+/// Types of conditional type nodes, and the constraints that the branches of them give to the types inside (Go
+/// `checker.go`).
+namespace checker
+
+pub fn Checker.get_type_from_conditional_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    let check_type = c.get_type_from_type_node(p, c.at(p).conditional_type_node_check_type(node))
+    let alias = c.get_alias_for_type_node(p, node)
+    let outer_type_parameters = c.get_outer_type_parameters(p, .Some(node), true)
+    if c.alias_type_arguments(alias).count == 0 { outer_type_parameters = c.filter_possibly_referenced(p, outer_type_parameters, [node]) }
+    let extends_type = c.get_type_from_type_node(p, c.at(p).conditional_type_node_extends_type(node))
+    let infer_type_parameters = c.get_infer_type_parameters(p, node)
+    let root = c.new_conditional_root(.{
+        node,
+        check_type,
+        extends_type,
+        is_distributive: c.flags(check_type) & TypeFlags.TypeParameter != 0,
+        infer_type_parameters,
+        outer_type_parameters,
+        alias,
+    })
+    let t = c.get_conditional_type(p, root, MapperId.NONE, false, AliasId.NONE)
+    c.set_resolved_type_of_node(node, t)
+    // The identity instantiation isn't the declared type itself when the type is declared in a
+    // distributive context, as instantiation maps distributed type parameters back to their
+    // non-distributed form.
+    if outer_type_parameters.count != 0 && !c.is_in_distributive_context(p, node, ast.SymbolId.NONE) {
+        let parameters = c.run(outer_type_parameters.start, outer_type_parameters.count)
+        c.cache.set(instantiation_key(root.ix, parameters, ast.SymbolId.NONE, [], false), t.ix)
+    }
+    t
+}
+
+pub fn Checker.get_true_type_from_conditional_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if c.resolved_true_type(t) is .Some(known) { return known }
+    let declared = c.get_type_from_type_node(p, c.at(p).conditional_type_node_true_type(c.root_node(c.root(t))))
+    let result = c.instantiate_type(p, declared, c.mapper(t))
+    c.set_resolved_true_type(t, result)
+    result
+}
+
+pub fn Checker.get_false_type_from_conditional_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if c.resolved_false_type(t) is .Some(known) { return known }
+    let declared = c.get_type_from_type_node(p, c.at(p).conditional_type_node_false_type(c.root_node(c.root(t))))
+    let result = c.instantiate_type(p, declared, c.mapper(t))
+    c.set_resolved_false_type(t, result)
+    result
+}
+
+pub fn Checker.get_inferred_true_type_from_conditional_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if c.resolved_inferred_true_type(t) is .Some(known) { return known }
+    let mapper = c.combined_mapper(t)
+    let result = if mapper != MapperId.NONE {
+        let declared = c.get_type_from_type_node(p, c.at(p).conditional_type_node_true_type(c.root_node(c.root(t))))
+        c.instantiate_type(p, declared, mapper)
+    } else { c.get_true_type_from_conditional_type(p, t) }
+    c.set_resolved_inferred_true_type(t, result)
+    result
+}
+
+// What is known about a type in the true branch
+
+/// The type `t` of `node` with what the conditional types around the node say about it: in the true branch of
+/// `T extends U`, `T` is `T & U`.
+pub fn Checker.get_conditional_flow_type_of_type(mut c: Checker, p: Program, t: TypeId, node: ast.NodeId) -> TypeId {
+    let from = c.scratch.len()
+    let covariant = true
+    let (below, at) = (node, c.at(p).up(node))
+    loop {
+        let climbed = c.at(p).climb(at, MAY_CONSTRAIN)
+        if climbed.below != ast.NodeId.NONE { below = climbed.below }
+        let parent = climbed.node
+        match climbed.kind {
+            // only consider variance flipped by parameter locations - `keyof` types would usually be considered variance inverting, but
+            // often get used in indexed accesses where they behave sortof invariantly, but our checking is lax
+            .Parameter => { covariant = !covariant }
+            // Always substitute on type parameters, regardless of variance, since even
+            // in contravariant positions, they may rely on substituted constraints to be valid
+            .ConditionalType => {
+                let a = c.at(p)
+                if (covariant || c.flags(t) & TypeFlags.TypeVariable != 0) && below == a.conditional_type_node_true_type(parent) {
+                    let (check_node, extends_node) = (a.conditional_type_node_check_type(parent), a.conditional_type_node_extends_type(parent))
+                    if c.get_implied_constraint(p, t, check_node, extends_node) is .Some(constraint) { c.push_type(constraint) }
+                }
+            }
+            .MappedType => if c.flags(t) & TypeFlags.TypeParameter != 0 && c.is_array_index_of_mapped_type(p, t, parent, below) {
+                let (number_type, numeric_string_type) = (c.number_type, c.numeric_string_type)
+                let constraint = c.get_union_type(p, [number_type, numeric_string_type])
+                c.push_type(constraint)
+            }
+            _ => break
+        }
+        below = parent
+        at = climbed.parent
+    }
+    if c.scratch.len() == from { return t }
+    let constraint = c.intersection_of_stack(p, from, IntersectionFlags.None, AliasId.NONE)
+    c.get_substitution_type(t, constraint)
+}
+
+/// The nodes that say something about the types in them, and the ones that end the search. A block is no end, because
+/// every node below it is in a statement.
+priv const MAY_CONSTRAIN: [u8; 512] = ast.kind_table(0u8, { kind =>
+    match kind {
+        .Parameter | .ConditionalType | .MappedType | .JSDoc | .Unknown => 1
+        _ => if ast.is_statement_kind_but_not_declaration_kind(kind) || ast.is_declaration_statement_kind(kind) { 1 } else { 0 }
+    }
+})
+
+/// Whether `t` is the type parameter of the homomorphic mapped type node `mapped_node` over an array or tuple type, and
+/// `node` the type of its members.
+priv fn Checker.is_array_index_of_mapped_type(mut c: Checker, p: Program, t: TypeId, mapped_node: ast.NodeId, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    if a.mapped_type_node_name_type(mapped_node).is_some() || a.mapped_type_node_type(mapped_node) != .Some(node) { return false }
+    let mapped_type = c.get_type_from_type_node(p, mapped_node)
+    let parameter = c.get_type_parameter_from_mapped_type(p, mapped_type)
+    if parameter != c.get_actual_type_variable(p, t) { return false }
+    let .Some(type_variable) = c.get_homomorphic_type_variable(p, mapped_type) else { return false }
+    let .Some(constraint) = c.get_constraint_of_type_parameter(p, type_variable) else { return false }
+    c.every_type(constraint) { mut c, u => c.is_array_or_tuple_type(u) }
+}
+
+/// What `check_node extends extends_node` says about `t`, if it is about `t`.
+priv fn Checker.get_implied_constraint(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    check_node: ast.NodeId,
+    extends_node: ast.NodeId,
+) -> Option<TypeId> {
+    let (check, extends) = (check_node, extends_node)
+    while c.is_unary_tuple_type_node(p, check) && c.is_unary_tuple_type_node(p, extends) {
+        let a = c.at(p)
+        check = a.at(a.nodes_of(a.tuple_type_node_elements(check)), 0)
+        extends = a.at(a.nodes_of(a.tuple_type_node_elements(extends)), 0)
+    }
+    let check_type = c.get_type_from_type_node(p, check)
+    if c.get_actual_type_variable(p, check_type) != c.get_actual_type_variable(p, t) { return .None }
+    .Some(c.get_type_from_type_node(p, extends))
+}
+
+pub fn Checker.is_unary_tuple_type_node(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.is_tuple_type_node(node) && a.nodes_of(a.tuple_type_node_elements(node)).count == 1
+}

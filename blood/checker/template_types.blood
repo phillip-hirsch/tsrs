@@ -1,0 +1,237 @@
+/// Template literal types and the string mappings `Uppercase<T>` to `Uncapitalize<T>` (Go checker.go, from
+/// `getTemplateLiteralType` to `getStringMappingTypeForGenericType`).
+namespace checker
+
+// Limits on the size of a template literal type. Recursive instantiations such as `Recur<any, `${S}_${S}`>` double the
+// text (or the number of placeholders) on every iteration and exhaust memory long before the tail recursion limit of
+// conditional types is reached.
+priv const MOST_TEMPLATE_BYTES: u64 = 50_000_000
+priv const MOST_TEMPLATE_SPANS: u64 = 100_000
+
+/// A template literal type under construction.
+priv struct TemplateSpans {
+    priv texts: Vec<ast.NameId> = []
+    priv types: Vec<TypeId> = []
+    priv text: Vec<u8> = [] // what comes after the last of `types`
+    priv length: u64 = 0 // of all `texts`
+    priv is_too_large: bool = false
+}
+
+pub fn Checker.get_template_literal_type(mut c: Checker, p: Program, texts: [ast.NameId], types: [TypeId]) -> TypeId {
+    for i in 0..types.len() {
+        if c.flags(types[i]) & (TypeFlags.Never | TypeFlags.Union) == 0 { continue }
+        if !c.check_cross_product_union(p, types) { return c.error_type }
+        let replaced = types.to_vec()
+        if c.join_literals(p, texts[..i + 1], types[..i]) is .Some(before) && c.join_literals(p, texts[i + 1..], types[i + 1..]) is .Some(after) {
+            // The texts around this type are the same for each type of the union.
+            let text = before
+            let length = text.len()
+            return c.map_type(p, types[i]) { mut c, t =>
+                text.truncate(length)
+                if c.flags(t) & TEXT_TYPES != 0 {
+                    c.push_template_string(p, t, mut text)
+                    text.push_bytes(after)
+                    if text.len() <= MOST_TEMPLATE_BYTES && !stringutil.may_have_surrogates(text) { return c.string_literal_type_of(p, text) }
+                }
+                replaced[i] = t
+                c.get_template_literal_type(p, texts, replaced)
+            }
+        }
+        return c.map_type(p, types[i]) { mut c, t =>
+            replaced[i] = t
+            c.get_template_literal_type(p, texts, replaced)
+        }
+    }
+    if types.any({ t => t == c.wildcard_type }) { return c.wildcard_type }
+    let spans = std.mem.replace(mut c.template_spans, TemplateSpans {})
+    spans.clear()
+    let t = c.template_type_of_spans(p, mut spans, texts, types)
+    c.template_spans = spans
+    t
+}
+
+/// The types that add only text to a template literal type.
+priv const TEXT_TYPES: u32 = TypeFlags.Literal | TypeFlags.Null | TypeFlags.Undefined
+
+/// The texts with the types between them as one text, if all of the types are such ones and it is not too long.
+priv fn Checker.join_literals(c: Checker, p: Program, texts: [ast.NameId], types: [TypeId]) -> Option<Vec<u8>> {
+    for t in types { if c.flags(t) & TEXT_TYPES == 0 || c.flags(t) & TypeFlags.Union != 0 { return .None } }
+    let out = c.at(p).bytes(texts[0]).to_vec()
+    for i in 0..types.len() {
+        c.push_template_string(p, types[i], mut out)
+        out.push_bytes(c.at(p).bytes(texts[i + 1]))
+        if out.len() > MOST_TEMPLATE_BYTES { return .None }
+    }
+    .Some(out)
+}
+
+priv fn TemplateSpans.clear(mut s: TemplateSpans) {
+    s.texts.clear()
+    s.types.clear()
+    s.text.clear()
+    s.length = 0
+    s.is_too_large = false
+}
+
+/// The rest of `get_template_literal_type` for types that aren't unions.
+priv fn Checker.template_type_of_spans(mut c: Checker, p: Program, mut spans: TemplateSpans, texts: [ast.NameId], types: [TypeId]) -> TypeId {
+    spans.text.push_bytes(c.at(p).bytes(texts[0]))
+    if !c.add_template_spans(p, mut spans, texts, types) {
+        if !spans.is_too_large { return c.string_type }
+        let node = c.current_node
+        let _ = c.error(p, node, diagnostics.TYPE_INSTANTIATION_IS_EXCESSIVELY_DEEP_AND_POSSIBLY_INFINITE, [])
+        return c.error_type
+    }
+    if spans.types.is_empty() {
+        stringutil.combine_surrogate_pairs(mut spans.text)
+        return c.string_literal_type_of(p, spans.text)
+    }
+    spans.texts.push(c.take_template_text(mut spans).id)
+    if spans.texts.view_of().all({ id => c.at(p).bytes(id).is_empty() }) {
+        if spans.types.view_of().all({ t => c.flags(t) & TypeFlags.String != 0 }) { return c.string_type }
+        // Normalize `${Mapping<xxx>}` into Mapping<xxx>
+        if spans.types.len() == 1 && c.is_pattern_literal_type(spans.types[0]) { return spans.types[0] }
+    }
+    let key = CacheKey.of(.TemplateLiteral).with_types(spans.types)
+    for id in spans.texts { key = key.with_bytes(c.at(p).bytes(id)) }
+    if c.cached_type(key) is .Some(known) { return known }
+    let t = c.new_template_literal_type(spans.texts, spans.types)
+    c.cache.set(key, t.ix)
+    t
+}
+
+/// Go `addSpans`. Returns false if the result is no template literal type.
+priv fn Checker.add_template_spans(mut c: Checker, p: Program, mut s: TemplateSpans, texts: [ast.NameId], types: [TypeId]) -> bool {
+    for i in 0..types.len() {
+        let t = types[i]
+        let flags = c.flags(t)
+        if flags & TEXT_TYPES != 0 {
+            c.push_template_string(p, t, mut s.text)
+        } else if flags & TypeFlags.TemplateLiteral != 0 {
+            let inner_texts = c.texts(t).to_vec(c)
+            let inner_types = c.types(t).to_vec(c)
+            s.text.push_bytes(c.at(p).bytes(inner_texts[0]))
+            if !c.add_template_spans(p, mut s, inner_texts, inner_types) { return false }
+        } else if c.is_generic_index_type(p, t) || c.is_pattern_literal_placeholder_type(t) {
+            s.types.push(t)
+            s.length += s.text.len()
+            s.texts.push(c.take_template_text(mut s).id)
+        } else { return false }
+        s.text.push_bytes(c.at(p).bytes(texts[i + 1]))
+        if s.length + s.text.len() > MOST_TEMPLATE_BYTES || s.types.len() > MOST_TEMPLATE_SPANS {
+            s.is_too_large = true
+            return false
+        }
+    }
+    true
+}
+
+priv fn Checker.take_template_text(mut c: Checker, mut s: TemplateSpans) -> ast.Name {
+    stringutil.combine_surrogate_pairs(mut s.text)
+    let name = c.intern(s.text)
+    s.text.clear()
+    name
+}
+
+/// Go `getTemplateStringForType`, added to `out`.
+priv fn Checker.push_template_string(c: Checker, p: Program, t: TypeId, mut out: Vec<u8>) {
+    if c.flags(t) & TypeFlags.Nullable != 0 { return out.push_bytes(c.at(p).bytes(c.type_name(t))) }
+    match c.literal_value(t) {
+        .String(name) => out.push_bytes(c.at(p).bytes(name.id))
+        .Number(number) => out.push_bytes(jsnum.spell(number).bytes())
+        .BigInt(place) => c.big_ints[place.to_u64()].push_to(mut out)
+        .Boolean(b) => out.push_bytes(if b { "true" } else { "false" })
+        .Computed => {}
+    }
+}
+
+pub fn Checker.get_string_mapping_type(mut c: Checker, p: Program, symbol: ast.SymbolId, t: TypeId) -> TypeId {
+    let flags = c.flags(t)
+    if flags & (TypeFlags.Union | TypeFlags.Never) != 0 {
+        return c.map_type(p, t) { mut c, s => c.get_string_mapping_type(p, symbol, s) }
+    }
+    if flags & TypeFlags.StringLiteral != 0 {
+        let .Some(mapped) = c.map_string(p, symbol, c.string_value(t)) else { return c.get_string_literal_type(p, c.string_name(t)) }
+        return c.string_literal_type_of(p, mapped)
+    }
+    if flags & TypeFlags.TemplateLiteral != 0 {
+        let (texts, types) = c.apply_template_string_mapping(p, symbol, c.texts(t).to_vec(c), c.types(t).to_vec(c))
+        return c.get_template_literal_type(p, texts, types)
+    }
+    if flags & TypeFlags.StringMapping != 0 && symbol == c.type_symbol(t) { return t }
+    if flags & (TypeFlags.Any | TypeFlags.String | TypeFlags.StringMapping) != 0 || c.is_generic_index_type(p, t) {
+        return c.get_string_mapping_type_for_generic_type(symbol, t)
+    }
+    if c.is_pattern_literal_placeholder_type(t) {
+        let template = c.get_template_literal_type(p, [ast.NameId.EMPTY, ast.NameId.EMPTY], [t])
+        return c.get_string_mapping_type_for_generic_type(symbol, template)
+    }
+    t
+}
+
+priv fn Checker.intrinsic_type_kind(c: Checker, p: Program, symbol: ast.SymbolId) -> IntrinsicTypeKind {
+    let a = c.at(p)
+    let name = a.symbol_name(symbol)
+    if a.text_is(name, "Uppercase") { return .Uppercase }
+    if a.text_is(name, "Lowercase") { return .Lowercase }
+    if a.text_is(name, "Capitalize") { return .Capitalize }
+    if a.text_is(name, "Uncapitalize") { return .Uncapitalize }
+    if a.text_is(name, "NoInfer") { .NoInfer } else { .Unknown }
+}
+
+/// Go `applyStringMapping` for a name.
+priv fn Checker.map_name(mut c: Checker, p: Program, symbol: ast.SymbolId, text: ast.NameId) -> ast.NameId {
+    let .Some(mapped) = c.map_string(p, symbol, text) else { return text }
+    c.intern(mapped).id
+}
+
+/// Go `applyStringMapping`, or nothing if the text stays.
+priv fn Checker.map_string(c: Checker, p: Program, symbol: ast.SymbolId, text: ast.NameId) -> Option<Vec<u8>> {
+    let bytes = c.at(p).bytes(text)
+    let (_, first) = stringutil.decode_js_string_rune(bytes)
+    .Some(match c.intrinsic_type_kind(p, symbol) {
+        .Uppercase => stringutil.to_upper_js(bytes)
+        .Lowercase => stringutil.to_lower_js(bytes)
+        .Capitalize => {
+            let out = stringutil.to_upper_js(bytes[..first])
+            out.push_bytes(bytes[first..])
+            out
+        }
+        .Uncapitalize => {
+            let out = stringutil.to_lower_js(bytes[..first])
+            out.push_bytes(bytes[first..])
+            out
+        }
+        .NoInfer | .Unknown => return .None
+    })
+}
+
+priv fn Checker.apply_template_string_mapping(
+    mut c: Checker,
+    p: Program,
+    symbol: ast.SymbolId,
+    move texts: Vec<ast.NameId>,
+    move types: Vec<TypeId>,
+) -> (Vec<ast.NameId>, Vec<TypeId>) {
+    match c.intrinsic_type_kind(p, symbol) {
+        .Uppercase | .Lowercase => {
+            for i in 0..texts.len() { texts[i] = c.map_name(p, symbol, texts[i]) }
+            for i in 0..types.len() { types[i] = c.get_string_mapping_type(p, symbol, types[i]) }
+        }
+        .Capitalize | .Uncapitalize => {
+            if c.at(p).bytes(texts[0]).is_empty() {
+                types[0] = c.get_string_mapping_type(p, symbol, types[0])
+            } else { texts[0] = c.map_name(p, symbol, texts[0]) }
+        }
+        .NoInfer | .Unknown => {}
+    }
+    (texts, types)
+}
+
+priv fn Checker.get_string_mapping_type_for_generic_type(mut c: Checker, symbol: ast.SymbolId, t: TypeId) -> TypeId {
+    let key = CacheKey.of(.StringMapping).with(symbol.ix, t.ix)
+    if c.cached_type(key) is .Some(known) { return known }
+    let mapping = c.new_string_mapping_type(symbol, t)
+    c.cache.set(key, mapping.ix)
+    mapping
+}

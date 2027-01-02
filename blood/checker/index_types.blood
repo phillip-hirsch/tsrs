@@ -1,0 +1,332 @@
+/// Types of the form `keyof T`, and `NoInfer` (Go checker.go, from `getIndexType` to `getIndexTypeForMappedType`).
+namespace checker
+
+pub fn Checker.get_index_type(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+) -> TypeId {
+    c.get_index_type_ex(p, t, IndexFlags.None)
+}
+
+pub fn Checker.get_index_type_ex(mut c: Checker, p: Program, original: TypeId, index_flags: u32) -> TypeId {
+    let t = c.get_reduced_type(p, original)
+    if c.is_no_infer_type(t) { return c.get_no_infer_type(p, c.get_index_type_ex(p, c.base_type(t), index_flags)) }
+    if c.should_defer_index_type(p, t, index_flags) { return c.get_index_type_for_generic_type(t, index_flags) }
+    let flags = c.flags(t)
+    if flags & TypeFlags.UnionOrIntersection != 0 {
+        let from = c.scratch.len()
+        let types = c.types(t)
+        for i in 0..types.count {
+            let index_type = c.get_index_type_ex(p, types.at(c, i), index_flags)
+            c.push_type(index_type)
+        }
+        if flags & TypeFlags.Union != 0 {
+            return c.intersection_of_stack(p, from, IntersectionFlags.None, AliasId.NONE)
+        }
+        return c.union_of_stack(p, from, .Literal, AliasId.NONE, .None)
+    }
+    if c.object_flags(t) & ObjectFlags.Mapped != 0 { return c.get_index_type_for_mapped_type(p, t, index_flags) }
+    if t == c.wildcard_type { return c.wildcard_type }
+    if flags & TypeFlags.Unknown != 0 { return c.never_type }
+    if flags & (TypeFlags.Any | TypeFlags.Never) != 0 { return c.string_number_symbol_type }
+    let include = (if index_flags & IndexFlags.NoIndexSignatures != 0 { TypeFlags.StringLiteral } else { TypeFlags.StringLike })
+        | (if index_flags & IndexFlags.StringsOnly != 0 { 0 } else { TypeFlags.NumberLike | TypeFlags.ESSymbolLike })
+    c.get_literal_type_from_properties(p, t, include, index_flags == IndexFlags.None)
+}
+
+pub fn Checker.get_extract_string_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let extract_type_alias = c.global_symbol(p, .ExtractSymbol)
+    if extract_type_alias == ast.SymbolId.NONE { return c.string_type }
+    let type_arguments = c.new_types([t, c.string_type])
+    c.get_type_alias_instantiation(p, extract_type_alias, type_arguments, AliasId.NONE)
+}
+
+pub fn Checker.get_literal_type_from_properties(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    include: u32,
+    include_origin: bool,
+) -> TypeId {
+    let key = CacheKey.of(.PropertiesType, t.ix).with(include, if include_origin { 1 } else { 0 })
+    if c.cached_type(key) is .Some(known) { return known }
+    let origin: Option<TypeId> = .None
+    if include_origin && c.object_flags(t) & (ObjectFlags.ClassOrInterface | ObjectFlags.Reference) != 0 || c.alias(t) != AliasId.NONE {
+        origin = .Some(c.new_index_type(t, IndexFlags.None))
+    }
+    let props = c.get_layout_properties_of_type(p, t)
+    let index_infos = c.get_index_infos_of_type(p, t)
+    let from = c.scratch.len()
+    for i in 0..props.count {
+        let literal = c.get_literal_type_from_property(p, props.at(c, i), include, false)
+        c.push_type(literal)
+    }
+    for i in 0..index_infos.count {
+        let info = index_infos.at(c, i)
+        let key_type = c.key_type(info)
+        if info == c.enum_number_index_info || !c.is_key_type_included(key_type, include) { continue }
+        c.push_type(if key_type == c.string_type && include & TypeFlags.Number != 0 { c.string_or_number_type } else { key_type })
+    }
+    let result = c.union_of_stack(p, from, .Literal, AliasId.NONE, origin)
+    c.cache.set(key, result.ix)
+    result
+}
+
+pub fn Checker.get_literal_type_from_property(
+    mut c: Checker,
+    p: Program,
+    prop: ast.SymbolId,
+    include: u32,
+    include_non_public: bool,
+) -> TypeId {
+    let place = (prop.ix / PropertyNameType.SYMBOL_WORDS).to_u64() & PropertyNameType.COUNT - 1
+    if !c.property_name_types.is_empty() {
+        let PropertyNameType { prop: last, t } = c.property_name_types[place]
+        if last == prop { return if c.flags(t) & include != 0 { t } else { c.never_type } }
+    }
+    let is_non_public = c.is_non_public(p, prop)
+    if !include_non_public && is_non_public { return c.never_type }
+    let name_type = c.name_type_of_links(c.get_late_bound_symbol(p, prop))
+    if name_type.is_none() { name_type = c.get_literal_type_from_symbol_name(p, prop) }
+    let .Some(t) = name_type else { return c.never_type }
+    if !is_non_public && c.flags(t) & TypeFlags.StringLiteral != 0 {
+        if c.property_name_types.is_empty() { c.property_name_types = Vec.filled(PropertyNameType.COUNT, PropertyNameType { prop: ast.SymbolId.NONE, t }) }
+        c.property_name_types[place] = PropertyNameType { prop, t }
+    }
+    if c.flags(t) & include != 0 { t } else { c.never_type }
+}
+
+/// The type of the name of a public property. A checker keeps the last ones, because each type that inherits a property
+/// has it in its `keyof`.
+@derive(Copy)
+priv struct PropertyNameType {
+    priv prop: ast.SymbolId
+    priv t: TypeId
+}
+
+priv const PropertyNameType.COUNT: u64 = 1 << 11
+
+/// The ids of two symbols differ by at least this.
+priv const PropertyNameType.SYMBOL_WORDS: u32 = 8
+
+/// The part of Go `getLiteralTypeFromProperty` for a property whose links have no type for the name.
+priv fn Checker.get_literal_type_from_symbol_name(mut c: Checker, p: Program, prop: ast.SymbolId) -> Option<TypeId> {
+    let a = c.at(p)
+    let name_id = a.symbol_name(prop)
+    if a.text_is(name_id, "default") { return .Some(c.get_string_literal_type(p, a.name_at(name_id))) }
+    if a.value_declaration(prop) is .Some(declaration) && a.get_name_of_declaration(declaration) is .Some(name) {
+        return .Some(c.get_literal_type_from_property_name(p, name))
+    }
+    if c.is_known_symbol(p, prop) { return .None }
+    let name = c.intern(c.at(p).symbol_display_name(prop).to_vec())
+    .Some(c.get_string_literal_type(p, name))
+}
+
+pub fn Checker.get_literal_type_from_property_name(mut c: Checker, p: Program, name: ast.NodeId) -> TypeId {
+    let kind = c.at(p).kind(name)
+    if kind == .PrivateIdentifier { return c.never_type }
+    if kind == .NumericLiteral { return c.get_regular_type_of_literal_type(p, c.check_expression(p, name)) }
+    if kind == .ComputedPropertyName {
+        return c.get_regular_type_of_literal_type(p, c.check_computed_property_name(p, name))
+    }
+    let property_name = c.get_property_name_for_property_name_node(p, name)
+    if property_name.id != ast.NameId.MISSING { return c.get_string_literal_type(p, property_name) }
+    if c.at(p).is_expression(name) { return c.get_regular_type_of_literal_type(p, c.check_expression(p, name)) }
+    c.never_type
+}
+
+/// Go `ast.GetPropertyNameForPropertyNameNode`. It is here because `-1` is a new name.
+pub fn Checker.get_property_name_for_property_name_node(mut c: Checker, p: Program, name: ast.NodeId) -> ast.Name {
+    let a = c.at(p)
+    match a.kind(name) {
+        .Identifier
+        | .PrivateIdentifier
+        | .StringLiteral
+        | .NoSubstitutionTemplateLiteral
+        | .NumericLiteral
+        | .BigIntLiteral => a.name_at(a.text(name))
+        .JsxNamespacedName => {
+            let text = a.bytes(a.text(a.jsx_namespaced_name_namespace(name))).to_vec()
+            text.push(':')
+            text.push_bytes(a.bytes(a.text(a.jsx_namespaced_name_name(name))))
+            c.intern(text)
+        }
+        .ComputedPropertyName => {
+            let expression = a.computed_property_name_expression(name)
+            if a.is_string_or_numeric_literal_like(expression) { return a.name_at(a.text(expression)) }
+            if !a.is_signed_numeric_literal(expression) { return ast.Name.MISSING }
+            let operand = a.text(a.prefix_unary_expression_operand(expression))
+            if a.prefix_unary_expression_operator(expression) != .MinusToken { return a.name_at(operand) }
+            let text: Vec<u8> = ['-']
+            text.push_bytes(a.bytes(operand))
+            c.intern(text)
+        }
+        _ => core.unreachable()
+    }
+}
+
+pub fn Checker.is_key_type_included(c: Checker, key_type: TypeId, include: u32) -> bool {
+    let flags = c.flags(key_type)
+    if flags & include != 0 { return true }
+    if flags & TypeFlags.Intersection == 0 { return false }
+    let types = c.types(key_type)
+    for i in 0..types.count { if c.is_key_type_included(types.at(c, i), include) { return true } }
+    false
+}
+
+pub fn Checker.is_invalid_computed_property_name(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let member = a.up(node)
+    let owner = a.up(member)
+    if !(a.is_type_literal_node(owner) || a.is_class_like(owner) || a.is_interface_declaration(owner)) { return false }
+    let expression = a.computed_property_name_expression(node)
+    a.is_binary_expression(expression)
+        && a.kind(a.binary_expression_operator_token(expression)) == .InKeyword
+        && !a.is_accessor(member)
+}
+
+pub fn Checker.check_computed_property_name(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    if c.resolved_type_of_node(node) is .Some(known) { return known }
+    c.set_resolved_type_of_node(node, c.circular_constraint_type)
+    if c.is_invalid_computed_property_name(p, node) {
+        c.set_resolved_type_of_node(node, c.error_type)
+        return c.error_type
+    }
+    let t = c.get_regular_type_of_literal_type(p, c.check_expression(p, c.at(p).computed_property_name_expression(node)))
+    c.set_resolved_type_of_node(node, t)
+    // This allows number, string, symbol and any. It also allows enums, and unions of these types.
+    let index_type = c.string_number_symbol_type
+    if c.flags(t) & TypeFlags.Nullable != 0
+        || !c.is_type_assignable_to_kind(p, t, TypeFlags.StringLike | TypeFlags.NumberLike | TypeFlags.ESSymbolLike)
+            && !c.is_type_assignable_to(p, t, index_type) {
+        c.error(p, .Some(node), diagnostics.A_COMPUTED_PROPERTY_NAME_MUST_BE_OF_TYPE_STRING_NUMBER_SYMBOL_OR_ANY, [])
+    }
+    // Go reads the links again, which the checks can have changed.
+    core.unwrap(c.resolved_type_of_node(node))
+}
+
+// NoInfer<T> is a substitution type with the constraint `unknown`.
+
+pub fn Checker.is_no_infer_type(c: Checker, t: TypeId) -> bool {
+    c.flags(t) & TypeFlags.Substitution != 0 && c.flags(c.substitution_constraint(t)) & TypeFlags.Unknown != 0
+}
+
+pub fn Checker.get_substitution_intersection(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if c.is_no_infer_type(t) { return c.base_type(t) }
+    c.get_intersection_type(p, [c.substitution_constraint(t), c.base_type(t)])
+}
+
+pub fn Checker.get_no_infer_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let unknown_type = c.unknown_type
+    if c.is_no_infer_target_type(p, t) { c.get_or_create_substitution_type(t, unknown_type) } else { t }
+}
+
+/// A careful and predictable form of `could_contain_type_variables`. `NoInfer<T>` stays only for types that can have
+/// type variables in them, but not all members of an object type are looked at.
+pub fn Checker.is_no_infer_target_type(mut c: Checker, p: Program, t: TypeId) -> bool {
+    let flags = c.flags(t)
+    flags & TypeFlags.UnionOrIntersection != 0 && c.some_of(c.types(t), { mut c, s => c.is_no_infer_target_type(p, s) })
+        || flags & TypeFlags.Substitution != 0 && !c.is_no_infer_type(t) && c.is_no_infer_target_type(p, c.base_type(t))
+        || flags & TypeFlags.Object != 0 && !c.is_empty_anonymous_object_type(p, t)
+        || flags & (TypeFlags.Instantiable & ~TypeFlags.Substitution) != 0 && !c.is_pattern_literal_type(t)
+}
+
+// `keyof` of generic and mapped types
+
+pub fn Checker.should_defer_index_type(mut c: Checker, p: Program, t: TypeId, index_flags: u32) -> bool {
+    let flags = c.flags(t)
+    flags & TypeFlags.InstantiableNonPrimitive != 0
+        || c.is_generic_tuple_type(t)
+        || c.is_generic_mapped_type(p, t) && c.get_name_type_from_mapped_type(p, t).is_some()
+        || flags & TypeFlags.Union != 0 && index_flags & IndexFlags.NoReducibleCheck == 0 && c.is_generic_reducible_type(p, t)
+        || flags & TypeFlags.Intersection != 0
+            && c.maybe_type_of_kind(t, TypeFlags.Instantiable)
+            && c.some_of(c.types(t), { mut c, s => c.is_empty_anonymous_object_type(p, s) })
+}
+
+pub fn Checker.get_mapped_type_name_type_kind(mut c: Checker, p: Program, t: TypeId) -> MappedTypeNameTypeKind {
+    let .Some(name_type) = c.get_name_type_from_mapped_type(p, t) else { return .Unset }
+    let type_parameter = c.get_type_parameter_from_mapped_type(p, t)
+    if c.is_type_assignable_to(p, name_type, type_parameter) { .Filtering } else { .Remapping }
+}
+
+pub fn Checker.get_index_type_for_generic_type(mut c: Checker, t: TypeId, index_flags: u32) -> TypeId {
+    let strings_only = index_flags & IndexFlags.StringsOnly
+    let kind: CachedTypeKind = if strings_only != 0 { .StringIndexType } else { .IndexType }
+    let key = CacheKey.of(.Cached, t.ix).with(kind.tag().to_u32())
+    if c.cached_type(key) is .Some(known) { return known }
+    let index_type = c.new_index_type(t, strings_only)
+    c.cache.set(key, index_type.ix)
+    index_type
+}
+
+/// The keys of a mapped type. It does roughly what `resolve_mapped_type_members` does for a type that isn't generic,
+/// but it returns a union of the keys and makes no properties. The constraint alone would not do, because it says
+/// nothing of `as`. With `NoIndexSignatures` the key `string` is left out. Other index signatures are always there.
+pub fn Checker.get_index_type_for_mapped_type(mut c: Checker, p: Program, t: TypeId, index_flags: u32) -> TypeId {
+    let type_parameter = c.get_type_parameter_from_mapped_type(p, t)
+    let constraint_type = c.get_constraint_type_from_mapped_type(p, t)
+    let name_type = c.get_name_type_from_mapped_type(p, c.instantiation_target(t) ?? t)
+    // Without `as` and without a filter, which is most frequent, the constraint is the answer.
+    if name_type.is_none() && index_flags & IndexFlags.NoIndexSignatures == 0 { return constraint_type }
+    let key_types: Vec<TypeId> = []
+    // `getApparentType` on the `T` of a `keyof T` in the constraint of a generic mapped type can lead to a circle, as
+    // in `T extends { [P in keyof T & string as Captitalize<P>]: any }`. So the keys are made only if the constraint
+    // isn't generic.
+    if c.is_generic_index_type(p, constraint_type) {
+        // A generic index, a homomorphic mapping and an `as` clause: the whole `keyof` must wait, because it isn't safe
+        // to resolve the shape of the modifiers type.
+        if c.is_mapped_type_with_keyof_constraint_declaration(p, t) {
+            return c.get_index_type_for_generic_type(t, index_flags)
+        }
+        // The result includes the generic part.
+        c.for_each_type(constraint_type) { mut c, key_type => key_types.push(c.get_mapped_key_type(p, t, type_parameter, name_type, key_type)) }
+    } else if c.is_mapped_type_with_keyof_constraint_declaration(p, t) {
+        // The `T` in `keyof T`
+        let modifiers_type = c.get_apparent_type(p, c.get_modifiers_type_from_mapped_type(p, t))
+        c.for_each_mapped_type_property_key_type_and_index_signature_key_type(
+            p,
+            modifiers_type,
+            TypeFlags.StringOrNumberLiteralOrUnique,
+            index_flags & IndexFlags.StringsOnly != 0,
+            { mut c, key_type, _ => key_types.push(c.get_mapped_key_type(p, t, type_parameter, name_type, key_type)) },
+        )
+    } else {
+        c.for_each_type(c.get_lower_bound_of_key_type(p, constraint_type)) { mut c, key_type =>
+            key_types.push(c.get_mapped_key_type(p, t, type_parameter, name_type, key_type))
+        }
+    }
+    let result = c.get_union_type(p, key_types)
+    if index_flags & IndexFlags.NoIndexSignatures != 0 {
+        result = c.filter_type(p, result) { mut c, s => c.flags(s) & (TypeFlags.Any | TypeFlags.String) == 0 }
+    }
+    // The constraint was taken apart to map and filter it. If the result has the same types, return the constraint,
+    // which has the alias and the origin.
+    if c.flags(result) & TypeFlags.Union != 0 && c.flags(constraint_type) & TypeFlags.Union != 0 {
+        let (types, constraint_types) = (c.types(result), c.types(constraint_type))
+        if c.run(types.start, types.count) == c.run(constraint_types.start, constraint_types.count) {
+            return constraint_type
+        }
+    }
+    result
+}
+
+/// Go `addMemberForKeyType`, which adds what this returns.
+priv fn Checker.get_mapped_key_type(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    type_parameter: TypeId,
+    name_type: Option<TypeId>,
+    key_type: TypeId,
+) -> TypeId {
+    let prop_name_type = key_type
+    if name_type is .Some(name) {
+        let mapper = c.append_type_mapping(c.mapper(t), type_parameter, key_type)
+        prop_name_type = c.instantiate_type(p, name, mapper)
+    }
+    // `keyof` returns `string | number` for an index signature with `string`, and here too. See
+    // `get_literal_type_from_properties`, which does the same.
+    if prop_name_type == c.string_type { c.string_or_number_type } else { prop_name_type }
+}

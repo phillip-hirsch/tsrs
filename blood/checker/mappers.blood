@@ -1,0 +1,216 @@
+/// Type mappers (Go `mapper.go`) and aliases. A mapper is three words: its kind and two that depend on it.
+namespace checker
+
+/// A Go `*TypeMapper`. `MapperId.NONE` is Go's nil.
+@derive(Copy, Eq)
+pub struct MapperId { pub ix: u32 }
+
+pub const MapperId.NONE: MapperId = MapperId { ix: 0 }
+
+/// Go `TypeMapperKind`. Where Go has a mapper with any function, there is a kind for each function.
+@derive(Copy, Eq, std.EnumTag, std.Variants)
+priv enum MapperKind {
+    Simple // a type, its target
+    Array // two lists
+    ArrayToSingle // a list, one target
+    /// The type parameters of a type reference, and the node. The type arguments are found when they are needed.
+    Deferred
+    Merged // two mappers
+    Composite // two mappers
+    UniqueLiteral
+    ReportUnreliable
+    ReportUnmeasurable
+    Restrictive
+    Permissive
+}
+
+priv const MAPPER_WORDS: u64 = 3
+
+priv fn Checker.new_mapper(mut c: Checker, kind: MapperKind, first: u32, second: u32) -> MapperId {
+    let m = MapperId { ix: c.next_place() }
+    let w = c.take_record(MAPPER_WORDS)
+    w[0] = kind.tag().to_u32()
+    w[1] = first
+    w[2] = second
+    m
+}
+
+priv fn Checker.mapper_kind(c: Checker, m: MapperId) -> MapperKind { core.unwrap(MapperKind.at(c.word(m.ix, 0).to_u64())) }
+
+pub fn Checker.new_function_type_mapper(mut c: Checker, kind: MapperKind) -> MapperId { c.new_mapper(kind, 0, 0) }
+
+pub fn Checker.new_simple_type_mapper(mut c: Checker, source: TypeId, target: TypeId) -> MapperId {
+    c.new_mapper(.Simple, source.ix, target.ix)
+}
+
+pub fn Checker.new_array_type_mapper(mut c: Checker, sources: Types, targets: Types) -> MapperId {
+    let first = c.stored(sources.start, sources.count)
+    let second = c.stored(targets.start, targets.count)
+    c.new_mapper(.Array, first, second)
+}
+
+pub fn Checker.new_array_to_single_type_mapper(mut c: Checker, sources: Types, target: TypeId) -> MapperId {
+    let first = c.stored(sources.start, sources.count)
+    c.new_mapper(.ArrayToSingle, first, target.ix)
+}
+
+pub fn Checker.new_deferred_type_mapper(mut c: Checker, sources: Types, reference: ast.NodeId) -> MapperId {
+    let first = c.stored(sources.start, sources.count)
+    c.new_mapper(.Deferred, first, reference.ix)
+}
+
+pub fn Checker.new_merged_type_mapper(mut c: Checker, m1: MapperId, m2: MapperId) -> MapperId { c.new_mapper(.Merged, m1.ix, m2.ix) }
+pub fn Checker.new_composite_type_mapper(mut c: Checker, m1: MapperId, m2: MapperId) -> MapperId { c.new_mapper(.Composite, m1.ix, m2.ix) }
+
+pub fn Checker.new_type_mapper(mut c: Checker, sources: Types, targets: Types) -> MapperId {
+    if sources.count == 1 { return c.new_simple_type_mapper(sources.at(c, 0), targets.at(c, 0)) }
+    c.new_array_type_mapper(sources, targets)
+}
+
+/// Go `TypeMapper.Map`.
+pub fn Checker.map_with(mut c: Checker, p: Program, m: MapperId, t: TypeId) -> TypeId {
+    let first = c.word(m.ix, 1)
+    let second = c.word(m.ix, 2)
+    match c.mapper_kind(m) {
+        .Simple => if t.ix == first { TypeId { ix: second } } else { t }
+        .Array => if c.place_in(first, t) is .Some(i) { TypeId { ix: c.word(second, i) } } else { t }
+        .ArrayToSingle => if c.place_in(first, t) is .Some(_) { TypeId { ix: second } } else { t }
+        .Deferred => {
+            let .Some(i) = c.place_in(first, t) else { return t }
+            let sources = Types { start: first, count: c.stored_count(first) }
+            c.get_effective_type_argument_at_index(p, ast.NodeId { ix: second }, sources, i.to_u32())
+        }
+        .Merged => c.map_with(p, MapperId { ix: second }, c.map_with(p, MapperId { ix: first }, t))
+        .Composite => {
+            let t1 = c.map_with(p, MapperId { ix: first }, t)
+            if t1 != t { return c.instantiate_type(p, t1, MapperId { ix: second }) }
+            c.map_with(p, MapperId { ix: second }, t)
+        }
+        .UniqueLiteral => c.get_unique_literal_type_for_type_parameter(t)
+        .ReportUnreliable => c.report_unreliable_worker(t)
+        .ReportUnmeasurable => c.report_unmeasurable_worker(t)
+        .Restrictive => c.restrictive_mapper_worker(p, t)
+        .Permissive => c.permissive_mapper_worker(t)
+    }
+}
+
+/// The place of `t` in the list that is stored as `start`.
+@inline(always)
+priv fn Checker.place_in(c: Checker, start: u32, t: TypeId) -> Option<u64> {
+    let types = c.run(start, c.stored_count(start))
+    for i in 0..types.len() {
+        if types[i] == t.ix { return .Some(i) }
+    }
+    .None
+}
+
+/// Go `TypeMapper.MapsThisOnly`.
+pub fn Checker.maps_this_only(c: Checker, m: MapperId) -> bool {
+    let first = c.word(m.ix, 1)
+    match c.mapper_kind(m) {
+        .Simple => c.is_this_type_parameter(TypeId { ix: first })
+        .Array | .ArrayToSingle | .Deferred => c.stored_count(first) == 1 && c.is_this_type_parameter(TypeId { ix: c.word(first, 0) })
+        _ => false
+    }
+}
+
+/// What a mapper that only looks `t` up makes of it, and the place of `t` among its sources, which is `NO_PLACE` if it
+/// isn't there. Other mappers give nothing.
+@inline
+pub fn Checker.map_by_place(c: Checker, m: MapperId, t: TypeId) -> Option<(TypeId, u64)> {
+    let record = c.run(m.ix, MAPPER_WORDS.to_u32())
+    let (kind, first, second) = (record[0], record[1], record[2])
+    if kind == MapperKind.Simple.tag().to_u32() { return .Some(if t.ix == first { (TypeId { ix: second }, 0) } else { (t, NO_PLACE) }) }
+    if kind > MapperKind.ArrayToSingle.tag().to_u32() { return .None }
+    let .Some(i) = c.place_in(first, t) else { return .Some((t, NO_PLACE)) }
+    .Some((TypeId { ix: if kind == MapperKind.Array.tag().to_u32() { c.word(second, i) } else { second } }, i))
+}
+
+pub const NO_PLACE: u64 = 1 << 32
+
+pub fn Checker.get_mapped_type(mut c: Checker, p: Program, t: TypeId, mapper: MapperId) -> TypeId {
+    c.map_with(p, mapper, c.get_non_distributed_type_parameter(t))
+}
+
+pub fn Checker.combine_type_mappers(mut c: Checker, m1: MapperId, m2: MapperId) -> MapperId {
+    if m1 == MapperId.NONE { m2 } else { c.new_composite_type_mapper(m1, m2) }
+}
+
+pub fn Checker.map_type_with_composite_mapper(mut c: Checker, p: Program, t: TypeId, m1: MapperId, m2: MapperId) -> TypeId {
+    if m1 == MapperId.NONE { return c.get_mapped_type(p, t, m2) }
+    let t1 = c.get_mapped_type(p, t, m1)
+    if t1 != t { return c.instantiate_type(p, t1, m2) }
+    c.get_mapped_type(p, t, m2)
+}
+
+pub fn Checker.merge_type_mappers(mut c: Checker, m1: MapperId, m2: MapperId) -> MapperId {
+    if m1 == MapperId.NONE { m2 } else { c.new_merged_type_mapper(m1, m2) }
+}
+
+pub fn Checker.prepend_type_mapping(mut c: Checker, source: TypeId, target: TypeId, mapper: MapperId) -> MapperId {
+    let first = c.new_simple_type_mapper(c.get_non_distributed_type_parameter(source), target)
+    if mapper == MapperId.NONE { first } else { c.new_merged_type_mapper(first, mapper) }
+}
+
+pub fn Checker.append_type_mapping(mut c: Checker, mapper: MapperId, source: TypeId, target: TypeId) -> MapperId {
+    let last = c.new_simple_type_mapper(c.get_non_distributed_type_parameter(source), target)
+    if mapper == MapperId.NONE { last } else { c.new_merged_type_mapper(mapper, last) }
+}
+
+/// A Go `*TypeAlias`. `AliasId.NONE` is Go's nil, whose symbol and type arguments can be read.
+@derive(Copy, Eq)
+pub struct AliasId { pub ix: u32 }
+
+pub const AliasId.NONE: AliasId = AliasId { ix: 0 }
+
+priv const ALIAS_WORDS: u64 = 2
+
+pub fn Checker.new_type_alias(mut c: Checker, symbol: ast.SymbolId, type_arguments: Types) -> AliasId {
+    let a = AliasId { ix: c.take(ALIAS_WORDS).to_u32() }
+    c.set_word(a.ix, 0, symbol.ix)
+    c.set_types_word(a.ix, 1, type_arguments)
+    a
+}
+
+pub fn Checker.alias_symbol(c: Checker, a: AliasId) -> ast.SymbolId { ast.SymbolId { ix: c.word(a.ix, 0) } }
+pub fn Checker.alias_type_arguments(c: Checker, a: AliasId) -> Types { c.types_word(a.ix, 1) }
+pub fn Checker.set_alias_type_arguments(mut c: Checker, a: AliasId, types: Types) { c.set_types_word(a.ix, 1, types) }
+
+/// The second part of a composite mapper. Go's nil stays nil.
+pub fn Checker.without_first_mapper(c: Checker, m: MapperId) -> MapperId {
+    if m == MapperId.NONE { return m }
+    assert(c.mapper_kind(m) == .Composite)
+    MapperId { ix: c.word(m.ix, 2) }
+}
+
+/// Only simple, array, and merged mappers have a structural ordering; all other kinds compare as equal. Go's nil comes
+/// last.
+pub fn Checker.compare_type_mappers(c: Checker, p: Program, m1: MapperId, m2: MapperId) -> Ordering {
+    if m1 == m2 { return .Equal }
+    if m1 == MapperId.NONE { return .Greater }
+    if m2 == MapperId.NONE { return .Less }
+    let (rank1, rank2) = (comparable_mapper_kind(c.mapper_kind(m1)), comparable_mapper_kind(c.mapper_kind(m2)))
+    if rank1 != rank2 { return rank1.cmp(rank2) }
+    if rank1 == 0 { return .Equal }
+    for part in [1u64, 2] {
+        let (first, second) = (c.word(m1.ix, part), c.word(m2.ix, part))
+        let order = match c.mapper_kind(m1) {
+            .Simple => c.compare_types(p, TypeId.from_word(first), TypeId.from_word(second))
+            .Array => c.compare_type_lists(p, c.stored_types(first), c.stored_types(second))
+            _ => c.compare_type_mappers(p, MapperId { ix: first }, MapperId { ix: second })
+        }
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+priv fn Checker.stored_types(c: Checker, start: u32) -> Types { Types { start, count: c.stored_count(start) } }
+
+priv fn comparable_mapper_kind(kind: MapperKind) -> u32 {
+    match kind {
+        .Simple => 1
+        .Array => 2
+        .Merged => 3
+        _ => 0
+    }
+}

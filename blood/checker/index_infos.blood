@@ -1,0 +1,281 @@
+/// Index signatures (Go `checker.go`).
+namespace checker
+
+pub fn Checker.get_index_infos_of_type(mut c: Checker, p: Program, t: TypeId) -> IndexInfos {
+    c.get_index_infos_of_structured_type(p, c.get_reduced_apparent_type(p, t))
+}
+
+pub fn Checker.get_index_infos_of_structured_type(mut c: Checker, p: Program, t: TypeId) -> IndexInfos {
+    if c.flags(t) & TypeFlags.StructuredType == 0 { return IndexInfos.NONE }
+    c.resolve_structured_type_members(p, t)
+    c.index_infos(t)
+}
+
+/// The indexing info of the given kind in the given type. Creates synthetic union index types when necessary and
+/// maps primitive types and type parameters are to their apparent types.
+pub fn Checker.get_index_info_of_type(mut c: Checker, p: Program, t: TypeId, key_type: TypeId) -> Option<IndexInfoId> {
+    let index_infos = c.get_index_infos_of_type(p, t)
+    c.find_index_info(index_infos, key_type)
+}
+
+/// The index type of the given kind in the given type.
+pub fn Checker.get_index_type_of_type(mut c: Checker, p: Program, t: TypeId, key_type: TypeId) -> Option<TypeId> {
+    if c.get_index_info_of_type(p, t, key_type) is .Some(info) { .Some(c.value_type(info)) } else { .None }
+}
+
+pub fn Checker.get_applicable_index_info(mut c: Checker, p: Program, t: TypeId, key_type: TypeId) -> Option<IndexInfoId> {
+    let index_infos = c.get_index_infos_of_type(p, t)
+    c.find_applicable_index_info(p, index_infos, key_type)
+}
+
+pub fn Checker.get_applicable_index_info_for_name(mut c: Checker, p: Program, t: TypeId, name: ast.Name) -> Option<IndexInfoId> {
+    let index_infos = c.get_index_infos_of_type(p, t)
+    // Most types have no index signatures, so avoid creating a literal type for the name.
+    if index_infos.count == 0 { return .None }
+    let key_type = if c.is_late_bound_name(p, name.id) { c.es_symbol_type } else { c.get_string_literal_type(p, name) }
+    c.find_applicable_index_info(p, index_infos, key_type)
+}
+
+pub fn Checker.find_applicable_index_info(mut c: Checker, p: Program, index_infos: IndexInfos, key_type: TypeId) -> Option<IndexInfoId> {
+    // Index signatures for type 'string' are considered only when no other index signatures apply.
+    let string_index_info: Option<IndexInfoId> = .None
+    let applicable_info: Option<IndexInfoId> = .None
+    let start = c.scratch.len()
+    let is_readonly = true
+    for i in 0..index_infos.count {
+        let info = index_infos.at(c, i)
+        if c.key_type(info) == c.string_type {
+            string_index_info = .Some(info)
+        } else if c.is_applicable_index_type(p, key_type, c.key_type(info)) {
+            if applicable_info.is_none() { applicable_info = .Some(info) }
+            c.push_type(c.value_type(info))
+            if !c.is_readonly_index(info) { is_readonly = false }
+        }
+    }
+    if applicable_info.is_none() {
+        let string_type = c.string_type
+        if string_index_info.is_some() && c.is_applicable_index_type(p, key_type, string_type) { return string_index_info }
+        return .None
+    }
+    if c.scratch.len() == start + 1 {
+        c.scratch.truncate(start)
+        return applicable_info
+    }
+    // When more than one index signature is applicable we create a synthetic IndexInfo. Instead of computing
+    // the intersected key type, we just use unknown_type for the key type as nothing actually depends on the
+    // key type of the returned IndexInfo.
+    let value_type = c.intersection_of_stack(p, start, IntersectionFlags.None, AliasId.NONE)
+    .Some(c.new_index_info(.{ key_type: c.unknown_type, value_type, is_readonly }))
+}
+
+/// A 'string' index signature applies to types assignable to 'string' or 'number', and a 'number' index
+/// signature applies to types assignable to 'number', `${number}` and numeric string literal types.
+pub fn Checker.is_applicable_index_type(mut c: Checker, p: Program, source: TypeId, target: TypeId) -> bool {
+    // The usual question, which needs no relation.
+    if c.flags(source) & TypeFlags.StringLiteral != 0 && (target == c.string_type || target == c.number_type) {
+        return target == c.string_type || jsnum.is_numeric_literal_name(c.at(p).bytes(c.string_value(source)))
+    }
+    if c.is_type_assignable_to(p, source, target) { return true }
+    if target == c.string_type {
+        let number_type = c.number_type
+        return c.is_type_assignable_to(p, source, number_type)
+    }
+    target == c.number_type && source == c.numeric_string_type
+}
+
+pub fn Checker.find_index_info(c: Checker, index_infos: IndexInfos, key_type: TypeId) -> Option<IndexInfoId> {
+    for ix in c.run(index_infos.start, index_infos.count) {
+        let info = IndexInfoId { ix }
+        if c.key_type(info) == key_type { return .Some(info) }
+    }
+    .None
+}
+
+/// `find_index_info` for a list that is being made.
+priv fn Checker.has_index_info(c: Checker, index_infos: [IndexInfoId], key_type: TypeId) -> bool {
+    for info in index_infos { if c.key_type(info) == key_type { return true } }
+    false
+}
+
+pub fn Checker.get_index_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> ast.SymbolId {
+    let members = c.get_members_of_symbol(p, symbol)
+    c.at(p).table_get(members, ast.Name.INDEX)
+}
+
+pub fn Checker.get_index_infos_of_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> IndexInfos {
+    let index_symbol = c.get_index_symbol(p, symbol)
+    if index_symbol == ast.SymbolId.NONE { return IndexInfos.NONE }
+    let members = c.get_members_of_symbol(p, symbol)
+    c.get_index_infos_of_index_symbol(p, index_symbol, members)
+}
+
+/// What the computed names of one kind of key have in common.
+@derive(Copy)
+priv struct ComputedKeys {
+    priv has_any: bool = false
+    priv is_readonly: bool = true
+}
+
+priv fn ComputedKeys.add(mut k: ComputedKeys, is_readonly: bool) {
+    k.has_any = true
+    if !is_readonly { k.is_readonly = false }
+}
+
+/// `siblings` is the table that has the index symbol. Note intentional similarities to index signature building in
+/// `check_object_literal` for parity.
+pub fn Checker.get_index_infos_of_index_symbol(mut c: Checker, p: Program, index_symbol: ast.SymbolId, siblings: ast.TableId) -> IndexInfos {
+    let index_infos: Vec<IndexInfoId> = []
+    let strings = ComputedKeys {}
+    let numbers = ComputedKeys {}
+    let symbols = ComputedKeys {}
+    let property_symbols: Vec<ast.SymbolId> = []
+    let declarations = c.at(p).declarations(index_symbol)
+    for i in 0..declarations.count {
+        let declaration = c.at(p).at(declarations, i)
+        if c.at(p).kind(declaration) == .IndexSignature {
+            c.append_declared_index_infos(p, mut index_infos, declaration)
+        } else if c.has_late_bindable_index_signature(p, declaration) {
+            let key_type = c.get_computed_key_type(p, declaration)
+            // Explicit index for key type takes priority
+            let usable = c.string_number_symbol_type
+            if c.has_index_info(index_infos, key_type) || !c.is_type_assignable_to(p, key_type, usable) { continue }
+            let is_readonly = c.has_readonly_modifier(p, declaration)
+            let number_type = c.number_type
+            let es_symbol_type = c.es_symbol_type
+            if c.is_type_assignable_to(p, key_type, number_type) {
+                numbers.add(is_readonly)
+            } else if c.is_type_assignable_to(p, key_type, es_symbol_type) {
+                symbols.add(is_readonly)
+            } else { strings.add(is_readonly) }
+            property_symbols.push(c.at(p).symbol(declaration))
+        }
+    }
+    if strings.has_any || numbers.has_any || symbols.has_any {
+        for i in 0..c.at(p).table_len(siblings) {
+            let symbol = c.at(p).table_symbol(siblings, i)
+            if symbol != index_symbol { property_symbols.push(symbol) }
+        }
+        // aggregate similar index infos implied to be the same key to the same combined index info
+        if strings.has_any && !c.has_index_info(index_infos, c.string_type) {
+            let key_type = c.string_type
+            index_infos.push(c.get_object_literal_index_info(p, strings.is_readonly, property_symbols, key_type))
+        }
+        if numbers.has_any && !c.has_index_info(index_infos, c.number_type) {
+            let key_type = c.number_type
+            index_infos.push(c.get_object_literal_index_info(p, numbers.is_readonly, property_symbols, key_type))
+        }
+        if symbols.has_any && !c.has_index_info(index_infos, c.es_symbol_type) {
+            let key_type = c.es_symbol_type
+            index_infos.push(c.get_object_literal_index_info(p, symbols.is_readonly, property_symbols, key_type))
+        }
+    }
+    if index_infos.is_empty() { IndexInfos.NONE } else { c.new_index_infos(index_infos) }
+}
+
+priv fn Checker.append_declared_index_infos(mut c: Checker, p: Program, mut index_infos: Vec<IndexInfoId>, declaration: ast.NodeId) {
+    let parameters = c.at(p).parameters(declaration)
+    if parameters.count != 1 { return }
+    let .Some(type_node) = c.at(p).type_node(c.at(p).at(parameters, 0)) else { return }
+    let value_type = c.any_type
+    if c.at(p).type_node(declaration) is .Some(node) { value_type = c.get_type_from_type_node(p, node) }
+    let is_readonly = c.has_readonly_modifier(p, declaration)
+    c.for_each_type(c.get_type_from_type_node(p, type_node)) { mut c, key_type =>
+        if c.is_valid_index_key_type(p, key_type) && !c.has_index_info(index_infos, key_type) {
+            index_infos.push(c.new_index_info(.{ key_type, value_type, is_readonly, declaration: .Some(declaration) }))
+        }
+    }
+}
+
+priv fn Checker.get_computed_key_type(mut c: Checker, p: Program, declaration: ast.NodeId) -> TypeId {
+    let a = c.at(p)
+    let name = if a.is_binary_expression(declaration) { a.binary_expression_left(declaration) } else { core.unwrap(a.name(declaration)) }
+    if a.is_element_access_expression(name) { return c.check_expression_cached(p, a.element_access_expression_argument_expression(name)) }
+    c.check_computed_property_name(p, name)
+}
+
+/// NOTE: currently does not make pattern literal indexers, eg `${number}px`
+pub fn Checker.get_object_literal_index_info(
+    mut c: Checker,
+    p: Program,
+    is_readonly: bool,
+    properties: [ast.SymbolId],
+    key_type: TypeId,
+) -> IndexInfoId {
+    let prop_types: Vec<TypeId> = []
+    let components: Vec<ast.NodeId> = []
+    for prop in properties {
+        let fits = if key_type == c.string_type {
+            !c.is_symbol_with_symbol_name(p, prop)
+        } else if key_type == c.number_type { c.is_symbol_with_numeric_name(p, prop) } else { c.is_symbol_with_symbol_name(p, prop) }
+        if !fits { continue }
+        prop_types.push(c.get_type_of_symbol(p, prop))
+        if c.is_symbol_with_computed_name(p, prop) { components.push(c.at(p).at(c.at(p).declarations(prop), 0)) }
+    }
+    let value_type = if prop_types.is_empty() { c.undefined_type } else { c.get_union_type_ex(p, prop_types, .Subtype, AliasId.NONE, .None) }
+    c.new_index_info(.{ key_type, value_type, is_readonly }, components)
+}
+
+/// The name of the first declaration.
+priv fn Checker.get_first_declaration_name(c: Checker, p: Program, symbol: ast.SymbolId) -> Option<ast.NodeId> {
+    if c.at(p).first(c.at(p).declarations(symbol)) is .Some(declaration) { c.at(p).name(declaration) } else { .None }
+}
+
+pub fn Checker.is_symbol_with_symbol_name(mut c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    if c.is_known_symbol(p, symbol) { return true }
+    let .Some(name) = c.get_first_declaration_name(p, symbol) else { return false }
+    if !c.at(p).is_computed_property_name(name) { return false }
+    let t = c.check_computed_property_name(p, name)
+    c.is_type_assignable_to_kind(p, t, TypeFlags.ESSymbol)
+}
+
+pub fn Checker.is_symbol_with_numeric_name(mut c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    if jsnum.is_numeric_literal_name(c.at(p).bytes(c.at(p).symbol_name(symbol))) { return true }
+    c.get_first_declaration_name(p, symbol) is .Some(name) && c.is_numeric_name(p, name)
+}
+
+pub fn Checker.is_symbol_with_computed_name(c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    c.get_first_declaration_name(p, symbol) is .Some(name) && c.at(p).is_computed_property_name(name)
+}
+
+pub fn Checker.is_numeric_name(mut c: Checker, p: Program, name: ast.NodeId) -> bool {
+    match c.at(p).kind(name) {
+        .ComputedPropertyName => c.is_numeric_computed_name(p, name)
+        .Identifier | .NumericLiteral | .StringLiteral => jsnum.is_numeric_literal_name(c.at(p).bytes(c.at(p).text(name)))
+        _ => false
+    }
+}
+
+/// It seems odd to consider an expression of type Any to result in a numeric name,
+/// but this behavior is consistent with `check_indexed_access`.
+pub fn Checker.is_numeric_computed_name(mut c: Checker, p: Program, name: ast.NodeId) -> bool {
+    let t = c.check_computed_property_name(p, name)
+    c.is_type_assignable_to_kind(p, t, TypeFlags.NumberLike)
+}
+
+pub fn Checker.is_valid_index_key_type(mut c: Checker, p: Program, t: TypeId) -> bool {
+    if c.flags(t) & (TypeFlags.String | TypeFlags.Number | TypeFlags.ESSymbol) != 0 || c.is_pattern_literal_type(t) { return true }
+    if c.flags(t) & TypeFlags.Intersection == 0 || c.is_generic_type(p, t) { return false }
+    let types = c.types(t)
+    for i in 0..types.count { if c.is_valid_index_key_type(p, types.at(c, i)) { return true } }
+    false
+}
+
+/// The index signatures that all of these types have.
+pub fn Checker.get_union_index_infos(mut c: Checker, p: Program, types: [TypeId]) -> IndexInfos {
+    let result: Vec<IndexInfoId> = []
+    let source_infos = c.get_index_infos_of_type(p, types[0])
+    for i in 0..source_infos.count {
+        let key_type = c.key_type(source_infos.at(c, i))
+        let value_types: Vec<TypeId> = []
+        let is_readonly = false
+        for t in types {
+            let .Some(info) = c.get_index_info_of_type(p, t, key_type) else { break }
+            value_types.push(c.value_type(info))
+            if c.is_readonly_index(info) { is_readonly = true }
+        }
+        if value_types.len() != types.len() { continue }
+        let value_type = c.get_union_type(p, value_types)
+        result.push(c.new_index_info(.{ key_type, value_type, is_readonly }))
+    }
+    if result.is_empty() { IndexInfos.NONE } else { c.new_index_infos(result) }
+}

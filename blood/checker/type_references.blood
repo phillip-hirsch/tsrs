@@ -1,0 +1,454 @@
+/// The types of references to classes, interfaces, aliases, enums and type parameters (Go `checker.go`, from
+/// `getTypeFromTypeReference` to `mayResolveTypeAlias`).
+namespace checker
+
+pub fn Checker.get_type_from_type_reference(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    // Cache both the resolved symbol and the resolved type. The resolved symbol is needed when we check the
+    // type reference in `check_type_reference_node`.
+    let a = c.at(p)
+    let reference = a.reference_node(node)
+    // handle LS queries on the `const` in `x as const` by resolving to the type of `x`
+    let t = if a.is_assertion_expression(reference.parent) && a.is_const_type_reference(node) {
+        c.check_expression_cached(p, core.unwrap(a.expression(reference.parent)))
+    } else if reference.flags & ast.NodeFlags.JSDoc != 0 && c.get_intended_type_from_jsdoc_type_reference(p, node) is .Some(intended) { intended } else {
+        let symbol = c.get_symbol_from_type_reference(p, node)
+        let referenced = c.get_type_reference_type(p, node, symbol)
+        c.get_distributed_type_parameter(p, node, referenced)
+    }
+    c.set_resolved_type_of_node(node, t)
+    t
+}
+
+// Distributed type parameters
+
+/// If `node` is contained in a distributive conditional type for the type parameter `t`, this is the distributed form of
+/// the type parameter.
+priv fn Checker.get_distributed_type_parameter(mut c: Checker, p: Program, node: ast.NodeId, t: TypeId) -> TypeId {
+    if c.flags(t) & TypeFlags.TypeParameter != 0 && !c.is_distributed(t) && c.is_in_distributive_context(p, node, c.type_symbol(t)) {
+        c.get_distributed_type_from_type_parameter(t)
+    } else { t }
+}
+
+/// Returns true if the node is, or is contained in, a distributive conditional type for the given type
+/// parameter symbol, or for any type parameter when `symbol` is none. Types declared in such a context may
+/// reference distributed type parameters, so their identity instantiation isn't the declared type itself
+/// (instantiation maps distributed type parameters back to their non-distributed form).
+pub fn Checker.is_in_distributive_context(mut c: Checker, p: Program, node: ast.NodeId, symbol: ast.SymbolId) -> bool {
+    let n = node
+    loop {
+        let climbed = c.at(p).climb(n, ENDS_DISTRIBUTIVE_CONTEXT)
+        if climbed.kind != .ConditionalType { return false }
+        let check_type_node = c.at(p).conditional_type_node_check_type(climbed.node)
+        if c.is_simple_identifier_type_reference(p, check_type_node) {
+            let s = c.get_symbol_from_type_reference(p, check_type_node)
+            let is_parameter = s != ast.SymbolId.NONE && c.at(p).symbol_flags(s) & ast.SymbolFlags.TypeParameter != 0
+            if is_parameter && (symbol == ast.SymbolId.NONE || s == symbol) { return true }
+        }
+        n = climbed.parent
+    }
+}
+
+/// Conditional types, and the statements that end the search. A block is no end, because every node below it is in a
+/// statement.
+priv const ENDS_DISTRIBUTIVE_CONTEXT: [u8; 512] = ast.kind_table(0u8, { kind =>
+    if kind is .ConditionalType | .Unknown || ast.is_statement_kind_but_not_declaration_kind(kind) || ast.is_declaration_statement_kind(kind) { 1 } else { 0 }
+})
+
+pub fn Checker.get_distributed_type_from_type_parameter(mut c: Checker, t: TypeId) -> TypeId {
+    if c.distributed_type(t) is .Some(known) { return known }
+    let distributed = c.new_type_parameter(c.type_symbol(t))
+    c.set_distributed_type(t, distributed)
+    c.set_is_distributed(distributed)
+    c.set_type_parameter_constraint(distributed, t)
+    distributed
+}
+
+pub fn Checker.get_non_distributed_type_parameter(c: Checker, t: TypeId) -> TypeId {
+    if c.flags(t) & TypeFlags.TypeParameter != 0 && c.is_distributed(t) { core.unwrap(c.type_parameter_constraint(t)) } else { t }
+}
+
+priv fn Checker.is_simple_identifier_type_reference(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.is_type_reference_node(node) && a.is_identifier(a.type_reference_node_type_name(node)) && a.type_argument_list(node).is_none()
+}
+
+// Names that mean something else in JSDoc
+
+/// Reports whether `node` names the class or interface in a heritage clause or a JSDoc @augments or @implements tag.
+pub fn Checker.is_heritage_type_reference(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    a.kind(a.up(node)) is .HeritageClause | .JSDocAugmentsTag | .JSDocImplementsTag
+}
+
+/// For a reference in a JSDoc comment.
+priv fn Checker.get_intended_type_from_jsdoc_type_reference(mut c: Checker, p: Program, node: ast.NodeId) -> Option<TypeId> {
+    let a = c.at(p)
+    if !a.is_type_reference_node(node) || c.is_heritage_type_reference(p, node) { return .None }
+    let type_name = a.type_reference_node_type_name(node)
+    if !a.is_identifier(type_name) { return .None }
+    c.get_intended_type_of_name(p, node, a.identifier_text(type_name))
+}
+
+priv fn Checker.get_intended_type_of_name(mut c: Checker, p: Program, node: ast.NodeId, name: ast.NameId) -> Option<TypeId> {
+    let a = c.at(p)
+    let type_arguments = a.type_arguments(node)
+    let text = a.bytes(name)
+    let t = if text.eq("String") {
+        c.string_type
+    } else if text.eq("Number") {
+        c.number_type
+    } else if text.eq("BigInt") {
+        c.bigint_type
+    } else if text.eq("Boolean") {
+        c.boolean_type
+    } else if text.eq("Void") {
+        c.void_type
+    } else if text.eq("Undefined") {
+        c.undefined_type
+    } else if text.eq("Null") {
+        c.null_type
+    } else if text.eq("Function") || text.eq("function") {
+        c.global_function_type
+    } else if text.eq("array") {
+        return if type_arguments.is_empty() && !c.no_implicit_any { .Some(c.any_array_type) } else { .None }
+    } else if text.eq("promise") {
+        if !type_arguments.is_empty() || c.no_implicit_any { return .None }
+        let any_type = c.any_type
+        return .Some(c.create_promise_type(p, any_type))
+    } else if text.eq("Object") {
+        if type_arguments.count == 2 { return .Some(c.get_intended_record_type(p, type_arguments)) }
+        if c.no_implicit_any { return .None }
+        c.any_type
+    } else { return .None }
+    c.check_no_type_arguments(p, node, ast.SymbolId.NONE)
+    .Some(t)
+}
+
+/// `Object<K, V>` in JSDoc is `Record<K, V>`.
+priv fn Checker.get_intended_record_type(mut c: Checker, p: Program, type_arguments: ast.Nodes) -> TypeId {
+    let record_symbol = c.global_symbol(p, .RecordSymbol)
+    if record_symbol != ast.SymbolId.NONE {
+        let index_type = c.get_type_from_type_node(p, c.at(p).at(type_arguments, 0))
+        if c.is_valid_index_key_type(p, index_type) {
+            let value_type = c.get_type_from_type_node(p, c.at(p).at(type_arguments, 1))
+            let types = c.new_types([index_type, value_type])
+            return c.get_type_alias_instantiation(p, record_symbol, types, AliasId.NONE)
+        }
+    }
+    c.any_type
+}
+
+// The symbol that a reference names
+
+pub fn Checker.get_symbol_from_type_reference(mut c: Checker, p: Program, node: ast.NodeId) -> ast.SymbolId {
+    let name = c.get_type_reference_name(p, node) ?? ast.NodeId.NONE
+    let known = c.resolved_name(name, false)
+    if known != ast.SymbolId.NONE { return known }
+    known = c.resolved_symbol(node)
+    if known != ast.SymbolId.NONE { return known }
+    // The `const` in a `const` assertion resolves to nothing; `resolve_name` knows not to
+    // report an error for it, so no special-casing is needed here.
+    let symbol = c.resolve_type_reference_name(p, node, ast.SymbolFlags.Type, false)
+    // A name that `resolved_name` can lose is as quickly found again.
+    if c.resolved_name(name, false) != symbol { c.set_resolved_symbol(node, symbol) }
+    symbol
+}
+
+/// Go `getResolvedSymbolOrNil` for a node whose type is known. The symbol of a type reference isn't always kept.
+pub fn Checker.resolved_symbol_of_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> ast.SymbolId {
+    let a = c.at(p)
+    if !(a.kind(node) is .TypeReference | .ExpressionWithTypeArguments) { return c.resolved_symbol(node) }
+    // Go never looks for the name if it has a meaning of its own in JSDoc.
+    if a.flags(node) & ast.NodeFlags.JSDoc != 0 && c.get_intended_type_from_jsdoc_type_reference(p, node).is_some() { return c.resolved_symbol(node) }
+    c.get_symbol_from_type_reference(p, node)
+}
+
+pub fn Checker.resolve_type_reference_name(mut c: Checker, p: Program, type_reference: ast.NodeId, meaning: u32, ignore_errors: bool) -> ast.SymbolId {
+    let .Some(name) = c.get_type_reference_name(p, type_reference) else { return c.unknown_symbol }
+    let symbol = c.resolve_entity_name(p, name, meaning, .{ ignore_errors })
+    if symbol != ast.SymbolId.NONE && symbol != c.unknown_symbol { return symbol }
+    if ignore_errors { c.unknown_symbol } else { c.get_unresolved_symbol_for_entity_name(p, name) }
+}
+
+/// The name in a reference. We only support expressions that are simple qualified names. For other expressions this
+/// produces nothing.
+pub fn Checker.get_type_reference_name(c: Checker, p: Program, node: ast.NodeId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    if !a.is_type_reference_type(node) { return .None }
+    let reference = a.reference_node(node)
+    if reference.kind == .TypeReference || a.is_entity_name_expression(reference.name) { .Some(reference.name) } else { .None }
+}
+
+/// A symbol that stands for a name which doesn't exist. There is one for each path, which here is the symbol for what is
+/// before the last dot and the name after it.
+pub fn Checker.get_unresolved_symbol_for_entity_name(mut c: Checker, p: Program, name: ast.NodeId) -> ast.SymbolId {
+    let a = c.at(p)
+    let kind = a.kind(name)
+    let text = a.text(match kind {
+        .QualifiedName => a.qualified_name_right(name)
+        .PropertyAccessExpression => a.property_access_expression_name(name)
+        _ => name
+    })
+    if a.text_len(text) == 0 { return c.unknown_symbol }
+    let parent_symbol = match kind {
+        .QualifiedName => c.get_unresolved_symbol_for_entity_name(p, a.qualified_name_left(name))
+        .PropertyAccessExpression => c.get_unresolved_symbol_for_entity_name(p, a.property_access_expression_expression(name))
+        _ => ast.SymbolId.NONE
+    }
+    let key = CacheKey.of(.UnresolvedSymbol, parent_symbol.ix).with_bytes(c.at(p).bytes(text))
+    let known = c.cache.get(key)
+    if known != 0 { return ast.SymbolId { ix: known } }
+    let result = c.new_symbol_ex(ast.SymbolFlags.TypeAlias, text, ast.CheckFlags.Unresolved)
+    c.cache.set(key, result.ix)
+    c.own.set_symbol_parent(result, parent_symbol)
+    let links = c.type_alias_links.get(result.ix)
+    c.type_alias_links.values[links].declared_type = .Some(c.unresolved_type)
+    result
+}
+
+// The type that a reference names
+
+pub fn Checker.get_type_reference_type(mut c: Checker, p: Program, node: ast.NodeId, symbol: ast.SymbolId) -> TypeId {
+    if symbol == c.unknown_symbol { return c.error_type }
+    let flags = c.at(p).symbol_flags(symbol)
+    if flags & (ast.SymbolFlags.Class | ast.SymbolFlags.Interface) != 0 { return c.get_type_from_class_or_interface_reference(p, node, symbol) }
+    if flags & ast.SymbolFlags.TypeAlias != 0 { return c.get_type_from_type_alias_reference(p, node, symbol) }
+    // Get type from reference to named type that cannot be generic (enum or type parameter)
+    if c.try_get_declared_type_of_symbol(p, symbol) is .Some(declared) && c.check_no_type_arguments(p, node, symbol) {
+        return c.get_regular_type_of_literal_type(p, declared)
+    }
+    c.error_type
+}
+
+/// Get type from type-reference that reference to class or interface
+pub fn Checker.get_type_from_class_or_interface_reference(mut c: Checker, p: Program, node: ast.NodeId, symbol: ast.SymbolId) -> TypeId {
+    let merged = c.get_merged_symbol(p, symbol)
+    let t = c.get_declared_type_of_class_or_interface(p, merged)
+    let type_parameters = c.local_type_parameters(t)
+    if type_parameters.count == 0 { return if c.check_no_type_arguments(p, node, symbol) { t } else { c.error_type } }
+    let (kind, flags) = c.at(p).kind_and_flags(node)
+    let type_argument_nodes = c.at(p).type_arguments(node)
+    let is_js = flags & ast.NodeFlags.JavaScriptFile != 0
+    let is_js_implicit_any = !c.no_implicit_any && is_js
+    if !is_js_implicit_any && !c.takes_type_arguments(p, type_parameters, type_argument_nodes.count) {
+        c.report_type_argument_count(p, node, t, c.get_min_type_argument_count(p, type_parameters))
+        // Go: adopt the same permissive behavior in TS as in JS to reduce follow-on editing experience failures (requires
+        // editing `fill_missing_type_arguments`).
+        if !is_js { return c.error_type }
+    }
+    if kind == .TypeReference && c.is_deferred_type_reference_node(p, node, type_argument_nodes.count != type_parameters.count) {
+        return c.create_deferred_type_reference(p, t, node, MapperId.NONE, AliasId.NONE)
+    }
+    // In a type reference, the outer type parameters of the referenced class or interface are automatically
+    // supplied as type arguments and the type reference only specifies arguments for the local type parameters
+    // of the class or interface.
+    let from = c.scratch.len()
+    c.push_types(c.outer_type_parameters(t))
+    let local_from = c.scratch.len()
+    c.push_types_of_nodes(p, type_argument_nodes)
+    if is_js || type_argument_nodes.count < type_parameters.count {
+        let local = c.new_types_from_scratch(local_from, c.scratch.len())
+        c.scratch.truncate(local_from)
+        let filled = c.fill_missing_type_arguments(p, local, type_parameters, is_js)
+        c.push_types(filled)
+    }
+    c.type_reference_of_stack(t, from, ObjectFlags.FromTypeNode)
+}
+
+/// Reports that a reference to the generic class or interface `t` has too few or too many type arguments.
+priv fn Checker.report_type_argument_count(mut c: Checker, p: Program, node: ast.NodeId, t: TypeId, min_type_argument_count: u32) {
+    let count = c.local_type_parameters(t).count
+    let has_defaults = min_type_argument_count < count
+    let is_missing_augments_tag = c.at(p).is_in_js_file(node) && c.at(p).is_expression_with_type_arguments(node)
+    let message = if is_missing_augments_tag {
+        if has_defaults {
+            diagnostics.EXPECTED_0_1_TYPE_ARGUMENTS_PROVIDE_THESE_WITH_AN_EXTENDS_TAG
+        } else { diagnostics.EXPECTED_0_TYPE_ARGUMENTS_PROVIDE_THESE_WITH_AN_EXTENDS_TAG }
+    } else if has_defaults {
+        diagnostics.GENERIC_TYPE_0_REQUIRES_BETWEEN_1_AND_2_TYPE_ARGUMENTS
+    } else { diagnostics.GENERIC_TYPE_0_REQUIRES_1_TYPE_ARGUMENT_S }
+    let name = c.type_to_string_ex(p, t, .None, nodebuilder.Flags.WriteArrayAsGenericType)
+    let _ = c.error(p, .Some(node), message, [name, "${min_type_argument_count}", "${count}"])
+}
+
+pub fn Checker.get_type_arguments_from_node(mut c: Checker, p: Program, node: ast.NodeId) -> Types {
+    c.get_types_from_type_nodes(p, c.at(p).type_arguments(node))
+}
+
+/// Reports type arguments of a type that is not generic. `symbol` may be none for a reference.
+pub fn Checker.check_no_type_arguments(mut c: Checker, p: Program, node: ast.NodeId, symbol: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    if a.type_arguments(node).is_empty() { return true }
+    let type_name = if symbol != ast.SymbolId.NONE {
+        c.symbol_to_string(p, symbol)
+    } else { core.display(scanner.declaration_name_to_string(a, a.type_reference_node_type_name(node))) }
+    c.error(p, .Some(node), diagnostics.TYPE_0_IS_NOT_GENERIC, [type_name])
+    false
+}
+
+// References whose type arguments are found later
+
+/// Return true if the given type reference node is directly aliased or if it needs to be deferred
+/// because it is possibly contained in a circular chain of eagerly resolved types.
+pub fn Checker.is_deferred_type_reference_node(mut c: Checker, p: Program, node: ast.NodeId, has_default_type_arguments: bool) -> bool {
+    if c.get_alias_symbol_for_type_node(p, node) != ast.SymbolId.NONE { return true }
+    if !c.is_resolved_by_type_alias(p, node) { return false }
+    let a = c.at(p)
+    match a.kind(node) {
+        .ArrayType => c.may_resolve_type_alias(p, a.array_type_node_element_type(node))
+        .TupleType => c.any_may_resolve_type_alias(p, a.elements(node))
+        .TypeReference => has_default_type_arguments || c.any_may_resolve_type_alias(p, a.type_arguments(node))
+        _ => core.unreachable()
+    }
+}
+
+/// Return true when the given node is transitively contained in type constructs that eagerly
+/// resolve their constituent types. We include `.TypeReference` because type arguments
+/// of type aliases are eagerly resolved.
+priv fn Checker.is_resolved_by_type_alias(c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    let parent = a.up(node)
+    loop {
+        match a.kind(parent) {
+            .ParenthesizedType
+            | .NamedTupleMember
+            | .TypeReference
+            | .UnionType
+            | .IntersectionType
+            | .IndexedAccessType
+            | .ConditionalType
+            | .TypeOperator
+            | .ArrayType
+            | .TupleType => { parent = a.up(parent) }
+            .TypeAliasDeclaration | .JSTypeAliasDeclaration => { return true }
+            _ => { return false }
+        }
+    }
+}
+
+/// Return true if resolving the given node (i.e. `get_type_from_type_node`) possibly causes resolution
+/// of a type alias.
+priv fn Checker.may_resolve_type_alias(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    let a = c.at(p)
+    match a.kind(node) {
+        .TypeReference => {
+            let symbol = c.resolve_type_reference_name(p, node, ast.SymbolFlags.Type, false)
+            c.at(p).symbol_flags(symbol) & ast.SymbolFlags.TypeAlias != 0
+        }
+        .TypeQuery => true
+        .TypeOperator => a.type_operator_node_operator(node) != .UniqueKeyword && c.may_resolve_type_alias(p, a.type_operator_node_type(node))
+        .ParenthesizedType | .OptionalType | .NamedTupleMember => c.may_resolve_type_alias(p, core.unwrap(a.type_node(node)))
+        .RestType => {
+            let type_node = a.rest_type_node_type(node)
+            a.kind(type_node) != .ArrayType || c.may_resolve_type_alias(p, a.array_type_node_element_type(type_node))
+        }
+        .UnionType => c.any_may_resolve_type_alias(p, a.nodes_of(a.union_type_node_types(node)))
+        .IntersectionType => c.any_may_resolve_type_alias(p, a.nodes_of(a.intersection_type_node_types(node)))
+        .IndexedAccessType => {
+            let index_type = a.indexed_access_type_node_index_type(node)
+            c.may_resolve_type_alias(p, a.indexed_access_type_node_object_type(node)) || c.may_resolve_type_alias(p, index_type)
+        }
+        .ConditionalType => {
+            let parts = [
+                a.conditional_type_node_check_type(node),
+                a.conditional_type_node_extends_type(node),
+                a.conditional_type_node_true_type(node),
+                a.conditional_type_node_false_type(node),
+            ]
+            for part in parts { if c.may_resolve_type_alias(p, part) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn Checker.any_may_resolve_type_alias(mut c: Checker, p: Program, nodes: ast.Nodes) -> bool {
+    for i in 0..nodes.count { if c.may_resolve_type_alias(p, c.at(p).at(nodes, i)) { return true } }
+    false
+}
+
+// Making references
+
+/// Go `createTypeReferenceEx` for the type arguments from `from` on the stack, which it takes off. A reference that is
+/// known costs no memory.
+pub fn Checker.type_reference_of_stack(mut c: Checker, target: TypeId, from: u64, object_flags: u32) -> TypeId {
+    let key = CacheKey.of(.Instantiation, target.ix).with_words(c.scratch[from..])
+    let t = c.cached_type(key) ?? {
+        let type_arguments = c.new_types_from_scratch(from, c.scratch.len())
+        c.new_type_reference(key, target, type_arguments, object_flags)
+    }
+    c.scratch.truncate(from)
+    t
+}
+
+pub fn Checker.create_type_reference(mut c: Checker, target: TypeId, type_arguments: Types) -> TypeId {
+    c.create_type_reference_ex(target, type_arguments, ObjectFlags.None)
+}
+
+/// The reference keeps the list `type_arguments` if it is new.
+pub fn Checker.create_type_reference_ex(mut c: Checker, target: TypeId, type_arguments: Types, object_flags: u32) -> TypeId {
+    let key = CacheKey.of(.Instantiation, target.ix).with_words(c.run(type_arguments.start, type_arguments.count))
+    c.cached_type(key) ?? c.new_type_reference(key, target, type_arguments, object_flags)
+}
+
+priv fn Checker.new_type_reference(mut c: Checker, key: CacheKey, target: TypeId, type_arguments: Types, object_flags: u32) -> TypeId {
+    let propagating = 0u32
+    for ix in c.run(type_arguments.start, type_arguments.count) { propagating |= c.object_flags(TypeId { ix }) }
+    let flags = ObjectFlags.Reference | object_flags | propagating & ObjectFlags.PropagatingFlags
+    let t = c.new_object_type(flags, c.type_symbol(target))
+    let arguments = c.stored(type_arguments.start, type_arguments.count)
+    let w = c.head_to_fill(t)
+    w[TARGET] = target.ix
+    w[TYPE_ARGUMENTS] = arguments
+    c.cache.set(key, t.ix)
+    t
+}
+
+/// A reference whose type arguments come from `node` when they are needed. `mapper` and `alias` may be none.
+pub fn Checker.create_deferred_type_reference(
+    mut c: Checker,
+    p: Program,
+    target: TypeId,
+    node: ast.NodeId,
+    mapper: MapperId,
+    alias: AliasId,
+) -> TypeId {
+    let new_alias = alias
+    if alias == AliasId.NONE {
+        new_alias = c.get_alias_for_type_node(p, node)
+        if new_alias != AliasId.NONE && mapper != MapperId.NONE {
+            let arguments = c.instantiate_types(p, c.alias_type_arguments(new_alias), mapper)
+            c.set_alias_type_arguments(new_alias, arguments)
+        }
+    }
+    let t = c.new_object_type(ObjectFlags.Reference, c.type_symbol(target))
+    let w = c.head_to_fill(t)
+    w[TYPE_ALIAS] = new_alias.ix
+    w[TARGET] = target.ix
+    w[TYPE_MAPPER] = mapper.ix
+    w[TYPE_NODE] = node.ix
+    t
+}
+
+pub fn Checker.clone_type_reference(mut c: Checker, source: TypeId) -> TypeId {
+    let t = c.new_object_type(ObjectFlags.Reference, c.type_symbol(source))
+    c.set_object_flags(t, c.object_flags(source) & ~ObjectFlags.MembersResolved)
+    c.set_target(t, c.target(source))
+    c.set_resolved_type_arguments(t, c.resolved_type_arguments(source))
+    t
+}
+
+/// A reference to a generic type of the library, if the library has it.
+pub fn Checker.create_type_from_generic_global_type(mut c: Checker, generic_global_type: TypeId, type_arguments: Types) -> TypeId {
+    if generic_global_type == c.empty_generic_type { c.empty_object_type } else { c.create_type_reference(generic_global_type, type_arguments) }
+}
+
+pub fn Checker.get_global_strict_function_type(mut c: Checker, p: Program, name: ast.Name) -> TypeId {
+    if c.strict_bind_call_apply { c.get_global_type(p, name, 0, true) } else { c.global_function_type }
+}
+
+pub fn Checker.create_iterable_type(mut c: Checker, p: Program, iterated_type: TypeId) -> TypeId {
+    let iterable = c.global_type(p, .IterableTypeChecked)
+    let type_arguments = c.new_types([iterated_type, c.void_type, c.undefined_type])
+    c.create_type_from_generic_global_type(iterable, type_arguments)
+}

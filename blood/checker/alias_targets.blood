@@ -1,0 +1,644 @@
+/// Finds the symbol that the declaration of an alias stands for (Go checker.go).
+namespace checker
+
+priv const ANY_MEANING: u32 = ast.SymbolFlags.Value | ast.SymbolFlags.Type | ast.SymbolFlags.Namespace
+
+/// `node` is an `import x = ...`, or a variable with the value `require("...")`.
+pub fn Checker.get_target_of_import_equals_declaration(mut c: Checker, p: Program, node: ast.NodeId) -> ast.SymbolId {
+    let a = c.at(p)
+    if a.is_variable_declaration(node) || a.kind(a.import_equals_declaration_module_reference(node)) == .ExternalModuleReference {
+        let module_reference = c.get_external_module_require_argument(p, node) ?? c.at(p).get_external_module_import_equals_declaration_expression(node)
+        let immediate = c.resolve_external_module_name(p, node, module_reference, false, .None)
+        let resolved = c.resolve_external_module_symbol(p, immediate, true)
+        if resolved != ast.SymbolId.NONE && core.ModuleKind.NODE20 <= c.module_kind && c.module_kind <= core.ModuleKind.NODE_NEXT {
+            let module_exports = c.get_export_of_module(p, resolved, ast.Name.MODULE_EXPORTS, node, true)
+            if module_exports != ast.SymbolId.NONE { return module_exports }
+        }
+        c.mark_symbol_of_alias_declaration_if_type_only(p, .Some(node), .None)
+        return resolved
+    }
+    let resolved = c.get_symbol_of_part_of_right_hand_side_of_import_equals(p, a.import_equals_declaration_module_reference(node))
+    c.check_and_report_error_for_resolving_import_alias_to_type_only_symbol(p, node)
+    resolved
+}
+
+/// This function is only for imports with entity names.
+pub fn Checker.get_symbol_of_part_of_right_hand_side_of_import_equals(mut c: Checker, p: Program, part: ast.NodeId) -> ast.SymbolId {
+    let a = c.at(p)
+    // There are three things we might try to look for. In the following examples, the search term is enclosed in
+    // |...|:
+    //
+    //     import a = |b|; // Namespace
+    //     import a = |b.c|; // Value, type, namespace
+    //     import a = |b.c|.d; // Namespace
+    let entity_name = if a.is_identifier(part) && a.is_right_side_of_qualified_name_or_property_access(part) { a.up(part) } else { part }
+    // Check for case 1 and 3 in the above example
+    if a.is_identifier(entity_name) || a.kind(a.up(entity_name)) == .QualifiedName {
+        return c.resolve_entity_name(p, entity_name, ast.SymbolFlags.Namespace, .{ dont_resolve_alias: true })
+    }
+    // Case 2 in above example. The name could be a qualified name or a missing identifier.
+    assert(a.is_import_equals_declaration(a.up(entity_name)))
+    c.resolve_entity_name(p, entity_name, ANY_MEANING, .{ dont_resolve_alias: true })
+}
+
+/// Reports `import a = b.c` when a part of the name came from `import type` or `export type`.
+pub fn Checker.check_and_report_error_for_resolving_import_alias_to_type_only_symbol(mut c: Checker, p: Program, node: ast.NodeId) {
+    let module_reference = c.at(p).import_equals_declaration_module_reference(node)
+    let name = module_reference
+    loop {
+        if c.get_type_only_declaration_of_entity_name(p, name) is .Some(type_only_declaration) {
+            let a = c.at(p)
+            let is_export = a.kind(type_only_declaration) is .ExportSpecifier | .ExportDeclaration
+            let message = if is_export {
+                diagnostics.AN_IMPORT_ALIAS_CANNOT_REFERENCE_A_DECLARATION_THAT_WAS_EXPORTED_USING_EXPORT_TYPE
+            } else {
+                diagnostics.AN_IMPORT_ALIAS_CANNOT_REFERENCE_A_DECLARATION_THAT_WAS_IMPORTED_USING_IMPORT_TYPE
+            }
+            let related_message = if is_export { diagnostics.X_0_WAS_EXPORTED_HERE } else { diagnostics.X_0_WAS_IMPORTED_HERE }
+            let declared = if a.is_export_declaration(type_only_declaration) { "*" } else { c.display_name(p, a.text(core.unwrap(a.name(type_only_declaration)))) }
+            let diagnostic = c.error(p, .Some(module_reference), message, [])
+            c.diagnostics.add_related_info(diagnostic, c.create_diagnostic_for_node(p, .Some(type_only_declaration), related_message, [move declared]))
+            return
+        }
+        if c.at(p).is_identifier(name) { return }
+        name = c.at(p).qualified_name_left(name)
+    }
+}
+
+pub fn Checker.get_type_only_declaration_of_entity_name(mut c: Checker, p: Program, name: ast.NodeId) -> Option<ast.NodeId> {
+    let symbol = c.resolve_entity_name(p, name, ANY_MEANING, .{ ignore_errors: true, dont_resolve_alias: true })
+    if symbol == ast.SymbolId.NONE { return .None }
+    c.get_type_only_alias_declaration(p, symbol)
+}
+
+pub fn Checker.get_target_of_import_clause(mut c: Checker, p: Program, node: ast.NodeId) -> ast.SymbolId {
+    if c.at(p).import_clause_phase_modifier(node) == .SourceKeyword {
+        let alias = c.get_symbol_of_declaration(p, node)
+        let links = c.alias_symbol_links.get(alias.ix)
+        if c.alias_symbol_links.values[links].immediate_target == ast.SymbolId.NONE {
+            let name = c.at(p).text(core.unwrap(c.at(p).name(node)))
+            let symbol = c.new_symbol(ast.SymbolFlags.FunctionScopedVariable, name)
+            c.own.add_declarations_shared(p.files, symbol, c.at(p).declarations(alias))
+            let t = c.global_type(p, .AbstractModuleSourceType)
+            c.set_resolved_type_of_symbol(symbol, t)
+            c.alias_symbol_links.values[links].immediate_target = symbol
+        }
+        return c.alias_symbol_links.values[links].immediate_target
+    }
+    let declaration = c.at(p).up(node)
+    let specifier = core.unwrap(c.get_module_specifier_from_node(p, declaration))
+    let attributes_type = c.get_type_from_import_attributes(p, c.at(p).get_import_attributes(declaration))
+    let module_symbol = c.resolve_external_module_name(p, node, specifier, false, attributes_type)
+    if module_symbol == ast.SymbolId.NONE { return module_symbol }
+    c.get_target_of_module_default(p, module_symbol, node, true)
+}
+
+/// The file among the declarations of a module.
+pub fn Checker.source_file_of_symbol(c: Checker, p: Program, symbol: ast.SymbolId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    for ix in a.view_nodes(a.declarations(symbol)) { if a.is_source_file(ast.NodeId { ix }) { return .Some(ast.NodeId { ix }) } }
+    .None
+}
+
+/// What `default` of a module is: its own default export, or the whole module when that has none but may have one at
+/// runtime.
+pub fn Checker.get_target_of_module_default(mut c: Checker, p: Program, module_symbol: ast.SymbolId, node: ast.NodeId, dont_resolve_alias: bool) -> ast.SymbolId {
+    let file = c.source_file_of_symbol(p, module_symbol)
+    let module_specifier = c.get_module_specifier_for_import_or_export(p, node)
+    if !c.is_shorthand_ambient_module_symbol(p, module_symbol)
+        && file is .Some(root)
+        && module_specifier is .Some(specifier)
+        && core.ModuleKind.NODE20 <= c.module_kind
+        && c.module_kind <= core.ModuleKind.NODE_NEXT
+        && c.get_emit_syntax_for_module_specifier_expression(p, specifier) == core.ModuleKind.COMMON_JS
+        && p.open.get_implied_node_format_for_emit(c.program_file(p, root)) == core.ModuleKind.ES_NEXT
+    {
+        let module_exports = c.resolve_export_by_name(p, module_symbol, ast.Name.MODULE_EXPORTS, .Some(node), dont_resolve_alias)
+        if module_exports != ast.SymbolId.NONE {
+            // We have a transpiled default import where the `require` resolves to an ES module with a `module.exports`
+            // named export. With `esModuleInterop` (always enabled), this will work:
+            //
+            // const dep_1 = __importDefault(require("./dep.mjs")); // wraps like { default: require("./dep.mjs") }
+            // dep_1.default; // require("./dep.mjs") -> the `module.exports` export value
+            c.mark_symbol_of_alias_declaration_if_type_only(p, .Some(node), .None)
+            return module_exports
+        }
+    }
+    let export_default_symbol = c.resolve_export_by_name(p, module_symbol, ast.Name.DEFAULT, .Some(node), dont_resolve_alias)
+    let .Some(specifier) = module_specifier else { return export_default_symbol }
+    // `node` is an import clause, an import specifier or an export specifier
+    let a = c.at(p)
+    let attributes: Option<ast.NodeId> = .None
+    match a.kind(node) {
+        .ImportClause => attributes = a.get_import_attributes(a.up(node))
+        .ImportSpecifier => attributes = a.get_import_attributes(a.up(a.up(a.up(node))))
+        .ExportSpecifier => attributes = a.get_import_attributes(a.up(a.up(node)))
+        _ => {}
+    }
+    let attributes_type = c.get_type_from_import_attributes(p, attributes)
+    let has_default_only = c.is_only_importable_as_default(p, specifier, module_symbol, attributes_type)
+    let has_synthetic_default = c.can_have_synthetic_default(p, file, module_symbol, dont_resolve_alias, specifier)
+    if has_synthetic_default || has_default_only {
+        // per emit behavior, a synthetic default overrides a "real" .default member if `__esModule` is not present
+        let resolved = c.resolve_external_module_symbol(p, module_symbol, dont_resolve_alias)
+        if resolved == ast.SymbolId.NONE { resolved = c.resolve_symbol_ex(p, module_symbol, dont_resolve_alias) }
+        c.mark_symbol_of_alias_declaration_if_type_only(p, .Some(node), .None)
+        return resolved
+    }
+    if export_default_symbol == ast.SymbolId.NONE {
+        let a = c.at(p)
+        if a.is_import_clause(node) {
+            c.report_non_default_export(p, module_symbol, node)
+        } else {
+            let name = if a.is_import_or_export_specifier(node) { a.property_name_or_name(node) } else { core.unwrap(a.name(node)) }
+            c.error_no_module_member_symbol(p, module_symbol, module_symbol, node, name)
+        }
+    }
+    c.mark_symbol_of_alias_declaration_if_type_only(p, .Some(node), .None)
+    export_default_symbol
+}
+
+pub fn Checker.report_non_default_export(mut c: Checker, p: Program, module_symbol: ast.SymbolId, node: ast.NodeId) {
+    let a = c.at(p)
+    let (exports, symbol) = (a.symbol_exports(module_symbol), a.symbol(node))
+    if a.table_get(exports, a.name_at(a.symbol_name(symbol))) != ast.SymbolId.NONE {
+        let module_name = c.symbol_to_string(p, module_symbol)
+        let symbol_name = c.symbol_to_string(p, symbol)
+        c.error(p, .Some(node), diagnostics.MODULE_0_HAS_NO_DEFAULT_EXPORT_DID_YOU_MEAN_TO_USE_IMPORT_1_FROM_0_INSTEAD, [move module_name, move symbol_name])
+        return
+    }
+    let (name, export_star) = (a.name(node), a.table_get(exports, ast.Name.EXPORT_STAR))
+    let module_name = c.symbol_to_string(p, module_symbol)
+    let diagnostic = c.error(p, name, diagnostics.MODULE_0_HAS_NO_DEFAULT_EXPORT, [move module_name])
+    let declarations = c.at(p).declarations(export_star)
+    for i in 0..declarations.count {
+        let declaration = c.at(p).at(declarations, i)
+        if !c.re_exports_module_with_default(p, declaration) { continue }
+        c.diagnostics.add_related_info(diagnostic, c.create_diagnostic_for_node(p, .Some(declaration), diagnostics.X_EXPORT_ASTERISK_DOES_NOT_RE_EXPORT_A_DEFAULT, []))
+        return
+    }
+}
+
+/// Whether `declaration` is an `export * from "..."` of a module with a default export.
+priv fn Checker.re_exports_module_with_default(mut c: Checker, p: Program, declaration: ast.NodeId) -> bool {
+    let a = c.at(p)
+    if !a.is_export_declaration(declaration) { return false }
+    let .Some(specifier) = a.module_specifier(declaration) else { return false }
+    let attributes_type = c.get_type_from_import_attributes(p, a.get_import_attributes(declaration))
+    let resolved = c.resolve_external_module_name(p, declaration, specifier, false, attributes_type)
+    let b = c.at(p)
+    b.table_get(b.symbol_exports(resolved), ast.Name.DEFAULT) != ast.SymbolId.NONE
+}
+
+/// Looks up `name` in a module, or in the value of its `export =`.
+pub fn Checker.resolve_export_by_name(
+    mut c: Checker,
+    p: Program,
+    module_symbol: ast.SymbolId,
+    name: ast.Name,
+    source_node: Option<ast.NodeId>,
+    dont_resolve_alias: bool,
+) -> ast.SymbolId {
+    let a = c.at(p)
+    let exports = a.symbol_exports(module_symbol)
+    let export_value = a.table_get(exports, ast.Name.EXPORT_EQUALS)
+    let export_symbol = if export_value != ast.SymbolId.NONE {
+        let t = c.get_type_of_symbol(p, export_value)
+        c.get_property_of_type_ex(p, t, name, .{ skip_object_function_property_augment: true })
+    } else {
+        a.table_get(exports, name)
+    }
+    let resolved = c.resolve_symbol_ex(p, export_symbol, dont_resolve_alias)
+    c.mark_symbol_of_alias_declaration_if_type_only(p, source_node, .None)
+    resolved
+}
+
+pub fn Checker.get_target_of_namespace_import(mut c: Checker, p: Program, node: ast.NodeId, dont_recursively_resolve: bool) -> ast.SymbolId {
+    let declaration = c.at(p).up(c.at(p).up(node))
+    c.get_target_of_namespace(p, node, declaration, core.unwrap(c.get_module_specifier_for_import_or_export(p, node)), dont_recursively_resolve)
+}
+
+pub fn Checker.get_target_of_namespace_export(mut c: Checker, p: Program, node: ast.NodeId, dont_recursively_resolve: bool) -> ast.SymbolId {
+    let .Some(module_specifier) = c.get_module_specifier_for_import_or_export(p, node) else { return ast.SymbolId.NONE }
+    c.get_target_of_namespace(p, node, c.at(p).up(node), module_specifier, dont_recursively_resolve)
+}
+
+/// The module that `* as x` in the import or export `declaration` stands for.
+priv fn Checker.get_target_of_namespace(
+    mut c: Checker,
+    p: Program,
+    node: ast.NodeId,
+    declaration: ast.NodeId,
+    module_specifier: ast.NodeId,
+    dont_recursively_resolve: bool,
+) -> ast.SymbolId {
+    let attributes_type = c.get_type_from_import_attributes(p, c.at(p).get_import_attributes(declaration))
+    let immediate = c.resolve_external_module_name(p, node, module_specifier, false, attributes_type)
+    let resolved = c.resolve_es_module_symbol(p, immediate, node, module_specifier, dont_recursively_resolve)
+    c.mark_symbol_of_alias_declaration_if_type_only(p, .Some(node), .None)
+    resolved
+}
+
+/// `node` is an import specifier, or a name in `const { x } = require("...")`.
+pub fn Checker.get_target_of_import_specifier(mut c: Checker, p: Program, node: ast.NodeId) -> ast.SymbolId {
+    let a = c.at(p)
+    let root = a.up(a.up(a.up(node))) // the import declaration
+    if a.is_import_specifier(node) && a.module_export_name_is_default(a.property_name_or_name(node)) && c.get_module_specifier_for_import_or_export(p, node) is .Some(specifier) {
+        let attributes_type = c.get_type_from_import_attributes(p, c.at(p).get_import_attributes(root))
+        let module_symbol = c.resolve_external_module_name(p, node, specifier, false, attributes_type)
+        if module_symbol != ast.SymbolId.NONE { return c.get_target_of_module_default(p, module_symbol, node, true) }
+    }
+    if c.at(p).is_binding_element(node) { root = c.at(p).get_root_declaration(node) }
+    let resolved = c.get_external_module_member(p, root, node, true)
+    c.mark_symbol_of_alias_declaration_if_type_only(p, .Some(node), .None)
+    resolved
+}
+
+/// Looks up the name of `specifier` in the module that `node` names. `node` is an import or export declaration or a
+/// variable declaration, and `specifier` is an import or export specifier, a binding element or a property access.
+pub fn Checker.get_external_module_member(mut c: Checker, p: Program, node: ast.NodeId, specifier: ast.NodeId, dont_resolve_alias: bool) -> ast.SymbolId {
+    let a = c.at(p)
+    let module_specifier = c.get_external_module_require_argument(p, node) ?? core.unwrap(a.get_external_module_name(node))
+    let attributes: Option<ast.NodeId> = .None
+    if a.has_import_attributes(node) { attributes = a.get_import_attributes(node) }
+    let attributes_type = c.get_type_from_import_attributes(p, attributes)
+    let module_symbol = c.resolve_external_module_name(p, node, module_specifier, false, attributes_type)
+    let b = c.at(p)
+    let name = if b.is_property_access_expression(specifier) { core.unwrap(b.name(specifier)) } else { b.property_name_or_name(specifier) }
+    if !b.is_identifier(name) && !b.is_string_literal(name) { return ast.SymbolId.NONE }
+    let name_text = b.name_at(b.text(name))
+    let target_symbol = c.resolve_es_module_symbol(p, module_symbol, specifier, module_specifier, false)
+    if target_symbol == ast.SymbolId.NONE { return ast.SymbolId.NONE }
+    // Note: The empty string is a valid module export name:
+    //
+    //   import { "" as foo } from "./foo";
+    //   export { foo as "" };
+    //
+    if c.at(p).bytes(name_text.id).is_empty() && !c.at(p).is_string_literal(name) { return ast.SymbolId.NONE }
+    if c.is_shorthand_ambient_module_symbol(p, module_symbol) { return module_symbol }
+    // First check if module was specified with "export=". If so, get the member from the resolved type
+    let has_export_equals = c.has_export_equals(p, module_symbol)
+    let symbol_from_variable = if has_export_equals {
+        let t = c.get_type_of_symbol(p, target_symbol)
+        c.get_property_of_type_ex(p, t, name_text, .{ skip_object_function_property_augment: true })
+    } else {
+        c.get_property_of_variable(p, target_symbol, name_text)
+    }
+    // if symbol_from_variable is export - get its final target
+    symbol_from_variable = c.resolve_symbol_ex(p, symbol_from_variable, dont_resolve_alias)
+    // For `export =` modules, supplemental type/namespace exports live on the original module symbol.
+    let export_container = if c.has_export_equals(p, module_symbol) { module_symbol } else { target_symbol }
+    let symbol_from_module = c.get_export_of_module(p, export_container, name_text, specifier, dont_resolve_alias)
+    let is_default = c.at(p).text_is(name_text.id, "default")
+    if symbol_from_module == ast.SymbolId.NONE && is_default {
+        let file = c.source_file_of_symbol(p, module_symbol)
+        if c.is_only_importable_as_default(p, module_specifier, module_symbol, attributes_type) || c.can_have_synthetic_default(p, file, module_symbol, dont_resolve_alias, module_specifier) {
+            symbol_from_module = c.resolve_external_module_symbol(p, module_symbol, dont_resolve_alias)
+            if symbol_from_module == ast.SymbolId.NONE { symbol_from_module = c.resolve_symbol_ex(p, module_symbol, dont_resolve_alias) }
+        }
+    }
+    let symbol = symbol_from_variable
+    if symbol_from_module != ast.SymbolId.NONE {
+        symbol = if symbol_from_variable == ast.SymbolId.NONE { symbol_from_module } else { c.combine_value_and_type_symbols(p, symbol_from_variable, symbol_from_module) }
+    }
+    if c.at(p).is_import_or_export_specifier(specifier) && c.is_only_importable_as_default(p, module_specifier, module_symbol, attributes_type) && !is_default {
+        c.error(p, .Some(name), diagnostics.NAMED_IMPORTS_FROM_A_JSON_FILE_INTO_AN_ECMA_SCRIPT_MODULE_ARE_NOT_ALLOWED_WHEN_MODULE_IS_SET_TO_0, [c.module_kind.name().clone()])
+    } else if symbol == ast.SymbolId.NONE {
+        c.error_no_module_member_symbol(p, module_symbol, target_symbol, node, name)
+    }
+    symbol
+}
+
+priv fn Checker.has_export_equals(c: Checker, p: Program, module_symbol: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    a.table_get(a.symbol_exports(module_symbol), ast.Name.EXPORT_EQUALS) != ast.SymbolId.NONE
+}
+
+/// The member `name` of the type that a variable was declared with.
+pub fn Checker.get_property_of_variable(mut c: Checker, p: Program, symbol: ast.SymbolId, name: ast.Name) -> ast.SymbolId {
+    let a = c.at(p)
+    if a.symbol_flags(symbol) & ast.SymbolFlags.Variable == 0 { return ast.SymbolId.NONE }
+    let .Some(type_annotation) = a.type_node(core.unwrap(a.value_declaration(symbol))) else { return ast.SymbolId.NONE }
+    let t = c.get_type_from_type_node(p, type_annotation)
+    c.resolve_symbol(p, c.get_property_of_type(p, t, name))
+}
+
+/// This function creates a synthetic symbol that combines the value side of one symbol with the type/namespace side of
+/// another symbol. Consider this example:
+///
+///     declare module graphics {
+///         interface Point {
+///             x: number;
+///             y: number;
+///         }
+///     }
+///     declare var graphics: {
+///         Point: new (x: number, y: number) => graphics.Point;
+///     }
+///     declare module "graphics" {
+///         export = graphics;
+///     }
+///
+/// An `import { Point } from "graphics"` needs to create a symbol that combines the value side `Point` property with
+/// the type/namespace side interface `Point`.
+pub fn Checker.combine_value_and_type_symbols(mut c: Checker, p: Program, value_symbol: ast.SymbolId, type_symbol: ast.SymbolId) -> ast.SymbolId {
+    if value_symbol == c.unknown_symbol && type_symbol == c.unknown_symbol { return c.unknown_symbol }
+    let a = c.at(p)
+    let (value_flags, type_flags) = (a.symbol_flags(value_symbol), a.symbol_flags(type_symbol))
+    if type_flags & ast.SymbolFlags.Value != 0 { return type_symbol }
+    if value_flags & (ast.SymbolFlags.Type | ast.SymbolFlags.Namespace) != 0 { return value_symbol }
+    let result = c.new_symbol(value_flags | type_flags, a.symbol_name(value_symbol))
+    let b = c.at(p)
+    let (values, types, value_declaration) = (b.declarations(value_symbol), b.declarations(type_symbol), b.value_declaration(value_symbol))
+    let parent = b.symbol_parent(value_symbol)
+    if parent == ast.SymbolId.NONE { parent = b.symbol_parent(type_symbol) }
+    let (members, exports) = (b.symbol_members(type_symbol), b.symbol_exports(value_symbol))
+    assert(!values.is_empty() || !types.is_empty())
+    let last = ast.NodeId.NONE
+    for i in 0..values.count + types.count {
+        let declaration = if i < values.count { c.at(p).at(values, i) } else { c.at(p).at(types, i - values.count) }
+        if declaration != last { c.own.add_declaration(result, declaration) }
+        last = declaration
+    }
+    c.own.set_symbol_parent(result, parent)
+    if value_declaration is .Some(declaration) { c.own.set_value_declaration(result, declaration) }
+    if members != ast.TableId.NONE { c.own.set_symbol_members(result, c.own.clone_table_shared(p.files, members)) }
+    if exports != ast.TableId.NONE { c.own.set_symbol_exports(result, c.own.clone_table_shared(p.files, exports)) }
+    result
+}
+
+pub fn Checker.get_export_of_module(mut c: Checker, p: Program, symbol: ast.SymbolId, name_text: ast.Name, specifier: ast.NodeId, dont_resolve_alias: bool) -> ast.SymbolId {
+    if c.at(p).symbol_flags(symbol) & ast.SymbolFlags.Module == 0 { return ast.SymbolId.NONE }
+    let exports = c.get_exports_of_symbol(p, symbol)
+    let resolved = c.resolve_symbol_ex(p, c.at(p).table_get(exports, name_text), dont_resolve_alias)
+    let export_star_declaration: Option<ast.NodeId> = .None
+    if c.module_symbol_links.values[c.module_symbol_links.find(symbol.ix)].type_only_export_star_map is .Some(number) {
+        let map = c.type_only_export_star_maps[number.to_u64()]
+        if map.find(c.at(p).bytes(name_text.id)) is .Some(at) { export_star_declaration = .Some(map.value_at(at)) }
+    }
+    c.mark_symbol_of_alias_declaration_if_type_only(p, .Some(specifier), export_star_declaration)
+    resolved
+}
+
+/// `resolved_module` may be `SymbolId.NONE`.
+pub fn Checker.is_only_importable_as_default(mut c: Checker, p: Program, usage: ast.NodeId, resolved_module: ast.SymbolId, import_attributes_type: Option<TypeId>) -> bool {
+    // In Node.js, JSON modules don't get named exports
+    if c.module_kind < core.ModuleKind.NODE16 || core.ModuleKind.NODE_NEXT < c.module_kind { return false }
+    if c.get_emit_syntax_for_module_specifier_expression(p, usage) != core.ModuleKind.ES_NEXT { return false }
+    let module_symbol = if resolved_module != ast.SymbolId.NONE { resolved_module } else { c.resolve_external_module_name(p, usage, usage, true, import_attributes_type) }
+    if module_symbol == ast.SymbolId.NONE { return false }
+    let a = c.at(p)
+    let .Some(target_file) = a.get_source_file_of_module(module_symbol) else { return false }
+    a.is_json_source_file(target_file) || tspath.get_declaration_file_extension(a.file_name(a.file(target_file))).eq(".d.json.ts")
+}
+
+/// Whether the module may have a default export that its declarations don't show. `usage` is the name of the module in
+/// the import.
+pub fn Checker.can_have_synthetic_default(mut c: Checker, p: Program, file: Option<ast.NodeId>, module_symbol: ast.SymbolId, dont_resolve_alias: bool, usage: ast.NodeId) -> bool {
+    let is_declaration_file = true
+    if file is .Some(root) {
+        is_declaration_file = c.at(p).file(root).is_declaration_file
+        if c.synthetic_default_by_format(p, root, usage, is_declaration_file) is .Some(answer) { return answer }
+    }
+    // Declaration files (and ambient modules)
+    if is_declaration_file {
+        // Definitely cannot have a synthetic default if they have a syntactic default member specified. Don't resolve
+        // the alias because we want the immediately exported symbol's declaration.
+        let default_export_symbol = c.resolve_export_by_name(p, module_symbol, ast.Name.DEFAULT, .None, true)
+        let a = c.at(p)
+        if a.view_nodes(a.declarations(default_export_symbol)).any({ ix => c.is_syntactic_default(p, ast.NodeId { ix }) }) { return false }
+        // It _might_ still be incorrect to assume there is no __esModule marker on the import at runtime, even if there
+        // is no `default` member. So we check a bit more: if there is an `__esModule` specified in the declaration
+        // (meaning someone explicitly added it or wrote it in their code), it definitely is a module and does not have
+        // a synthetic default.
+        //
+        // There are _many_ declaration files not written with esmodules in mind that still get compiled into a format
+        // with __esModule set. Meaning there may be no default at runtime - however to be on the permissive side, we
+        // allow access to a synthetic default member as there is no marker to indicate if the accompanying JS has
+        // `__esModule` or not, or is even native esm
+        return !c.exports_es_module_marker(p, module_symbol, dont_resolve_alias)
+    }
+    let root = core.unwrap(file)
+    // TypeScript files never have a synthetic default (as they are always emitted with an __esModule marker) _unless_
+    // they contain an export= statement
+    if !c.at(p).is_in_js_file(root) { return c.has_export_assignment_symbol(p, module_symbol) }
+    // JS files have a synthetic default if they do not contain ES2015+ module syntax (export = is not valid in js)
+    // _and_ do not have an __esModule marker
+    let indicator = c.at(p).file(root).external_module_indicator
+    (indicator is .None || indicator == .Some(root)) && !c.exports_es_module_marker(p, module_symbol, dont_resolve_alias)
+}
+
+/// What the formats of the importing file and of the module `file` say about a synthetic default, if that is enough.
+priv fn Checker.synthetic_default_by_format(c: Checker, p: Program, root: ast.NodeId, usage: ast.NodeId, is_declaration_file: bool) -> Option<bool> {
+    let usage_mode = c.get_emit_syntax_for_module_specifier_expression(p, usage)
+    if usage_mode == core.ModuleKind.NONE { return .None }
+    let file = c.program_file(p, root)
+    let target_mode = p.open.get_implied_node_format_for_emit(file)
+    if usage_mode != core.ModuleKind.ES_NEXT { return .None }
+    // In Node.js, CommonJS modules always have a synthetic default when imported into ESM
+    if target_mode == core.ModuleKind.COMMON_JS && core.ModuleKind.NODE16 <= c.module_kind && c.module_kind <= core.ModuleKind.NODE_NEXT { return .Some(true) }
+    // No matter what the `module` setting is, if we're confident that both files are ESM, there cannot be a synthetic
+    // default.
+    if target_mode == core.ModuleKind.ES_NEXT { return .Some(false) }
+    // For other files (not node16/nodenext with impliedNodeFormat), check if we can determine the module format from
+    // project references. Try both source file mapping and output file mapping, since declaration files can be mapped
+    // either way depending on how they're resolved.
+    if target_mode == core.ModuleKind.NONE && is_declaration_file {
+        let (o, files) = (p.open, p.open.program)
+        if o.mapper.get_redirect_for_resolution(files.owner_path_of(file)).is_some() || o.mapper.get_project_reference_from_output_dts(files.path_key_of(file)).is_some() {
+            // This is a declaration file from a project reference, so we can determine its module format from the
+            // referenced project's options
+            let target_module_kind = o.get_emit_module_format_of_file(file)
+            if core.ModuleKind.ES2015 <= target_module_kind && target_module_kind <= core.ModuleKind.ES_NEXT { return .Some(false) }
+        }
+    }
+    .None
+}
+
+priv fn Checker.exports_es_module_marker(mut c: Checker, p: Program, module_symbol: ast.SymbolId, dont_resolve_alias: bool) -> bool {
+    let name = c.intern("__esModule")
+    c.resolve_export_by_name(p, module_symbol, name, .None, dont_resolve_alias) != ast.SymbolId.NONE
+}
+
+pub fn Checker.get_emit_syntax_for_module_specifier_expression(c: Checker, p: Program, usage: ast.NodeId) -> core.ModuleKind {
+    let a = c.at(p)
+    if !a.is_string_literal_like(usage) { return core.ModuleKind.NONE }
+    p.open.get_emit_syntax_for_usage_location(c.program_file(p, core.unwrap(a.get_source_file_of_node(usage))), usage)
+}
+
+/// Reports that a module has no member `name`.
+pub fn Checker.error_no_module_member_symbol(mut c: Checker, p: Program, module_symbol: ast.SymbolId, target_symbol: ast.SymbolId, node: ast.NodeId, name: ast.NodeId) {
+    if p.options().no_check == .True { return }
+    let module_name = c.get_fully_qualified_name(p, module_symbol, .Some(node))
+    let declaration_name = c.declaration_name(p, .Some(name))
+    let suggestion = if c.at(p).is_identifier(name) { c.get_suggested_symbol_for_nonexistent_module(p, name, target_symbol) } else { ast.SymbolId.NONE }
+    if suggestion != ast.SymbolId.NONE {
+        let suggestion_name = c.symbol_to_string(p, suggestion)
+        let diagnostic = c.error(p, .Some(name), diagnostics.X_0_HAS_NO_EXPORTED_MEMBER_NAMED_1_DID_YOU_MEAN_2, [move module_name, move declaration_name, suggestion_name.clone()])
+        let declaration = c.at(p).value_declaration(suggestion)
+        if declaration.is_some() {
+            c.diagnostics.add_related_info(diagnostic, c.create_diagnostic_for_node(p, declaration, diagnostics.X_0_IS_DECLARED_HERE, [move suggestion_name]))
+        }
+        return
+    }
+    let a = c.at(p)
+    if a.table_get(a.symbol_exports(module_symbol), ast.Name.DEFAULT) != ast.SymbolId.NONE {
+        c.error(p, .Some(name), diagnostics.MODULE_0_HAS_NO_EXPORTED_MEMBER_1_DID_YOU_MEAN_TO_USE_IMPORT_1_FROM_0_INSTEAD, [move module_name, move declaration_name])
+        return
+    }
+    c.report_non_exported_member(p, name, declaration_name, module_symbol, module_name)
+}
+
+pub fn Checker.report_non_exported_member(mut c: Checker, p: Program, name: ast.NodeId, declaration_name: str, module_symbol: ast.SymbolId, module_name: str) {
+    let a = c.at(p)
+    let local_symbol = a.table_get(a.locals(core.unwrap(a.value_declaration(module_symbol))), a.name_at(a.text(name)))
+    let exports = a.symbol_exports(module_symbol)
+    let exported_equals_symbol = a.table_get(exports, ast.Name.EXPORT_EQUALS)
+    if local_symbol == ast.SymbolId.NONE {
+        c.error(p, .Some(name), diagnostics.MODULE_0_HAS_NO_EXPORTED_MEMBER_1, [module_name.clone(), declaration_name.clone()])
+        return
+    }
+    if exported_equals_symbol != ast.SymbolId.NONE {
+        if c.get_symbol_if_same_reference(p, exported_equals_symbol, local_symbol) != ast.SymbolId.NONE {
+            c.report_invalid_import_equals_export_member(p, name, declaration_name, module_name)
+        } else {
+            c.error(p, .Some(name), diagnostics.MODULE_0_HAS_NO_EXPORTED_MEMBER_1, [module_name.clone(), declaration_name.clone()])
+        }
+        return
+    }
+    let exported_symbol = ast.SymbolId.NONE
+    for i in 0..c.at(p).table_len(exports) {
+        exported_symbol = c.get_symbol_if_same_reference(p, c.at(p).table_symbol(exports, i), local_symbol)
+        if exported_symbol != ast.SymbolId.NONE { break }
+    }
+    let diagnostic = if exported_symbol != ast.SymbolId.NONE {
+        let exported_name = c.symbol_to_string(p, exported_symbol)
+        c.error(p, .Some(name), diagnostics.MODULE_0_DECLARES_1_LOCALLY_BUT_IT_IS_EXPORTED_AS_2, [module_name.clone(), declaration_name.clone(), move exported_name])
+    } else {
+        c.error(p, .Some(name), diagnostics.MODULE_0_DECLARES_1_LOCALLY_BUT_IT_IS_NOT_EXPORTED, [module_name.clone(), declaration_name.clone()])
+    }
+    let declarations = c.at(p).declarations(local_symbol)
+    for i in 0..declarations.count {
+        let message = if i == 0 { diagnostics.X_0_IS_DECLARED_HERE } else { diagnostics.X_AND_HERE }
+        let declaration = c.at(p).at(declarations, i)
+        c.diagnostics.add_related_info(diagnostic, c.create_diagnostic_for_node(p, .Some(declaration), message, [declaration_name.clone()]))
+    }
+}
+
+pub fn Checker.report_invalid_import_equals_export_member(mut c: Checker, p: Program, name: ast.NodeId, declaration_name: str, module_name: str) {
+    if core.ModuleKind.ES2015 <= c.module_kind {
+        c.error(p, .Some(name), diagnostics.X_0_CAN_ONLY_BE_IMPORTED_BY_USING_A_DEFAULT_IMPORT, [declaration_name.clone()])
+    } else if c.at(p).is_in_js_file(name) {
+        c.error(p, .Some(name), diagnostics.X_0_CAN_ONLY_BE_IMPORTED_BY_USING_A_REQUIRE_CALL_OR_BY_USING_A_DEFAULT_IMPORT, [declaration_name.clone()])
+    } else {
+        c.error(p, .Some(name), diagnostics.X_0_CAN_ONLY_BE_IMPORTED_BY_USING_IMPORT_1_REQUIRE_2_OR_A_DEFAULT_IMPORT, [declaration_name.clone(), declaration_name.clone(), module_name.clone()])
+    }
+    return
+}
+
+pub fn Checker.get_target_of_export_specifier(mut c: Checker, p: Program, node: ast.NodeId, meaning: u32, dont_resolve_alias: bool) -> ast.SymbolId {
+    let a = c.at(p)
+    let (name, export_declaration) = (a.property_name_or_name(node), a.up(a.up(node)))
+    if a.module_export_name_is_default(name) && c.get_module_specifier_for_import_or_export(p, node) is .Some(specifier) {
+        let attributes_type = c.get_type_from_import_attributes(p, c.at(p).get_import_attributes(export_declaration))
+        let module_symbol = c.resolve_external_module_name(p, node, specifier, false, attributes_type)
+        if module_symbol != ast.SymbolId.NONE { return c.get_target_of_module_default(p, module_symbol, node, dont_resolve_alias) }
+    }
+    let resolved = if c.at(p).module_specifier(export_declaration).is_some() {
+        c.get_external_module_member(p, export_declaration, node, dont_resolve_alias)
+    } else if c.at(p).is_string_literal(name) {
+        ast.SymbolId.NONE
+    } else {
+        c.resolve_entity_name(p, name, meaning, .{ dont_resolve_alias })
+    }
+    c.mark_symbol_of_alias_declaration_if_type_only(p, .Some(node), .None)
+    resolved
+}
+
+pub fn Checker.get_target_of_export_assignment(mut c: Checker, p: Program, node: ast.NodeId) -> ast.SymbolId {
+    // An `export =` / `export default` inside a namespace/module block is a grammar error; `check_export_assignment`
+    // reports it and returns without resolving the expression. Mirror that bail-out here (using the same container
+    // computation) so that alias resolution triggered by the emit resolver does not resolve the expression, and report
+    // "Cannot find name" errors on it, which would produce errors inconsistent with checking.
+    if c.is_contained_by_namespace(p, node) { return ast.SymbolId.NONE }
+    let resolved = c.get_target_of_alias_like_expression(p, core.unwrap(c.at(p).expression(node)))
+    c.mark_symbol_of_alias_declaration_if_type_only(p, .Some(node), .None)
+    resolved
+}
+
+pub fn Checker.get_target_of_binary_expression(mut c: Checker, p: Program, node: ast.NodeId) -> ast.SymbolId {
+    let resolved = c.get_target_of_alias_like_expression(p, c.at(p).binary_expression_right(node))
+    c.mark_symbol_of_alias_declaration_if_type_only(p, .Some(node), .None)
+    resolved
+}
+
+pub fn Checker.get_target_of_alias_like_expression(mut c: Checker, p: Program, expression: ast.NodeId) -> ast.SymbolId {
+    let a = c.at(p)
+    if a.is_class_expression(expression) {
+        let t = c.check_expression_cached(p, expression)
+        return c.type_symbol(t)
+    }
+    if !a.is_entity_name(expression) && !a.is_entity_name_expression(expression) { return ast.SymbolId.NONE }
+    let alias_like = c.resolve_entity_name(p, expression, ANY_MEANING, .{ ignore_errors: true, dont_resolve_alias: true })
+    if alias_like != ast.SymbolId.NONE { return alias_like }
+    c.check_expression_cached(p, expression)
+    c.resolved_symbol(expression)
+}
+
+pub fn Checker.get_target_of_namespace_export_declaration(mut c: Checker, p: Program, node: ast.NodeId) -> ast.SymbolId {
+    let parent = c.at(p).up(node)
+    // The only other parents are blocks, which never have a symbol
+    if !c.at(p).is_declaration_node(parent) { return ast.SymbolId.NONE }
+    let resolved = c.resolve_external_module_symbol(p, c.at(p).symbol(parent), true)
+    c.mark_symbol_of_alias_declaration_if_type_only(p, .Some(node), .None)
+    resolved
+}
+
+pub fn Checker.get_target_of_access_expression(mut c: Checker, p: Program, node: ast.NodeId) -> ast.SymbolId {
+    let a = c.at(p)
+    let parent = a.up(node)
+    if a.is_binary_expression(parent) && a.binary_expression_left(parent) == node && a.kind(a.binary_expression_operator_token(parent)) == .EqualsToken {
+        return c.get_target_of_alias_like_expression(p, a.binary_expression_right(parent))
+    }
+    ast.SymbolId.NONE
+}
+
+pub fn Checker.get_module_specifier_for_import_or_export(c: Checker, p: Program, node: ast.NodeId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    match a.kind(node) {
+        .ImportClause | .NamespaceExport => c.get_module_specifier_from_node(p, a.up(node))
+        .ImportEqualsDeclaration => {
+            let module_reference = a.import_equals_declaration_module_reference(node)
+            if a.is_external_module_reference(module_reference) { a.expression(module_reference) } else { .None }
+        }
+        .NamespaceImport | .ExportSpecifier => c.get_module_specifier_from_node(p, a.up(a.up(node)))
+        .ImportSpecifier => c.get_module_specifier_from_node(p, a.up(a.up(a.up(node))))
+        _ => core.unreachable()
+    }
+}
+
+pub fn Checker.get_module_specifier_from_node(c: Checker, p: Program, node: ast.NodeId) -> Option<ast.NodeId> { c.at(p).module_specifier(node) }
+
+/// Marks a symbol as type-only if its declaration is syntactically type-only. If it is not itself marked type-only, but
+/// resolves to a type-only alias somewhere in its resolution chain, save a reference to the type-only alias declaration
+/// so the alias _not_ marked type-only can be identified as _transitively_ type-only.
+///
+/// This function is called on each alias declaration that could be type-only or resolve to another type-only alias
+/// during `resolve_alias`, so that later, when an alias is used in a JS-emitting expression, we can quickly determine
+/// if that symbol is effectively type-only and issue an error if so.
+pub fn Checker.mark_symbol_of_alias_declaration_if_type_only(
+    mut c: Checker,
+    p: Program,
+    alias_declaration: Option<ast.NodeId>,
+    export_star_declaration: Option<ast.NodeId>,
+) -> bool {
+    let .Some(declaration) = alias_declaration else { return false }
+    if !c.at(p).is_declaration_node(declaration) { return false }
+    // If the declaration itself is type-only, mark it and return. No need to check what it resolves to.
+    let source_symbol = c.get_symbol_of_declaration(p, declaration)
+    let links = c.alias_symbol_links.get(source_symbol.ix)
+    if c.alias_symbol_links.values[links].type_only_declaration.is_some() { return true }
+    let type_only_declaration = if c.at(p).is_type_only_import_or_export_declaration(declaration) { alias_declaration } else { export_star_declaration }
+    c.alias_symbol_links.values[links].type_only_declaration = type_only_declaration
+    type_only_declaration.is_some()
+}

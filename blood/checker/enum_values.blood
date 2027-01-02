@@ -1,0 +1,201 @@
+/// The values of enum members, and of names in constant expressions (Go `checker.go`, from `getEnumMemberValue` to
+/// `evaluateEnumMember`).
+namespace checker
+
+pub fn Checker.get_enum_member_value(mut c: Checker, p: Program, node: ast.NodeId) -> evaluator.Result {
+    c.compute_enum_member_values(p, c.at(p).up(node))
+    c.enum_member_links.values[c.enum_member_links.find(node.ix)].clone() ?? evaluator.Result {}
+}
+
+/// Computes the values of all members of an enum declaration.
+pub fn Checker.compute_enum_member_values(mut c: Checker, p: Program, node: ast.NodeId) {
+    if c.node_check_flags(node) & NodeCheckFlags.EnumValuesComputed != 0 { return }
+    c.add_node_check_flags(node, NodeCheckFlags.EnumValuesComputed)
+    let auto_value: Option<f64> = .Some(0.0)
+    let previous: Option<ast.NodeId> = .None
+    let members = c.at(p).nodes_of(c.at(p).enum_declaration_members(node))
+    for i in 0..members.count {
+        let member = c.at(p).at(members, i)
+        let result = c.compute_enum_member_value(p, member, auto_value, previous)
+        auto_value = match number_of(result) {
+            .Some(number) => .Some(number + 1.0)
+            .None => .None
+        }
+        // Each question copies the value.
+        if result.value is .Some(.String(text)) { result.value = .Some(.Literal(c.intern(text).id)) }
+        let links = c.enum_member_links.get(member.ix)
+        c.enum_member_links.values[links] = .Some(result)
+        previous = .Some(member)
+    }
+}
+
+priv fn number_of(result: evaluator.Result) -> Option<f64> { if result.value is .Some(.Number(number)) { .Some(number) } else { .None } }
+
+priv fn Checker.compute_enum_member_value(
+    mut c: Checker,
+    p: Program,
+    member: ast.NodeId,
+    auto_value: Option<f64>,
+    previous: Option<ast.NodeId>,
+) -> evaluator.Result {
+    let a = c.at(p)
+    let (name, parent) = (a.enum_member_name(member), a.up(member))
+    let is_ambient = a.flags(parent) & ast.NodeFlags.Ambient != 0
+    if a.is_computed_non_literal_name(name) {
+        c.error(p, .Some(name), diagnostics.COMPUTED_PROPERTY_NAMES_ARE_NOT_ALLOWED_IN_ENUMS, [])
+    } else if a.is_big_int_literal(name) || a.get_text_of_property_name(name) is .Some(id) && is_numeric_enum_name(a.bytes(id)) {
+        c.error(p, .Some(name), diagnostics.AN_ENUM_MEMBER_CANNOT_HAVE_A_NUMERIC_NAME, [])
+    }
+    if c.at(p).enum_member_initializer(member) is .Some(initializer) { return c.compute_constant_enum_member_value(p, member, initializer) }
+    // In ambient non-const numeric enum declarations, enum members without initializers are
+    // considered computed members (as opposed to having auto-incremented values).
+    if is_ambient && !c.at(p).is_enum_const(parent) { return evaluator.Result {} }
+    // If the member declaration specifies no value, the member is considered a constant enum member.
+    // If the member is the first member in the enum declaration, it is assigned the value zero.
+    // Otherwise, it is assigned the value of the immediately preceding member plus one, and an error
+    // occurs if the immediately preceding member is not a constant enum member.
+    let .Some(value) = auto_value else {
+        c.error(p, .Some(name), diagnostics.ENUM_MEMBER_MUST_HAVE_INITIALIZER, [])
+        return evaluator.Result {}
+    }
+    if p.options().get_isolated_modules() && previous is .Some(before) && c.at(p).enum_member_initializer(before).is_some() {
+        let previous_value = c.get_enum_member_value(p, before)
+        if number_of(previous_value).is_none() || previous_value.resolved_other_files {
+            let message = diagnostics.ENUM_MEMBER_FOLLOWING_A_NON_LITERAL_NUMERIC_MEMBER_MUST_HAVE_AN_INITIALIZER_WHEN_ISOLATED_MODULES_IS_ENABLED
+            c.error(p, .Some(name), message, [])
+        }
+    }
+    evaluator.Result { value: .Some(.Number(value)) }
+}
+
+priv fn is_numeric_enum_name(text: [u8]) -> bool { jsnum.is_numeric_literal_name(text) && !ast.is_infinity_or_nan_string(text) }
+
+priv fn Checker.compute_constant_enum_member_value(
+    mut c: Checker,
+    p: Program,
+    member: ast.NodeId,
+    initializer: ast.NodeId,
+) -> evaluator.Result {
+    let parent = c.at(p).up(member)
+    let is_const_enum = c.at(p).is_enum_const(parent)
+    let result = c.evaluate(p, initializer, .Some(member))
+    if result.value.is_some() {
+        if is_const_enum && number_of(result) is .Some(number) && (number.is_infinite() || number.is_nan()) {
+            let message = if number.is_nan() {
+                diagnostics.X_CONST_ENUM_MEMBER_INITIALIZER_WAS_EVALUATED_TO_DISALLOWED_VALUE_NA_N
+            } else { diagnostics.X_CONST_ENUM_MEMBER_INITIALIZER_WAS_EVALUATED_TO_A_NON_FINITE_VALUE }
+            c.error(p, .Some(initializer), message, [])
+        }
+        if p.options().get_isolated_modules() && is_string(result) && !result.is_syntactically_string {
+            let a = c.at(p)
+            let enum_name = core.display(a.bytes(a.text(a.enum_declaration_name(parent))))
+            let member_name = "$enum_name.${core.display(a.bytes(a.text(a.enum_member_name(member))))}"
+            let message = diagnostics.X_0_HAS_A_STRING_TYPE_BUT_MUST_HAVE_SYNTACTICALLY_RECOGNIZABLE_STRING_SYNTAX_WHEN_ISOLATED_MODULES_IS_ENABLED
+            c.error(p, .Some(initializer), message, [member_name])
+        }
+    } else if is_const_enum {
+        c.error(p, .Some(initializer), diagnostics.X_CONST_ENUM_MEMBER_INITIALIZERS_MUST_BE_CONSTANT_EXPRESSIONS, [])
+    } else if c.at(p).flags(parent) & ast.NodeFlags.Ambient != 0 {
+        c.error(p, .Some(initializer), diagnostics.IN_AMBIENT_ENUM_DECLARATIONS_MEMBER_INITIALIZER_MUST_BE_CONSTANT_EXPRESSION, [])
+    } else {
+        let source = c.check_expression(p, initializer)
+        let message = diagnostics.TYPE_0_IS_NOT_ASSIGNABLE_TO_TYPE_1_AS_REQUIRED_FOR_COMPUTED_ENUM_MEMBER_VALUES
+        let number_type = c.number_type
+        c.check_type_assignable_to(p, source, number_type, initializer, .Some(message))
+    }
+    result
+}
+
+priv fn is_string(result: evaluator.Result) -> bool { result.value is .Some(.String(_)) | .Some(.Literal(_)) }
+
+/// The value of a constant expression. Go makes this function with `evaluator.NewEvaluator`.
+pub fn Checker.evaluate(mut c: Checker, p: Program, expr: ast.NodeId, location: Option<ast.NodeId>) -> evaluator.Result {
+    let kinds = ast.OuterExpressionKinds.Parentheses
+    evaluator.evaluate(p.files.as_ast(), mut c, kinds, expr, location ?? ast.NodeId.NONE) { mut c, entity, at =>
+        c.evaluate_entity(p, entity, if at == ast.NodeId.NONE { .None } else { .Some(at) })
+    }
+}
+
+pub fn Checker.evaluate_entity(mut c: Checker, p: Program, expr: ast.NodeId, location: Option<ast.NodeId>) -> evaluator.Result {
+    match c.at(p).kind(expr) {
+        .Identifier | .PropertyAccessExpression => c.evaluate_name(p, expr, location)
+        .ElementAccessExpression => {
+            let a = c.at(p)
+            let root = a.element_access_expression_expression(expr)
+            let argument = a.element_access_expression_argument_expression(expr)
+            if !a.is_entity_name_expression(root) || !a.is_string_literal_like(argument) { return evaluator.Result {} }
+            let root_symbol = c.resolve_entity_name(p, root, ast.SymbolFlags.Value, .{ ignore_errors: true })
+            let b = c.at(p)
+            if b.symbol_flags(root_symbol) & ast.SymbolFlags.Enum == 0 { return evaluator.Result {} }
+            let member = b.table_get(b.symbol_exports(root_symbol), b.name_at(b.text(argument)))
+            if b.symbol_flags(member) & ast.SymbolFlags.EnumMember == 0 { return evaluator.Result {} }
+            c.evaluate_enum_member(p, expr, member, location)
+        }
+        _ => core.unreachable()
+    }
+}
+
+priv fn Checker.evaluate_name(mut c: Checker, p: Program, expr: ast.NodeId, location: Option<ast.NodeId>) -> evaluator.Result {
+    let symbol = c.resolve_entity_name(p, expr, ast.SymbolFlags.Value, .{ ignore_errors: true })
+    if symbol == ast.SymbolId.NONE { return evaluator.Result {} }
+    let a = c.at(p)
+    if a.is_identifier(expr) && ast.is_infinity_or_nan_string(a.bytes(a.text(expr))) {
+        let name = a.identifier_name(expr)
+        if symbol == c.get_global_symbol(p, name, ast.SymbolFlags.Value, .None) {
+            // Technically we resolved a global lib file here, but the decision to treat this as numeric
+            // is more predicated on the fact that the single-file resolution *didn't* resolve to a
+            // different meaning of `Infinity` or `NaN`. Transpilers handle this no problem.
+            return evaluator.Result { value: .Some(.Number(jsnum.from_string(c.at(p).bytes(name.id)))) }
+        }
+    }
+    if c.at(p).symbol_flags(symbol) & ast.SymbolFlags.EnumMember != 0 { return c.evaluate_enum_member(p, expr, symbol, location) }
+    if !c.is_constant_variable(p, symbol) { return evaluator.Result {} }
+    let b = c.at(p)
+    let .Some(declaration) = b.value_declaration(symbol) else { return evaluator.Result {} }
+    if !b.is_variable_declaration(declaration) || b.variable_declaration_type(declaration).is_some() { return evaluator.Result {} }
+    let .Some(initializer) = b.variable_declaration_initializer(declaration) else { return evaluator.Result {} }
+    if location is .Some(at) && (declaration == at || !c.is_block_scoped_name_declared_before_use(p, declaration, at)) {
+        return evaluator.Result {}
+    }
+    let result = c.evaluate(p, initializer, .Some(declaration))
+    result.has_external_references = true
+    if location is .Some(at) && c.at(p).get_source_file_of_node(at) != c.at(p).get_source_file_of_node(declaration) {
+        result.is_syntactically_string = false
+        result.resolved_other_files = true
+    }
+    result
+}
+
+/// The evaluator reads only texts of the files.
+priv fn Checker.enum_value_for_evaluator(mut c: Checker, p: Program, member: ast.NodeId) -> evaluator.Result {
+    let result = c.get_enum_member_value(p, member)
+    if result.value is .Some(.Literal(text)) && c.own.owns(text.ix) { result.value = .Some(.String(c.own.bytes(text).to_vec())) }
+    result
+}
+
+/// The value of an enum member that the expression `expr` names. `location` is the place of the expression, if it matters
+/// what comes before it.
+priv fn Checker.evaluate_enum_member(
+    mut c: Checker,
+    p: Program,
+    expr: ast.NodeId,
+    symbol: ast.SymbolId,
+    location: Option<ast.NodeId>,
+) -> evaluator.Result {
+    let value_declaration = c.at(p).value_declaration(symbol)
+    let .Some(at) = location else { return c.enum_value_for_evaluator(p, core.unwrap(value_declaration)) }
+    let declaration = value_declaration ?? at
+    if declaration == at {
+        let name = c.symbol_to_string(p, symbol)
+        c.error(p, .Some(expr), diagnostics.PROPERTY_0_IS_USED_BEFORE_BEING_ASSIGNED, [name])
+        return evaluator.Result {}
+    }
+    if !c.is_block_scoped_name_declared_before_use(p, declaration, at) {
+        let message = diagnostics.A_MEMBER_INITIALIZER_IN_A_ENUM_DECLARATION_CANNOT_REFERENCE_MEMBERS_DECLARED_AFTER_IT_INCLUDING_MEMBERS_DEFINED_IN_OTHER_ENUMS
+        c.error(p, .Some(expr), message, [])
+        return evaluator.Result { value: .Some(.Number(0.0)) }
+    }
+    let value = c.enum_value_for_evaluator(p, declaration)
+    if c.at(p).up(at) != c.at(p).up(declaration) { value.has_external_references = true }
+    value
+}

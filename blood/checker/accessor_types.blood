@@ -1,0 +1,89 @@
+/// The types of accessors (Go checker.go, `getTypeOfAccessors` and `getWriteTypeOfAccessors`).
+namespace checker
+
+pub fn Checker.get_type_of_accessors(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    if c.resolved_type_of_symbol(symbol) is .Some(known) { return known }
+    if !c.push_type_resolution(symbol.ix, .Type) { return c.error_type }
+    let t = c.compute_type_of_accessors(p, symbol)
+    if !c.pop_type_resolution() {
+        c.report_circular_accessors(p, symbol)
+        t = c.any_type
+    }
+    if c.resolved_type_of_symbol(symbol) is .Some(known) { return known }
+    c.set_resolved_type_of_symbol(symbol, t)
+    t
+}
+
+/// The `accessor` property that declares a symbol.
+priv fn Checker.auto_accessor(c: Checker, p: Program, symbol: ast.SymbolId) -> Option<ast.NodeId> {
+    let a = c.at(p)
+    for ix in a.view_nodes(a.declarations(symbol)) {
+        if a.is_auto_accessor_property_declaration(ast.NodeId { ix }) { return .Some(ast.NodeId { ix }) }
+    }
+    .None
+}
+
+priv fn Checker.compute_type_of_accessors(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    let getter = c.at(p).get_declaration_of_kind(symbol, .GetAccessor)
+    let setter = c.at(p).get_declaration_of_kind(symbol, .SetAccessor)
+    let accessor = c.auto_accessor(p, symbol)
+    // We try to resolve a getter type annotation, a setter type annotation, or a getter function body return type
+    // inference, in that order.
+    if c.get_annotated_accessor_type(p, getter) is .Some(t) { return t }
+    if c.get_annotated_accessor_type(p, setter) is .Some(t) { return t }
+    if c.get_annotated_accessor_type(p, accessor) is .Some(t) { return t }
+    if getter is .Some(node) && c.at(p).body(node).is_some() { return c.get_return_type_from_body(p, node, CheckMode.Normal) }
+    if accessor is .Some(node) { return c.get_widened_type_for_variable_like_declaration(p, node, true) }
+    if setter is .Some(node) && !c.is_private_within_ambient(p, node) {
+        let args = [c.symbol_to_string(p, symbol)]
+        let message = diagnostics.PROPERTY_0_IMPLICITLY_HAS_TYPE_ANY_BECAUSE_ITS_SET_ACCESSOR_LACKS_A_PARAMETER_TYPE_ANNOTATION
+        c.error_or_suggestion(p, c.no_implicit_any, setter, message, args)
+    } else if getter is .Some(node) && !c.is_private_within_ambient(p, node) {
+        let args = [c.symbol_to_string(p, symbol)]
+        let message = diagnostics.PROPERTY_0_IMPLICITLY_HAS_TYPE_ANY_BECAUSE_ITS_GET_ACCESSOR_LACKS_A_RETURN_TYPE_ANNOTATION
+        c.error_or_suggestion(p, c.no_implicit_any, getter, message, args)
+    }
+    // Go has a third case for `accessor`. Its type is never nil.
+    c.any_type
+}
+
+priv fn Checker.report_circular_accessors(mut c: Checker, p: Program, symbol: ast.SymbolId) {
+    let getter = c.at(p).get_declaration_of_kind(symbol, .GetAccessor)
+    let setter = c.at(p).get_declaration_of_kind(symbol, .SetAccessor)
+    let message = diagnostics.X_0_IS_REFERENCED_DIRECTLY_OR_INDIRECTLY_IN_ITS_OWN_TYPE_ANNOTATION
+    let location = getter
+    if c.get_annotated_accessor_type_node(p, getter) is .None {
+        // Go reports an annotated `accessor` property at the setter too.
+        let accessor = c.auto_accessor(p, symbol)
+        if c.get_annotated_accessor_type_node(p, setter).is_some() || c.get_annotated_accessor_type_node(p, accessor).is_some() {
+            location = setter
+        } else if getter.is_some() && c.no_implicit_any {
+            message = diagnostics.X_0_IMPLICITLY_HAS_RETURN_TYPE_ANY_BECAUSE_IT_DOES_NOT_HAVE_A_RETURN_TYPE_ANNOTATION_AND_IS_REFERENCED_DIRECTL_7023
+        } else { return }
+    }
+    let args = [c.symbol_to_string(p, symbol)]
+    let _ = c.error(p, location, message, args)
+}
+
+pub fn Checker.get_write_type_of_accessors(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    if c.write_type_of_links(symbol) is .Some(known) { return known }
+    if !c.push_type_resolution(symbol.ix, .WriteType) { return c.error_type }
+    let a = c.at(p)
+    let setter = a.get_declaration_of_kind(symbol, .SetAccessor)
+    if setter is .None && a.get_declaration_of_kind(symbol, .PropertyDeclaration) is .Some(property) {
+        if a.is_auto_accessor_property_declaration(property) { setter = .Some(property) }
+    }
+    let write_type = c.get_annotated_accessor_type(p, setter)
+    if !c.pop_type_resolution() {
+        if c.get_annotated_accessor_type_node(p, setter).is_some() {
+            let args = [c.symbol_to_string(p, symbol)]
+            let _ = c.error(p, setter, diagnostics.X_0_IS_REFERENCED_DIRECTLY_OR_INDIRECTLY_IN_ITS_OWN_TYPE_ANNOTATION, args)
+        }
+        write_type = .Some(c.any_type)
+    }
+    if c.write_type_of_links(symbol) is .Some(known) { return known }
+    // Absent an explicit setter type annotation we use the read type of the accessor.
+    let t = if write_type is .Some(known) { known } else { c.get_type_of_accessors(p, symbol) }
+    c.set_write_type_of_links(symbol, .Some(t))
+    t
+}

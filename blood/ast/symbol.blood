@@ -26,6 +26,9 @@ pub struct Name {
 pub const SymbolId.NONE: SymbolId = SymbolId { ix: 0 }
 pub const TableId.NONE: TableId = TableId { ix: 0 }
 
+/// A name without text.
+pub const NameId.EMPTY: NameId = NameId { ix: 0 }
+
 priv const SYMBOL_FLAGS: u64 = 0
 priv const CHECK_FLAGS: u64 = 1
 priv const SYMBOL_NAME: u64 = 2
@@ -49,6 +52,67 @@ pub fn Ast.new_symbol(mut a: Ast, flags: u32, name: NameId) -> SymbolId {
     s
 }
 
+/// How many words a symbol of a checker has after the others, for the links that Go keeps in `valueSymbolLinks`.
+pub const SYMBOL_LINK_WORDS: u64 = 4
+
+/// A new symbol of a checker, with words for links.
+pub fn Ast.new_linked_symbol(mut a: Ast, flags: u32, name: NameId, check_flags: u32) -> SymbolId {
+    let s = SymbolId { ix: a.next_id() }
+    let w = a.take(SYMBOL_WORDS + SYMBOL_LINK_WORDS)
+    w[SYMBOL_FLAGS] = flags
+    w[CHECK_FLAGS] = check_flags
+    w[SYMBOL_NAME] = name.ix
+    s
+}
+
+/// A new symbol with links that has everything but the check flags from `symbol`, which may be in `files`, and `more_flags`.
+/// Go's `SetSymbolData` shares it. Here it is a copy, so what `symbol` gets later doesn't reach the new one.
+pub fn Ast.new_shared_data_symbol(mut a: Ast, files: ForestReader, symbol: SymbolId, more_flags: u32, check_flags: u32, links: [u32; 4]) -> SymbolId {
+    let s = SymbolId { ix: a.next_id() }
+    if a.owns(symbol.ix) {
+        a.take(SYMBOL_WORDS + SYMBOL_LINK_WORDS)
+        a.copy_words(a.word_at(symbol.ix), a.word_at(s.ix), SYMBOL_WORDS)
+    } else {
+        let from = files.as_ast().view_words(symbol.ix, SYMBOL_WORDS)
+        let w = a.take(SYMBOL_WORDS + SYMBOL_LINK_WORDS)
+        for i in 0..SYMBOL_WORDS { w[i] = from[i] }
+    }
+    let at = a.word_at(s.ix)
+    let w = a.store.words.slice_mut(at, at + SYMBOL_WORDS + SYMBOL_LINK_WORDS)
+    w[SYMBOL_FLAGS] |= more_flags
+    w[CHECK_FLAGS] = check_flags
+    for i in 0..links.len() { w[SYMBOL_WORDS + i] = links[i] }
+    s
+}
+
+/// A new symbol with links and everything that `symbol` has, which may be in `files`, and `more_flags`. It can be changed.
+pub fn Ast.copy_symbol_shared(mut a: Ast, files: ForestReader, symbol: SymbolId, more_flags: u32) -> SymbolId {
+    let both = a.with_forest(files)
+    let from = both.view_symbol(symbol)
+    let declarations = from.declarations()
+    let (members, exports) = both.tables_of(from)
+    let s = a.new_shared_data_symbol(files, symbol, more_flags, 0, [0; 4])
+    if declarations.count > 1 {
+        a.remove_declarations(s)
+        a.add_declarations_shared(files, s, declarations)
+    }
+    a.store.words[a.word_at(s.ix) + EXTRA] = 0
+    if members != TableId.NONE { a.set_symbol_members(s, a.clone_table_shared(files, members)) }
+    if exports != TableId.NONE { a.set_symbol_exports(s, a.clone_table_shared(files, exports)) }
+    s
+}
+
+/// A word of the links of a symbol that `new_linked_symbol` made.
+@inline(always)
+pub fn Ast.symbol_link(a: Ast, s: SymbolId, link: u64) -> u32 { a.store.words[a.word_at(s.ix) + SYMBOL_WORDS + link] }
+
+/// All links of such a symbol.
+@inline(always)
+pub fn Ast.symbol_links(a: Ast, s: SymbolId) -> [u32] { a.view_words(s.ix + SYMBOL_WORDS.to_u32(), SYMBOL_LINK_WORDS) }
+
+@inline(always)
+pub fn Ast.set_symbol_link(mut a: Ast, s: SymbolId, link: u64, value: u32) { a.store.words[a.word_at(s.ix) + SYMBOL_WORDS + link] = value }
+
 /// A new symbol whose only declaration is `node`, which gets it as its symbol. It writes all words at once, because
 /// most symbols are made this way.
 pub fn Ast.new_declared_symbol(mut a: Ast, flags: u32, name: NameId, node: NodeId, parent: SymbolId) -> SymbolId {
@@ -64,30 +128,102 @@ pub fn Ast.new_declared_symbol(mut a: Ast, flags: u32, name: NameId, node: NodeI
     s
 }
 
-pub fn Ast.symbol_flags<S: TreeStore>(a: Ast<S>, s: SymbolId) -> u32 { a.word(s.ix, SYMBOL_FLAGS) }
+@inline(always)
+priv fn Ast.word_of_symbol<S: TreeStore>(a: Ast<S>, s: SymbolId, offset: u64) -> u32 { a.store.symbol_word(s.ix, offset) }
+
+pub fn Ast.symbol_flags<S: TreeStore>(a: Ast<S>, s: SymbolId) -> u32 { a.word_of_symbol(s, SYMBOL_FLAGS) }
 pub fn Ast.set_symbol_flags(mut a: Ast, s: SymbolId, flags: u32) { a.store.words[a.word_at(s.ix) + SYMBOL_FLAGS] = flags }
 pub fn Ast.add_symbol_flags(mut a: Ast, s: SymbolId, flags: u32) { a.store.words[a.word_at(s.ix) + SYMBOL_FLAGS] |= flags }
 pub fn Ast.remove_symbol_flags(mut a: Ast, s: SymbolId, flags: u32) { a.store.words[a.word_at(s.ix) + SYMBOL_FLAGS] &= ~flags }
-priv fn Ast.symbol_check_flags<S: TreeStore>(a: Ast<S>, s: SymbolId) -> u32 { a.word(s.ix, CHECK_FLAGS) }
-priv fn Ast.set_symbol_check_flags(mut a: Ast, s: SymbolId, flags: u32) { a.store.words[a.word_at(s.ix) + CHECK_FLAGS] = flags }
-pub fn Ast.symbol_name<S: TreeStore>(a: Ast<S>, s: SymbolId) -> NameId { NameId { ix: a.word(s.ix, SYMBOL_NAME) } }
-priv fn Ast.set_symbol_name(mut a: Ast, s: SymbolId, name: NameId) { a.store.words[a.word_at(s.ix) + SYMBOL_NAME] = name.ix }
-pub fn Ast.symbol_parent<S: TreeStore>(a: Ast<S>, s: SymbolId) -> SymbolId { SymbolId { ix: a.word(s.ix, SYMBOL_PARENT) } }
+pub fn Ast.symbol_check_flags<S: TreeStore>(a: Ast<S>, s: SymbolId) -> u32 { a.word_of_symbol(s, CHECK_FLAGS) }
+pub fn Ast.set_symbol_check_flags(mut a: Ast, s: SymbolId, flags: u32) { a.store.words[a.word_at(s.ix) + CHECK_FLAGS] = flags }
+pub fn Ast.symbol_name<S: TreeStore>(a: Ast<S>, s: SymbolId) -> NameId { NameId { ix: a.word_of_symbol(s, SYMBOL_NAME) } }
+pub fn Ast.set_symbol_name(mut a: Ast, s: SymbolId, name: NameId) { a.store.words[a.word_at(s.ix) + SYMBOL_NAME] = name.ix }
+pub fn Ast.symbol_parent<S: TreeStore>(a: Ast<S>, s: SymbolId) -> SymbolId { SymbolId { ix: a.word_of_symbol(s, SYMBOL_PARENT) } }
 pub fn Ast.set_symbol_parent(mut a: Ast, s: SymbolId, parent: SymbolId) { a.store.words[a.word_at(s.ix) + SYMBOL_PARENT] = parent.ix }
 
 pub fn Ast.value_declaration<S: TreeStore>(a: Ast<S>, s: SymbolId) -> Option<NodeId> {
-    NodeId.from_slot(a.word(s.ix, VALUE_DECLARATION))
+    NodeId.from_slot(a.word_of_symbol(s, VALUE_DECLARATION))
 }
 
 pub fn Ast.set_value_declaration(mut a: Ast, s: SymbolId, node: NodeId) {
     a.store.words[a.word_at(s.ix) + VALUE_DECLARATION] = node.ix
 }
 
+/// A symbol that was looked up once, for a caller that reads several of its fields before the `Ast` changes.
+@derive(Copy)
+pub struct SymbolView {
+    priv id: SymbolId
+    priv words: [u32]
+}
+
+@inline(always)
+pub fn Ast.view_symbol<S: TreeStore>(a: Ast<S>, s: SymbolId) -> SymbolView { SymbolView { id: s, words: a.store.view_symbol_words(s.ix, SYMBOL_WORDS) } }
+
+@inline(always)
+pub fn SymbolView.flags(s: SymbolView) -> u32 { s.words[SYMBOL_FLAGS] }
+@inline(always)
+pub fn SymbolView.check_flags(s: SymbolView) -> u32 { s.words[CHECK_FLAGS] }
+@inline(always)
+pub fn SymbolView.name(s: SymbolView) -> NameId { NameId { ix: s.words[SYMBOL_NAME] } }
+@inline(always)
+pub fn SymbolView.parent(s: SymbolView) -> SymbolId { SymbolId { ix: s.words[SYMBOL_PARENT] } }
+@inline(always)
+pub fn SymbolView.value_declaration(s: SymbolView) -> Option<NodeId> { NodeId.from_slot(s.words[VALUE_DECLARATION]) }
+
+/// The members and the exports.
+pub fn Ast.tables_of<S: TreeStore>(a: Ast<S>, s: SymbolView) -> (TableId, TableId) {
+    if s.words[EXTRA] == 0 { return (TableId.NONE, TableId.NONE) }
+    let extra = a.view_words(s.words[EXTRA], EXTRA_WORDS)
+    (TableId { ix: extra[EXTRA_MEMBERS] }, TableId { ix: extra[EXTRA_EXPORTS] })
+}
+
+@inline(always)
+pub fn SymbolView.declarations(s: SymbolView) -> Nodes {
+    let count = s.words[DECLARATION_COUNT]
+    Nodes { start: if count > 1 { s.words[DECLARATION] } else { s.id.ix + DECLARATION.to_u32() }, count }
+}
+
 /// Go `Symbol.Declarations`.
 pub fn Ast.declarations<S: TreeStore>(a: Ast<S>, s: SymbolId) -> Nodes {
-    let count = a.word(s.ix, DECLARATION_COUNT)
-    let start = if count > 1 { a.word(s.ix, DECLARATION) } else { s.ix + DECLARATION.to_u32() }
+    let count = a.word_of_symbol(s, DECLARATION_COUNT)
+    let start = if count > 1 { a.word_of_symbol(s, DECLARATION) } else { s.ix + DECLARATION.to_u32() }
     Nodes { start, count }
+}
+
+/// Go's `s.SetDeclarations(source.Declarations())`, where `source` may be in `files`. The two share a run of them.
+pub fn Ast.share_declarations(mut a: Ast, files: ForestReader, s: SymbolId, source: SymbolId) {
+    let both = a.with_forest(files)
+    let (word, count) = (both.word(source.ix, DECLARATION), both.word(source.ix, DECLARATION_COUNT))
+    let at = a.word_at(s.ix)
+    a.store.words[at + DECLARATION] = word
+    a.store.words[at + DECLARATION_COUNT] = count
+}
+
+/// Go `Symbol.SetDeclarations`.
+pub fn Ast.set_declarations(mut a: Ast, s: SymbolId, nodes: [NodeId]) {
+    let at = a.word_at(s.ix)
+    a.store.words[at + DECLARATION_COUNT] = nodes.len().to_u32()
+    if nodes.len() <= 1 {
+        a.store.words[at + DECLARATION] = if nodes.is_empty() { 0 } else { nodes[0].ix }
+        return
+    }
+    a.store.words[at + DECLARATION] = a.next_id()
+    let run = a.take(1 << (64 - (nodes.len() - 1).leading_zeros()))
+    for i in 0..nodes.len() { run[i] = nodes[i].ix }
+}
+
+/// `set_declarations` for the ids of nodes.
+pub fn Ast.set_declaration_ids(mut a: Ast, s: SymbolId, ids: [u32]) {
+    let at = a.word_at(s.ix)
+    a.store.words[at + DECLARATION_COUNT] = ids.len().to_u32()
+    if ids.len() <= 1 {
+        a.store.words[at + DECLARATION] = if ids.is_empty() { 0 } else { ids[0] }
+        return
+    }
+    a.store.words[at + DECLARATION] = a.next_id()
+    let run = a.take(1 << (64 - (ids.len() - 1).leading_zeros()))
+    for i in 0..ids.len() { run[i] = ids[i] }
 }
 
 /// Go `symbol.SetDeclarations(append(symbol.Declarations(), node))`. The runs of declarations have a power of two as
@@ -112,9 +248,38 @@ pub fn Ast.add_declaration(mut a: Ast, s: SymbolId, node: NodeId) {
     a.store.words[slot] = node.ix
 }
 
+/// Go `symbol.SetDeclarations(nil)`. The run of several declarations stays where it is.
+pub fn Ast.remove_declarations(mut a: Ast, s: SymbolId) { a.store.words[a.word_at(s.ix) + DECLARATION_COUNT] = 0 }
+
+/// Go `symbol.SetDeclarations(append(symbol.Declarations(), nodes...))` for a symbol of a checker. `nodes` may be from
+/// `files`.
+pub fn Ast.add_declarations_shared(mut a: Ast, files: ForestReader, s: SymbolId, nodes: Nodes) {
+    if nodes.count == 0 { return }
+    if nodes.count == 1 { return a.add_declaration(s, a.with_forest(files).at(nodes, 0)) }
+    let at = a.word_at(s.ix)
+    let count = a.store.words[at + DECLARATION_COUNT]
+    let total = count + nodes.count
+    let room: u32 = 1
+    while room < count { room *= 2 }
+    if room < total {
+        while room < total { room *= 2 }
+        let from = if count < 2 { at + DECLARATION } else { a.word_at(a.store.words[at + DECLARATION]) }
+        let run = a.next_id()
+        a.take(room.to_u64())
+        a.copy_words(from, a.word_at(run), count.to_u64())
+        a.store.words[at + DECLARATION] = run
+    }
+    a.store.words[at + DECLARATION_COUNT] = total
+    let to = a.word_at(a.store.words[at + DECLARATION]) + count.to_u64()
+    for i in 0..nodes.count {
+        let node = a.with_forest(files).at(nodes, i)
+        a.store.words[to + i.to_u64()] = node.ix
+    }
+}
+
 pub fn Ast.extra<S: TreeStore>(a: Ast<S>, s: SymbolId, field: u64) -> u32 {
     // A symbol without them has extra 0, whose words are 0.
-    a.word(a.word(s.ix, EXTRA), field)
+    a.word(a.word_of_symbol(s, EXTRA), field)
 }
 
 /// Go `Symbol.ensureExtra`: where the three words are.
@@ -137,7 +302,7 @@ pub fn Ast.set_symbol_members(mut a: Ast, s: SymbolId, table: TableId) {
     a.store.words[at] = table.ix
 }
 
-priv fn Ast.set_symbol_exports(mut a: Ast, s: SymbolId, table: TableId) {
+pub fn Ast.set_symbol_exports(mut a: Ast, s: SymbolId, table: TableId) {
     let at = a.ensure_extra(s) + EXTRA_EXPORTS
     a.store.words[at] = table.ix
 }
@@ -148,17 +313,17 @@ pub fn Ast.set_export_symbol(mut a: Ast, s: SymbolId, export: SymbolId) {
 }
 
 /// Go `Symbol.IsExternalModule`.
-priv fn Ast.is_external_module_symbol<S: TreeStore>(a: Ast<S>, s: SymbolId) -> bool {
+pub fn Ast.is_external_module_symbol<S: TreeStore>(a: Ast<S>, s: SymbolId) -> bool {
     a.symbol_flags(s) & SymbolFlags.Module != 0 && is_ambient_module_symbol_name(a.bytes(a.symbol_name(s)))
 }
 
 /// Go `Symbol.CombinedLocalAndExportSymbolFlags`. See the comment on `declare_module_member` in the binder.
-priv fn Ast.combined_local_and_export_symbol_flags<S: TreeStore>(a: Ast<S>, s: SymbolId) -> u32 {
+pub fn Ast.combined_local_and_export_symbol_flags<S: TreeStore>(a: Ast<S>, s: SymbolId) -> u32 {
     a.symbol_flags(s) | a.symbol_flags(a.export_symbol(s))
 }
 
 /// Go `SymbolName`.
-priv fn Ast.symbol_display_name<S: TreeStore>(a: Ast<S>, s: SymbolId) -> [u8] {
+pub fn Ast.symbol_display_name<S: TreeStore>(a: Ast<S>, s: SymbolId) -> [u8] {
     if a.value_declaration(s) is .Some(declaration) && a.is_private_identifier_class_element_declaration(declaration) {
         return a.bytes(a.text(core.unwrap(a.name(declaration))))
     }
@@ -245,6 +410,7 @@ priv const TABLE_COUNT: u64 = 0
 priv const TABLE_CAPACITY: u64 = 1 // a power of two
 priv const TABLE_ENTRIES: u64 = 2
 priv const TABLE_INDEX: u64 = 3 // twice `TABLE_CAPACITY` words with the position of an entry plus 1, or 0
+priv const TABLE_FILTER: u64 = 3 // in a table without an index: `filter_bit` of each name
 priv const TABLE_WORDS: u64 = 4
 priv const ENTRY_WORDS: u64 = 2
 priv const FIRST_CAPACITY: u64 = 2 // most tables hold one or two entries
@@ -252,7 +418,7 @@ priv const LINEAR_MAX: u32 = 8
 
 pub fn Ast.new_symbol_table(mut a: Ast) -> TableId { a.new_symbol_table_with_capacity(FIRST_CAPACITY) }
 
-priv fn Ast.new_symbol_table_with_capacity(mut a: Ast, capacity: u64) -> TableId {
+pub fn Ast.new_symbol_table_with_capacity(mut a: Ast, capacity: u64) -> TableId {
     let room = FIRST_CAPACITY
     while room < capacity { room *= 2 }
     let t = TableId { ix: a.next_id() }
@@ -263,6 +429,16 @@ priv fn Ast.new_symbol_table_with_capacity(mut a: Ast, capacity: u64) -> TableId
     t
 }
 
+priv fn filter_bit(hash: u32) -> u32 { 1 << (hash & 31) }
+
+/// Whether the filter of `t` tells that it doesn't have `name`, which it does for most searches of a name that isn't
+/// there. Ask it before `table_get` where most searches find nothing.
+@inline(always)
+pub fn Ast.table_surely_lacks<S: TreeStore>(a: Ast<S>, t: TableId, name: Name) -> bool {
+    let table = a.view_words(t.ix, TABLE_WORDS)
+    table[TABLE_FILTER] & filter_bit(name.hash) == 0 && table[TABLE_CAPACITY] <= LINEAR_MAX
+}
+
 pub fn Ast.table_len<S: TreeStore>(a: Ast<S>, t: TableId) -> u32 { a.word(t.ix, TABLE_COUNT) }
 
 /// The symbol of entry `i`.
@@ -270,7 +446,8 @@ pub fn Ast.table_symbol<S: TreeStore>(a: Ast<S>, t: TableId, i: u32) -> SymbolId
     a.symbol_of_entry(a.table_entry(t, i))
 }
 
-priv fn Ast.symbol_of_entry<S: TreeStore>(a: Ast<S>, s: SymbolId) -> SymbolId {
+/// The symbol behind the second word of an entry of `table_entries`.
+pub fn Ast.symbol_of_entry<S: TreeStore>(a: Ast<S>, s: SymbolId) -> SymbolId {
     if a.symbol_flags(s) == SymbolFlags.NameProxy { a.symbol_parent(s) } else { s }
 }
 
@@ -282,13 +459,267 @@ priv fn Ast.table_entry<S: TreeStore>(a: Ast<S>, t: TableId, i: u32) -> SymbolId
     SymbolId { ix: a.word(a.word(t.ix, TABLE_ENTRIES), i.to_u64() * ENTRY_WORDS + 1) }
 }
 
+/// The entries of a table, for a caller that reads all of them: `table_entry_at` tells what two words of it say.
+@overflow(wrap)
+pub fn Ast.table_entries<S: TreeStore>(a: Ast<S>, t: TableId) -> [u32] {
+    let table = a.words_from(t.ix)
+    let start = (table[TABLE_ENTRIES] - t.ix).to_u64()
+    table[start..start + table[TABLE_COUNT].to_u64() * ENTRY_WORDS]
+}
+
+/// An entry of a table.
+@derive(Copy)
+pub struct TableEntry {
+    pub symbol: SymbolId
+    pub flags: u32 // of the symbol
+    pub name: Name // of the entry
+    pub is_own_name: bool // whether that is also the name of the symbol
+}
+
+/// The entry with these two words of `table_entries`.
+@inline
+pub fn Ast.table_entry_at<S: TreeStore>(a: Ast<S>, hash: u32, entry: u32) -> TableEntry {
+    let s = a.view_symbol(SymbolId { ix: entry })
+    let name = Name { id: s.name(), hash }
+    if s.flags() == SymbolFlags.NameProxy { return a.proxy_entry(s.parent(), name) }
+    TableEntry { symbol: SymbolId { ix: entry }, flags: s.flags(), name, is_own_name: true }
+}
+
+/// A cold call, because the processor then goes on with the id of the entry while it still waits for the symbol.
+@cold
+priv fn Ast.proxy_entry<S: TreeStore>(a: Ast<S>, symbol: SymbolId, name: Name) -> TableEntry {
+    TableEntry { symbol, flags: a.symbol_flags(symbol), name, is_own_name: false }
+}
+
+/// Entry `i` of a table that may change before the next one is read.
+@overflow(wrap)
+pub fn Ast.entry_of_table<S: TreeStore>(a: Ast<S>, t: TableId, i: u32) -> TableEntry {
+    let at = i.to_u64() * ENTRY_WORDS
+    let entry = a.table_entries(t)[at..at + ENTRY_WORDS]
+    a.table_entry_at(entry[0], entry[1])
+}
+
+/// The two words of entry `i` of a table that this `Ast` has.
+@overflow(wrap)
+pub fn Ast.table_entry_words(a: Ast, t: TableId, i: u32) -> (u32, u32) {
+    assert(i < a.table_len(t))
+    let at = a.entries_at(t) + i.to_u64() * ENTRY_WORDS
+    (a.store.words[at], a.store.words[at + 1])
+}
+
+/// The name of entry `i` with the hash that the table keeps.
+pub fn Ast.table_entry_name<S: TreeStore>(a: Ast<S>, t: TableId, i: u32) -> Name {
+    assert(i < a.table_len(t))
+    let entry = a.view_words(a.word(t.ix, TABLE_ENTRIES) + i * ENTRY_WORDS.to_u32(), ENTRY_WORDS)
+    Name { id: a.symbol_name(SymbolId { ix: entry[1] }), hash: entry[0] }
+}
+
 priv fn Ast.entries_at(a: Ast, t: TableId) -> u64 { a.word_at(a.word(t.ix, TABLE_ENTRIES)) }
+
+/// The position of the entry for `name`. Like `table_get`, it leaves the text to another function.
+@inline(never)
+@overflow(wrap)
+pub fn Ast.table_find<S: TreeStore>(a: Ast<S>, t: TableId, name: Name) -> Option<u32> {
+    let table = a.words_from(t.ix)
+    let start = (table[TABLE_ENTRIES] - t.ix).to_u64()
+    let entries = table[start..start + table[TABLE_COUNT].to_u64() * ENTRY_WORDS]
+    let capacity = table[TABLE_CAPACITY]
+    if capacity <= LINEAR_MAX {
+        let i: u64 = 0
+        while i + 1 < entries.len() {
+            if entries[i] == name.hash { return a.table_find_checked(t, name, (i / ENTRY_WORDS).to_u32(), entries[i + 1]) }
+            i += ENTRY_WORDS
+        }
+        return .None
+    }
+    let index_start = (table[TABLE_INDEX] - t.ix).to_u64()
+    let index = table[index_start..index_start + capacity.to_u64() * 2]
+    let mask = capacity * 2 - 1
+    let slot = name.hash & mask
+    loop {
+        let i = index[slot.to_u64()]
+        if i == 0 { return .None }
+        let entry = (i - 1).to_u64() * ENTRY_WORDS
+        if entries[entry] == name.hash { return a.table_find_checked(t, name, i - 1, entries[entry + 1]) }
+        slot = slot + 1 & mask
+    }
+}
+
+/// The rest of `table_find` for the first entry, `at`, whose name has the hash of `name`.
+@inline(never)
+priv fn Ast.table_find_checked<S: TreeStore>(a: Ast<S>, t: TableId, name: Name, at: u32, entry: u32) -> Option<u32> {
+    if a.same_text(a.symbol_name(SymbolId { ix: entry }), name.id) { return .Some(at) }
+    if a.find_entry(t, name).at is .Some(other) { .Some(other) } else { .None }
+}
 
 /// Where a search ended.
 @derive(Copy)
 priv struct Entry {
     priv at: Option<std.NonMaxU32> // the position of the entry, if there is one
     priv symbol: SymbolId
+}
+
+/// What `table_place` found.
+@derive(Copy)
+pub struct TablePlace {
+    priv at: Option<std.NonMaxU32>
+    priv slot: u32 // where the index gets a new entry
+    pub symbol: SymbolId // `SymbolId.NONE` if the table doesn't have the name
+}
+
+/// `table_get` for a table that a checker made, and for a caller that then calls `set_place_shared`, which doesn't
+/// search again. The names may be from `files`.
+@overflow(wrap)
+pub fn Ast.table_place(a: Ast, files: ForestReader, t: TableId, name: Name) -> TablePlace {
+    let table = a.words_from(t.ix)
+    let start = (table[TABLE_ENTRIES] - t.ix).to_u64()
+    let entries = table[start..start + table[TABLE_COUNT].to_u64() * ENTRY_WORDS]
+    if table[TABLE_CAPACITY] <= LINEAR_MAX {
+        let i: u64 = 0
+        while i + 1 < entries.len() {
+            if entries[i] == name.hash && a.entry_has_name(files, entries[i + 1], name) { return a.found_place(files, (i / ENTRY_WORDS).to_u32(), entries[i + 1]) }
+            i += ENTRY_WORDS
+        }
+        return TablePlace { at: .None, slot: 0, symbol: SymbolId.NONE }
+    }
+    let index_start = (table[TABLE_INDEX] - t.ix).to_u64()
+    let index = table[index_start..index_start + table[TABLE_CAPACITY].to_u64() * 2]
+    let mask = table[TABLE_CAPACITY] * 2 - 1
+    let slot = name.hash & mask
+    loop {
+        let i = index[slot.to_u64()]
+        if i == 0 { return TablePlace { at: .None, slot, symbol: SymbolId.NONE } }
+        let entry = (i - 1).to_u64() * ENTRY_WORDS
+        if entries[entry] == name.hash && a.entry_has_name(files, entries[entry + 1], name) { return a.found_place(files, i - 1, entries[entry + 1]) }
+        slot = slot + 1 & mask
+    }
+}
+
+/// `table_place` for a caller that wants to add `symbol` under its own `name` if the table doesn't have it. Then this does
+/// that too, with the same search.
+@overflow(wrap)
+pub fn Ast.table_place_or_add(mut a: Ast, files: ForestReader, t: TableId, name: Name, symbol: SymbolId) -> TablePlace {
+    let at = a.word_at(t.ix)
+    let table = a.store.words[at..at + TABLE_WORDS]
+    let (count, capacity, entries_id, index_id) = (table[TABLE_COUNT], table[TABLE_CAPACITY], table[TABLE_ENTRIES], table[TABLE_INDEX])
+    let start = a.word_at(entries_id)
+    let end = start + count.to_u64() * ENTRY_WORDS
+    let entries = a.store.words[start..end]
+    let slot: u64 = 0
+    if capacity <= LINEAR_MAX {
+        let i: u64 = 0
+        while i + 1 < entries.len() {
+            if entries[i] == name.hash && a.entry_has_name(files, entries[i + 1], name) { return a.found_place(files, (i / ENTRY_WORDS).to_u32(), entries[i + 1]) }
+            i += ENTRY_WORDS
+        }
+    } else {
+        let index_start = a.word_at(index_id)
+        let mask = capacity * 2 - 1
+        let index = a.store.words[index_start..index_start + mask.to_u64() + 1]
+        let at_slot = name.hash & mask
+        loop {
+            let i = index[at_slot.to_u64()]
+            if i == 0 { break }
+            let entry = (i - 1).to_u64() * ENTRY_WORDS
+            if entries[entry] == name.hash && a.entry_has_name(files, entries[entry + 1], name) { return a.found_place(files, i - 1, entries[entry + 1]) }
+            at_slot = at_slot + 1 & mask
+        }
+        slot = index_start + at_slot.to_u64()
+    }
+    let none = TablePlace { at: .None, slot: 0, symbol: SymbolId.NONE }
+    if count == capacity {
+        a.table_add(t, name.hash, symbol)
+        return none
+    }
+    let entry = a.store.words.slice_mut(end, end + ENTRY_WORDS)
+    entry[0] = name.hash
+    entry[1] = symbol.ix
+    if capacity <= LINEAR_MAX { a.store.words[at + TABLE_FILTER] |= filter_bit(name.hash) } else { a.store.words[slot] = count + 1 }
+    a.store.words[at + TABLE_COUNT] = count + 1
+    none
+}
+
+/// Adds the entries of `source`, a table of `files`, from entry `from` on to a table that a checker made. It stops at the
+/// first one that the caller has to look at: when `t` may have its name, when it is a proxy, whose symbol has another
+/// name, when its symbol has a number in `merged`, and when `t` has no room. Returns which entry that is, or how many
+/// `source` has.
+pub fn Ast.add_new_entries(mut a: Ast, files: ForestReader, t: TableId, source: TableId, from: u32, merged: core.IdMap) -> u32 {
+    if a.owns(source.ix) { return from }
+    let trees = files.as_ast()
+    let entries = trees.table_entries(source)
+    // The symbols of a file are far apart in memory, so a look at each of them takes longer than the rest.
+    if !files.holder(source.ix).has_proxies { return a.add_entries(t, entries, from) { _, symbol => merged.get(symbol) != 0 } }
+    a.add_entries(t, entries, from) { _, symbol => trees.symbol_flags(SymbolId { ix: symbol }) & SymbolFlags.NameProxy != 0 || merged.get(symbol) != 0 }
+}
+
+/// `add_new_entries` for the top-level names of a file that no checker has merged yet. It also stops at modules, unless
+/// the file has no ambient one.
+pub fn Ast.add_new_locals(mut a: Ast, files: ForestReader, t: TableId, source: TableId, from: u32) -> u32 {
+    let trees = files.as_ast()
+    let (entries, holder) = (trees.table_entries(source), files.holder(source.ix))
+    if !holder.has_proxies && !holder.has_ambient_modules { return a.add_entries(t, entries, from) { _, _ => false } }
+    a.add_entries(t, entries, from) { _, symbol => trees.symbol_flags(SymbolId { ix: symbol }) & (SymbolFlags.NameProxy | SymbolFlags.Module) != 0 }
+}
+
+/// Adds `entries`, those of another table, from entry `from` on. It stops at the first one whose name `t` may have, or
+/// whose hash is `except`, and when `t` has no room. Returns which entry that is, or how many there are.
+pub fn Ast.add_other_entries(mut a: Ast, t: TableId, entries: [u32], from: u32, except: u32) -> u32 { a.add_entries(t, entries, from) { hash, _ => hash == except } }
+
+/// `stops_at` gets the two words of an entry.
+@inline(always)
+@overflow(wrap)
+priv fn Ast.add_entries(mut a: Ast, t: TableId, incoming: [u32], from: u32, stops_at: (u32, u32) -> bool from { stops_at }) -> u32 {
+    let at = a.word_at(t.ix)
+    let table = a.store.words[at..at + TABLE_WORDS]
+    let (known_count, capacity) = (table[TABLE_COUNT].to_u64(), table[TABLE_CAPACITY].to_u64())
+    let has_index = capacity > LINEAR_MAX.to_u64()
+    let (entries, index) = (a.word_at(table[TABLE_ENTRIES]), a.word_at(table[TABLE_INDEX]))
+    let mask = capacity * 2 - 1
+    let filter = table[TABLE_FILTER]
+    let words = a.store.words.slice_mut(0, a.store.words.len())
+    let count = known_count
+    let i = from.to_u64() * ENTRY_WORDS
+    while i + 1 < incoming.len() && count < capacity {
+        let (hash, symbol) = (incoming[i], incoming[i + 1])
+        let slot = hash.to_u64() & mask
+        let is_known = false
+        if has_index {
+            loop {
+                let place = words[index + slot]
+                if place == 0 { break }
+                if words[entries + (place - 1).to_u64() * ENTRY_WORDS] == hash {
+                    is_known = true
+                    break
+                }
+                slot = slot + 1 & mask
+            }
+        } else if filter & filter_bit(hash) != 0 {
+            let j = entries
+            let end = entries + count * ENTRY_WORDS
+            while j < end && words[j] != hash { j += ENTRY_WORDS }
+            is_known = j < end
+        }
+        if is_known || stops_at(hash, symbol) { break }
+        let to = entries + count * ENTRY_WORDS
+        words[to] = hash
+        words[to + 1] = symbol
+        count += 1
+        if has_index { words[index + slot] = count.to_u32() } else { filter |= filter_bit(hash) }
+        i += ENTRY_WORDS
+    }
+    words[at + TABLE_COUNT] = count.to_u32()
+    if !has_index { words[at + TABLE_FILTER] = filter }
+    (i / ENTRY_WORDS).to_u32()
+}
+
+@inline(never)
+priv fn Ast.entry_has_name(a: Ast, files: ForestReader, entry: u32, name: Name) -> bool {
+    let both = a.with_forest(files)
+    both.same_text(both.symbol_name(SymbolId { ix: entry }), name.id)
+}
+
+priv fn Ast.found_place(a: Ast, files: ForestReader, at: u32, entry: u32) -> TablePlace {
+    TablePlace { at: std.NonMaxU32.new(at), slot: 0, symbol: a.with_forest(files).symbol_of_entry(SymbolId { ix: entry }) }
 }
 
 priv const Entry.NONE: Entry = Entry { at: .None, symbol: SymbolId.NONE }
@@ -382,6 +813,7 @@ pub fn Ast.table_get_or_reserve(mut a: Ast, t: TableId, name: Name) -> SymbolId 
     let entries_id = table[TABLE_ENTRIES]
     if count == capacity || capacity > LINEAR_MAX { return a.table_get_or_reserve_in_index(t, name) }
     table[TABLE_COUNT] = count + 1
+    table[TABLE_FILTER] |= filter_bit(name.hash)
     let start = a.word_at(entries_id)
     let last = count.to_u64() * ENTRY_WORDS
     let entries = a.store.words.slice_mut(start, start + last + ENTRY_WORDS)
@@ -451,10 +883,67 @@ pub fn Ast.table_set(mut a: Ast, t: TableId, name: Name, symbol: SymbolId) {
 /// `table_set` for a table that a checker made. The name, the symbol and what is in the table already may be from
 /// `files`.
 pub fn Ast.table_set_shared(mut a: Ast, files: ForestReader, t: TableId, name: Name, symbol: SymbolId) {
+    a.set_place_shared(files, t, a.table_place(files, t, name), name, symbol)
+}
+
+/// `table_set_shared` for the `place` that `table_place` found for `name` in the same table. In between, the table gets
+/// no new name.
+pub fn Ast.set_place_shared(mut a: Ast, files: ForestReader, t: TableId, place: TablePlace, name: Name, symbol: SymbolId) {
+    if place.at.is_some() && place.symbol == symbol { return }
     let both = a.with_forest(files)
-    let found = both.find_entry(t, name).at
-    let is_own_name = both.same_text(name.id, both.symbol_name(symbol))
-    a.put_entry(t, found, name, symbol, is_own_name)
+    let own_name = both.symbol_name(symbol)
+    let is_own_name = own_name == name.id || both.same_text(name.id, own_name)
+    if place.at.is_some() || !is_own_name { return a.put_entry(t, place.at, name, symbol, is_own_name) }
+    a.add_at_place(t, place, name.hash, symbol)
+}
+
+/// Adds an entry under the name of `symbol`, which the table doesn't have, at `place`.
+@overflow(wrap)
+pub fn Ast.add_at_place(mut a: Ast, t: TableId, place: TablePlace, hash: u32, symbol: SymbolId) {
+    let at = a.word_at(t.ix)
+    let table = a.store.words.slice_mut(at, at + TABLE_WORDS)
+    let (count, capacity) = (table[TABLE_COUNT], table[TABLE_CAPACITY])
+    if count == capacity { return a.table_add(t, hash, symbol) }
+    let (entries, index) = (table[TABLE_ENTRIES], table[TABLE_INDEX])
+    table[TABLE_COUNT] = count + 1
+    if capacity <= LINEAR_MAX { table[TABLE_FILTER] |= filter_bit(hash) }
+    let start = a.word_at(entries) + count.to_u64() * ENTRY_WORDS
+    let entry = a.store.words.slice_mut(start, start + ENTRY_WORDS)
+    entry[0] = hash
+    entry[1] = symbol.ix
+    if capacity > LINEAR_MAX { a.store.words[a.word_at(index) + place.slot.to_u64()] = count + 1 }
+}
+
+/// Go `SymbolMap.Clone`: a copy of `t`, which may be from `files`, that can be changed. It has room for `more` names,
+/// because a caller clones a table to add to it.
+pub fn Ast.clone_table_shared(mut a: Ast, files: ForestReader, t: TableId, more: u32 = 1) -> TableId {
+    if t == TableId.NONE { return t }
+    let count = a.with_forest(files).table_len(t)
+    let from = a.with_forest(files).word(t.ix, TABLE_ENTRIES)
+    let capacity = FIRST_CAPACITY
+    while capacity < (count + more).to_u64() { capacity *= 2 }
+    let result = TableId { ix: a.next_id() }
+    let w = a.take(TABLE_WORDS + capacity * ENTRY_WORDS)
+    w[TABLE_COUNT] = count
+    w[TABLE_CAPACITY] = capacity.to_u32()
+    w[TABLE_ENTRIES] = result.ix + TABLE_WORDS.to_u32()
+    let words = count.to_u64() * ENTRY_WORDS
+    if a.owns(t.ix) {
+        a.copy_words(a.word_at(from), a.word_at(result.ix) + TABLE_WORDS, words)
+    } else if count > 0 {
+        let to = a.word_at(result.ix) + TABLE_WORDS
+        let entries = files.as_ast().view_words(from, words)
+        for i in 0..words { a.store.words[to + i] = entries[i] }
+    }
+    if capacity > LINEAR_MAX.to_u64() {
+        a.build_index(result)
+        return result
+    }
+    let copy = a.store.words.slice_mut(a.word_at(result.ix), a.word_at(result.ix) + TABLE_WORDS + words)
+    let filter: u32 = 0
+    for i in 0..count.to_u64() { filter |= filter_bit(copy[TABLE_WORDS + i * ENTRY_WORDS]) }
+    copy[TABLE_FILTER] = filter
+    result
 }
 
 /// Writes `symbol` to entry `found`, or to a new one if there is none. It reads nothing but the table.
@@ -464,6 +953,9 @@ priv fn Ast.put_entry(mut a: Ast, t: TableId, found: Option<std.NonMaxU32>, name
     let at = a.entries_at(t) + i.to_u64() * ENTRY_WORDS + 1
     a.store.words[at] = entry.ix
 }
+
+/// Adds an entry for a name that the table doesn't have. `symbol` has that name.
+pub fn Ast.add_new_name(mut a: Ast, t: TableId, hash: u32, symbol: SymbolId) { a.table_add(t, hash, symbol) }
 
 /// Adds an entry for a name that the table does not have.
 priv fn Ast.table_add(mut a: Ast, t: TableId, hash: u32, symbol: SymbolId) {
@@ -475,6 +967,7 @@ priv fn Ast.table_add(mut a: Ast, t: TableId, hash: u32, symbol: SymbolId) {
     let has_index = table[TABLE_CAPACITY] > LINEAR_MAX
     let entries = table[TABLE_ENTRIES]
     table[TABLE_COUNT] = count + 1
+    if !has_index { table[TABLE_FILTER] |= filter_bit(hash) }
     let slot = a.word_at(entries) + count.to_u64() * ENTRY_WORDS
     let entry = a.store.words.slice_mut(slot, slot + ENTRY_WORDS)
     entry[0] = hash
@@ -485,6 +978,7 @@ priv fn Ast.table_add(mut a: Ast, t: TableId, hash: u32, symbol: SymbolId) {
 priv fn Ast.new_proxy(mut a: Ast, name: NameId, symbol: SymbolId) -> SymbolId {
     let proxy = a.new_symbol(SymbolFlags.NameProxy, name)
     a.set_symbol_parent(proxy, symbol)
+    a.store.has_proxies = true
     proxy
 }
 
@@ -606,15 +1100,36 @@ pub const NameId.FUNCTION: NameId = NameId { ix: FIRST_NAME + 22 } // Unnamed fu
 /// Computed property name declaration with dynamic name
 pub const NameId.COMPUTED: NameId = NameId { ix: FIRST_NAME + 24 }
 pub const NameId.ASSIGNMENT_DECLARATION: NameId = NameId { ix: FIRST_NAME + 26 } // Assignment declarations
-priv const NameId.INSTANTIATION_EXPRESSION: NameId = NameId { ix: FIRST_NAME + 28 } // Instantiation expressions
-priv const NameId.IMPORT_ATTRIBUTES: NameId = NameId { ix: FIRST_NAME + 30 }
+pub const NameId.INSTANTIATION_EXPRESSION: NameId = NameId { ix: FIRST_NAME + 28 } // Instantiation expressions
+pub const NameId.IMPORT_ATTRIBUTES: NameId = NameId { ix: FIRST_NAME + 30 }
 pub const NameId.EXPORT_EQUALS: NameId = NameId { ix: FIRST_NAME + 32 } // Export assignment symbol
 pub const NameId.DEFAULT: NameId = NameId { ix: FIRST_NAME + 34 } // Default export symbol
-priv const NameId.THIS: NameId = NameId { ix: FIRST_NAME + 36 }
-priv const NameId.MODULE_EXPORTS: NameId = NameId { ix: FIRST_NAME + 38 }
+pub const NameId.THIS: NameId = NameId { ix: FIRST_NAME + 36 }
+pub const NameId.MODULE_EXPORTS: NameId = NameId { ix: FIRST_NAME + 38 }
 pub const NameId.PROTOTYPE: NameId = NameId { ix: FIRST_NAME + 40 }
 pub const NameId.MODULE: NameId = NameId { ix: FIRST_NAME + 42 }
 pub const NameId.EXPORTS: NameId = NameId { ix: FIRST_NAME + 44 }
+
+// The same names with their hashes.
+pub const Name.INDEX: Name = internal_name(NameId.INDEX)
+pub const Name.EXPORT_STAR: Name = internal_name(NameId.EXPORT_STAR)
+pub const Name.GLOBAL: Name = internal_name(NameId.GLOBAL)
+pub const Name.MISSING: Name = internal_name(NameId.MISSING)
+pub const Name.COMPUTED: Name = internal_name(NameId.COMPUTED)
+pub const Name.ASSIGNMENT_DECLARATION: Name = internal_name(NameId.ASSIGNMENT_DECLARATION)
+pub const Name.EXPORT_EQUALS: Name = internal_name(NameId.EXPORT_EQUALS)
+pub const Name.DEFAULT: Name = internal_name(NameId.DEFAULT)
+pub const Name.MODULE_EXPORTS: Name = internal_name(NameId.MODULE_EXPORTS)
+pub const Name.PROTOTYPE: Name = internal_name(NameId.PROTOTYPE)
+pub const Name.EXPORTS: Name = internal_name(NameId.EXPORTS)
+
+priv fn internal_name(id: NameId) -> Name {
+    let i = ((id.ix - FIRST_NAME) / 2).to_u64()
+    let text: Vec<u8> = []
+    if i < PREFIXED_NAMES { text.push(INTERNAL_SYMBOL_NAME_PREFIX) }
+    text.push_bytes(INTERNAL_NAMES[i])
+    Name { id, hash: hash_name(text) }
+}
 
 /// Puts `INTERNAL_NAMES` at their places in an empty `Ast`.
 pub fn Ast.add_internal_names(mut a: Ast) {

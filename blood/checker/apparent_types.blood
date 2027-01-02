@@ -1,0 +1,333 @@
+/// Apparent types, which are the types to look for properties in, and reduced types, which leave out intersections that
+/// no value can have (Go `checker.go`).
+namespace checker
+
+/// For a type parameter, returns the base constraint of the type parameter. For the string, number, boolean, and symbol
+/// primitive types, returns the corresponding object types. Otherwise returns the type itself.
+@inline(always)
+pub fn Checker.get_apparent_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let (flags, object_flags) = c.both_flags(t)
+    // Object types other than mapped types are their own apparent types.
+    if flags & TypeFlags.Object != 0 && object_flags & ObjectFlags.Mapped == 0 { return t }
+    // Most constituents of a large union are texts.
+    if flags == TypeFlags.StringLiteral { return c.global_string_type }
+    c.get_apparent_type_worker(p, t)
+}
+
+priv fn Checker.get_apparent_type_worker(mut c: Checker, p: Program, original_type: TypeId) -> TypeId {
+    let t = original_type
+    if c.flags(t) & TypeFlags.Instantiable != 0 { t = c.get_base_constraint_of_type(p, t) ?? c.unknown_type }
+    let (flags, object_flags) = c.both_flags(t)
+    // `boolean` and enums are unions with a second flag.
+    if flags == TypeFlags.Union { return t }
+    if object_flags & ObjectFlags.Mapped != 0 { return c.get_apparent_type_of_mapped_type(p, t) }
+    if object_flags & ObjectFlags.Reference != 0 && t != original_type {
+        return c.get_type_with_this_argument(p, t, .Some(original_type), false)
+    }
+    if flags & TypeFlags.Intersection != 0 { return c.get_apparent_type_of_intersection_type(p, t, original_type) }
+    if flags & TypeFlags.StringLike != 0 { return c.global_string_type }
+    if flags & TypeFlags.NumberLike != 0 { return c.global_number_type }
+    if flags & TypeFlags.BigIntLike != 0 { return c.global_type(p, .BigIntType) }
+    if flags & TypeFlags.BooleanLike != 0 { return c.global_boolean_type }
+    if flags & TypeFlags.ESSymbolLike != 0 { return c.global_type(p, .ESSymbolType) }
+    if flags & TypeFlags.NonPrimitive != 0 { return c.empty_object_type }
+    if flags & TypeFlags.Index != 0 { return c.string_number_symbol_type }
+    if flags & TypeFlags.Unknown != 0 && !c.strict_null_checks { return c.empty_object_type }
+    t
+}
+
+pub fn Checker.get_apparent_type_of_mapped_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if c.mapped_apparent_type(t) is .Some(known) { return known }
+    let apparent = c.get_resolved_apparent_type_of_mapped_type(p, t)
+    c.set_mapped_apparent_type(t, apparent)
+    apparent
+}
+
+priv fn Checker.get_resolved_apparent_type_of_mapped_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let target = c.instantiation_target(t) ?? t
+    let .Some(type_variable) = c.get_homomorphic_type_variable(p, target) else { return t }
+    if c.at(p).mapped_type_node_name_type(c.mapped_declaration(target)).is_some() { return t }
+    // We have a homomorphic mapped type or an instantiation of a homomorphic mapped type, i.e. a type
+    // of the form { [P in keyof T]: X }. Obtain the modifiers type (the T of the keyof T), and if it is
+    // another generic mapped type, recursively obtain its apparent type. Otherwise, obtain its base
+    // constraint. Then, if every constituent of the base constraint is an array or tuple type, apply
+    // this mapped type to the base constraint. It is safe to recurse when the modifiers type is a
+    // mapped type because we protect again circular constraints in `get_type_from_mapped_type_node`.
+    let modifiers_type = c.get_modifiers_type_from_mapped_type(p, t)
+    let base_constraint: Option<TypeId> = if c.is_generic_mapped_type(p, modifiers_type) {
+        .Some(c.get_apparent_type_of_mapped_type(p, modifiers_type))
+    } else { c.get_base_constraint_of_type(p, modifiers_type) }
+    let .Some(constraint) = base_constraint else { return t }
+    if !c.every_type(constraint, { mut c, u => c.is_array_or_tuple_type(u) || c.is_array_or_tuple_or_intersection(u) }) { return t }
+    let mapper = c.prepend_type_mapping(type_variable, constraint, c.mapper(t))
+    c.instantiate_type(p, target, mapper)
+}
+
+priv fn Checker.get_apparent_type_of_intersection_type(mut c: Checker, p: Program, t: TypeId, this_argument: TypeId) -> TypeId {
+    if t == this_argument {
+        if c.resolved_apparent_type(t) is .Some(known) { return known }
+        let apparent = c.get_type_with_this_argument(p, t, .Some(this_argument), true)
+        c.set_resolved_apparent_type(t, apparent)
+        return apparent
+    }
+    let key = CacheKey.cached(.ApparentType, this_argument)
+    if c.cached_type(key) is .Some(known) { return known }
+    let apparent = c.get_type_with_this_argument(p, t, .Some(this_argument), true)
+    c.cache.set(key, apparent.ix)
+    apparent
+}
+
+/// The reduced form of the given type. For a union type, it is a union of the normalized constituent types.
+/// For an intersection of types containing one or more mututally exclusive discriminant properties, it is 'never'.
+/// For all other types, it is simply the type itself. Discriminant properties are considered mutually exclusive when
+/// no constituent property has type 'never', but the intersection of the constituent property types is 'never'.
+@inline(always)
+pub fn Checker.get_reduced_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let (flags, object_flags) = c.both_flags(t)
+    c.get_reduced_type_by_flags(p, t, flags, object_flags)
+}
+
+@inline(always)
+priv fn Checker.get_reduced_type_by_flags(mut c: Checker, p: Program, t: TypeId, flags: u32, object_flags: u32) -> TypeId {
+    // Only unions and intersections can reduce.
+    if flags & TypeFlags.UnionOrIntersection == 0 { return t }
+    if flags & TypeFlags.Union != 0 {
+        if object_flags & ObjectFlags.ContainsIntersections == 0 { return t }
+    } else if object_flags & ObjectFlags.IsNeverIntersectionComputed != 0 {
+        return if object_flags & ObjectFlags.IsNeverIntersection != 0 { c.never_type } else { t }
+    }
+    c.get_reduced_type_worker(p, t)
+}
+
+priv fn Checker.get_reduced_type_worker(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    if c.flags(t) & TypeFlags.Union != 0 {
+        if c.resolved_reduced_type(t) is .Some(known) { return known }
+        let reduced = c.get_reduced_union_type(p, t)
+        c.set_resolved_reduced_type(t, reduced)
+        return reduced
+    }
+    c.add_object_flags(t, ObjectFlags.IsNeverIntersectionComputed)
+    if c.is_mapping_of_same_object_type(p, c.types(t)) || !c.some_property_reduces_to_never(p, t) { return t }
+    c.add_object_flags(t, ObjectFlags.IsNeverIntersection)
+    c.never_type
+}
+
+priv fn Checker.is_mapping_of_same_object_type(mut c: Checker, p: Program, types: Types) -> bool {
+    if types.count == 0 || c.object_flags(types.at(c, 0)) & ObjectFlags.Mapped == 0 { return false }
+    let first_type = c.get_modifiers_type_from_mapped_type(p, types.at(c, 0))
+    if c.flags(first_type) & TypeFlags.Object == 0 { return false }
+    for i in 1..types.count {
+        let t = types.at(c, i)
+        if c.object_flags(t) & ObjectFlags.Mapped == 0 || c.get_modifiers_type_from_mapped_type(p, t) != first_type { return false }
+    }
+    true
+}
+
+/// How often a property name was added (Go `temporaryPropertyCounts`), in the order of the first time.
+priv struct PropertyCounts {
+    priv names: Vec<ast.Name>
+    priv counts: Vec<u32>
+    priv slots: Vec<u32> // an open table of places in `names`, plus 1
+}
+
+pub fn PropertyCounts.new() -> PropertyCounts { PropertyCounts { names: [], counts: [], slots: [] } }
+
+/// The slot of `name`, or the free one where it belongs.
+priv fn PropertyCounts.find<S: ast.TreeStore>(h: PropertyCounts, a: ast.Ast<S>, name: ast.Name) -> u64 {
+    let mask = h.slots.len() - 1
+    let slot = name.hash.to_u64() & mask
+    loop {
+        let place = h.slots[slot]
+        if place == 0 { return slot }
+        let known = h.names[place.to_u64() - 1]
+        if known.hash == name.hash && a.same_text(known.id, name.id) { return slot }
+        slot = slot + 1 & mask
+    }
+}
+
+priv fn PropertyCounts.add<S: ast.TreeStore>(mut h: PropertyCounts, a: ast.Ast<S>, name: ast.Name) {
+    if h.names.len() * 2 >= h.slots.len() { h.grow() }
+    let slot = h.find(a, name)
+    let place = h.slots[slot]
+    if place != 0 {
+        h.counts[place.to_u64() - 1] += 1
+        return
+    }
+    h.names.push(name)
+    h.counts.push(1)
+    h.slots[slot] = h.names.len().to_u32()
+}
+
+priv fn PropertyCounts.grow(mut h: PropertyCounts) {
+    let size = std.num.max(h.slots.len() * 2, 64)
+    h.slots = Vec.filled(size, 0u32)
+    for i in 0..h.names.len() {
+        let slot = h.names[i].hash.to_u64() & size - 1
+        while h.slots[slot] != 0 { slot = slot + 1 & size - 1 }
+        h.slots[slot] = i.to_u32() + 1
+    }
+}
+
+priv fn PropertyCounts.clear(mut h: PropertyCounts) {
+    for name in h.names {
+        // The names are in the table, so each run of slots that is in use starts at the place of one of them.
+        let slot = name.hash.to_u64() & h.slots.len() - 1
+        while h.slots[slot] != 0 {
+            h.slots[slot] = 0
+            slot = slot + 1 & h.slots.len() - 1
+        }
+    }
+    h.names.clear()
+    h.counts.clear()
+}
+
+priv fn Checker.some_property_reduces_to_never(mut c: Checker, p: Program, t: TypeId) -> bool {
+    // Collect declaration counts for each property across all constituent types of the intersection, without the names that
+    // only one of them has.
+    let from = c.scratch.len()
+    let types = c.types(t)
+    for i in 0..types.count {
+        c.push_hashed_properties(p, types.at(c, i), true)
+    }
+    if c.scratch.len() - from <= FEW_NAMES * 2 {
+        let shared = c.find_few_shared_names(from)
+        let result = shared != 0 && c.some_of_few_reduces_to_never(p, t, from, shared)
+        c.scratch.truncate(from)
+        return result
+    }
+    if !c.find_shared_names(from) {
+        c.scratch.truncate(from)
+        return false
+    }
+    // Other intersections can be reduced while this one is, so the table is taken out of the checker.
+    let counts = std.mem.replace(mut c.property_counts, PropertyCounts.new())
+    for i in 0..(c.scratch.len() - from) / 2 {
+        if c.scratch[from + i * 2] == 0 { continue }
+        let name = c.name_of_symbol(p, c.at(p).symbol_of_entry(c.stacked_symbol(from + i * 2 + 1)))
+        counts.add(c.at(p), name)
+    }
+    c.scratch.truncate(from)
+    // Check if any property appears in more than one constituent type and reduces to 'never'.
+    // Go in the order the properties were found so the combined properties are created in the same order every time.
+    let result = for i in 0..counts.names.len() {
+        if counts.counts[i] <= 1 { continue }
+        let prop = c.get_shared_property(p, t, counts.names[i], true)
+        if prop != ast.SymbolId.NONE && c.is_never_reduced_property(p, prop) { break true }
+    } else { false }
+    counts.clear()
+    c.property_counts = counts
+    result
+}
+
+/// The rest of `some_property_reduces_to_never` for a list with at most `FEW_NAMES` names, which needs no table to count them.
+/// `shared` is what `find_few_shared_names` returned.
+priv fn Checker.some_of_few_reduces_to_never(mut c: Checker, p: Program, t: TypeId, from: u64, shared: u32) -> bool {
+    let names: [ast.Name; 8] = [ast.Name { id: ast.NameId.MISSING, hash: 0 }; 8]
+    let count: u64 = 0
+    for i in 0..(c.scratch.len() - from) / 2 {
+        if shared >> i.to_u32() & 1 == 0 { continue }
+        let entry = c.stacked_symbol(from + i * 2 + 1)
+        let symbol = c.at(p).symbol_of_entry(entry)
+        names[count] = if symbol == entry {
+            ast.Name { id: c.at(p).symbol_name(symbol), hash: c.scratch[from + i * 2] }
+        } else { c.name_of_symbol(p, symbol) }
+        count += 1
+    }
+    for i in 0..count {
+        let name = names[i]
+        let is_shared = false
+        let is_first = true
+        for j in 0..count {
+            if j == i || names[j].hash != name.hash || !c.at(p).same_text(names[j].id, name.id) { continue }
+            is_shared = true
+            if j < i { is_first = false }
+        }
+        if !is_shared || !is_first { continue }
+        let prop = c.get_shared_property(p, t, name, true)
+        if prop != ast.SymbolId.NONE && c.is_never_reduced_property(p, prop) { return true }
+    }
+    false
+}
+
+priv fn Checker.get_reduced_union_type(mut c: Checker, p: Program, union_type: TypeId) -> TypeId {
+    let types = c.types(union_type)
+    let reduced_types: Vec<TypeId> = []
+    let has_changed = false
+    for i in 0..types.count {
+        let t = types.at(c, i)
+        let reduced = c.get_reduced_type(p, t)
+        if reduced != t { has_changed = true }
+        reduced_types.push(reduced)
+    }
+    if !has_changed { return union_type }
+    let reduced = c.get_union_type(p, reduced_types)
+    if c.flags(reduced) & TypeFlags.Union != 0 { c.set_resolved_reduced_type(reduced, reduced) }
+    reduced
+}
+
+pub fn Checker.is_never_reduced_property(mut c: Checker, p: Program, prop: ast.SymbolId) -> bool {
+    c.is_discriminant_with_never_type(p, prop) || c.is_conflicting_private_property(p, prop)
+}
+
+/// Since `get_apparent_type` may return a non-reduced union or intersection type, we need to perform
+/// type reduction both before and after obtaining the apparent type. For example, given a type parameter
+/// 'T extends A | B', the type 'T & X' becomes 'A & X | B & X' after obtaining the apparent type, and
+/// that type may need further reduction to remove empty intersections.
+@inline(always)
+pub fn Checker.get_reduced_apparent_type(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    // Neither reduces nor has a different apparent type.
+    let (flags, object_flags) = c.both_flags(t)
+    if flags & TypeFlags.Object != 0 && object_flags & ObjectFlags.Mapped == 0 { return t }
+    c.get_reduced_apparent_type_worker(p, t)
+}
+
+priv fn Checker.get_reduced_apparent_type_worker(mut c: Checker, p: Program, t: TypeId) -> TypeId {
+    let reduced = c.get_reduced_type(p, t)
+    let apparent = c.get_apparent_type(p, reduced)
+    if apparent == reduced { reduced } else { c.get_reduced_type(p, apparent) }
+}
+
+/// Adds to `chain` which property made an intersection 'never'.
+pub fn Checker.elaborate_never_intersection(
+    mut c: Checker,
+    p: Program,
+    move chain: Option<ast.FileDiagnostic>,
+    node: ast.NodeId,
+    t: TypeId,
+) -> Option<ast.FileDiagnostic> {
+    if c.flags(t) & TypeFlags.Intersection == 0 || c.object_flags(t) & ObjectFlags.IsNeverIntersection == 0 { return move chain }
+    let properties = c.get_properties_of_union_or_intersection_type(p, t)
+    for i in 0..properties.count {
+        let prop = properties.at(c, i)
+        if c.is_discriminant_with_never_type(p, prop) {
+            let args = [c.type_to_string_ex(p, t, .None, nodebuilder.Flags.NoTypeReduction), c.symbol_to_string(p, prop)]
+            let message = diagnostics.THE_INTERSECTION_0_WAS_REDUCED_TO_NEVER_BECAUSE_PROPERTY_1_HAS_CONFLICTING_TYPES_IN_SOME_CONSTITUENTS
+            return .Some(c.new_diagnostic_chain_for_node(p, move chain, .Some(node), message, args))
+        }
+    }
+    for i in 0..properties.count {
+        let prop = properties.at(c, i)
+        if c.is_conflicting_private_property(p, prop) {
+            let args = [c.type_to_string_ex(p, t, .None, nodebuilder.Flags.NoTypeReduction), c.symbol_to_string(p, prop)]
+            let message = diagnostics.THE_INTERSECTION_0_WAS_REDUCED_TO_NEVER_BECAUSE_PROPERTY_1_EXISTS_IN_MULTIPLE_CONSTITUENTS_AND_IS_PRIVATE_IN_SOME
+            return .Some(c.new_diagnostic_chain_for_node(p, move chain, .Some(node), message, args))
+        }
+    }
+    move chain
+}
+
+/// Whether a synthetic non-optional property with non-uniform types, where at least one is a literal type and none is
+/// never, reduces to never.
+pub fn Checker.is_discriminant_with_never_type(mut c: Checker, p: Program, prop: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    let found = a.symbol_check_flags(prop) & (ast.CheckFlags.NonUniformAndLiteral | ast.CheckFlags.HasNeverType)
+    if a.symbol_flags(prop) & ast.SymbolFlags.Optional != 0 || found != ast.CheckFlags.NonUniformAndLiteral { return false }
+    let t = c.get_type_of_symbol(p, prop)
+    c.flags(t) & TypeFlags.Never != 0
+}
+
+/// Whether a synthetic property has multiple declarations, at least one of which is private.
+pub fn Checker.is_conflicting_private_property(c: Checker, p: Program, prop: ast.SymbolId) -> bool {
+    let a = c.at(p)
+    a.value_declaration(prop).is_none() && a.symbol_check_flags(prop) & ast.CheckFlags.ContainsPrivate != 0
+}

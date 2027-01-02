@@ -1,0 +1,64 @@
+/// The types of the attributes in `import ... with { ... }` and `declare module "x" with { ... }` (Go checker.go).
+namespace checker
+
+pub fn Checker.get_type_of_module_declaration_import_attributes(mut c: Checker, p: Program, attributes: Option<ast.NodeId>) -> TypeId {
+    if attributes is .Some(node) { c.get_type_from_type_node(p, node) } else { c.empty_object_type }
+}
+
+pub fn Checker.get_type_of_module_import_attributes(mut c: Checker, p: Program, symbol: ast.SymbolId) -> TypeId {
+    let key = CacheKey.of(.ModuleImportAttributes, symbol.ix)
+    if c.cached_type(key) is .Some(known) { return known }
+    let a = c.at(p)
+    let module_declaration: Option<ast.NodeId> = for ix in a.view_nodes(a.declarations(symbol)) {
+        let node = ast.NodeId { ix }
+        if a.is_module_with_string_literal_name(node) { break .Some(node) }
+    } else { .None }
+    let t = if module_declaration is .Some(node) {
+        c.get_type_of_module_declaration_import_attributes(p, a.module_declaration_attributes(node))
+    } else { c.empty_object_type }
+    c.cache.set(key, t.ix)
+    t
+}
+
+pub fn Checker.get_type_from_import_attributes(mut c: Checker, p: Program, node: Option<ast.NodeId>) -> Option<TypeId> {
+    let .Some(attributes) = node else { return .None }
+    .Some(if c.at(p).is_import_attributes(attributes) {
+        c.check_import_attributes_expression(p, attributes)
+    } else { c.check_expression_cached(p, attributes) })
+}
+
+pub fn Checker.check_import_attributes_expression(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    if c.resolved_type_of_node(node) is .Some(known) { return known }
+    let symbol = c.new_symbol(ast.SymbolFlags.ObjectLiteral, ast.NameId.IMPORT_ATTRIBUTES)
+    let members = c.own.new_symbol_table()
+    let attributes = c.at(p).nodes_of(c.at(p).import_attributes_attributes(node))
+    for i in 0..attributes.count {
+        let a = c.at(p)
+        let attribute = a.at(attributes, i)
+        let name = a.name_at(a.text(core.unwrap(a.name(attribute))))
+        let value = a.import_attribute_value(attribute)
+        let member = c.new_symbol(ast.SymbolFlags.Property, name.id)
+        let value_type = c.check_expression_cached(p, value)
+        let member_type = c.get_regular_type_of_literal_type(p, value_type)
+        c.set_resolved_type_of_symbol(member, member_type)
+        c.own.table_set_shared(p.files, members, name, member)
+    }
+    let t = c.new_anonymous_type(p, symbol, members, Signatures.NONE, Signatures.NONE, IndexInfos.NONE)
+    c.set_object_flags(t, c.object_flags(t) | ObjectFlags.ObjectLiteral | ObjectFlags.NonInferrableType)
+    c.set_resolved_type_of_node(node, t)
+    t
+}
+
+pub fn Checker.get_import_attributes_type_for_module_specifier(mut c: Checker, p: Program, module_specifier: ast.NodeId) -> Option<TypeId> {
+    let a = c.at(p)
+    let parent = a.up(module_specifier)
+    if a.is_import_declaration_or_js_import_declaration(parent) || a.is_export_declaration(parent) {
+        return c.get_type_from_import_attributes(p, a.get_import_attributes(parent))
+    }
+    if a.is_literal_type_node(parent) && a.is_literal_import_type_node(a.up(parent)) {
+        return c.get_type_from_import_attributes(p, a.get_import_attributes(a.up(parent)))
+    }
+    if !a.is_import_call(parent) || a.arguments(parent).count < 2 { return .None }
+    let options_type = c.check_expression_cached(p, a.at(a.arguments(parent), 1))
+    c.get_type_of_property_of_type(p, options_type, c.intern("with"))
+}

@@ -20,6 +20,9 @@ pub fn Binder.declare_symbol(mut b: Binder, symbol_table: ast.TableId, parent: a
     b.declare_symbol_ex(symbol_table, parent, node, includes, excludes, .{})
 }
 
+/// What `ast.NameFilter` is about.
+priv const HAS_MEANING_AS_TYPE: u32 = ast.SymbolFlags.Type | ast.SymbolFlags.Namespace | ast.SymbolFlags.Alias
+
 @derive(Copy)
 priv struct DeclareOptions {
     pub is_replaceable_by_method: bool = false
@@ -37,14 +40,15 @@ pub fn Binder.declare_symbol_ex(
 ) -> ast.SymbolId {
     // The exported symbol for an export default function/class node is always named "default"
     let name = if options.is_computed_name {
-        b.ast.name_at(ast.NameId.COMPUTED)
+        ast.Name.COMPUTED
     } else if parent != ast.SymbolId.NONE && b.is_default_export(node) {
-        b.ast.name_at(ast.NameId.DEFAULT)
+        ast.Name.DEFAULT
     } else {
         b.get_declaration_name(node)
     }
     let initial_flags = if options.is_replaceable_by_method { ast.SymbolFlags.ReplaceableByMethod } else { ast.SymbolFlags.None }
     if name.id == ast.NameId.MISSING { return b.new_declared_symbol(includes, name.id, node, parent) }
+    if includes & HAS_MEANING_AS_TYPE != 0 && (b.block_scope_container != b.root || includes & ast.SymbolFlags.TypeParameter != 0) { b.inner_types.add(name.hash) }
     // Check and see if the symbol table already has a symbol with this name.  If not,
     // create a new symbol with this name and add it to the table.  Note that we don't
     // give the new symbol any flags *yet*.  This ensures that it will not conflict
@@ -187,7 +191,7 @@ pub fn Binder.get_declaration_name(mut b: Binder, node: ast.NodeId) -> ast.Name 
         if b.ast.is_private_identifier(name) {
             // containingClass exists because private names only allowed inside classes
             // we can get here in cases where there is already a parse error.
-            let .Some(containing_class) = b.ast.get_containing_class(node) else { return b.ast.name_at(ast.NameId.MISSING) }
+            let .Some(containing_class) = b.ast.get_containing_class(node) else { return ast.Name.MISSING }
             return get_symbol_name_for_private_identifier(mut b.ast, b.ast.symbol(containing_class), name)
         }
         if b.ast.is_property_name_literal(name) { return b.ast.name_at(b.ast.text(name)) }
@@ -207,7 +211,7 @@ pub fn Binder.get_declaration_name(mut b: Binder, node: ast.NodeId) -> ast.Name 
             text.push_bytes(b.ast.bytes(b.ast.text(b.ast.prefix_unary_expression_operand(name_expression))))
             return b.ast.new_name(text)
         }
-        return b.ast.name_at(ast.NameId.MISSING)
+        return ast.Name.MISSING
     }
     b.ast.name_at(match b.ast.kind(node) {
         .Constructor => ast.NameId.CONSTRUCTOR,
@@ -222,7 +226,7 @@ pub fn Binder.get_declaration_name(mut b: Binder, node: ast.NodeId) -> ast.Name 
 
 @inline(never)
 priv fn Binder.get_ambient_module_name(mut b: Binder, node: ast.NodeId, name: ast.NodeId) -> ast.Name {
-    if b.ast.is_global_scope_augmentation(node) { return b.ast.name_at(ast.NameId.GLOBAL) }
+    if b.ast.is_global_scope_augmentation(node) { return ast.Name.GLOBAL }
     let module_name = b.ast.bytes(b.ast.text(name)).to_vec()
     let text: Vec<u8> = []
     let suffix = ""
@@ -233,6 +237,7 @@ priv fn Binder.get_ambient_module_name(mut b: Binder, node: ast.NodeId, name: as
         text.push(ast.INTERNAL_SYMBOL_NAME_PREFIX)
         suffix = "pattern@${attributes.ix}"
     }
+    b.ast.store.has_ambient_modules = true
     text.push('"')
     text.push_bytes(module_name)
     text.push('"')
@@ -394,6 +399,7 @@ pub fn Binder.bind_type_parameter(mut b: Binder, node: ast.NodeId) {
         let _ = b.declare_local(container, node, ast.SymbolFlags.TypeParameter, ast.SymbolFlags.TypeParameterExcludes)
     } else {
         let name = b.get_declaration_name(node)
+        b.inner_types.add(name.hash)
         b.bind_anonymous_declaration(node, ast.SymbolFlags.TypeParameter, name.id)
     }
 }
@@ -438,14 +444,16 @@ pub fn Binder.add_declaration_to_symbol(mut b: Binder, symbol: ast.SymbolId, nod
 }
 
 priv fn set_value_declaration(mut a: ast.Ast, symbol: ast.SymbolId, node: ast.NodeId) {
-    let .Some(value_declaration) = a.value_declaration(symbol) else { return a.set_value_declaration(symbol, node) }
-    if is_assignment_declaration(a, value_declaration) && !is_assignment_declaration(a, node)
+    if replaces_value_declaration(a, a.value_declaration(symbol), node) { a.set_value_declaration(symbol, node) }
+}
+
+/// The condition of Go `SetValueDeclaration`, for a checker, whose symbols can have declarations of files.
+pub fn replaces_value_declaration<S: ast.TreeStore>(a: ast.Ast<S>, old: Option<ast.NodeId>, node: ast.NodeId) -> bool {
+    let .Some(value_declaration) = old else { return true }
+    // Non-assignment declarations take precedence over assignment declarations and
+    // non-namespace declarations take precedence over namespace declarations.
+    is_assignment_declaration(a, value_declaration) && !is_assignment_declaration(a, node)
         || a.kind(value_declaration) != a.kind(node) && is_effective_module_declaration(a, value_declaration)
-    {
-        // Non-assignment declarations take precedence over assignment declarations and
-        // non-namespace declarations take precedence over namespace declarations.
-        a.set_value_declaration(symbol, node)
-    }
 }
 
 priv fn get_optional_symbol_flag_for_node<S: ast.TreeStore>(a: ast.Ast<S>, node: ast.NodeId) -> u32 {

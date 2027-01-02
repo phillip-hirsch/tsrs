@@ -1,45 +1,5 @@
-/// Names of ambient modules need a checker. This one only looks up names and follows `import a = b`, and knows no
-/// merged symbols.
+/// The names of the modules of a program, asked with the real checker.
 namespace oracle.modulespecifiers
-
-priv struct SmallChecker {
-    priv own: ast.Ast
-    priv arguments_symbol: ast.SymbolId
-}
-
-pub fn SmallChecker.new(range: ast.IdRange) -> SmallChecker {
-    let own = ast.Ast.new_in(range)
-    own.set_adopts(false)
-    let name = own.new_name("arguments")
-    SmallChecker { arguments_symbol: own.new_symbol(ast.SymbolFlags.Property, name.id), own }
-}
-
-impl binder.NameResolver<ast.ForestReader> for SmallChecker {
-    fn at(r: Self, p: ast.ForestReader) -> ast.Ast<ast.Both> { r.own.with_forest(p) }
-    fn compiler_options(r: Self, p: ast.ForestReader) -> binder.NameResolverOptions { binder.NameResolverOptions { emit_script_target: core.ScriptTarget.ES2015 } }
-    fn globals(r: Self, p: ast.ForestReader) -> ast.TableId { ast.TableId.NONE }
-    fn arguments_symbol(mut r: Self, p: ast.ForestReader) -> ast.SymbolId { r.arguments_symbol }
-}
-
-impl modulespecifiers.CheckerShape<ast.ForestReader> for SmallChecker {
-    fn at(c: Self, p: ast.ForestReader) -> ast.Ast<ast.Both> { c.own.with_forest(p) }
-
-    fn get_symbol_at_location(mut c: Self, p: ast.ForestReader, node: ast.NodeId) -> ast.SymbolId {
-        let a = p.as_ast()
-        if !a.is_identifier(node) { return ast.SymbolId.NONE }
-        binder.resolve(mut c, p, node, a.identifier_name(node), ast.SymbolFlags.Value | ast.SymbolFlags.Type | ast.SymbolFlags.Namespace | ast.SymbolFlags.Alias, .None, .{})
-    }
-
-    fn get_aliased_symbol(mut c: Self, p: ast.ForestReader, symbol: ast.SymbolId) -> ast.SymbolId {
-        let a = p.as_ast()
-        let declarations = a.declarations(symbol)
-        for i in 0..declarations.count {
-            let declaration = a.at(declarations, i)
-            if a.kind(declaration) == .ImportEqualsDeclaration { return c.get_symbol_at_location(p, a.import_equals_declaration_module_reference(declaration)) }
-        }
-        ast.SymbolId.NONE
-    }
-}
 
 /// A file of the program, with what is asked about it while a checker has the trees.
 priv struct Asked {
@@ -47,14 +7,13 @@ priv struct Asked {
     priv imported: modulespecifiers.ImportedFile
 }
 
-/// Asks for the specifiers of every namespace, ambient module and external module of the program.
-priv fn ask_for_modules(mut p: program.Program, mut checker: SmallChecker, data: std.sync.Shared<program.ModuleSpecifierData>, r: std.json.DocNode) -> Answer needs { std.os.Libc } {
+/// Asks for the specifiers of every namespace, ambient module and external module of the program. The checker takes its
+/// ids from `ids`.
+priv fn ask_for_modules(p: program.Program, ids: ast.IdRange, data: std.sync.Shared<program.ModuleSpecifierData>, r: std.json.DocNode) -> Answer needs { std.os.Libc } {
     let .Some(file) = p.get_source_file_by_path(p.case_sensitivity.path_key(text(r, "from"))) else { return Answer { error: "no importing file" } }
     let (importing, files) = p.open { o => (o.importing_file(file), [Asked { root: f.root, imported: o.imported_file(f) } for f in p.files if !f.is_default_library()]) }
-    let forest = ast.Forest.new(move p.trees)
-    p.trees = []
-    let reader = forest.open()
-    let a = reader.as_ast()
+    let trees = ast.ForestReader.of(p.trees)
+    let a = trees.as_ast()
     let user = preferences_of(r)
     let mode = core.ModuleKind { value: number(r, "mode").to_i32() }
     let symbols: Vec<ast.SymbolId> = []
@@ -63,9 +22,11 @@ priv fn ask_for_modules(mut p: program.Program, mut checker: SmallChecker, data:
         find_modules(a, f.root, mut symbols)
     }
     let specifiers = p.open { o => std.sync.Shared.with(data, { d => o.with_module_specifier_host(d, { host =>
+        let input = checker.Program { files: trees, open: o }
+        let c = checker.Checker.new(input, ids)
         let lines: Vec<str> = []
         for symbol in symbols {
-            let found = modulespecifiers.get_module_specifiers(symbol, mut checker, reader, importing, { root =>
+            let found = modulespecifiers.get_module_specifiers(symbol, mut c, input, importing, { root =>
                 let i = core.unwrap(files.find_index({ f => f.root == root }))
                 modulespecifiers.ImportedFile { file_name: files[i].imported.file_name.clone(), output_dts: files[i].imported.output_dts.clone(), redirect_targets: files[i].imported.redirect_targets.clone() }
             }, host, user, mode, oracle.tsoptions.flag(r, "auto"))
@@ -76,7 +37,6 @@ priv fn ask_for_modules(mut p: program.Program, mut checker: SmallChecker, data:
         }
         lines
     }) }) }
-    p.trees = ast.Forest.into_trees(move forest)
     Answer { specifiers }
 }
 

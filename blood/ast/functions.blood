@@ -41,6 +41,31 @@ pub fn Ast.for_each_return_statement<S: TreeStore>(a: Ast<S>, node: NodeId, visi
     }
 }
 
+/// Calls `visitor` for each `yield` of a generator until it returns true, and says whether it did. Functions and types
+/// inside the body are left out.
+pub fn Ast.for_each_yield_expression<S: TreeStore>(a: Ast<S>, node: NodeId, visitor: NodeId -> bool) -> bool {
+    match a.kind(node) {
+        .YieldExpression => {
+            if visitor(node) { return true }
+            a.expression(node) is .Some(operand) && a.for_each_yield_expression(operand, visitor)
+        }
+        // These are not allowed inside a generator now, but eventually they may be allowed
+        // as local types. Regardless, skip them to avoid the work.
+        .EnumDeclaration | .InterfaceDeclaration | .ModuleDeclaration | .TypeAliasDeclaration => false
+        _ => {
+            if a.is_function_like(node) {
+                // Note that we will not include methods/accessors of a class because they would require
+                // first descending into the class. This is by design.
+                return a.name(node) is .Some(name)
+                    && a.is_computed_property_name(name)
+                    && a.for_each_yield_expression(core.unwrap(a.expression(name)), visitor)
+            }
+            // This is the general case, which should include mostly expressions and statements.
+            !a.is_part_of_type_node(node) && a.for_each_child(node, { child => a.for_each_yield_expression(child, visitor) })
+        }
+    }
+}
+
 @derive(Copy)
 pub struct AllAccessorDeclarations {
     pub first_accessor: NodeId
@@ -64,4 +89,59 @@ pub fn Ast.get_all_accessor_declarations_for_declaration<S: TreeStore>(a: Ast<S>
     let (set_accessor, get_accessor): (Option<NodeId>, Option<NodeId>) = if is_setter { (.Some(accessor), other) } else { (other, .Some(accessor)) }
     if other is .Some(first) && core.is_position_before(a.pos(first), a.pos(accessor)) { return AllAccessorDeclarations { first_accessor: first, second_accessor: .Some(accessor), set_accessor, get_accessor } }
     AllAccessorDeclarations { first_accessor: accessor, second_accessor: other, set_accessor, get_accessor }
+}
+
+pub fn Ast.is_this_parameter<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.kind(node) == .Parameter && a.is_this_identifier(a.parameter_declaration_name(node))
+}
+
+/// Go `GetThisParameter`.
+pub fn Ast.get_this_parameter<S: TreeStore>(a: Ast<S>, signature: NodeId) -> Option<NodeId> {
+    let .Some(first) = a.first(a.parameters(signature)) else { return .None }
+    if a.is_this_parameter(first) { .Some(first) } else { .None }
+}
+
+/// Go `hasRestParameter`: whether the last parameter has `...`.
+pub fn Ast.has_rest_parameter<S: TreeStore>(a: Ast<S>, signature: NodeId) -> bool {
+    a.last(a.parameters(signature)) is .Some(last) && a.is_rest_parameter(last)
+}
+
+pub fn Ast.is_rest_parameter<S: TreeStore>(a: Ast<S>, parameter: NodeId) -> bool {
+    a.parameter_declaration_dot_dot_dot_token(parameter).is_some()
+}
+
+/// What a signature needs to know about a parameter.
+@derive(Copy)
+pub struct ParameterShape {
+    pub type_node: Option<NodeId>
+    pub is_rest: bool
+    pub is_optional: bool // it has a question mark, an initializer or dots
+}
+
+/// The shape of `parameter`, with one search for the node.
+pub fn Ast.parameter_shape<S: TreeStore>(a: Ast<S>, parameter: NodeId) -> ParameterShape {
+    assert(a.kind(parameter) == .Parameter)
+    let slots = a.view_words(parameter.ix, HEADER + 5)
+    let is_rest = slots[HEADER] != 0
+    let has_question_mark = NodeId.from_slot(slots[HEADER + 2]) is .Some(token) && a.kind(token) == .QuestionToken
+    ParameterShape {
+        type_node: NodeId.from_slot(slots[HEADER + 3]),
+        is_rest,
+        is_optional: is_rest || has_question_mark || slots[HEADER + 4] != 0,
+    }
+}
+
+pub fn Ast.has_question_token<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    a.question_token(node) is .Some(token) && a.kind(token) == .QuestionToken
+}
+
+pub fn Ast.has_context_sensitive_parameters<S: TreeStore>(a: Ast<S>, node: NodeId) -> bool {
+    // Functions with type parameters are not context sensitive.
+    if a.type_parameter_list(node).is_some() { return false }
+    // Functions with any parameters that lack type annotations are context sensitive.
+    let parameters = a.parameters(node)
+    for ix in a.view_nodes(parameters) { if a.type_node(NodeId { ix }).is_none() { return true } }
+    // If the first parameter is not an explicit 'this' parameter, then the function has an implicit 'this' parameter
+    // which is subject to contextual typing.
+    a.kind(node) != .ArrowFunction && a.get_this_parameter(node).is_none() && a.flags(node) & NodeFlags.ContainsThis != 0
 }

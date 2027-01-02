@@ -1,0 +1,189 @@
+/// Remembers what the names of types and namespaces mean at the top of a file. Most names of types are declared there or
+/// are global, and a file names the same ones again and again. Go goes up through all scopes each time. Not in Go.
+namespace checker
+
+/// The statement of a file that the last name was in. The parser makes the nodes of one statement after the other, so
+/// each id between two nodes of a statement is of a node in it too.
+@derive(Copy)
+priv struct TopStatement {
+    priv node: ast.NodeId = ast.NodeId.NONE
+    priv first: u32 = 0 // the lowest and the highest id of its nodes that are known
+    priv last: u32 = 0
+    priv symbol: ast.SymbolId = ast.SymbolId.NONE // what a use inside of it does not count for
+    priv scope: u32 = 0 // the file if it is a module. All other files have the same names
+    priv is_merged: bool = false // a class or interface that other files declare too
+    priv is_open: bool = false // names can come from another file, or the file has a language of its own
+    priv inner_types: ast.NameFilter = ast.NameFilter.EMPTY
+}
+
+@derive(Copy)
+priv struct RememberedName {
+    priv name: ast.Name
+    priv scope: u32
+    priv meaning: u32
+    priv symbol: ast.SymbolId
+    priv state: u32
+}
+
+/// The name of a type that was resolved before. The checker asks for most of them several times in a row: for the type,
+/// for its alias and for the symbol.
+@derive(Copy)
+priv struct ResolvedName {
+    priv node: ast.NodeId
+    priv symbol: ast.SymbolId
+    priv is_target: bool // the name itself is an alias
+}
+
+priv const RESOLVED: u64 = 1 << 10
+
+priv const NO_RESOLVED_NAME: ResolvedName = ResolvedName { node: ast.NodeId.NONE, symbol: ast.SymbolId.NONE, is_target: false }
+
+/// What the name `node` means as a type, if `keep_resolved_name` kept it and no other name took its place. Otherwise
+/// `SymbolId.NONE`, and also if it is the target of an alias and the caller `wants_alias`.
+@inline(always)
+pub fn Checker.resolved_name(c: Checker, node: ast.NodeId, wants_alias: bool) -> ast.SymbolId {
+    let i = (node.ix & (RESOLVED - 1).to_u32()).to_u64()
+    if i >= c.resolved_names.len() { return ast.SymbolId.NONE }
+    let known = c.resolved_names[i]
+    if known.node == node && !(wants_alias && known.is_target) { known.symbol } else { ast.SymbolId.NONE }
+}
+
+/// Keeps `symbol`, unless the next search for `node` could find another one or has to report something: an alias may be
+/// followed or marked, and an error is reported again. `is_target` says that `node` is the name of an alias of `symbol`.
+@inline(always)
+pub fn Checker.keep_resolved_name(mut c: Checker, p: Program, node: ast.NodeId, symbol: ast.SymbolId, is_target: bool) {
+    let i = (node.ix & (RESOLVED - 1).to_u32()).to_u64()
+    if i >= c.resolved_names.len() || c.at(p).kind(node) != .Identifier { return }
+    if c.at(p).symbol_flags(symbol) & ast.SymbolFlags.Type != 0
+        && c.at(p).symbol_flags(symbol) & ast.SymbolFlags.Alias == 0 && symbol != c.unknown_symbol {
+        c.resolved_names[i] = ResolvedName { node, symbol, is_target }
+    }
+}
+
+priv const REMEMBERED: u64 = 1 << 11
+priv const IS_ALIAS: u32 = 1
+priv const IS_REFERENCED: u32 = 1 << 1 // no use has to be counted any more
+
+priv const NO_NAME: RememberedName = RememberedName { name: ast.Name { id: ast.NameId { ix: 0 }, hash: 0 }, scope: 0, meaning: 0, symbol: ast.SymbolId.NONE, state: 0 }
+
+priv fn remembered_place(name: ast.Name, scope: u32, meaning: u32) -> u64 {
+    ((name.hash ^ name.hash >> 16 ^ scope ^ meaning) & (REMEMBERED - 1).to_u32()).to_u64()
+}
+
+/// What `name` means at `location`, if it was found at the top of the file before, and whether that is an alias.
+/// Otherwise `SymbolId.NONE`.
+@inline(always)
+pub fn Checker.remembered_name(mut c: Checker, p: Program, location: ast.NodeId, name: ast.Name, meaning: u32) -> (ast.SymbolId, bool) {
+    if c.remembered_names.is_empty() || !c.is_at_top(p, location, name) { return (ast.SymbolId.NONE, false) }
+    let i = remembered_place(name, c.top_statement.scope, meaning)
+    let known = c.remembered_names[i]
+    if known.name.hash != name.hash || known.scope != c.top_statement.scope || known.meaning != meaning || !c.at(p).same_text(known.name.id, name.id) {
+        return (ast.SymbolId.NONE, false)
+    }
+    if known.state & IS_REFERENCED == 0 && known.symbol != c.top_statement.symbol {
+        c.add_reference(known.symbol, meaning)
+        c.remembered_names[i].state |= IS_REFERENCED
+    }
+    (known.symbol, known.state & IS_ALIAS != 0)
+}
+
+/// `resolve_name` for a name that only the top of the file or the global scope can have, and remembers what it means. It
+/// returns `SymbolId.NONE` for all other names and if there is no such symbol, and it doesn't call
+/// `on_successfully_resolved_symbol`, which does something only for an alias.
+@inline(never)
+pub fn Checker.resolve_at_top(mut c: Checker, p: Program, location: ast.NodeId, name: ast.Name, meaning: u32) -> ast.SymbolId {
+    if c.remembered_names.is_empty() || !c.is_at_top(p, location, name) { return ast.SymbolId.NONE }
+    let (scope, own_symbol) = (c.top_statement.scope, c.top_statement.symbol)
+    let found = if scope == 0 { ast.SymbolId.NONE } else {
+        c.resolve_name(p, ast.NodeId { ix: scope }, name, meaning, .None, .{ exclude_globals: true })
+    }
+    let state: u32 = 0
+    if found == ast.SymbolId.NONE {
+        // Only the uses of what a file declares for itself are counted.
+        state = IS_REFERENCED
+        let globals = c.globals
+        found = c.get_symbol(p, globals, name, meaning | ast.SymbolFlags.GlobalLookup)
+    } else if found != own_symbol {
+        state = IS_REFERENCED
+        c.add_reference(found, meaning)
+    }
+    if found == ast.SymbolId.NONE || c.get_merged_symbol(p, found) != found { return found }
+    if c.at(p).symbol_flags(found) & meaning == 0 {
+        // An alias that is being resolved may mean something else later.
+        if c.get_symbol_flags(p, found) == ast.SymbolFlags.All { return found }
+        state |= IS_ALIAS
+    }
+    c.remembered_names[remembered_place(name, scope, meaning)] = RememberedName { name, scope, meaning, symbol: found, state }
+    found
+}
+
+/// What the name of a type stands for if it names an alias too, or `unknown_symbol`. Each reference to the alias of a type
+/// asks for it, and nearly all names of types are of no other alias, so that answer is remembered.
+pub fn Checker.resolve_alias_name(mut c: Checker, p: Program, name: ast.NodeId) -> ast.SymbolId {
+    let options = EntityNameOptions { ignore_errors: true }
+    let a = c.at(p)
+    if a.kind(name) != .Identifier { return c.resolve_entity_name(p, name, ast.SymbolFlags.Alias, options) }
+    let text = a.identifier_name(name)
+    let (known, _) = c.remembered_name(p, name, text, ast.SymbolFlags.Alias)
+    if known != ast.SymbolId.NONE { return known }
+    let symbol = c.resolve_entity_name(p, name, ast.SymbolFlags.Alias, options)
+    if symbol == ast.SymbolId.NONE && !c.remembered_names.is_empty() && c.is_at_top(p, name, text) {
+        let scope = c.top_statement.scope
+        let unknown = RememberedName { name: text, scope, meaning: ast.SymbolFlags.Alias, symbol: c.unknown_symbol, state: IS_REFERENCED }
+        c.remembered_names[remembered_place(text, scope, ast.SymbolFlags.Alias)] = unknown
+    }
+    symbol
+}
+
+/// Whether no scope inside a statement of the file can have `name` for a type or a namespace.
+@inline(always)
+priv fn Checker.is_at_top(mut c: Checker, p: Program, location: ast.NodeId, name: ast.Name) -> bool {
+    if location.ix < c.top_statement.first || location.ix > c.top_statement.last { c.find_top_statement(p, location) }
+    !c.top_statement.is_open && !c.top_statement.inner_types.may_have(name.hash) && name.hash != CONST_HASH
+        && !(c.top_statement.is_merged && c.sees_type_parameters_of_others(p, location))
+}
+
+/// In the name of a member and in the expression that a class extends, no type parameter can be used. Go finds them for
+/// its error among all members of the merged symbol, so they can come from the declaration in another file.
+priv fn Checker.sees_type_parameters_of_others(c: Checker, p: Program, location: ast.NodeId) -> bool {
+    let climbed = c.at(p).climb_to(location, MEMBER_NAMES_AND_BASES, c.top_statement.node)
+    climbed.node != c.top_statement.node
+}
+
+priv const MEMBER_NAMES_AND_BASES: [u8; 512] = ast.kind_table(0u8, { kind =>
+    if kind is .ComputedPropertyName | .ExpressionWithTypeArguments | .SourceFile | .Unknown { 1 } else { 0 }
+})
+
+priv const CONST_HASH: u32 = ast.hash_name("const") // `as const`
+
+priv const FILES: [u8; 512] = ast.kind_table(0u8, { kind => if kind is .SourceFile | .Unknown { 1 } else { 0 } })
+
+@inline(never)
+priv fn Checker.find_top_statement(mut c: Checker, p: Program, location: ast.NodeId) {
+    let a = c.at(p)
+    let climbed = a.climb(location, FILES)
+    let statement = climbed.below
+    if c.own.owns(location.ix) || climbed.kind != .SourceFile || statement == ast.NodeId.NONE {
+        c.top_statement = TopStatement { is_open: true }
+        return
+    }
+    let (first, last) = (std.num.min(statement.ix, location.ix), std.num.max(statement.ix, location.ix))
+    if statement == c.top_statement.node {
+        c.top_statement.first = std.num.min(c.top_statement.first, first)
+        c.top_statement.last = std.num.max(c.top_statement.last, last)
+        return
+    }
+    let file = climbed.node
+    let kind = a.kind(statement)
+    let symbol = a.symbol(statement)
+    c.top_statement = TopStatement {
+        node: statement,
+        first,
+        last,
+        symbol: if kind is .FunctionDeclaration | .ClassDeclaration | .InterfaceDeclaration | .TypeAliasDeclaration { symbol } else { ast.SymbolId.NONE },
+        scope: if a.is_external_or_common_js_module(file) { file.ix } else { 0 },
+        is_merged: kind is .ClassDeclaration | .InterfaceDeclaration && c.get_merged_symbol(p, symbol) != symbol,
+        is_open: kind is .ModuleDeclaration | .EnumDeclaration || a.is_in_js_file(statement),
+        inner_types: a.file(file).inner_types,
+    }
+}

@@ -1,0 +1,242 @@
+/// The maps of Go's checker that find a type by what it was made from. They are one table, because most of them have few
+/// entries. See PORTING.md, "Types".
+namespace checker
+
+/// Which map of Go a key belongs to.
+@derive(Copy, Eq, std.EnumTag)
+priv enum CacheKind {
+    NumberLiteral
+    BigIntLiteral
+    EnumLiteral
+    EnumNaN
+    IndexedAccess
+    TemplateLiteral
+    StringMapping
+    UniqueESSymbol
+    Cached // `cachedTypes`
+    CachedSignature
+    UndefinedProperty
+    ChildContext // `childContexts` of a `WideningContext`
+    WidenedInContext // `widenedTypes` of a `WideningContext`
+    NarrowedType
+    Substitution
+    ReverseMapped
+    ReverseHomomorphicMapped
+    MemberLayout
+    UnresolvedSymbol
+    ErrorType
+    TupleType
+    Union
+    UnionOfUnion
+    UnionInputs // the list of types that a union is made from
+    Intersection
+    PropertiesType
+    InstantiationExpression
+    AssignmentReduced
+    SubtypeReduction
+    Instantiation // `instantiations` of a type, a conditional root or the links of an alias
+    KeyProperty // `keyPropertyName` of a union
+    Constituent // `constituentMap` of a union
+    WithoutAbstractConstruct // `objectTypeWithoutAbstractConstructSignatures`
+    ModuleSymbol
+    ModuleExports // what a walk over `export *` found for a module
+    ModuleImportAttributes
+    ActiveMapper
+    EnumRelation // `enumRelation`
+}
+
+/// A key as 128 bits, made from a hash in two independent lanes. Go trusts a hash of this size too.
+@derive(Copy, Eq)
+priv struct CacheKey {
+    priv lo: u64
+    priv hi: u64
+}
+
+priv const LANE_0: u64 = 0xa076_1d64_78bd_642f // odd
+priv const LANE_1: u64 = 0xe703_7ed1_a0b4_28db // odd
+
+/// The factors are odd, so that no two starts are the same, and they are there because a start without them differs from
+/// another one as their next words do: then `(1, 2)` and `(2, 1)` have the same key.
+@inline(always)
+@overflow(wrap)
+pub fn CacheKey.of(kind: CacheKind, owner: u32 = 0) -> CacheKey {
+    let first = kind.tag() << 32 | owner.to_u64()
+    CacheKey { lo: first * LANE_0, hi: first * LANE_1 }
+}
+
+/// A key of Go's `cachedTypes`.
+pub fn CacheKey.cached(kind: CachedTypeKind, t: TypeId) -> CacheKey { CacheKey.of(.Cached, t.ix).with(kind.tag().to_u32()) }
+
+/// The key with two more words.
+@inline(always)
+pub fn CacheKey.with(k: CacheKey, a: u32, b: u32 = 0) -> CacheKey {
+    let word = a.to_u64() | b.to_u64() << 32
+    CacheKey { lo: std.hash.wymix(k.lo ^ word, LANE_0), hi: std.hash.wymix(k.hi ^ word, LANE_1) }
+}
+
+/// The key with a list. Its length goes first, so that two lists never read like two others.
+pub fn CacheKey.with_words(k: CacheKey, words: [u32]) -> CacheKey {
+    let key = k.with(words.len().to_u32(), 1)
+    let i: u64 = 0
+    while i + 1 < words.len() {
+        key = key.with(words[i], words[i + 1])
+        i += 2
+    }
+    if i < words.len() { key.with(words[i]) } else { key }
+}
+
+pub fn CacheKey.with_types(k: CacheKey, types: [TypeId]) -> CacheKey {
+    let key = k.with(types.len().to_u32(), 1)
+    let i: u64 = 0
+    while i + 1 < types.len() {
+        key = key.with(types[i].ix, types[i + 1].ix)
+        i += 2
+    }
+    if i < types.len() { key.with(types[i].ix) } else { key }
+}
+
+/// The key with a text.
+pub fn CacheKey.with_bytes(k: CacheKey, bytes: [u8]) -> CacheKey {
+    CacheKey { lo: core.hash_bytes(bytes, k.lo), hi: core.hash_bytes(bytes, k.hi) }
+}
+
+/// The key of an instantiation (Go `getTypeInstantiationKey` and `getConditionalTypeKey`). `owner` is the type or the
+/// root whose `instantiations` Go looks in, and `is_marked` is for a single signature or a constraint.
+priv fn instantiation_key(owner: u32, arguments: [u32], alias: ast.SymbolId, alias_arguments: [u32], is_marked: bool) -> CacheKey {
+    let key = CacheKey.of(.Instantiation, owner).with_words(arguments).with(alias.ix, if is_marked { 1 } else { 0 })
+    if alias == ast.SymbolId.NONE { key } else { key.with_words(alias_arguments) }
+}
+
+/// The low half of a key, then 32 bits of the high half and the number, which is never 0.
+@derive(Copy)
+priv struct CacheEntry {
+    priv lo: u64
+    priv value: u64
+}
+
+priv const NO_ENTRY: CacheEntry = CacheEntry { lo: 0, value: 0 }
+
+@inline(always)
+priv fn CacheEntry.of(k: CacheKey, number: u32) -> CacheEntry { CacheEntry { lo: k.lo, value: k.hi >> 32 << 32 | number.to_u64() } }
+
+@inline(always)
+priv fn CacheEntry.is_for(e: CacheEntry, k: CacheKey) -> bool { e.lo == k.lo && (e.value ^ k.hi) >> 32 == 0 }
+
+@inline(always)
+priv fn CacheEntry.number(e: CacheEntry) -> u32 { (e.value & 0xFFFF_FFFF).to_u32() }
+
+/// A hash table from keys to numbers that are never 0.
+priv struct Cache {
+    priv entries: Vec<CacheEntry>
+    priv count: u64
+    priv shift: u32 // leaves the bits of a place
+}
+
+priv const FIRST_ENTRIES: u64 = 16
+priv const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15
+
+pub fn Cache.new(size: u64 = FIRST_ENTRIES) -> Cache {
+    Cache { entries: Vec.filled(size, NO_ENTRY), count: 0, shift: 64 - size.trailing_zeros().to_u32() }
+}
+
+/// The number, or 0 if there is none.
+@inline(always)
+@overflow(wrap)
+pub fn Cache.get(h: Cache, k: CacheKey) -> u32 {
+    let mask = h.entries.len() - 1
+    let at = k.lo * SPREAD >> h.shift.to_u64()
+    loop {
+        let entry = h.entries[at]
+        if entry.value == 0 || entry.is_for(k) { return entry.number() }
+        at = at + 1 & mask
+    }
+}
+
+@overflow(wrap)
+pub fn Cache.set(mut h: Cache, k: CacheKey, value: u32) {
+    assert(value != 0)
+    if (h.count + 1) * 4 > h.entries.len() * 3 { h.grow() }
+    let mask = h.entries.len() - 1
+    let at = k.lo * SPREAD >> h.shift.to_u64()
+    loop {
+        let entry = h.entries[at]
+        if entry.value == 0 { h.count += 1 }
+        if entry.value == 0 || entry.is_for(k) {
+            h.entries[at] = CacheEntry.of(k, value)
+            return
+        }
+        at = at + 1 & mask
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn Cache.grow(mut h: Cache) {
+    let old = std.mem.replace(mut h.entries, Vec.filled(h.entries.len() * 2, NO_ENTRY))
+    h.shift -= 1
+    let mask = h.entries.len() - 1
+    for entry in old {
+        if entry.value == 0 { continue }
+        let at = entry.lo * SPREAD >> h.shift.to_u64()
+        while h.entries[at].value != 0 { at = at + 1 & mask }
+        h.entries[at] = entry
+    }
+}
+
+/// Forgets everything. A table that had many entries gets small again, so that the next time is quick too.
+pub fn Cache.clear(mut h: Cache) {
+    if h.count == 0 { return }
+    h.count = 0
+    if h.entries.len() > FIRST_ENTRIES * 4 {
+        h.entries = Vec.filled(FIRST_ENTRIES, NO_ENTRY)
+        h.shift = 64 - FIRST_ENTRIES.trailing_zeros().to_u32()
+        return
+    }
+    let all = h.entries.slice_mut(0, h.entries.len())
+    all.fill(NO_ENTRY)
+}
+
+/// Remembers the last numbers for `RECENT` places. A new key takes the place of an older one.
+priv struct RecentCache { priv entries: Vec<CacheEntry> }
+
+priv const RECENT: u64 = 1 << 10
+
+pub fn RecentCache.new() -> RecentCache { RecentCache { entries: Vec.filled(RECENT, NO_ENTRY) } }
+
+/// The number, or 0 if it isn't known any more.
+@inline(always)
+pub fn RecentCache.get(h: RecentCache, k: CacheKey) -> u32 {
+    let entry = h.entries[k.lo & (RECENT - 1)]
+    if entry.is_for(k) { entry.number() } else { 0 }
+}
+
+pub fn RecentCache.set(mut h: RecentCache, k: CacheKey, value: u32) { h.entries[k.lo & (RECENT - 1)] = CacheEntry.of(k, value) }
+
+@inline(always)
+pub fn Checker.cached_type(c: Checker, k: CacheKey) -> Option<TypeId> { TypeId.from_word(c.cache.get(k)) }
+
+priv const NAME_HASHES: u64 = 1 << 10
+
+/// The name whose text is at `id`. The checker asks for the names of the same few symbols again and again, so the last
+/// hashes are kept.
+@inline
+pub fn Checker.name_at(mut c: Checker, p: Program, id: ast.NameId) -> ast.Name {
+    let at = id.ix.to_u64() & (NAME_HASHES - 1)
+    let known = c.name_hashes[at]
+    if known.id == id { return known }
+    let name = c.at(p).name_at(id)
+    c.name_hashes[at] = name
+    name
+}
+
+pub fn Checker.name_of_symbol(mut c: Checker, p: Program, s: ast.SymbolId) -> ast.Name { c.name_at(p, c.at(p).symbol_name(s)) }
+
+/// The name of a text that isn't in a tree. The same text always gets the same one.
+pub fn Checker.intern(mut c: Checker, bytes: [u8]) -> ast.Name {
+    let hash = ast.hash_name(bytes)
+    let known = c.names.find(hash, { ix => c.own.bytes(ast.NameId { ix }).eq(bytes) })
+    if known != 0 { return ast.Name { id: ast.NameId { ix: known }, hash } }
+    let name = c.own.new_name(bytes)
+    c.names.add(hash, name.id.ix)
+    name
+}

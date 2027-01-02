@@ -1,0 +1,351 @@
+/// Tuple types: the generic target of each layout, and the references to it (Go `checker.go`).
+namespace checker
+
+@inline(always)
+pub fn Checker.is_tuple_type(c: Checker, t: TypeId) -> bool {
+    c.object_flags(t) & ObjectFlags.Reference != 0 && c.object_flags(c.target(t)) & ObjectFlags.Tuple != 0
+}
+
+pub fn Checker.is_generic_tuple_type(c: Checker, t: TypeId) -> bool {
+    c.is_tuple_type(t) && c.combined_flags(c.target(t)) & ElementFlags.Variadic != 0
+}
+
+/// The number of type parameters of the target of a reference, without the `this` type.
+pub fn Checker.get_type_reference_arity(c: Checker, t: TypeId) -> u32 { c.interface_type_parameters(c.target(t)).count }
+
+/// The type arguments of a reference without the one for `this`.
+pub fn Checker.get_element_types(mut c: Checker, p: Program, t: TypeId) -> Types {
+    let type_arguments = c.get_type_arguments(p, t)
+    let arity = c.get_type_reference_arity(t)
+    if type_arguments.count == arity { type_arguments } else { type_arguments.part(0, arity) }
+}
+
+/// The number of consecutive elements of the given kinds at the end of the tuple target `t`.
+pub fn Checker.get_end_element_count(c: Checker, t: TypeId, flags: u32) -> u32 {
+    let count = c.element_count(t)
+    let i = count
+    while i > 0 && c.element_flags(t, i - 1) & flags != 0 { i -= 1 }
+    count - i
+}
+
+/// The number of fixed elements at the start and at the end of the tuple target `t`.
+pub fn Checker.get_total_fixed_element_count(c: Checker, t: TypeId) -> u32 {
+    c.fixed_length(t) + c.get_end_element_count(t, ElementFlags.Fixed)
+}
+
+// The targets
+
+pub fn Checker.get_tuple_target_type(mut c: Checker, p: Program, element_infos: [TupleElementInfo], readonly: bool) -> TypeId {
+    if element_infos.len() == 1 && element_infos[0].flags & ElementFlags.Rest != 0 {
+        // [...X[]] is equivalent to just X[]
+        return if readonly { c.global_readonly_array_type } else { c.global_array_type }
+    }
+    let key = tuple_key(element_infos, readonly)
+    if c.cached_type(key) is .Some(known) { return known }
+    let t = c.create_tuple_target_type(p, element_infos, readonly)
+    c.cache.set(key, t.ix)
+    t
+}
+
+/// Go `getTupleKey`.
+priv fn tuple_key(element_infos: [TupleElementInfo], readonly: bool) -> CacheKey {
+    let key = CacheKey.of(.TupleType, if readonly { 1 } else { 0 })
+    for info in element_infos {
+        let kind = if info.flags & ElementFlags.Required != 0 {
+            ElementFlags.Required
+        } else if info.flags & ElementFlags.Optional != 0 {
+            ElementFlags.Optional
+        } else if info.flags & ElementFlags.Rest != 0 { ElementFlags.Rest } else { ElementFlags.Variadic }
+        key = key.with(kind, (info.labeled_declaration ?? ast.NodeId.NONE).ix)
+    }
+    key
+}
+
+/// We represent tuple types as type references to synthesized generic interface types created by
+/// this function. The types are of the form:
+///
+///   interface Tuple<T0, T1, T2, ...> extends Array<T0 | T1 | T2 | ...> { 0: T0, 1: T1, 2: T2, ... }
+///
+/// Note that the generic type created by this function has no symbol associated with it. The same
+/// is true for each of the synthesized type parameters.
+priv fn Checker.create_tuple_target_type(mut c: Checker, p: Program, element_infos: [TupleElementInfo], readonly: bool) -> TypeId {
+    let arity = element_infos.len()
+    let check_flags = if readonly { ast.CheckFlags.Readonly } else { ast.CheckFlags.None }
+    let members = c.own.new_symbol_table()
+    let from = c.scratch.len()
+    let (min_length, combined_flags, fixed_length) = (0u32, ElementFlags.None, 0u32)
+    for i in 0..arity {
+        let type_parameter = c.new_type_parameter(ast.SymbolId.NONE)
+        c.push_type(type_parameter)
+        let flags = element_infos[i].flags
+        if flags & (ElementFlags.Required | ElementFlags.Variadic) != 0 { min_length += 1 }
+        combined_flags |= flags
+        if combined_flags & ElementFlags.Variable != 0 { continue }
+        let optional = if flags & ElementFlags.Optional != 0 { ast.SymbolFlags.Optional } else { ast.SymbolFlags.None }
+        let name = c.intern("${i}")
+        let property = c.new_symbol_ex(ast.SymbolFlags.Property | optional, name.id, check_flags)
+        c.set_resolved_type_of_symbol(property, type_parameter)
+        c.own.table_set_shared(p.files, members, name, property)
+        fixed_length += 1
+    }
+    let length_name = c.intern("length")
+    let length_symbol = c.new_symbol_ex(ast.SymbolFlags.Property, length_name.id, check_flags)
+    let length_type = if combined_flags & ElementFlags.Variable != 0 { c.number_type } else {
+        let literal_types = c.scratch.len()
+        for i in min_length..=arity.to_u32() {
+            let literal_type = c.get_number_literal_type(i.to_f64())
+            c.push_type(literal_type)
+        }
+        c.union_of_stack(p, literal_types, .Literal, AliasId.NONE, .None)
+    }
+    c.set_resolved_type_of_symbol(length_symbol, length_type)
+    c.own.table_set_shared(p.files, members, length_name, length_symbol)
+    let t = c.new_object_type(ObjectFlags.Tuple | ObjectFlags.Reference, ast.SymbolId.NONE)
+    let this_type = c.new_type_parameter(ast.SymbolId.NONE)
+    c.set_is_this_type(this_type)
+    c.set_type_parameter_constraint(this_type, t)
+    c.set_this_type(t, this_type)
+    c.push_type(this_type)
+    let all_type_parameters = c.new_types_from_scratch(from, c.scratch.len())
+    c.scratch.truncate(from)
+    c.set_all_type_parameters(t, all_type_parameters)
+    let type_parameters = c.interface_type_parameters(t)
+    c.cache.set(CacheKey.of(.Instantiation, t.ix).with_words(c.run(type_parameters.start, type_parameters.count)), t.ix)
+    c.set_target(t, t)
+    c.set_resolved_type_arguments(t, type_parameters)
+    c.set_declared_members_resolved(t)
+    c.set_declared_members(t, members)
+    c.set_element_infos(t, element_infos)
+    c.set_min_length(t, min_length)
+    c.set_fixed_length(t, fixed_length)
+    c.set_combined_flags(t, combined_flags)
+    c.set_is_readonly(t, readonly)
+    t
+}
+
+// The references
+
+pub fn Checker.create_tuple_type_ex(
+    mut c: Checker,
+    p: Program,
+    element_types: Types,
+    element_infos: [TupleElementInfo],
+    readonly: bool,
+) -> TypeId {
+    let tuple_target = c.get_tuple_target_type(p, element_infos, readonly)
+    if tuple_target == c.empty_generic_type { return c.empty_object_type }
+    if element_types.count != 0 { c.create_normalized_type_reference(p, tuple_target, element_types) } else { tuple_target }
+}
+
+pub fn Checker.create_normalized_type_reference(mut c: Checker, p: Program, target: TypeId, type_arguments: Types) -> TypeId {
+    if c.object_flags(target) & ObjectFlags.Tuple != 0 {
+        c.create_normalized_tuple_type(p, target, type_arguments)
+    } else { c.create_type_reference(target, type_arguments) }
+}
+
+/// `create_normalized_type_reference` for the type arguments from `from` on the stack, which it takes off.
+pub fn Checker.normalized_type_reference_of_stack(mut c: Checker, p: Program, target: TypeId, from: u64) -> TypeId {
+    if c.object_flags(target) & ObjectFlags.Tuple == 0 || c.combined_flags(target) & ElementFlags.NonRequired == 0 {
+        return c.type_reference_of_stack(target, from, ObjectFlags.None)
+    }
+    let element_types = c.new_types_from_scratch(from, c.scratch.len())
+    c.scratch.truncate(from)
+    c.create_normalized_tuple_type(p, target, element_types)
+}
+
+pub fn Checker.create_normalized_tuple_type(mut c: Checker, p: Program, target: TypeId, element_types: Types) -> TypeId {
+    c.create_normalized_tuple_type_ex(p, target, element_types, ObjectFlags.None)
+}
+
+pub fn Checker.create_normalized_tuple_type_ex(
+    mut c: Checker,
+    p: Program,
+    target: TypeId,
+    element_types: Types,
+    object_flags: u32,
+) -> TypeId {
+    // No need to normalize when we only have regular required elements
+    if c.combined_flags(target) & ElementFlags.NonRequired == 0 { return c.create_type_reference_ex(target, element_types, object_flags) }
+    let count = c.element_count(target)
+    if c.combined_flags(target) & ElementFlags.Variadic != 0 {
+        for i in 0..std.num.min(count, element_types.count) {
+            let e = element_types.at(c, i)
+            if c.element_flags(target, i) & ElementFlags.Variadic == 0 { continue }
+            if c.flags(e) & (TypeFlags.Never | TypeFlags.Union) == 0 { continue }
+            // Transform [A, ...(X | Y | Z)] into [A, ...X] | [A, ...Y] | [A, ...Z]
+            let check_types = element_types.to_vec(c)
+            for j in 0..element_types.count {
+                if j >= count || c.element_flags(target, j) & ElementFlags.Variadic == 0 { check_types[j.to_u64()] = c.unknown_type }
+            }
+            if c.check_cross_product_union(p, check_types) {
+                return c.map_type(p, e) { mut c, constituent =>
+                    let replaced = element_types.to_vec(c)
+                    replaced[i.to_u64()] = constituent
+                    let types = c.new_types(replaced)
+                    c.create_normalized_tuple_type_ex(p, target, types, object_flags)
+                }
+            }
+        }
+    }
+    // We have optional, rest, or variadic elements that may need normalizing. Normalization ensures that all variadic
+    // elements are generic and that the tuple type has one of the following layouts, disregarding variadic elements:
+    // (1) Zero or more required elements, followed by zero or more optional elements, followed by zero or one rest element.
+    // (2) Zero or more required elements, followed by a rest element, followed by zero or more required elements.
+    // In either layout, zero or more generic variadic elements may be present at any location.
+    // Note that the element types may contain an extra 'this' type argument that we want to ignore during normalization
+    // and then just append to the normalized element types.
+    let n = TupleNormalizer { from: c.scratch.len() }
+    if !n.normalize(mut c, p, target, element_types) {
+        c.scratch.truncate(n.from)
+        return c.error_type
+    }
+    if element_types.count > count { c.push_type(element_types.at(c, count)) }
+    let tuple_target = c.get_tuple_target_type(p, n.infos, c.is_readonly(target))
+    if tuple_target != c.empty_generic_type && c.scratch.len() != n.from {
+        return c.type_reference_of_stack(tuple_target, n.from, object_flags)
+    }
+    c.scratch.truncate(n.from)
+    if tuple_target == c.empty_generic_type { c.empty_object_type } else { tuple_target }
+}
+
+/// The normalized elements of a tuple type. The types are on the stack of the checker, from `from` on.
+priv struct TupleNormalizer {
+    priv from: u64
+    priv infos: Vec<TupleElementInfo> = []
+    priv last_required_index: u64 = 0 // also if there is none, because nothing comes before the first element
+    priv first_rest_index: Option<u64> = .None
+    priv last_optional_or_rest_index: u64 = 0 // also if there is none
+}
+
+/// Pushes the elements of a reference to `target`. It gives false if they are too many.
+priv fn TupleNormalizer.normalize(mut n: TupleNormalizer, mut c: Checker, p: Program, target: TypeId, element_types: Types) -> bool {
+    for i in 0..c.element_count(target) {
+        let (t, info) = (element_types.at(c, i), c.element_info(target, i))
+        // Copy other element kinds with no change.
+        if info.flags & ElementFlags.Variadic == 0 {
+            n.add(mut c, p, t, info)
+            continue
+        }
+        let rest_info = TupleElementInfo { flags: ElementFlags.Rest, labeled_declaration: info.labeled_declaration }
+        if c.flags(t) & TypeFlags.Any != 0 {
+            n.add(mut c, p, t, rest_info)
+        } else if c.some_contained_type(t, { mut c, t =>
+            c.flags(t) & TypeFlags.InstantiableNonPrimitive != 0 || c.is_generic_mapped_type(p, t)
+        }) {
+            // Generic variadic elements stay as they are.
+            n.add(mut c, p, t, info)
+        } else if c.is_tuple_type(t) {
+            let spread_types = c.get_element_types(p, t)
+            if spread_types.count.to_u64() + n.infos.len() >= TOO_MANY_ELEMENTS {
+                c.report_too_large_tuple(p)
+                return false
+            }
+            // Spread variadic elements with tuple types into the resulting tuple.
+            let spread_target = c.target(t)
+            for j in 0..spread_types.count { n.add(mut c, p, spread_types.at(c, j), c.element_info(spread_target, j)) }
+        } else {
+            // Treat everything else as an array type and create a rest element.
+            let number_type = c.number_type
+            let s = c.error_type
+            if c.is_array_like_type(p, t) && c.get_index_type_of_type(p, t, number_type) is .Some(element_type) { s = element_type }
+            n.add(mut c, p, s, rest_info)
+        }
+    }
+    // Turn optional elements preceding the last required element into required elements
+    for i in 0..n.last_required_index {
+        if n.infos[i].flags & ElementFlags.Optional != 0 { n.infos[i].flags = ElementFlags.Required }
+    }
+    if n.first_rest_index is .Some(first) && first < n.last_optional_or_rest_index { n.merge_rest_elements(mut c, p, first) }
+    true
+}
+
+priv const TOO_MANY_ELEMENTS: u64 = 10_000
+
+/// The declaration emitter resolves types when no node is being checked. There is no location to report against then, and
+/// a diagnostic raised during emit would never be shown on the command line or in the editor.
+@cold
+priv fn Checker.report_too_large_tuple(mut c: Checker, p: Program) {
+    let .Some(node) = c.current_node else { return }
+    let message = if c.at(p).is_part_of_type_node(node) {
+        diagnostics.TYPE_PRODUCES_A_TUPLE_TYPE_THAT_IS_TOO_LARGE_TO_REPRESENT
+    } else { diagnostics.EXPRESSION_PRODUCES_A_TUPLE_TYPE_THAT_IS_TOO_LARGE_TO_REPRESENT }
+    let _ = c.error(p, .Some(node), message, [])
+}
+
+/// Turns the elements between the first rest and the last optional or rest one into a single rest element.
+priv fn TupleNormalizer.merge_rest_elements(mut n: TupleNormalizer, mut c: Checker, p: Program, first: u64) {
+    let last = n.last_optional_or_rest_index
+    let merged = c.scratch.len()
+    for i in first..=last {
+        let t = c.stacked_type(n.from + i)
+        if n.infos[i].flags & ElementFlags.Variadic != 0 {
+            let number_type = c.number_type
+            t = c.get_indexed_access_type(p, t, number_type)
+        }
+        c.push_type(t)
+    }
+    let union_type = c.union_of_stack(p, merged, .Literal, AliasId.NONE, .None)
+    c.scratch[n.from + first] = union_type.ix
+    let rest = n.infos.len() - last - 1
+    c.scratch.copy_within(n.from + first + 1, n.from + last + 1, rest)
+    c.scratch.truncate(n.from + first + 1 + rest)
+    n.infos.copy_within(first + 1, last + 1, rest)
+    n.infos.truncate(first + 1 + rest)
+}
+
+pub fn TupleNormalizer.add(mut n: TupleNormalizer, mut c: Checker, p: Program, t: TypeId, info: TupleElementInfo) {
+    let at = n.infos.len()
+    if info.flags & ElementFlags.Required != 0 { n.last_required_index = at }
+    if info.flags & ElementFlags.Rest != 0 && n.first_rest_index.is_none() { n.first_rest_index = .Some(at) }
+    if info.flags & (ElementFlags.Optional | ElementFlags.Rest) != 0 { n.last_optional_or_rest_index = at }
+    let element_type = c.add_optionality_ex(p, t, .{ is_property: true, is_optional: info.flags & ElementFlags.Optional != 0 })
+    c.push_type(element_type)
+    n.infos.push(info)
+}
+
+// The types of parts of a tuple
+
+/// The type of the elements of a tuple type from `index` on, without the last ones that `options` leaves out. For writing
+/// it is their intersection.
+pub fn Checker.get_element_type_of_slice_of_tuple_type(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    index: u32,
+    options: TupleSliceOptions,
+) -> Option<TypeId> {
+    let arity = c.get_type_reference_arity(t)
+    if index + options.end_skip_count >= arity { return .None }
+    let type_arguments = c.get_type_arguments(p, t)
+    let target = c.target(t)
+    let from = c.scratch.len()
+    for i in index..arity - options.end_skip_count {
+        let e = type_arguments.at(c, i)
+        if c.element_flags(target, i) & ElementFlags.Variadic != 0 {
+            let number_type = c.number_type
+            e = c.get_indexed_access_type(p, e, number_type)
+        }
+        c.push_type(e)
+    }
+    if options.writing { return .Some(c.intersection_of_stack(p, from, IntersectionFlags.None, AliasId.NONE)) }
+    .Some(c.union_of_stack(p, from, if options.no_reductions { .Unset } else { .Literal }, AliasId.NONE, .None))
+}
+
+pub fn Checker.get_rest_type_of_tuple_type(mut c: Checker, p: Program, t: TypeId) -> Option<TypeId> {
+    c.get_element_type_of_slice_of_tuple_type(p, t, c.fixed_length(c.target(t)), .{})
+}
+
+/// The type of an element after the fixed ones at the start, in each tuple type of `t`.
+pub fn Checker.get_tuple_element_type_out_of_start_count(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    index: f64,
+    undefined_like_type: Option<TypeId>,
+) -> Option<TypeId> {
+    .Some(c.map_type(p, t) { mut c, t =>
+        let .Some(rest_type) = c.get_rest_type_of_tuple_type(p, t) else { return c.undefined_type }
+        let .Some(undefined_like) = undefined_like_type else { return rest_type }
+        if index >= c.get_total_fixed_element_count(c.target(t)).to_f64() { c.get_union_type(p, [rest_type, undefined_like]) } else { rest_type }
+    })
+}

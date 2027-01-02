@@ -1,0 +1,165 @@
+/// Finds what a name means for the checker (Go checker.go: the two name resolvers and `getSymbol`).
+namespace checker
+
+/// Go `resolveName`. `location` may be `NodeId.NONE`, and without `message` nothing is reported.
+pub fn Checker.resolve_name(
+    mut c: Checker,
+    p: Program,
+    location: ast.NodeId,
+    name: ast.Name,
+    meaning: u32,
+    message: Option<binder.NotFoundMessage>,
+    options: binder.ResolveOptions,
+) -> ast.SymbolId {
+    binder.resolve(mut c, ResolverInput { program: p, is_for_suggestion: false }, location, name, meaning, message, options)
+}
+
+/// Go `resolveNameForSymbolSuggestion`: also finds a name that is only close to `name`. Every caller in Go gives no
+/// message and no options.
+pub fn Checker.resolve_name_for_symbol_suggestion(mut c: Checker, p: Program, location: ast.NodeId, name: ast.Name, meaning: u32) -> ast.SymbolId {
+    binder.resolve(mut c, ResolverInput { program: p, is_for_suggestion: true }, location, name, meaning, .None, .{})
+}
+
+/// What a name resolver of the checker reads. Go has two resolvers that differ in `lookup`.
+@derive(Copy)
+priv struct ResolverInput {
+    priv program: Program
+    priv is_for_suggestion: bool
+}
+
+// Go `createNameResolver` and `createNameResolverForSuggestion`. The latter has no functions for the end of a search,
+// but those are never called without a message.
+impl binder.NameResolver<ResolverInput> for Checker {
+    @inline(always)
+    fn at(c: Self, p: ResolverInput) -> ast.Ast<ast.Both> { c.own.with_forest(p.program.files) }
+
+    fn compiler_options(c: Self, p: ResolverInput) -> binder.NameResolverOptions { name_resolver_options(p.program) }
+    fn globals(c: Self, p: ResolverInput) -> ast.TableId { c.globals }
+    fn arguments_symbol(mut c: Self, p: ResolverInput) -> ast.SymbolId { c.arguments_symbol }
+    fn require_symbol(c: Self, p: ResolverInput) -> ast.SymbolId { c.require_symbol }
+    fn get_symbol_of_declaration(mut c: Self, p: ResolverInput, node: ast.NodeId) -> ast.SymbolId { c.get_symbol_of_declaration(p.program, node) }
+
+    fn error(mut c: Self, p: ResolverInput, location: ast.NodeId, message: diagnostics.Message, args: [str]) {
+        let _ = c.error(p.program, ast.NodeId.from_slot(location.ix), message, args)
+    }
+
+    @inline(always)
+    fn finds_close_names(c: Self, p: ResolverInput) -> bool { p.is_for_suggestion }
+
+    @inline(always)
+    fn lookup(mut c: Self, p: ResolverInput, symbols: ast.TableId, name: ast.Name, meaning: u32) -> ast.SymbolId {
+        if p.is_for_suggestion { return c.get_suggestion_for_symbol_name_lookup(p.program, symbols, name, meaning) }
+        c.get_symbol(p.program, symbols, name, meaning)
+    }
+
+    fn lookup_again(mut c: Self, p: ResolverInput, symbols: ast.TableId, name: ast.Name, meaning: u32, found: ast.SymbolId) -> ast.SymbolId {
+        if p.is_for_suggestion { return c.get_suggestion_for_symbol_name_lookup(p.program, symbols, name, meaning) }
+        c.with_meaning(p.program, found, meaning)
+    }
+
+    fn symbol_referenced(mut c: Self, p: ResolverInput, symbol: ast.SymbolId, meaning: u32) { c.add_reference(symbol, meaning) }
+    fn get_requires_scope_change_cache(c: Self, node: ast.NodeId) -> core.Tristate { c.get_requires_scope_change_cache(node) }
+    fn set_requires_scope_change_cache(mut c: Self, node: ast.NodeId, value: core.Tristate) { c.set_requires_scope_change_cache(node, value) }
+
+    fn on_property_with_invalid_initializer(mut c: Self, p: ResolverInput, location: ast.NodeId, name: ast.Name, declaration: ast.NodeId, result: ast.SymbolId) -> bool {
+        c.check_and_report_error_for_invalid_initializer(p.program, location, name, declaration, result)
+    }
+
+    fn on_failed_to_resolve_symbol(mut c: Self, p: ResolverInput, location: ast.NodeId, name: ast.Name, meaning: u32, name_not_found_message: binder.NotFoundMessage) {
+        c.on_failed_to_resolve_symbol(p.program, location, name, meaning, name_not_found_message)
+    }
+
+    fn on_successfully_resolved_symbol(
+        mut c: Self,
+        p: ResolverInput,
+        location: ast.NodeId,
+        result: ast.SymbolId,
+        meaning: u32,
+        last_location: ast.NodeId,
+        associated_declaration: ast.NodeId,
+        within_deferred_context: bool,
+    ) {
+        c.on_successfully_resolved_symbol(p.program, location, result, meaning, last_location, associated_declaration, within_deferred_context)
+    }
+}
+
+priv fn name_resolver_options(p: Program) -> binder.NameResolverOptions {
+    let o = p.options()
+    binder.NameResolverOptions {
+        isolated_modules: o.get_isolated_modules(),
+        verbatim_module_syntax: o.verbatim_module_syntax == .True,
+        emit_standard_class_fields: o.get_emit_standard_class_fields(),
+        emit_script_target: o.get_emit_script_target(),
+    }
+}
+
+pub fn Checker.add_reference(mut c: Checker, symbol: ast.SymbolId, meaning: u32) {
+    let kinds = c.symbol_reference_links.get(symbol.ix)
+    c.symbol_reference_links.set(symbol.ix, kinds | meaning)
+}
+
+priv fn Checker.get_requires_scope_change_cache(c: Checker, node: ast.NodeId) -> core.Tristate {
+    if c.declaration_requires_scope_change(node) is .Some(is_required) { core.Tristate.from_bool(is_required) } else { .Unknown }
+}
+
+priv fn Checker.set_requires_scope_change_cache(mut c: Checker, node: ast.NodeId, value: core.Tristate) { c.set_declaration_requires_scope_change(node, value == .True) }
+
+/// Go `getSymbol`: the symbol of a name in a table, if it has one of the meanings itself or as an alias.
+@inline(always)
+pub fn Checker.get_symbol(mut c: Checker, p: Program, symbols: ast.TableId, name: ast.Name, meaning: u32) -> ast.SymbolId {
+    if meaning & ast.SymbolFlags.All == 0 { return ast.SymbolId.NONE }
+    let a = c.at(p)
+    if a.table_surely_lacks(symbols, name) { return ast.SymbolId.NONE }
+    let found = a.table_get(symbols, name)
+    if found == ast.SymbolId.NONE { found } else { c.with_meaning(p, found, meaning) }
+}
+
+/// The rest of `get_symbol`, for the symbol that the table has.
+@inline
+priv fn Checker.with_meaning(mut c: Checker, p: Program, found: ast.SymbolId, meaning: u32) -> ast.SymbolId {
+    let symbol = c.get_merged_symbol(p, found)
+    let flags = c.at(p).symbol_flags(symbol)
+    if flags & meaning != 0 { return symbol }
+    // The flags are `SymbolFlags.All` if an error occurred in alias resolution; this avoids cascading errors
+    if flags & ast.SymbolFlags.Alias != 0 && c.get_symbol_flags(p, symbol) & meaning != 0 { return symbol }
+    ast.SymbolId.NONE
+}
+
+// Aliases that are only for types
+
+/// Return the type-only declaration node (if any) for the given alias symbol (non-transitively).
+pub fn Checker.get_type_only_alias_declaration(mut c: Checker, p: Program, symbol: ast.SymbolId) -> Option<ast.NodeId> {
+    if c.at(p).symbol_flags(symbol) & ast.SymbolFlags.Alias == 0 { return .None }
+    c.resolve_alias(p, symbol)
+    c.type_only_declaration(symbol)
+}
+
+/// Return the first type-only alias declaration node (if any) in the resolution chain that affects the symbol for the
+/// given meaning.
+pub fn Checker.get_type_only_alias_declaration_ex(mut c: Checker, p: Program, start: ast.SymbolId, meaning: u32) -> Option<ast.NodeId> {
+    let symbol = start
+    loop {
+        let flags = c.at(p).symbol_flags(symbol)
+        if flags & ast.SymbolFlags.Alias == 0 || flags & meaning != 0 { return .None }
+        let resolved = c.resolve_alias(p, symbol)
+        let declaration = c.type_only_declaration(symbol)
+        if declaration.is_some() { return declaration }
+        symbol = resolved
+    }
+}
+
+/// Go `AliasSymbolLinks.typeOnlyDeclaration`.
+priv fn Checker.type_only_declaration(c: Checker, symbol: ast.SymbolId) -> Option<ast.NodeId> {
+    c.alias_symbol_links.values[c.alias_symbol_links.find(symbol.ix)].type_only_declaration
+}
+
+pub fn Checker.get_immediate_aliased_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> ast.SymbolId {
+    assert(c.at(p).symbol_flags(symbol) & ast.SymbolFlags.Alias != 0)
+    let links = c.alias_symbol_links.get(symbol.ix)
+    if c.alias_symbol_links.values[links].immediate_target == ast.SymbolId.NONE {
+        let node = core.unwrap(c.get_declaration_of_alias_symbol(p, symbol))
+        let target = c.get_target_of_alias_declaration(p, .Some(node), true)
+        c.alias_symbol_links.values[links].immediate_target = target
+    }
+    c.alias_symbol_links.values[links].immediate_target
+}

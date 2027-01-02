@@ -425,6 +425,18 @@ func main() {
 					fmt.Fprintf(out, "%d:%d,%d,%d ", r, orbit(r), unicode.ToLower(r), unicode.ToUpper(r))
 				}
 			}
+		case "runes":
+			for r := range utf8.MaxRune + 1 {
+				s := stringutil.EncodeJSStringRune(r)
+				lower, upper, before, after := stringutil.ToLowerJS(s), stringutil.ToUpperJS(s), stringutil.ToLowerJS(s+"\u03a3"), stringutil.ToLowerJS("A\u03a3"+s+"A")
+				if lower != s || upper != s || before != s+"\u03c3" || after != "a\u03c3"+s+"a" {
+					fmt.Fprintf(out, "%d:%x,%x,%x,%x ", r, lower, upper, before, after)
+				}
+			}
+		case "case":
+			put("lower", stringutil.ToLowerJS(args[0]))
+			put("upper", stringutil.ToUpperJS(args[0]))
+			put("combined", stringutil.CombineSurrogatePairs(args[0]+args[1]))
 		case "version":
 			version(args[0], args[1])
 		case "range":

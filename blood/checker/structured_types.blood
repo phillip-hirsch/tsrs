@@ -1,0 +1,304 @@
+/// Members of types (the methods of Go's `StructuredType`). The members of a reference to a generic type are made when
+/// somebody asks for them: a layout says which there are, and it is shared by references whose base types have the same.
+namespace checker
+
+/// A Go `*LazyState`.
+@derive(Copy, Eq)
+pub struct LazyStateId { pub ix: u32 }
+
+/// A Go `*MemberLayout`.
+@derive(Copy, Eq)
+pub struct MemberLayoutId { pub ix: u32 }
+
+pub const LazyStateId.NONE: LazyStateId = LazyStateId { ix: 0 }
+pub const MemberLayoutId.NONE: MemberLayoutId = MemberLayoutId { ix: 0 }
+
+priv const LAZY_LAYOUT: u64 = 0
+priv const LAZY_MAPPER: u64 = 1
+priv const LAZY_BASE_TYPES: u64 = 2
+priv const LAZY_STATE: u64 = 3 // `HAS_ALL_MEMBERS` and `REPLACES_LAYOUT`
+priv const LAZY_WORDS: u64 = 4
+
+priv const LAYOUT_MEMBERS: u64 = 0
+priv const LAYOUT_ORIGINS: u64 = 1 // a list with a `MemberOrigin` for each member
+priv const LAYOUT_PROPERTIES: u64 = 2
+priv const LAYOUT_WORDS: u64 = 3
+
+/// Every member was asked for and is in the list of the type.
+priv const HAS_ALL_MEMBERS: u32 = 1
+
+/// The type had another layout before, when its late-bound members were not known. The layouts of types that derive from
+/// it may have places from that one.
+priv const REPLACES_LAYOUT: u32 = 2
+
+/// Where a member of a layout comes from: 0 for the type itself, else one more than the place of the base type, and above
+/// `ORIGIN_BITS` the place of the member in the layout of that base type, or `NO_PLACE_IN_BASE`.
+@derive(Copy)
+priv struct MemberOrigin { priv word: u32 }
+
+pub const MemberOrigin.DECLARED: MemberOrigin = MemberOrigin { word: 0 }
+priv const ORIGIN_BITS: u32 = 18
+priv const NO_PLACE_IN_BASE: u32 = (1 << 32 - ORIGIN_BITS) - 1
+
+/// The origin of a member that is found in base type number `base`, at `place` of its layout.
+pub fn MemberOrigin.at(base: u32, place: u32) -> MemberOrigin {
+    assert(base + 1 < 1 << ORIGIN_BITS)
+    MemberOrigin { word: base + 1 | std.num.min(place, NO_PLACE_IN_BASE) << ORIGIN_BITS }
+}
+
+pub fn Checker.new_lazy_state(mut c: Checker, layout: MemberLayoutId, mapper: MapperId, base_types: Types) -> LazyStateId {
+    let stored = c.stored(base_types.start, base_types.count)
+    let l = LazyStateId { ix: c.next_place() }
+    let w = c.take_record(LAZY_WORDS)
+    w[LAZY_LAYOUT] = layout.ix
+    w[LAZY_MAPPER] = mapper.ix
+    w[LAZY_BASE_TYPES] = stored
+    l
+}
+
+/// Gives `t` the state of a new layout.
+pub fn Checker.replace_lazy_state(mut c: Checker, t: TypeId, v: LazyStateId) {
+    let before = c.lazy_state(t)
+    if before != LazyStateId.NONE && (c.lazy_layout(before) != c.lazy_layout(v) || c.word(before.ix, LAZY_STATE) & REPLACES_LAYOUT != 0) {
+        c.set_word(v.ix, LAZY_STATE, REPLACES_LAYOUT)
+    }
+    c.set_lazy_state(t, v)
+}
+
+pub fn Checker.lazy_layout(c: Checker, l: LazyStateId) -> MemberLayoutId { MemberLayoutId { ix: c.word(l.ix, LAZY_LAYOUT) } }
+pub fn Checker.lazy_mapper(c: Checker, l: LazyStateId) -> MapperId { MapperId { ix: c.word(l.ix, LAZY_MAPPER) } }
+pub fn Checker.lazy_base_types(c: Checker, l: LazyStateId) -> Types { c.types_word(l.ix, LAZY_BASE_TYPES) }
+
+pub fn Checker.new_member_layout(mut c: Checker, members: ast.TableId, origins: [MemberOrigin]) -> MemberLayoutId {
+    let l = MemberLayoutId { ix: c.take(LAYOUT_WORDS).to_u32() }
+    c.set_word(l.ix, LAYOUT_MEMBERS, members.ix)
+    let start = c.new_list(origins.len())
+    for i in 0..origins.len() { c.words[start + i] = origins[i].word }
+    c.set_word(l.ix, LAYOUT_ORIGINS, start.to_u32())
+    l
+}
+
+pub fn Checker.layout_members(c: Checker, l: MemberLayoutId) -> ast.TableId { ast.TableId { ix: c.word(l.ix, LAYOUT_MEMBERS) } }
+pub fn Checker.layout_member_count(c: Checker, l: MemberLayoutId) -> u32 { c.stored_count(c.word(l.ix, LAYOUT_ORIGINS)) }
+pub fn Checker.layout_properties(c: Checker, l: MemberLayoutId) -> Symbols { c.symbols_word(l.ix, LAYOUT_PROPERTIES) }
+pub fn Checker.set_layout_properties(mut c: Checker, l: MemberLayoutId, v: Symbols) { c.set_symbols_word(l.ix, LAYOUT_PROPERTIES, v) }
+
+priv fn Checker.layout_origin(c: Checker, l: MemberLayoutId, i: u32) -> MemberOrigin { MemberOrigin { word: c.word(c.word(l.ix, LAYOUT_ORIGINS), i.to_u64()) } }
+
+/// Go `StructuredType.getLazyState`.
+pub fn Checker.get_lazy_state(c: Checker, t: TypeId) -> LazyStateId {
+    if c.object_flags(t) & (ObjectFlags.ClassOrInterface | ObjectFlags.Reference) == 0 { return LazyStateId.NONE }
+    c.lazy_state(t)
+}
+
+/// Go `StructuredType.getMember`.
+pub fn Checker.get_member(mut c: Checker, p: Program, t: TypeId, name: ast.Name) -> ast.SymbolId {
+    let w = c.head(t)
+    if w[MEMBERS] != 0 { return c.at(p).table_get(ast.TableId { ix: w[MEMBERS] }, name) }
+    if w[OBJECT_FLAGS] & (ObjectFlags.ClassOrInterface | ObjectFlags.Reference) == 0 || w[LAZY] == 0 { return ast.SymbolId.NONE }
+    let (lazy, stored) = (LazyStateId { ix: w[LAZY] }, w[PROPERTIES])
+    let .Some(index) = c.at(p).table_find(c.layout_members(c.lazy_layout(lazy)), name) else { return ast.SymbolId.NONE }
+    // The list has a place for each member of the layout.
+    let known = if stored == 0 { 0 } else { c.word(stored, index.to_u64()) }
+    if known != 0 { ast.SymbolId { ix: known } } else { c.get_property_at(p, t, index) }
+}
+
+/// Go `StructuredType.getMembers`.
+pub fn Checker.get_members(mut c: Checker, p: Program, t: TypeId) -> ast.TableId {
+    let members = c.members(t)
+    if members != ast.TableId.NONE { return members }
+    let properties = c.get_properties(p, t)
+    if properties.count == 0 { return members }
+    let table = c.own.new_symbol_table_with_capacity(properties.count.to_u64())
+    for i in 0..properties.count {
+        let member = properties.at(c, i)
+        let name = c.name_of_symbol(p, member)
+        c.own.table_set_shared(p.files, table, name, member)
+    }
+    c.set_members(t, table)
+    table
+}
+
+/// Go `StructuredType.getPropertyAt`.
+pub fn Checker.get_property_at(mut c: Checker, p: Program, t: TypeId, index: u32) -> ast.SymbolId {
+    let lazy = c.get_lazy_state(t)
+    if lazy == LazyStateId.NONE { return c.stored_properties(t).at(c, index) }
+    let layout = c.lazy_layout(lazy)
+    let stored = c.stored_properties(t)
+    if !stored.is_nil() {
+        let known = stored.at(c, index)
+        if known != ast.SymbolId.NONE { return known }
+    }
+    let origin = c.layout_origin(layout, index)
+    let member = if origin.word == MemberOrigin.DECLARED.word {
+        let symbol = c.at(p).table_symbol(c.layout_members(layout), index)
+        c.instantiate_symbol(p, symbol, c.lazy_mapper(lazy))
+    } else {
+        let base_type = c.lazy_base_types(lazy).at(c, (origin.word & (1 << ORIGIN_BITS) - 1) - 1)
+        let place = origin.word >> ORIGIN_BITS
+        // Types share a layout only if the layouts of their base types are the same too, so the place is right for all.
+        if place != NO_PLACE_IN_BASE && c.word(c.word(base_type.ix, LAZY), LAZY_STATE) & REPLACES_LAYOUT == 0 {
+            c.get_property_at(p, base_type, place)
+        } else {
+            let name = c.name_of_symbol(p, c.at(p).table_symbol(c.layout_members(layout), index))
+            c.get_property_of_type(p, base_type, name)
+        }
+    }
+    c.set_property_at(t, layout, index, member)
+    member
+}
+
+pub fn Checker.set_property_at(mut c: Checker, t: TypeId, layout: MemberLayoutId, index: u32, member: ast.SymbolId) {
+    if c.stored_properties(t).is_nil() {
+        let start = c.new_list(c.layout_member_count(layout).to_u64())
+        c.set_word(t.ix, PROPERTIES, start.to_u32())
+    }
+    c.set_word(c.word(t.ix, PROPERTIES), index.to_u64(), member.ix)
+}
+
+/// Go `StructuredType.getProperties`.
+pub fn Checker.get_properties(mut c: Checker, p: Program, t: TypeId) -> Symbols {
+    let lazy = c.get_lazy_state(t)
+    if lazy != LazyStateId.NONE && c.word(lazy.ix, LAZY_STATE) & HAS_ALL_MEMBERS == 0 {
+        for i in 0..c.layout_member_count(c.lazy_layout(lazy)) { c.get_property_at(p, t, i) }
+        c.set_word(lazy.ix, LAZY_STATE, c.word(lazy.ix, LAZY_STATE) | HAS_ALL_MEMBERS)
+    }
+    c.stored_properties(t)
+}
+
+/// Go `StructuredType.hasProperties`.
+pub fn Checker.has_properties(c: Checker, t: TypeId) -> bool {
+    if c.stored_properties(t).count != 0 { return true }
+    let lazy = c.get_lazy_state(t)
+    lazy != LazyStateId.NONE && c.layout_member_count(c.lazy_layout(lazy)) != 0
+}
+
+// The signatures of a type are one list, the call signatures first. How many those are is in the word before the header
+// of the list. Two types can share a list only if that is the same for both, so a list with another number is copied.
+priv const NO_CALL_COUNT: u32 = 0
+
+/// Go `StructuredType.CallSignatures`.
+pub fn Checker.call_signatures(c: Checker, t: TypeId) -> Signatures {
+    let all = c.signatures(t)
+    if all.is_nil() { return Signatures.NONE }
+    Signatures { start: all.start, count: c.call_signature_count(t) }
+}
+
+/// Go `StructuredType.ConstructSignatures`.
+pub fn Checker.construct_signatures(c: Checker, t: TypeId) -> Signatures {
+    let all = c.signatures(t)
+    if all.is_nil() { return Signatures.NONE }
+    let calls = c.call_signature_count(t)
+    Signatures { start: all.start + calls, count: all.count - calls }
+}
+
+pub fn Checker.call_signature_count(c: Checker, t: TypeId) -> u32 {
+    let start = c.word(t.ix, SIGNATURES)
+    if start == 0 { 0 } else { c.words[start.to_u64() - 2] - 1 }
+}
+
+pub fn Checker.set_type_signatures(mut c: Checker, t: TypeId, calls: Signatures, constructs: Signatures) {
+    if calls.count + constructs.count == 0 { return c.set_word(t.ix, SIGNATURES, 0) }
+    let only = if constructs.count == 0 { calls } else { constructs }
+    let is_whole = calls.count == 0 || constructs.count == 0
+    let marker = calls.count + 1
+    if is_whole && c.words[only.start.to_u64() - 1] == only.count | HEADER {
+        let known = c.words[only.start.to_u64() - 2]
+        if known == NO_CALL_COUNT || known == marker {
+            c.words[only.start.to_u64() - 2] = marker
+            c.set_word(t.ix, SIGNATURES, only.start)
+            return
+        }
+    }
+    let both = calls.to_vec(c)
+    both.append_copy(constructs.to_vec(c))
+    let list = c.new_signatures(both)
+    c.words[list.start.to_u64() - 2] = marker
+    c.set_word(t.ix, SIGNATURES, list.start)
+}
+
+/// Not in Go. An object type has it while its members are being resolved. Until then, recursive references see none or
+/// only the ones that aren't late-bound. An intersection has it if one of its types did when a property or the list of
+/// all properties was kept for it. Go keeps those too, so they must not be found in a shorter way later.
+pub const IS_UNFINISHED: u32 = 1 << 30
+
+/// Recursive references see an empty object type until the members are set.
+pub fn Checker.start_members(mut c: Checker, t: TypeId) { c.add_object_flags(t, ObjectFlags.MembersResolved | IS_UNFINISHED) }
+
+pub fn Checker.finish_members(mut c: Checker, t: TypeId) {
+    c.set_object_flags(t, c.object_flags(t) & ~IS_UNFINISHED | ObjectFlags.MembersResolved)
+}
+
+pub fn Checker.set_structured_type_members(
+    mut c: Checker,
+    p: Program,
+    t: TypeId,
+    members: ast.TableId,
+    call_signatures: Signatures,
+    construct_signatures: Signatures,
+    index_infos: IndexInfos,
+) {
+    c.finish_members(t)
+    c.set_members(t, members)
+    let properties = c.get_named_members(p, members)
+    c.set_stored_properties(t, properties)
+    c.set_structured_type_signatures(t, call_signatures, construct_signatures, index_infos)
+}
+
+/// `set_structured_type_members` for a table that a checker made, and whose symbols are all properties, in the order
+/// that `sort_symbols` gives.
+pub fn Checker.set_sorted_type_members(
+    mut c: Checker,
+    t: TypeId,
+    members: ast.TableId,
+    call_signatures: Signatures,
+    construct_signatures: Signatures,
+    index_infos: IndexInfos,
+) {
+    c.finish_members(t)
+    c.set_members(t, members)
+    c.set_stored_properties(t, c.list_symbols(members))
+    c.set_structured_type_signatures(t, call_signatures, construct_signatures, index_infos)
+}
+
+priv fn Checker.list_symbols(mut c: Checker, members: ast.TableId) -> Symbols {
+    let count = c.own.table_len(members).to_u64()
+    if count == 0 { return Symbols.NONE }
+    let start = c.new_list(count)
+    let entries = c.own.table_entries(members)
+    let words = c.words.slice_mut(start, start + count)
+    for i in 0..count { words[i] = entries[2 * i + 1] }
+    Symbols { start: start.to_u32(), count: count.to_u32() }
+}
+
+pub fn Checker.set_structured_type_signatures(
+    mut c: Checker,
+    t: TypeId,
+    call_signatures: Signatures,
+    construct_signatures: Signatures,
+    index_infos: IndexInfos,
+) {
+    c.set_type_signatures(t, call_signatures, construct_signatures)
+    c.set_index_infos(t, index_infos)
+}
+
+pub fn Checker.new_anonymous_type(
+    mut c: Checker,
+    p: Program,
+    symbol: ast.SymbolId,
+    members: ast.TableId,
+    call_signatures: Signatures,
+    construct_signatures: Signatures,
+    index_infos: IndexInfos,
+) -> TypeId {
+    let t = c.new_object_type(ObjectFlags.Anonymous, symbol)
+    c.set_structured_type_members(p, t, members, call_signatures, construct_signatures, index_infos)
+    t
+}
+
+/// `new_anonymous_type` without members.
+pub fn Checker.new_empty_anonymous_type(mut c: Checker, symbol: ast.SymbolId) -> TypeId {
+    let t = c.new_object_type(ObjectFlags.Anonymous, symbol)
+    c.add_object_flags(t, ObjectFlags.MembersResolved)
+    t
+}

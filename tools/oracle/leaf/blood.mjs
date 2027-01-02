@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Checks that the small functions under module resolution in the Blood version (blood/) answer as those of the pinned Go compiler do: paths, case
-// folding, spelling suggestions, semver, globs, the patterns of `paths`, and package.json. It asks both about the same made-up inputs. Needs `blood`, `go` and `ts-ref`;
+// folding, the case of strings, spelling suggestions, semver, globs, the patterns of `paths`, and package.json. It asks both about the same made-up inputs. Needs `blood`, `go` and `ts-ref`;
 // writes only to target/blood-oracle.
 //
 //   node tools/oracle/leaf/blood.mjs [--count 40000] [--seed 1] [--outcomes]
@@ -124,6 +124,9 @@ const dynamicPath = (r) => bytes(r.pick(DYNAMIC_ROOTS), ...many(r, 4, () => byte
 
 // Letters whose other case has another length or that fold to ASCII are among them.
 const LETTERS = [..."aAbBkKsSiI\u00e9\u00c9\u017f\u212a\u0130\u0131\u00df\u1e9e\u{10400}\u{10428}\u03c3\u03c2\u03a3_1"];
+// The lower case of a capital sigma depends on the letters around it. The last ones are surrogates and broken bytes, which a string of Go can have.
+const CASED = [...LETTERS, ..."\u03a3\u03a3\u03a3\u03b1.'\u0301\u00ad \ufb01\u0149\u01c5\u0390\u1f88\u02b0", ...["eda080", "edb080", "eda081", "edb0bf", "ff", "eda0", "e282"].map((hex) => Buffer.from(hex, "hex"))];
+const casedText = (r) => bytes(...many(r, 6, () => r.pick(CASED)));
 const word = (r) => Array.from({ length: 1 + r.below(r.chance(0.6) ? 3 : 12) }, () => r.pick(LETTERS)).join("");
 const otherCase = (r, c) => r.pick([c.toLowerCase(), c.toUpperCase(), c]);
 const changed = (r, name) => [...name].map((c) => (r.chance(0.5) ? otherCase(r, c) : r.chance(0.1) ? r.pick(LETTERS) : c)).join("");
@@ -159,6 +162,7 @@ const CHECKS = {
         const name = word(r);
         return [name, ...many(r, 5, () => (r.chance(0.7) ? changed(r, name) : word(r)))];
     },
+    case: (r) => [casedText(r), casedText(r)],
     version: (r) => [version(r), version(r)],
     range: (r) => [range(r), ...many(r, 5, () => version(r)), "7.1.2"],
     glob: (r) => {
@@ -191,8 +195,8 @@ main(() => {
     const go = buildGo("leaf", ["main.go"]);
     const blood = buildBlood("tsrs-blood-module", "oracle.module");
     let different = 0;
-    for (const [name, make] of Object.entries({ ...CHECKS, fold: () => [] })) {
-        const lines = Array.from({ length: name === "fold" ? 1 : count }, () => [name, ...make(r).map((arg) => Buffer.from(arg).toString("hex"))].join(" "));
+    for (const [name, make] of Object.entries({ ...CHECKS, fold: () => [], runes: () => [] })) {
+        const lines = Array.from({ length: name === "fold" || name === "runes" ? 1 : count }, () => [name, ...make(r).map((arg) => Buffer.from(arg).toString("hex"))].join(" "));
         const file = path.join(ROOT, `target/blood-oracle/leaf-${name}.txt`);
         write(file, `${lines.join("\n")}\n`);
         // From the file and not from this process: a large input through a pipe can stall on macOS.

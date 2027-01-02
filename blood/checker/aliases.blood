@@ -1,0 +1,129 @@
+/// Follows aliases to what they stand for (Go checker.go).
+namespace checker
+
+/// Resolve an alias symbol to the first target symbol in the resolution chain that includes some other meaning. Pure
+/// aliases are eagerly resolved and any type-only markers are back-propagated to the original symbol. The symbol must
+/// have an alias meaning. `unknown_symbol` stands for an alias of nothing.
+@inline(always)
+pub fn Checker.resolve_alias(mut c: Checker, p: Program, symbol: ast.SymbolId) -> ast.SymbolId {
+    let known = c.alias_symbol_links.values[c.alias_symbol_links.find(symbol.ix)].alias_target
+    if known != ast.SymbolId.NONE { return known }
+    c.resolve_alias_target(p, symbol)
+}
+
+/// The part of Go `resolveAlias` for an alias that nobody asked for before.
+priv fn Checker.resolve_alias_target(mut c: Checker, p: Program, symbol: ast.SymbolId) -> ast.SymbolId {
+    assert(c.at(p).symbol_flags(symbol) & ast.SymbolFlags.Alias != 0)
+    let links = c.alias_symbol_links.get(symbol.ix)
+    if !c.push_type_resolution(symbol.ix, .AliasTarget) { return c.unknown_symbol }
+    let node = core.unwrap(c.get_declaration_of_alias_symbol(p, symbol))
+    let target = c.get_target_of_alias_declaration(p, .Some(node), false)
+    if c.at(p).is_non_local_alias(target, ANY_MEANING) {
+        // When the target is a pure alias, we transitively resolve and propagate any type-only declaration
+        target = c.resolve_indirection_alias(p, symbol, target)
+    }
+    if target == ast.SymbolId.NONE { target = c.unknown_symbol }
+    c.alias_symbol_links.values[links].alias_target = target
+    if c.pop_type_resolution() { return c.alias_symbol_links.values[links].alias_target }
+    let name = c.symbol_to_string(p, symbol)
+    c.error(p, .Some(node), diagnostics.CIRCULAR_DEFINITION_OF_IMPORT_ALIAS_0, [move name])
+    c.alias_symbol_links.values[links].alias_target = c.unknown_symbol
+    c.unknown_symbol
+}
+
+/// What `target` stands for, the immediate target of the alias `source`.
+pub fn Checker.resolve_indirection_alias(mut c: Checker, p: Program, source: ast.SymbolId, target: ast.SymbolId) -> ast.SymbolId {
+    let result = c.get_merged_symbol(p, c.resolve_alias(p, target))
+    let type_only_declaration = c.alias_symbol_links.values[c.alias_symbol_links.find(target.ix)].type_only_declaration
+    if type_only_declaration.is_some() {
+        let source_links = c.alias_symbol_links.get(source.ix)
+        if c.alias_symbol_links.values[source_links].type_only_declaration is .None { c.alias_symbol_links.values[source_links].type_only_declaration = type_only_declaration }
+    }
+    result
+}
+
+/// `SymbolId.NONE` if the alias is being resolved right now.
+pub fn Checker.try_resolve_alias(mut c: Checker, p: Program, symbol: ast.SymbolId) -> ast.SymbolId {
+    let links = c.alias_symbol_links.find(symbol.ix)
+    if c.alias_symbol_links.values[links].alias_target != ast.SymbolId.NONE || c.find_resolution_cycle_start_index(symbol.ix, .AliasTarget) is .None { return c.resolve_alias(p, symbol) }
+    ast.SymbolId.NONE
+}
+
+/// What `symbol` stands for. Says at `location` when an alias on the way there is deprecated.
+pub fn Checker.resolve_alias_with_deprecation_check(mut c: Checker, p: Program, symbol: ast.SymbolId, location: ast.NodeId) -> ast.SymbolId {
+    if c.at(p).symbol_flags(symbol) & ast.SymbolFlags.Alias == 0 || c.is_deprecated_symbol(p, symbol) || c.get_declaration_of_alias_symbol(p, symbol) is .None { return symbol }
+    let target_symbol = c.resolve_alias(p, symbol)
+    if target_symbol == c.unknown_symbol { return target_symbol }
+    let current = symbol
+    while c.at(p).symbol_flags(current) & ast.SymbolFlags.Alias != 0 {
+        let target = c.get_immediate_aliased_symbol(p, current)
+        if target == ast.SymbolId.NONE || target == target_symbol { break }
+        let declarations = c.at(p).declarations(target)
+        if declarations.is_empty() { continue }
+        if c.is_deprecated_symbol(p, target) {
+            let a = c.at(p)
+            let (nodes, name) = ([a.at(declarations, i) for i in 0..declarations.count], a.symbol_name(target))
+            c.add_deprecated_suggestion(p, location, nodes, c.display_name(p, name))
+            break
+        }
+        if current == target_symbol { break }
+        current = target
+    }
+    target_symbol
+}
+
+/// Gets the combined flags of a symbol and all alias targets it resolves to. `resolve_alias` is typically recursive over
+/// chains of aliases, but stops mid-chain if an alias is merged with another exported symbol, e.g.
+///
+///     // a.ts
+///     export const a = 0;
+///     // b.ts
+///     export { a } from "./a";
+///     export type a = number;
+///     // c.ts
+///     import { a } from "./b";
+///
+/// Calling `resolve_alias` on the `a` in c.ts would stop at the merged symbol exported from b.ts, even though there is
+/// still more alias to resolve. Consequently, if we were trying to determine if the `a` in c.ts has a value meaning,
+/// looking at the flags on the local symbol and on the symbol returned by `resolve_alias` is not enough.
+///
+/// Returns `SymbolFlags.All` if the symbol is an alias that ultimately resolves to `unknown`; combined flags of all alias
+/// targets otherwise.
+pub fn Checker.get_symbol_flags(mut c: Checker, p: Program, symbol: ast.SymbolId) -> u32 { c.get_symbol_flags_ex(p, symbol, .{}) }
+
+/// What `get_symbol_flags_ex` leaves out.
+@derive(Copy)
+pub struct ExcludedMeanings {
+    pub type_only: bool = false // those behind a type-only import or export
+    pub local: bool = false // those of the symbol itself
+}
+
+/// Go `getSymbolFlagsEx`.
+pub fn Checker.get_symbol_flags_ex(mut c: Checker, p: Program, symbol: ast.SymbolId, excluded: ExcludedMeanings) -> u32 {
+    // Go has a set of the aliases that it saw. Here one alias waits for the walk to come back to it, and after twice as many
+    // steps a later one. In between the walk only sees flags that it has already.
+    let (waiting, steps, limit): (ast.SymbolId, u64, u64) = (symbol, 0, 1)
+    let (current, current_flags) = (symbol, c.at(p).symbol_flags(symbol))
+    let flags = if excluded.local { 0 } else { current_flags }
+    while current_flags & ast.SymbolFlags.Alias != 0 {
+        if excluded.type_only && c.get_type_only_alias_declaration(p, current).is_some() { break }
+        let target = c.get_export_symbol_of_value_symbol_if_exported(p, c.resolve_alias(p, current))
+        if target == c.unknown_symbol { return ast.SymbolFlags.All }
+        let target_flags = c.at(p).symbol_flags(target)
+        if target_flags & ast.SymbolFlags.Alias != 0 {
+            if target == current || target == symbol || target == waiting { break }
+            steps += 1
+            if steps == limit {
+                waiting = target
+                steps = 0
+                limit *= 2
+            }
+        }
+        flags |= target_flags
+        current = target
+        current_flags = target_flags
+    }
+    flags
+}
+
+pub fn Checker.get_declaration_of_alias_symbol(c: Checker, p: Program, symbol: ast.SymbolId) -> Option<ast.NodeId> { binder.get_declaration_of_alias_symbol(c.at(p), symbol) }

@@ -1,0 +1,449 @@
+/// The types and symbols of identifiers in expressions (Go checker.go).
+namespace checker
+
+pub fn Checker.check_identifier(mut c: Checker, p: Program, node: ast.NodeId, check_mode: u32) -> TypeId {
+    if c.at(p).is_this_in_type_query(node) { return c.check_this_expression(p, node) }
+    let symbol = c.get_resolved_symbol(p, node)
+    if symbol == c.unknown_symbol { return c.error_type }
+    if symbol == c.arguments_symbol {
+        if c.is_in_property_initializer_or_class_static_block(p, node, true) {
+            c.error(p, .Some(node), diagnostics.X_ARGUMENTS_CANNOT_BE_REFERENCED_IN_PROPERTY_INITIALIZERS_OR_CLASS_STATIC_INITIALIZATION_BLOCKS, [])
+            return c.error_type
+        }
+        return c.get_type_of_symbol(p, symbol)
+    }
+    if c.should_mark_identifier_alias_referenced(p, node) { c.mark_linked_references(p, node, .Identifier, ast.SymbolId.NONE, .None) }
+    let local_or_export_symbol = c.get_export_symbol_of_value_symbol_if_exported(p, symbol)
+    let target_symbol = c.resolve_alias_with_deprecation_check(p, local_or_export_symbol, node)
+    if c.at(p).declarations(target_symbol).count != 0
+        && c.is_deprecated_symbol(p, target_symbol)
+        && c.is_uncalled_function_reference(p, node, target_symbol) {
+        let declarations = c.at(p).copy_nodes(c.at(p).declarations(target_symbol))
+        c.add_deprecated_suggestion(p, node, declarations, c.display_text(p, node))
+    }
+    let a = c.at(p)
+    let value_declaration = a.value_declaration(local_or_export_symbol)
+    // If the identifier is declared in a binding pattern for which we're currently computing the implied type and the
+    // reference occurs with the same binding pattern, return the non-inferrable any type. This for example occurs in
+    // 'const [a, b = a + 1] = [2]' when we're computing the contextual type for the array literal '[2]'.
+    if value_declaration is .Some(declaration) && a.kind(declaration) == .BindingElement {
+        let pattern = a.up(declaration)
+        if c.contextual_binding_patterns.contains(pattern) && a.is_node_descendant_of(node, pattern) { return c.non_inferrable_any_type }
+    }
+    let t = c.get_narrowed_type_of_symbol(p, local_or_export_symbol, node)
+    let assignment_kind = c.get_assignment_target_kind(p, node)
+    if assignment_kind != .Unset && c.report_assignment_to_constant(p, node, symbol, local_or_export_symbol) { return c.error_type }
+    let flags = c.at(p).symbol_flags(local_or_export_symbol)
+    // We only narrow variables and parameters occurring in a non-assignment position. For all other
+    // entities we simply return the declared type.
+    if flags & ast.SymbolFlags.Variable != 0 {
+        if assignment_kind == .Definite { return if c.is_in_compound_like_assignment(p, node) { c.get_base_type_of_literal_type(p, t) } else { t } }
+    } else if flags & ast.SymbolFlags.Alias == 0 { return t }
+    let is_variable = flags & ast.SymbolFlags.Variable != 0
+    let .Some(declaration) = (if is_variable { value_declaration } else { c.get_declaration_of_alias_symbol(p, symbol) }) else { return t }
+    let is_alias = flags & ast.SymbolFlags.Alias != 0 // a variable can be one too
+    let narrowable = c.get_narrowable_type_for_reference(p, t, node, check_mode)
+    let is_parameter = c.at(p).is_parameter_declaration(c.at(p).get_root_declaration(declaration))
+    let variable = ReferencedVariable { node, symbol, local_or_export_symbol, declaration, is_alias, is_parameter }
+    let flow_type = c.get_flow_type_of_variable(p, variable, narrowable)
+    // Identifier is target of a compound assignment
+    if assignment_kind != .Unset && !flow_type.is_final { return c.get_base_type_of_literal_type(p, flow_type.type_id) }
+    flow_type.type_id
+}
+
+/// Reports an assignment to something that isn't a variable, or to one that is constant. Returns whether it did.
+priv fn Checker.report_assignment_to_constant(
+    mut c: Checker,
+    p: Program,
+    node: ast.NodeId,
+    symbol: ast.SymbolId,
+    local_or_export_symbol: ast.SymbolId,
+) -> bool {
+    let a = c.at(p)
+    let flags = a.symbol_flags(local_or_export_symbol)
+    let message = if flags & ast.SymbolFlags.Variable == 0 && !(a.is_in_js_file(node) && flags & ast.SymbolFlags.ValueModule != 0) {
+        if flags & ast.SymbolFlags.Enum != 0 {
+            diagnostics.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_AN_ENUM
+        } else if flags & ast.SymbolFlags.Class != 0 {
+            diagnostics.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_A_CLASS
+        } else if flags & ast.SymbolFlags.Module != 0 {
+            diagnostics.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_A_NAMESPACE
+        } else if flags & ast.SymbolFlags.Function != 0 {
+            diagnostics.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_A_FUNCTION
+        } else if flags & ast.SymbolFlags.Alias != 0 {
+            diagnostics.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_AN_IMPORT
+        } else { diagnostics.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_NOT_A_VARIABLE }
+    } else if !c.is_readonly_symbol(p, local_or_export_symbol) {
+        return false
+    } else if flags & ast.SymbolFlags.Variable != 0 {
+        diagnostics.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_A_CONSTANT
+    } else { diagnostics.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_A_READ_ONLY_PROPERTY }
+    let name = c.symbol_to_string(p, symbol)
+    c.error(p, .Some(node), message, [name])
+    true
+}
+
+/// An identifier that names a variable, a parameter or an import.
+@derive(Copy)
+priv struct ReferencedVariable {
+    priv node: ast.NodeId
+    priv symbol: ast.SymbolId
+    priv local_or_export_symbol: ast.SymbolId
+    priv declaration: ast.NodeId
+    priv is_alias: bool
+    priv is_parameter: bool
+}
+
+/// The type of a variable at a place. A final one is the type of the identifier whatever its use is.
+@derive(Copy)
+priv struct VariableType {
+    priv type_id: TypeId
+    priv is_final: bool = false
+}
+
+priv fn Checker.get_flow_type_of_variable(mut c: Checker, p: Program, v: ReferencedVariable, t: TypeId) -> VariableType {
+    let ReferencedVariable { node, symbol, local_or_export_symbol, declaration, is_parameter, .. } = v
+    let is_automatic = t == c.auto_type || t == c.auto_array_type
+    let is_automatic_type_in_non_null = is_automatic && c.at(p).is_non_null_expression(c.at(p).up(node))
+    // The declaration container is the innermost function that encloses the declaration of the variable
+    // or parameter. The flow container is the innermost function starting with which we analyze the control
+    // flow graph to determine the control flow based type.
+    let declaration_container = c.get_control_flow_container(p, declaration)
+    let flow_container = c.get_control_flow_container(p, node)
+    let is_outer_variable = flow_container != declaration_container
+    // When the control flow originates in a function expression, arrow function, method, or accessor, and
+    // we are referencing a closed-over const variable or parameter or mutable local variable past its last
+    // assignment, we extend the origin of the control flow analysis to include the immediately enclosing
+    // control flow container.
+    while flow_container != declaration_container && flow_container is .Some(container) {
+        let a = c.at(p)
+        if !a.is_function_expression_or_arrow_function(container) && !a.is_object_literal_or_class_expression_method_or_accessor(container) { break }
+        let is_extended = c.is_constant_variable(p, local_or_export_symbol) && t != c.auto_array_type
+            || c.is_parameter_or_mutable_local_variable(p, local_or_export_symbol) && c.is_past_last_assignment(p, local_or_export_symbol, .Some(node))
+        if !is_extended { break }
+        flow_container = c.get_control_flow_container(p, container)
+    }
+    let is_assumed_initialized = c.is_assumed_initialized(p, v, t, is_outer_variable)
+    let initial_type = if is_automatic_type_in_non_null {
+        c.undefined_type
+    } else if is_assumed_initialized {
+        if is_parameter { c.remove_optionality_from_declared_type(p, t, declaration) } else { t }
+    } else if is_automatic { c.undefined_type } else { c.get_optional_type(p, t, false) }
+    let flow_type = c.get_flow_type_of_reference_ex(p, node, t, .{ initial_type: .Some(initial_type), flow_container })
+    if is_automatic_type_in_non_null { flow_type = c.get_non_nullable_type(p, flow_type) }
+    // A variable is considered uninitialized when it is possible to analyze the entire control flow graph
+    // from declaration to use, and when the variable's declared type doesn't include undefined but the
+    // control flow based type does include undefined.
+    if !c.is_evolving_array_operation_target(p, node) && is_automatic {
+        if flow_type == c.auto_type || flow_type == c.auto_array_type {
+            if c.no_implicit_any {
+                let names = [c.symbol_to_string(p, symbol), c.type_to_string(p, flow_type)]
+                let name = c.at(p).get_name_of_declaration(declaration)
+                c.error(p, name, diagnostics.VARIABLE_0_IMPLICITLY_HAS_TYPE_1_IN_SOME_LOCATIONS_WHERE_ITS_TYPE_CANNOT_BE_DETERMINED, names)
+                c.error(p, .Some(node), diagnostics.VARIABLE_0_IMPLICITLY_HAS_AN_1_TYPE, names)
+            }
+            return .{ type_id: c.convert_auto_to_any(flow_type), is_final: true }
+        }
+    } else if !is_assumed_initialized && !c.contains_undefined_type(t) && c.contains_undefined_type(flow_type) {
+        let name = c.symbol_to_string(p, symbol)
+        c.error(p, .Some(node), diagnostics.VARIABLE_0_IS_USED_BEFORE_BEING_ASSIGNED, [name])
+        // Return the declared type to reduce follow-on errors
+        return .{ type_id: t, is_final: true }
+    }
+    .{ type_id: flow_type }
+}
+
+/// We only look for uninitialized variables in strict null checking mode, and only when we can analyze
+/// the entire control flow graph from the variable's declaration (i.e. when the flow container and
+/// declaration container are the same).
+priv fn Checker.is_assumed_initialized(
+    mut c: Checker,
+    p: Program,
+    v: ReferencedVariable,
+    t: TypeId,
+    is_outer_variable: bool,
+) -> bool {
+    let ReferencedVariable { node, symbol, declaration, is_alias, is_parameter, .. } = v
+    let is_never_initialized = c.is_never_initialized(p, v)
+    if is_parameter || is_alias || is_outer_variable && !is_never_initialized { return true }
+    let a = c.at(p)
+    let parent = a.up(node)
+    if a.is_spread_assignment(parent) && c.is_destructuring_assignment_target(p, a.up(parent)) { return true }
+    if c.at(p).symbol_flags(symbol) & ast.SymbolFlags.ModuleExports != 0 || c.is_same_scoped_binding_element(p, node, declaration) { return true }
+    let b = c.at(p)
+    if t != c.auto_type && t != c.auto_array_type {
+        if !c.strict_null_checks
+            || c.flags(t) & (TypeFlags.AnyOrUnknown | TypeFlags.Void) != 0
+            || c.is_in_type_query(p, node)
+            || c.is_in_ambient_or_type_node(p, node)
+            || b.kind(parent) == .ExportSpecifier { return true }
+    }
+    b.is_non_null_expression(parent)
+        || b.is_variable_declaration(declaration) && b.variable_declaration_exclamation_token(declaration).is_some()
+        || b.flags(declaration) & ast.NodeFlags.Ambient != 0
+}
+
+/// Whether the variable is a local one without an initializer that nothing is assigned to.
+priv fn Checker.is_never_initialized(mut c: Checker, p: Program, v: ReferencedVariable) -> bool {
+    let a = c.at(p)
+    let .Some(declaration) = a.value_declaration(v.local_or_export_symbol) else { return false }
+    a.is_variable_declaration(declaration)
+        && !a.is_for_in_or_of_statement(a.up(a.up(declaration)))
+        && a.initializer(declaration).is_none()
+        && a.variable_declaration_exclamation_token(declaration).is_none()
+        && c.is_mutable_local_variable_declaration(p, declaration)
+        && !c.is_symbol_assigned_definitely(p, v.symbol)
+}
+
+pub fn Checker.is_same_scoped_binding_element(c: Checker, p: Program, node: ast.NodeId, declaration: ast.NodeId) -> bool {
+    let a = c.at(p)
+    if !a.is_binding_element(declaration) { return false }
+    let .Some(binding_element) = a.find_ancestor(node) { _n, kind => kind == .BindingElement } else { return false }
+    a.get_root_declaration(binding_element) == a.get_root_declaration(declaration)
+}
+
+/// Remove undefined from the annotated type of a parameter when there is an initializer (that doesn't include undefined)
+pub fn Checker.remove_optionality_from_declared_type(mut c: Checker, p: Program, declared_type: TypeId, declaration: ast.NodeId) -> TypeId {
+    if c.strict_null_checks
+        && c.at(p).is_parameter_declaration(declaration)
+        && c.at(p).initializer(declaration).is_some()
+        && c.has_type_facts(p, declared_type, TypeFacts.IsUndefined)
+        && !c.parameter_initializer_contains_undefined(p, declaration) {
+        return c.get_type_with_facts(p, declared_type, TypeFacts.NEUndefined)
+    }
+    declared_type
+}
+
+pub fn Checker.parameter_initializer_contains_undefined(mut c: Checker, p: Program, declaration: ast.NodeId) -> bool {
+    if c.node_check_flags(declaration) & NodeCheckFlags.InitializerIsUndefinedComputed == 0 {
+        let symbol = c.at(p).symbol(declaration)
+        if !c.push_type_resolution(declaration.ix, .InitializerIsUndefined) {
+            c.report_circularity_error(p, symbol)
+            return true
+        }
+        let initializer_type = c.check_declaration_initializer(p, declaration, CheckMode.Normal, .None)
+        let contains_undefined = c.has_type_facts(p, initializer_type, TypeFacts.IsUndefined)
+        if !c.pop_type_resolution() {
+            c.report_circularity_error(p, symbol)
+            return true
+        }
+        if c.node_check_flags(declaration) & NodeCheckFlags.InitializerIsUndefinedComputed == 0 {
+            let result = if contains_undefined { NodeCheckFlags.InitializerIsUndefined } else { 0 }
+            c.add_node_check_flags(declaration, NodeCheckFlags.InitializerIsUndefinedComputed | result)
+        }
+    }
+    c.node_check_flags(declaration) & NodeCheckFlags.InitializerIsUndefined != 0
+}
+
+pub fn Checker.get_narrowed_type_of_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId, location: ast.NodeId) -> TypeId {
+    let t = c.get_type_of_symbol(p, symbol)
+    let a = c.at(p)
+    let .Some(declaration) = a.value_declaration(symbol) else { return t }
+    let narrowed: Option<TypeId> = match a.kind(declaration) {
+        .BindingElement if a.initializer(declaration).is_none() && !c.has_dot_dot_dot_token(p, declaration) =>
+            c.get_narrowed_type_of_binding_element(p, declaration, location)
+        .Parameter if a.type_node(declaration).is_none() && a.initializer(declaration).is_none() && !c.has_dot_dot_dot_token(p, declaration) =>
+            c.get_narrowed_type_of_contextual_parameter(p, declaration, location)
+        _ => .None
+    }
+    narrowed ?? t
+}
+
+/// If we have a non-rest binding element with no initializer declared as a const variable or a const-like
+/// parameter (a parameter for which there are no assignments in the function body), and if the parent type
+/// for the destructuring is a union type, one or more of the binding elements may represent discriminant
+/// properties, and we want the effects of conditional checks on such discriminants to affect the types of
+/// other binding elements from the same destructuring. Consider:
+///
+///   type Action =
+///       | { kind: 'A', payload: number }
+///       | { kind: 'B', payload: string };
+///
+///   function f({ kind, payload }: Action) {
+///       if (kind === 'A') {
+///           payload.toFixed();
+///       }
+///       if (kind === 'B') {
+///           payload.toUpperCase();
+///       }
+///   }
+///
+/// Above, we want the conditional checks on 'kind' to affect the type of 'payload'. To facilitate this, we use
+/// the binding pattern AST instance for '{ kind, payload }' as a pseudo-reference and narrow this reference
+/// as if it occurred in the specified location. We then recompute the narrowed binding element type by
+/// destructuring from the narrowed parent type.
+priv fn Checker.get_narrowed_type_of_binding_element(mut c: Checker, p: Program, declaration: ast.NodeId, location: ast.NodeId) -> Option<TypeId> {
+    let a = c.at(p)
+    let pattern = a.up(declaration)
+    if a.elements(pattern).count < 2 { return .None }
+    let root = a.get_root_declaration(declaration)
+    // Avoid declaration circularity without blocking binding defaults or nested callbacks.
+    if a.initializer(root) is .Some(initializer)
+        && a.is_node_descendant_of(location, initializer)
+        && c.get_control_flow_container(p, declaration) == c.get_control_flow_container(p, location) { return .None }
+    let parent = a.up(pattern)
+    let is_parameter = a.is_parameter_declaration(root)
+    let is_constant = a.is_variable_declaration(root) && c.get_combined_node_flags_cached(p, root) & ast.NodeFlags.Constant != 0
+    if !is_constant && !is_parameter || c.node_check_flags(parent) & NodeCheckFlags.InCheckIdentifier != 0 { return .None }
+    // Guard parent-type resolution only; flow analysis should allow re-entrant narrowing
+    c.add_node_check_flags(parent, NodeCheckFlags.InCheckIdentifier)
+    let parent_type_constraint: Option<TypeId> = if c.get_type_for_binding_element_parent(p, parent, CheckMode.Normal) is .Some(parent_type) {
+        .Some(c.map_type(p, parent_type) { mut c, t => c.get_base_constraint_or_type(p, t) })
+    } else { .None }
+    c.remove_node_check_flags(parent, NodeCheckFlags.InCheckIdentifier)
+    let .Some(constraint) = parent_type_constraint else { return .None }
+    if c.flags(constraint) & TypeFlags.Union == 0 || is_parameter && c.is_some_symbol_assigned(p, root) { return .None }
+    let flow_node = c.at(p).node_flow(location)
+    let narrowed_type = c.get_flow_type_of_reference_ex(p, pattern, constraint, .{ flow_node })
+    if c.flags(narrowed_type) & TypeFlags.Never != 0 { return .Some(c.never_type) }
+    // Destructurings are validated against the parent type elsewhere. Here we disable tuple bounds
+    // checks because the narrowed type may have lower arity than the full parent type. For example,
+    // for the declaration [x, y]: [1, 2] | [3], we may have narrowed the parent type to just [3].
+    .Some(c.get_binding_element_type_from_parent_type(p, declaration, narrowed_type, true))
+}
+
+/// If we have a const-like parameter with no type annotation or initializer, and if the parameter is contextually
+/// typed by a signature with a single rest parameter of a union of tuple types, one or more of the parameters may
+/// represent discriminant tuple elements, and we want the effects of conditional checks on such discriminants to
+/// affect the types of other parameters in the same parameter list. Consider:
+///
+///   type Action = [kind: 'A', payload: number] | [kind: 'B', payload: string];
+///
+///   const f: (...args: Action) => void = (kind, payload) => {
+///       if (kind === 'A') {
+///           payload.toFixed();
+///       }
+///       if (kind === 'B') {
+///           payload.toUpperCase();
+///       }
+///   }
+///
+/// Above, we want the conditional checks on 'kind' to affect the type of 'payload'. To facilitate this, we use
+/// the arrow function AST node for '(kind, payload) => ...' as a pseudo-reference and narrow this reference as
+/// if it occurred in the specified location. We then recompute the narrowed parameter type by indexing into the
+/// narrowed tuple type.
+priv fn Checker.get_narrowed_type_of_contextual_parameter(mut c: Checker, p: Program, declaration: ast.NodeId, location: ast.NodeId) -> Option<TypeId> {
+    let function = c.at(p).up(declaration)
+    let parameters = c.at(p).parameters(function)
+    if parameters.count < 2 || !c.is_context_sensitive_function_or_object_literal_method(p, function) { return .None }
+    let .Some(contextual_signature) = c.get_contextual_signature(p, function) else { return .None }
+    let contextual_parameters = c.parameters(contextual_signature)
+    if contextual_parameters.count != 1 || !c.has_rest_parameter(contextual_signature) { return .None }
+    // The mapper that Go takes from the inference context comes with part 2d2.
+    assert(c.get_inference_context(p, function).is_none())
+    let parameter_type = c.get_type_of_symbol(p, contextual_parameters.at(c, 0))
+    let rest_type = c.get_reduced_apparent_type(p, parameter_type)
+    if c.flags(rest_type) & TypeFlags.Union == 0 || !c.every_of(c.types(rest_type), { mut c, t => c.is_tuple_type(t) }) { return .None }
+    for i in 0..parameters.count { if c.is_some_symbol_assigned(p, c.at(p).at(parameters, i)) { return .None } }
+    let flow_node = c.at(p).node_flow(location)
+    let narrowed_type = c.get_flow_type_of_reference_ex(p, function, rest_type, .{ flow_node })
+    let a = c.at(p)
+    let index = core.unwrap(a.view_nodes(parameters).find_index { ix => ix == declaration.ix }) - if a.get_this_parameter(function).is_some() { 1 } else { 0 }
+    let index_type = c.get_number_literal_type(index.to_f64())
+    .Some(c.get_indexed_access_type(p, narrowed_type, index_type))
+}
+
+/// Whether a call of `Object.defineProperty` makes a property that can't be assigned to.
+pub fn Checker.is_readonly_assignment_declaration(mut c: Checker, p: Program, node: ast.NodeId) -> bool {
+    if !c.at(p).is_call_expression(node) { return false }
+    let descriptor_type = c.check_expression_cached(p, c.at(p).at(c.at(p).arguments(node), 2))
+    if c.get_type_of_property_of_type(p, descriptor_type, c.intern("value")).is_none() {
+        return c.get_type_of_property_of_type(p, descriptor_type, c.intern("set")).is_none()
+    }
+    let writable = c.get_property_of_type(p, descriptor_type, c.intern("writable"))
+    if writable == ast.SymbolId.NONE { return true }
+    let a = c.at(p)
+    let writable_type = if a.value_declaration(writable) is .Some(declaration) && a.is_property_assignment(declaration) {
+        c.check_expression(p, core.unwrap(a.initializer(declaration)))
+    } else { c.get_type_of_symbol(p, writable) }
+    c.flags(writable_type) & TypeFlags.BooleanLiteral != 0 && !c.get_boolean_literal_value(writable_type)
+}
+
+/// The following symbols are considered read-only:
+/// Properties with a 'readonly' modifier
+/// Variables declared with 'const'
+/// Get accessors without matching set accessors
+/// Enum members
+/// Object.defineProperty assignments with writable false or no setter
+/// Unions and intersections of the above (unions and intersections eagerly set isReadonly on creation)
+pub fn Checker.is_readonly_symbol(mut c: Checker, p: Program, symbol: ast.SymbolId) -> bool {
+    let s = c.at(p).view_symbol(symbol)
+    if s.check_flags() & ast.CheckFlags.Readonly != 0 { return true }
+    let is_property = s.flags() & ast.SymbolFlags.Property != 0
+    c.is_readonly_symbol_with(p, symbol, if is_property { c.get_declaration_modifier_flags_from_symbol(p, symbol) } else { 0 })
+}
+
+/// `is_readonly_symbol` for a caller that has the modifiers of a property.
+pub fn Checker.is_readonly_symbol_with(mut c: Checker, p: Program, symbol: ast.SymbolId, modifiers: u32) -> bool {
+    let s = c.at(p).view_symbol(symbol)
+    let flags = s.flags()
+    if s.check_flags() & ast.CheckFlags.Readonly != 0
+        || flags & ast.SymbolFlags.Property != 0 && modifiers & ast.ModifierFlags.Readonly != 0
+        || flags & ast.SymbolFlags.Variable != 0 && c.get_declaration_node_flags_from_symbol(p, symbol) & ast.NodeFlags.Constant != 0
+        || flags & ast.SymbolFlags.Accessor == ast.SymbolFlags.GetAccessor
+        || flags & ast.SymbolFlags.EnumMember != 0 { return true }
+    // Only JavaScript has declarations that are calls.
+    if !c.has_javascript { return false }
+    let declarations = c.at(p).declarations(symbol)
+    for i in 0..declarations.count { if c.is_readonly_assignment_declaration(p, c.at(p).at(declarations, i)) { return true } }
+    false
+}
+
+/// Go's `getResolvedSymbolOrNil` is `resolved_symbol`.
+pub fn Checker.get_resolved_symbol(mut c: Checker, p: Program, node: ast.NodeId) -> ast.SymbolId {
+    let known = c.resolved_symbol(node)
+    if known != ast.SymbolId.NONE { return known }
+    let a = c.at(p)
+    let symbol = if a.node_is_missing(node) { ast.SymbolId.NONE } else {
+        let is_use = !a.is_write_only_access(node)
+        c.resolve_name(p, node, a.identifier_name(node), ast.SymbolFlags.Value | ast.SymbolFlags.ExportValue, .Some(.ForNode(node)), .{ is_use })
+    }
+    if symbol == ast.SymbolId.NONE { symbol = c.unknown_symbol }
+    c.set_resolved_symbol(node, symbol)
+    symbol
+}
+
+// Names of which Go says what has them.
+priv const DOM_NAMES: [str; 2] = ["document", "console"]
+priv const TEST_RUNNER_NAMES: [str; 5] = ["beforeEach", "describe", "suite", "it", "test"]
+priv const NODE_NAMES: [str; 5] = ["process", "require", "Buffer", "module", "NodeJS"]
+priv const LATER_LIBRARY_NAMES: [str; 18] = [
+    "Map", "Set", "Promise", "Symbol", "WeakMap", "WeakSet", "Iterator", "AsyncIterator", "SharedArrayBuffer", "Atomics", "AsyncIterable",
+    "AsyncIterableIterator", "AsyncGenerator", "AsyncGeneratorFunction", "BigInt", "Reflect", "BigInt64Array", "BigUint64Array",
+]
+
+pub fn Checker.get_cannot_find_name_diagnostic_for_name(c: Checker, p: Program, node: ast.NodeId) -> diagnostics.Message {
+    let a = c.at(p)
+    let text = a.bytes(a.text(node))
+    let has_wildcard = p.options().uses_wildcard_types()
+    if DOM_NAMES.any({ name => text.eq(name) }) {
+        return diagnostics.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_CHANGE_YOUR_TARGET_LIBRARY_TRY_CHANGING_THE_LIB_COMPILER_OPTION_TO_INCLUDE_DOM
+    }
+    if text.eq("$") {
+        return if has_wildcard {
+            diagnostics.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_J_QUERY_TRY_NPM_I_SAVE_DEV_TYPES_SLASHJQUERY
+        } else { diagnostics.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_J_QUERY_TRY_NPM_I_SAVE_DEV_TYPES_SLASHJQUERY_AN_2592 }
+    }
+    if TEST_RUNNER_NAMES.any({ name => text.eq(name) }) {
+        return if has_wildcard {
+            diagnostics.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_A_TEST_RUNNER_TRY_NPM_I_SAVE_DEV_TYPES_SLASHJES_2582
+        } else { diagnostics.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_A_TEST_RUNNER_TRY_NPM_I_SAVE_DEV_TYPES_SLASHJES_2593 }
+    }
+    if NODE_NAMES.any({ name => text.eq(name) }) {
+        return if has_wildcard {
+            diagnostics.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_NODE_TRY_NPM_I_SAVE_DEV_TYPES_SLASHNODE
+        } else { diagnostics.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_NODE_TRY_NPM_I_SAVE_DEV_TYPES_SLASHNODE_AND_THE_2591 }
+    }
+    if text.eq("Bun") {
+        return if has_wildcard {
+            diagnostics.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_BUN_TRY_NPM_I_SAVE_DEV_TYPES_SLASHBUN
+        } else { diagnostics.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_INSTALL_TYPE_DEFINITIONS_FOR_BUN_TRY_NPM_I_SAVE_DEV_TYPES_SLASHBUN_AND_THEN_2868 }
+    }
+    if LATER_LIBRARY_NAMES.any({ name => text.eq(name) }) {
+        return diagnostics.CANNOT_FIND_NAME_0_DO_YOU_NEED_TO_CHANGE_YOUR_TARGET_LIBRARY_TRY_CHANGING_THE_LIB_COMPILER_OPTION_TO_1_OR_LATER
+    }
+    if text.eq("await") && a.is_call_expression(a.up(node)) { return diagnostics.CANNOT_FIND_NAME_0_DID_YOU_MEAN_TO_WRITE_THIS_IN_AN_ASYNC_FUNCTION }
+    if a.kind(a.up(node)) == .ShorthandPropertyAssignment {
+        diagnostics.NO_VALUE_EXISTS_IN_SCOPE_FOR_THE_SHORTHAND_PROPERTY_0_EITHER_DECLARE_ONE_OR_PROVIDE_AN_INITIALIZER
+    } else { diagnostics.CANNOT_FIND_NAME_0 }
+}

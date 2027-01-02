@@ -1,0 +1,458 @@
+/// Measures checkers. They get the questions of the comparison (questions.blood and types.blood) in the same order, but
+/// the answers aren't written down. Loading the programs is not part of the time, and neither is the walk over the trees.
+namespace oracle.checker
+
+/// A fresh checker for some of the files of a program.
+priv struct Unit {
+    priv program: u64 // its place in the list of programs
+    priv items: Vec<Item>
+    priv skip: Vec<u64>
+    priv ids: ast.IdRange
+}
+
+/// What the walk over the trees found.
+@derive(Copy)
+priv enum Item {
+    Symbol(ast.SymbolId)
+    Function(ast.NodeId)
+    TypeNode(ast.NodeId)
+    NextFile
+}
+
+@derive(Copy)
+priv struct Counts {
+    priv asked: u64 = 0
+    priv seen: u64 = 0
+    priv types: u64 = 0
+    priv signatures: u64 = 0
+    priv instantiations: u64 = 0
+}
+
+priv linear struct BenchJob {
+    priv programs: std.sync.Shared<Vec<program.Program>>
+    priv units: std.sync.Shared<Vec<Unit>>
+    priv thread: u64
+    priv threads: u64
+    priv rounds: u64
+    priv only_new: bool
+}
+
+@derive(Copy)
+priv struct BenchType {
+    priv t: checker.TypeId
+    priv depth: u32
+}
+
+priv const SEEN: u64 = 1 << 20 // memory that is never written is free
+
+priv struct Asker {
+    priv c: checker.Checker
+    priv next_skip: u64 = 0
+    priv asked: u64 = 0
+    priv seen: Vec<u32> = [] // a bit for each id
+    priv seen_count: u64 = 0
+    priv queue: Vec<BenchType> = []
+    priv depth: u32 = 0
+    priv length: ast.Name
+}
+
+priv fn items_of(p: program.Program, files: [ast.NodeId]) -> Vec<Item> {
+    let trees = ast.ForestReader.of(p.trees)
+    let a = trees.as_ast()
+    let items: Vec<Item> = []
+    let asked = core.IdMap.new()
+    for root in files {
+        items.push(.NextFile)
+        let module = a.symbol(root)
+        if module != ast.SymbolId.NONE {
+            asked.set(module.ix, 1)
+            items.push(.Symbol(module))
+        }
+        let stack = a.children_of(root)
+        stack.reverse()
+        while stack.len() > 0 {
+            let n = stack.pop() ?? return items
+            let s = a.symbol(n)
+            if s != ast.SymbolId.NONE && a.is_declaration(n) && asked.get(s.ix) == 0 {
+                asked.set(s.ix, 1)
+                items.push(.Symbol(s))
+            }
+            if a.is_function_like(n) { items.push(.Function(n)) }
+            if a.is_part_of_type_node(n) { items.push(.TypeNode(n)) }
+            let children = a.children_of(n)
+            children.reverse()
+            stack.append_copy(children)
+        }
+    }
+    items
+}
+
+priv fn Asker.may_ask(mut q: Asker, skip: [u64]) -> bool {
+    q.asked += 1
+    if q.next_skip < skip.len() && skip[q.next_skip] == q.asked - 1 {
+        q.next_skip += 1
+        return false
+    }
+    q.c.instantiation_count = 0
+    true
+}
+
+priv fn Asker.see(mut q: Asker, t: checker.TypeId) {
+    let (at, bit) = ((t.ix / 32).to_u64(), 1u32 << t.ix % 32)
+    while at >= q.seen.len() { q.seen.append_copy(Vec.filled(64, 0u32)) }
+    if q.seen[at] & bit != 0 { return }
+    q.seen[at] |= bit
+    q.seen_count += 1
+    if q.depth < DEPTH { q.queue.push(BenchType { t, depth: q.depth + 1 }) }
+}
+
+priv fn Asker.see_maybe(mut q: Asker, t: Option<checker.TypeId>) { if t is .Some(found) { q.see(found) } }
+
+priv fn Asker.see_list(mut q: Asker, types: checker.Types) { for i in 0..types.count { q.see(types.at(q.c, i)) } }
+
+priv fn Asker.ask_all(mut q: Asker, p: checker.Program, unit: Unit) {
+    let _ = q.may_ask(unit.skip) // the new checker
+    if q.may_ask(unit.skip) {
+        let c: view checker.Checker = q.c
+        for t in [c.global_array_type, c.global_object_type, c.global_function_type, c.global_string_type, c.global_reg_exp_type, c.any_array_type, c.auto_array_type, c.global_this_type] { q.see(t) }
+    }
+    let pairs: u32 = 0
+    let last: Option<checker.TypeId> = .None
+    for item in unit.items {
+        match item {
+            .NextFile => {
+                pairs = 0
+                last = .None
+            }
+            .Symbol(s) => q.ask_symbol(p, unit.skip, s)
+            .Function(n) => q.ask_function(p, unit.skip, n)
+            .TypeNode(n) => {
+                if !q.may_ask(unit.skip) { continue }
+                let t = q.c.get_type_from_type_node(p, n)
+                q.see(t)
+                if last is .Some(before) && t != before && pairs < PAIRS {
+                    pairs += 1
+                    q.ask_pair(p, unit.skip, before, t)
+                }
+                last = .Some(t)
+            }
+        }
+    }
+    let i: u64 = 0
+    while i < q.queue.len() && i < TYPES {
+        let BenchType { t, depth } = q.queue[i]
+        q.depth = depth
+        q.ask_type(p, unit.skip, t)
+        i += 1
+    }
+}
+
+priv fn Asker.ask_function(mut q: Asker, p: checker.Program, skip: [u64], n: ast.NodeId) {
+    if q.may_ask(skip) {
+        let s = q.c.get_signature_from_declaration(p, n)
+        q.see_list(q.c.signature_type_parameters(s))
+    }
+    if q.may_ask(skip) {
+        let s = q.c.get_signature_from_declaration(p, n)
+        let t = q.c.get_return_type_of_signature(p, s)
+        q.see(t)
+    }
+    if q.may_ask(skip) {
+        let s = q.c.get_signature_from_declaration(p, n)
+        q.ask_predicate(p, s)
+    }
+}
+
+priv fn Asker.ask_predicate(mut q: Asker, p: checker.Program, s: checker.SignatureId) { if q.c.get_type_predicate_of_signature(p, s) is .Some(found) { q.see_maybe(q.c.predicate(found).type_id) } }
+
+priv fn Asker.ask_pair(mut q: Asker, p: checker.Program, skip: [u64], a: checker.TypeId, b: checker.TypeId) {
+    if q.may_ask(skip) {
+        let t = q.c.get_union_type(p, [a, b])
+        q.see(t)
+    }
+    if q.may_ask(skip) {
+        let t = q.c.get_intersection_type(p, [a, b])
+        q.see(t)
+    }
+    if q.may_ask(skip) {
+        let t = q.c.get_indexed_access_type_or_undefined(p, a, b, 0, .None, checker.AliasId.NONE)
+        q.see_maybe(t)
+    }
+}
+
+priv fn Asker.ask_symbol(mut q: Asker, p: checker.Program, skip: [u64], given: ast.SymbolId) {
+    let _ = q.may_ask(skip)
+    let s = q.c.get_merged_symbol(p, given)
+    let flags = q.c.at(p).symbol_flags(s)
+    if flags & ast.SymbolFlags.Alias != 0 {
+        if q.may_ask(skip) { q.c.resolve_alias(p, s) }
+        if q.may_ask(skip) { q.c.get_type_only_alias_declaration(p, s) }
+    }
+    if flags & ast.SymbolFlags.Type != 0 && q.may_ask(skip) {
+        let t = q.c.get_declared_type_of_symbol(p, s)
+        q.see(t)
+    }
+    if flags & (ast.SymbolFlags.Value | ast.SymbolFlags.Alias) != 0 && q.may_ask(skip) {
+        let t = q.c.get_type_of_symbol(p, s)
+        q.see(t)
+    }
+    if flags & ast.SymbolFlags.Accessor != 0 && q.may_ask(skip) {
+        let t = q.c.get_write_type_of_symbol(p, s)
+        q.see(t)
+    }
+    if flags & (ast.SymbolFlags.Module | ast.SymbolFlags.Class | ast.SymbolFlags.Enum) != 0 && q.may_ask(skip) { q.c.get_exports_of_symbol(p, s) }
+    if flags & (ast.SymbolFlags.Class | ast.SymbolFlags.Interface | ast.SymbolFlags.TypeLiteral) != 0 && q.may_ask(skip) { let _ = q.c.get_members_of_symbol(p, s) }
+}
+
+/// The types that the answer about the kind of a type names.
+priv fn Asker.see_parts(mut q: Asker, t: checker.TypeId) {
+    let alias = q.c.alias(t)
+    if alias != checker.AliasId.NONE { q.see_list(q.c.alias_type_arguments(alias)) }
+    match kind_of(q.c, t) {
+        1 | 3 => ()
+        2 => {
+            q.see_maybe(q.c.fresh_type(t))
+            q.see(q.c.regular_type(t))
+        }
+        4 => q.see_maybe(q.c.instantiation_target(t))
+        5 | 8 => q.see(q.c.target(t))
+        6 => {
+            q.see(q.c.object_type(t))
+            q.see(q.c.index_type(t))
+        }
+        9 => {
+            q.see(q.c.base_type(t))
+            q.see(q.c.substitution_constraint(t))
+        }
+        7 | 20 => q.see_list(q.c.types(t))
+        19 => {
+            q.see_list(q.c.types(t))
+            q.see_maybe(q.c.origin(t))
+        }
+        _ => {
+            q.see_maybe(q.c.instantiation_target(t))
+            if q.c.object_flags(t) & checker.ObjectFlags.ClassOrInterface == 0 { return }
+            q.see_list(q.c.all_type_parameters(t))
+            q.see_maybe(q.c.this_type(t))
+        }
+    }
+}
+
+priv fn Asker.ask_type(mut q: Asker, p: checker.Program, skip: [u64], t: checker.TypeId) {
+    let (flags, object) = (q.c.flags(t), q.c.object_flags(t))
+    let is_object = flags & checker.TypeFlags.Object != 0
+    if q.may_ask(skip) { q.see_parts(t) }
+    if is_object && object & checker.ObjectFlags.Reference != 0 && q.may_ask(skip) {
+        let types = q.c.get_type_arguments(p, t)
+        q.see_list(types)
+    }
+    if is_object && object & checker.ObjectFlags.ClassOrInterface != 0 {
+        if q.may_ask(skip) {
+            let types = q.c.get_base_types(p, t)
+            q.see_list(types)
+        }
+        if object & checker.ObjectFlags.Class != 0 && q.may_ask(skip) {
+            let constructor = q.c.get_base_constructor_type_of_class(p, t)
+            q.see(constructor)
+        }
+    }
+    if is_object && object & checker.ObjectFlags.Mapped != 0 && q.may_ask(skip) { q.ask_mapped(p, t) }
+    if flags & checker.TypeFlags.StructuredType != 0 { q.ask_members(p, skip, t) }
+    if flags & checker.TypeFlags.TypeParameter != 0 && q.may_ask(skip) {
+        let found = q.c.get_default_from_type_parameter(p, t)
+        q.see_maybe(found)
+    }
+    if flags & (checker.TypeFlags.Instantiable | checker.TypeFlags.UnionOrIntersection) != 0 { q.ask_constraints(p, skip, t) }
+    if q.may_ask(skip) {
+        let found = q.c.get_apparent_type(p, t)
+        q.see(found)
+    }
+    if q.may_ask(skip) {
+        let found = q.c.get_index_type(p, t)
+        q.see(found)
+    }
+    if q.may_ask(skip) {
+        let widened = q.c.get_widened_type(p, t)
+        q.see(widened)
+        let regular = q.c.get_regular_type_of_literal_type(p, t)
+        q.see(regular)
+    }
+    if q.may_ask(skip) {
+        let s = q.c.get_property_of_type(p, t, q.length)
+        if s != ast.SymbolId.NONE {
+            let found = q.c.get_type_of_symbol(p, s)
+            q.see(found)
+        }
+    }
+}
+
+priv fn Asker.ask_mapped(mut q: Asker, p: checker.Program, t: checker.TypeId) {
+    let parameter = q.c.get_type_parameter_from_mapped_type(p, t)
+    q.see(parameter)
+    let constraint = q.c.get_constraint_type_from_mapped_type(p, t)
+    q.see(constraint)
+    let name = q.c.get_name_type_from_mapped_type(p, t)
+    q.see_maybe(name)
+    let template = q.c.get_template_type_from_mapped_type(p, t)
+    q.see(template)
+    let modifiers = q.c.get_modifiers_type_from_mapped_type(p, t)
+    q.see(modifiers)
+}
+
+priv fn Asker.ask_members(mut q: Asker, p: checker.Program, skip: [u64], t: checker.TypeId) {
+    let properties = checker.Symbols.NONE
+    let signatures = checker.Signatures.NONE
+    if q.may_ask(skip) {
+        q.c.resolve_structured_type_members(p, t)
+        signatures = q.c.signatures(t)
+        properties = q.c.get_properties(p, t)
+        for i in 0..std.num.min(signatures.count, SIGNATURES) { q.see_list(q.c.signature_type_parameters(signatures.at(q.c, i))) }
+        let infos = q.c.index_infos(t)
+        for i in 0..infos.count {
+            let info = q.c.index_info(infos.at(q.c, i))
+            q.see(info.key_type)
+            q.see(info.value_type)
+        }
+    }
+    if q.c.flags(t) & checker.TypeFlags.UnionOrIntersection != 0 && q.may_ask(skip) { properties = q.c.get_properties_of_type(p, t) }
+    for i in 0..std.num.min(properties.count, PROPERTIES) {
+        let property = properties.at(q.c, i)
+        if q.may_ask(skip) {
+            let found = q.c.get_type_of_symbol(p, property)
+            q.see(found)
+        }
+        if q.may_ask(skip) {
+            let written = q.c.get_write_type_of_symbol(p, property)
+            q.see(written)
+        }
+    }
+    for i in 0..std.num.min(signatures.count, SIGNATURES) {
+        let s = signatures.at(q.c, i)
+        if q.may_ask(skip) {
+            let found = q.c.get_return_type_of_signature(p, s)
+            q.see(found)
+            q.ask_predicate(p, s)
+        }
+        let parameters = q.c.parameters(s)
+        for j in 0..std.num.min(parameters.count, SIGNATURES) {
+            if !q.may_ask(skip) { continue }
+            let found = q.c.get_type_of_symbol(p, parameters.at(q.c, j))
+            q.see(found)
+        }
+    }
+}
+
+priv fn Asker.ask_constraints(mut q: Asker, p: checker.Program, skip: [u64], t: checker.TypeId) {
+    if q.may_ask(skip) {
+        let found = q.c.get_constraint_of_type(p, t)
+        q.see_maybe(found)
+    }
+    if q.may_ask(skip) {
+        let found = q.c.get_base_constraint_of_type(p, t)
+        q.see_maybe(found)
+    }
+    if q.may_ask(skip) {
+        let found = q.c.get_reduced_type(p, t)
+        q.see(found)
+    }
+    if q.may_ask(skip) {
+        let reading = q.c.get_simplified_type(p, t, false)
+        q.see(reading)
+        let writing = q.c.get_simplified_type(p, t, true)
+        q.see(writing)
+    }
+}
+
+priv fn Counts.add(mut counts: Counts, more: Counts) {
+    counts.asked += more.asked
+    counts.seen += more.seen
+    counts.types += more.types
+    counts.signatures += more.signatures
+    counts.instantiations += more.instantiations
+}
+
+priv fn ask_unit(p: checker.Program, unit: Unit, only_new: bool) -> Counts {
+    let c = checker.Checker.new(p, unit.ids)
+    let length = c.intern("length")
+    let q = Asker { c, length, seen: Vec.with_capacity(SEEN) }
+    if !only_new { q.ask_all(p, unit) }
+    Counts { asked: q.asked, seen: q.seen_count, types: q.c.type_count.to_u64(), signatures: q.c.signature_count.to_u64(), instantiations: q.c.total_instantiation_count.to_u64() }
+}
+
+/// Every `threads`th unit, each with a fresh checker.
+priv fn BenchJob.run(move job: BenchJob) -> Counts needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
+    let BenchJob { programs, units, thread, threads, rounds, only_new } = move job
+    let counts = Counts {}
+    programs.with { programs => units.with { units =>
+        for _ in 0..rounds {
+            let i = thread
+            while i < units.len() {
+                let p: view program.Program = programs[units[i].program]
+                let more = p.open { o => ask_unit(checker.Program { files: ast.ForestReader.of(p.trees), open: o }, units[i], only_new) }
+                counts.add(more)
+                i += threads
+            }
+        }
+    } }
+    release_programs(move programs)
+    std.sync.Shared.release(move units)
+    counts
+}
+
+priv fn release_programs(move programs: std.sync.Shared<Vec<program.Program>>) needs { std.os.Libc, std.sys.Clock, std.sys.Process } { std.sync.Shared.release_with(move programs) { move list => list.drain_with { move p => p.release() } } }
+
+priv linear struct Loaded {
+    priv program: program.Program
+    priv runs: Vec<Run>
+    priv with_libs: bool
+}
+
+priv fn load_line(line: [u8]) -> Option<Loaded> needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Threads, std.tasks.Tasks } {
+    try {
+        let doc = std.json.Doc.parse_bytes(line)?
+        let .Some(p) = move load(doc.root())? else { return .None }
+        .Some(Loaded { program: move p, runs: runs_of(doc.root()), with_libs: oracle.tsoptions.flag(doc.root(), "libs") })
+    } catch {
+        std.json.Bad { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn bench(file: str, threads: u64, rounds: u64, only_new: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks } fails { std.sys.IoError } {
+    let input = std.sys.Fs.read(file)?
+    let programs: Vec<program.Program> = Vec.new_linear()
+    let units: Vec<Unit> = []
+    let at: u64 = 0
+    while at < input.len() {
+        let end = input.view_of().find_byte(at, input.len(), '\n')
+        let .Some(loaded) = move load_line(input[at..end]) else {
+            assert(false)
+            break
+        }
+        at = end + 1
+        let Loaded { program: p, runs, with_libs } = move loaded
+        let files = [f.root for f in p.files if with_libs || !f.is_default_library()]
+        let ids = core.unwrap(p.ids.take(checker.OWN_IDS))
+        for run in runs {
+            let mine = [files[i] for i in 0..files.len() if run.parts == 0 || i % run.parts == run.part]
+            units.push(Unit { program: programs.len(), items: items_of(p, mine), skip: run.skip.clone(), ids })
+        }
+        programs.push_linear(move p)
+    }
+    let (shared_programs, shared_units) = (std.sync.Shared.new(move programs), std.sync.Shared.new(units))
+    let begin = std.sys.Clock.now()
+    let all = oracle.parser.on_threads(
+        threads, { thread => BenchJob { programs: shared_programs.share(), units: shared_units.share(), thread, threads, rounds, only_new } }, BenchJob.run,
+    ) { move job =>
+        let BenchJob { programs, units, .. } = move job
+        release_programs(move programs)
+        std.sync.Shared.release(move units)
+    }
+    let took = std.sys.Clock.now() - begin
+    release_programs(move shared_programs)
+    std.sync.Shared.release(move shared_units)
+    let counts = Counts {}
+    for more in all { counts.add(more) }
+    let n = std.num.max(rounds, 1)
+    std.sys.Stdio.eprintln("${took / n} ns per round, ${counts.asked / n} asked, ${counts.seen / n} seen, ${counts.types / n} types, ${counts.signatures / n} signatures, ${counts.instantiations / n} instantiations")
+}

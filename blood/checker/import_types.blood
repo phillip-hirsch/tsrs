@@ -1,0 +1,124 @@
+/// Types of `import("...")` nodes (Go `checker.go`, `getTypeFromImportTypeNode`).
+namespace checker
+
+pub fn Checker.get_type_from_import_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    let t = c.resolve_import_type_node(p, node)
+    c.set_resolved_type_of_node(node, t)
+    t
+}
+
+priv fn Checker.resolve_import_type_node(mut c: Checker, p: Program, node: ast.NodeId) -> TypeId {
+    let a = c.at(p)
+    let argument = a.import_type_node_argument(node)
+    if !a.is_literal_import_type_node(node) {
+        c.error(p, .Some(argument), diagnostics.STRING_LITERAL_EXPECTED, [])
+        c.set_resolved_symbol(node, c.unknown_symbol)
+        return c.error_type
+    }
+    let meaning = if a.import_type_node_is_type_of(node) { ast.SymbolFlags.Value } else { ast.SymbolFlags.Type }
+    let specifier = a.literal_type_node_literal(argument)
+    let qualifier = a.import_type_node_qualifier(node)
+    let attributes_type = c.get_type_from_import_attributes(p, a.get_import_attributes(node))
+    let inner_module_symbol = c.resolve_external_module_name(p, node, specifier, false, attributes_type)
+    if inner_module_symbol == ast.SymbolId.NONE {
+        c.set_resolved_symbol(node, c.unknown_symbol)
+        return c.error_type
+    }
+    let module_symbol = c.resolve_external_module_symbol(p, inner_module_symbol, false)
+    if qualifier is .Some(names) && !c.at(p).node_is_missing(names) {
+        let .Some(symbol) = c.resolve_import_type_qualifier(p, names, inner_module_symbol, module_symbol, meaning) else { return c.error_type }
+        return c.resolve_import_symbol_type(p, node, symbol, meaning)
+    }
+    if c.get_symbol_flags(p, module_symbol) & meaning != 0 { return c.resolve_import_symbol_type(p, node, module_symbol, meaning) }
+    let message = if meaning == ast.SymbolFlags.Value {
+        diagnostics.MODULE_0_DOES_NOT_REFER_TO_A_VALUE_BUT_IS_USED_AS_A_VALUE_HERE
+    } else { diagnostics.MODULE_0_DOES_NOT_REFER_TO_A_TYPE_BUT_IS_USED_AS_A_TYPE_HERE_DID_YOU_MEAN_TYPEOF_IMPORT_0 }
+    let module_name = core.display(c.at(p).bytes(c.at(p).text(specifier)))
+    c.error(p, .Some(node), message, [module_name])
+    c.set_resolved_symbol(node, c.unknown_symbol)
+    c.error_type
+}
+
+/// The symbol that `A.B.C` after `import("...")` names in a module. It reports a name that isn't there.
+priv fn Checker.resolve_import_type_qualifier(
+    mut c: Checker,
+    p: Program,
+    qualifier: ast.NodeId,
+    inner_module_symbol: ast.SymbolId,
+    module_symbol: ast.SymbolId,
+    target_meaning: u32,
+) -> Option<ast.SymbolId> {
+    let name_chain = get_identifier_chain(c.at(p), qualifier)
+    let current_namespace = module_symbol
+    for i in 0..name_chain.len() {
+        let current = name_chain[i]
+        let name = c.at(p).identifier_name(current)
+        // typeof a.b.c is normally resolved using `checkExpression` which in turn defers to `checkQualifiedName`
+        // That, in turn, ultimately uses `getPropertyOfType` on the type of the symbol, which differs slightly from
+        // the `exports` lookup process that only looks up namespace members which is used for most type references
+        let resolved_namespace = c.resolve_symbol(p, current_namespace)
+        let merged_symbol = c.get_merged_symbol(p, resolved_namespace)
+        let next = if target_meaning == ast.SymbolFlags.Value {
+            let namespace_type = c.get_type_of_symbol(p, merged_symbol)
+            c.get_property_of_type_ex(p, namespace_type, name, .{ include_type_only_members: true })
+        } else {
+            let meaning = if i == name_chain.len() - 1 { target_meaning } else { ast.SymbolFlags.Namespace }
+            let exports = c.get_exports_of_symbol(p, merged_symbol)
+            let symbol = c.get_symbol(p, exports, name, meaning)
+            if symbol != ast.SymbolId.NONE { symbol } else { c.get_type_beside_module_exports(p, inner_module_symbol, name, meaning) }
+        }
+        if next == ast.SymbolId.NONE {
+            let namespace_name = c.get_fully_qualified_name(p, current_namespace, .None)
+            let text = core.display(scanner.declaration_name_to_string(c.at(p), current))
+            c.error(p, .Some(current), diagnostics.NAMESPACE_0_HAS_NO_EXPORTED_MEMBER_1, [namespace_name, text])
+            return .None
+        }
+        c.set_resolved_symbol(current, next)
+        c.set_resolved_symbol(c.at(p).up(current), next)
+        current_namespace = next
+    }
+    .Some(current_namespace)
+}
+
+/// A CommonJS module might have typedefs exported alongside an `export=`.
+priv fn Checker.get_type_beside_module_exports(
+    mut c: Checker,
+    p: Program,
+    inner_module_symbol: ast.SymbolId,
+    name: ast.Name,
+    meaning: u32,
+) -> ast.SymbolId {
+    let immediate_module_symbol = c.resolve_external_module_symbol(p, inner_module_symbol, true)
+    let a = c.at(p)
+    let is_assigned = a.view_nodes(a.declarations(immediate_module_symbol)).any { ix =>
+        a.get_assignment_declaration_kind(ast.NodeId { ix }) == .ModuleExports
+    }
+    if !is_assigned { return ast.SymbolId.NONE }
+    let exports = c.get_exports_of_symbol(p, a.symbol_parent(immediate_module_symbol))
+    c.get_symbol(p, exports, name, meaning)
+}
+
+/// The identifiers of a qualified name, from left to right.
+priv fn get_identifier_chain(a: ast.Ast<ast.Both>, node: ast.NodeId) -> Vec<ast.NodeId> {
+    let chain: Vec<ast.NodeId> = []
+    let at = node
+    while !a.is_identifier(at) {
+        chain.push(a.qualified_name_right(at))
+        at = a.qualified_name_left(at)
+    }
+    chain.push(at)
+    chain.reverse()
+    chain
+}
+
+priv fn Checker.resolve_import_symbol_type(mut c: Checker, p: Program, node: ast.NodeId, symbol: ast.SymbolId, meaning: u32) -> TypeId {
+    let resolved_symbol = c.resolve_symbol(p, symbol)
+    c.set_resolved_symbol(node, resolved_symbol)
+    if meaning == ast.SymbolFlags.Value {
+        // intentionally doesn't use resolved symbol so type is cached as expected on the alias
+        let t = c.get_type_of_symbol(p, symbol)
+        return c.get_instantiation_expression_type(p, t, node)
+    }
+    // get_type_reference_type doesn't handle aliases - it must get the resolved symbol
+    c.get_type_reference_type(p, node, resolved_symbol)
+}

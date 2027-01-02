@@ -1,0 +1,459 @@
+/// The checker itself (Go `checker.go`, the struct and `NewChecker`).
+namespace checker
+
+/// What a checker only reads: the trees and the program. A method gets it as the argument after the checker, because a
+/// value that is changed can't also hold a view of it. See PORTING.md, "Threads and checkers".
+@derive(Copy)
+pub struct Program {
+    pub files: view ast.ForestReader
+    pub open: program.OpenProgram
+}
+
+/// Go's compiler options.
+pub fn Program.options(p: Program) -> view core.CompilerOptions { p.open.config.compiler_options }
+
+/// Stands in a function that a later part ports, with Go's name for it. It stops the program, because its condition
+/// never holds, and then Blood prints which function called it. `tools/oracle/checker/blood.mjs` reads that.
+@cold
+priv fn unported<T: ?Discard>(name: str) -> T requires name.is_empty() { core.unreachable() }
+
+// What a field of the checker holds until `initialize_types` sets it.
+priv const NO_TYPE: TypeId = TypeId { ix: 0 }
+
+/// Go `TypeResolution`.
+@derive(Copy)
+priv struct TypeResolution {
+    priv target: u32 // a symbol, a type, a signature or a node, which `property_name` tells apart
+    priv property_name: TypeSystemPropertyName
+    priv result: bool
+}
+
+/// Go `ResolvingObjectType`: a type whose members are being resolved.
+@derive(Copy)
+priv struct ResolvingObjectType {
+    priv type_id: TypeId
+    priv mapper: MapperId
+    priv base_types: Types
+    priv resolved_members: ast.TableId
+}
+
+pub struct Checker {
+    pub own: ast.Ast // the symbols, tables, names and nodes that this checker makes
+    pub words: Vec<u32> // see lists.blood
+    priv zeros: Vec<u32> // `NEW_WORDS` of them, for the end of `words`
+    pub used: u64
+    pub cache: Cache
+    priv string_literals: TextTable // the types, by their values
+    priv names: TextTable // what `intern` made
+    priv sorted_lists: u32 = 0 // how many long lists gave places to their string literals, see sorting.blood
+    pub scratch: Vec<u32> = [] // lists that are being made, see type_stack.blood
+    pub big_ints: Vec<jsnum.PseudoBigInt>
+    pub parser: parser.Parser // for JSDoc
+
+    priv name_hashes: Vec<ast.Name> // see `name_at`
+    pub has_javascript: bool = false // a file of the program is JavaScript
+    pub index_scratch: Vec<u32> = [] // a second stack like `scratch`, for `create_union_or_intersection_property`
+    priv id_sets: Vec<std.Set<u32>> = [] // see `StackSet`
+    pub type_count: u32 = 0
+    priv recent_unions: RecentCache // unions by the types that they were made from
+    priv template_spans: TemplateSpans // memory for the next template literal type
+    priv unstable_unions: u32 = 0 // how many unions would perhaps be another one the next time
+    pub symbol_count: u32 = 0
+    pub signature_count: u32 = 0
+    pub total_instantiation_count: u32 = 0
+    pub instantiation_count: u32 = 0
+    pub instantiation_stack: Vec<TypeId> = []
+    pub active_mappers: Vec<ActiveMapper> = []
+    pub active_type_mappers_caches: Vec<Cache> = [] // one for each active mapper, then empty ones for the next
+    pub property_counts: PropertyCounts
+    pub conditional_constraint_depth: u32 = 0
+    priv constraint_walk: Vec<BaseConstraintFrame> = [] // see `get_resolved_base_constraint`
+    pub inline_level: u32 = 0
+    pub serialization_level: u32 = 0
+    priv widening_contexts: Vec<WideningContext> = []
+    priv widening_cache: Cache
+    priv property_name_types: Vec<PropertyNameType> = [] // empty, or by the number of the property
+    priv last_node_flags: LastFlags = LastFlags {}
+    priv top_statement: TopStatement = TopStatement {} // see remembered_names.blood
+    priv remembered_names: Vec<RememberedName> = [] // empty until all files are merged
+    priv resolved_names: Vec<ResolvedName> = []
+    priv last_modifier_flags: LastFlags = LastFlags {}
+    pub current_node: Option<ast.NodeId> = .None
+    pub variance_type_parameter: Option<TypeId> = .None
+    pub reliability_flags: u32 = 0
+
+    pub language_version: core.ScriptTarget
+    pub module_kind: core.ModuleKind
+    pub module_resolution_kind: core.ModuleResolutionKind
+    pub legacy_decorators: bool
+    pub emit_standard_class_fields: bool
+    pub strict_null_checks: bool
+    pub strict_function_types: bool
+    pub strict_bind_call_apply: bool
+    pub strict_property_initialization: bool
+    pub strict_builtin_iterator_return: bool
+    pub no_implicit_any: bool
+    pub no_implicit_this: bool
+    pub use_unknown_in_catch_variables: bool
+    pub exact_optional_property_types: bool
+    pub can_collect_symbol_alias_accessibility_data: bool
+    pub is_inference_partially_blocked: bool = false
+    pub flow_analysis_disabled: bool = false
+    pub flow_type_cache: std.Map<u32, TypeId> // the types of expressions, by node
+    pub flow_invocation_count: u32 = 0
+    pub flow_loop_stack: Vec<FlowLoopInfo> = []
+    pub shared_flows: Vec<SharedFlow> = []
+    pub contextual_binding_patterns: Vec<ast.NodeId> = []
+    pub skip_direct_inference_nodes: Vec<ast.NodeId> = []
+    pub within_unreachable_code: bool = false
+
+    pub file_index_map: core.IdMap // from the root of a file to one more than its place in the program
+    pub diagnostics: DiagnosticsCollection
+    pub suggestion_diagnostics: DiagnosticsCollection
+    pub deferred_diagnostics: Vec<DeferredDiagnostic> = []
+    pub extensionless_imports: Vec<ExtensionlessImport> = []
+
+    // Links, see links.blood
+    pub value_symbol_links: core.IdMap
+    pub merged_symbols: core.IdMap
+    pub late_bound_links: core.IdMap
+    pub exports_links: core.IdMap
+    pub members_links: core.IdMap
+    pub symbol_reference_links: core.IdMap
+    pub node_links: core.IdMap
+    pub resolved_types: core.IdMap
+    pub resolved_symbols: core.IdMap
+    pub resolved_signatures: core.IdMap
+    pub outer_type_parameters_of_nodes: core.IdMap
+    pub pattern_for_type: core.IdMap // from a type that a binding pattern implies to the pattern
+    pub deferred_symbol_links: core.LinkStore<DeferredSymbolLinks>
+    pub alias_symbol_links: core.LinkStore<AliasSymbolLinks>
+    pub module_symbol_links: core.LinkStore<ModuleSymbolLinks>
+    pub export_type_links: core.LinkStore<ExportTypeLinks>
+    pub type_alias_links: core.LinkStore<TypeAliasLinks>
+    pub declared_type_links: core.LinkStore<DeclaredTypeLinks>
+    pub spread_links: core.LinkStore<SpreadLinks>
+    pub reverse_mapped_symbol_links: core.LinkStore<ReverseMappedSymbolLinks>
+    pub marked_assignment_symbol_links: core.LinkStore<MarkedAssignmentSymbolLinks>
+    priv this_expando_links: core.LinkStore<ThisExpandoLinks>
+    pub enum_member_links: core.LinkStore<Option<evaluator.Result>>
+
+    pub type_resolutions: Vec<TypeResolution> = []
+    pub resolution_start: u64 = 0
+    pub resolving_object_type_stack: Vec<ResolvingObjectType> = []
+    pub merged_exports_checked: core.IdMap
+    pub pattern_ambient_modules: Vec<ast.PatternAmbientModule> = []
+    pub pattern_ambient_module_augmentations: ast.TableId = ast.TableId.NONE
+    pub pattern_ambient_module_augmentation_targets: ast.TableId = ast.TableId.NONE
+    pub type_only_export_star_maps: Vec<core.ByteMap<ast.NodeId>> = []
+    priv module_numbers: core.IdMap // one more than the place in `numbered_modules`
+    priv numbered_modules: Vec<ast.SymbolId> = [] // those that a walk over `export *` met
+    priv free_module_marks: Vec<ModuleMarks> = []
+    priv resolution_places: core.IdMap // see `find_resolution`
+    priv next_resolution: u64 = 0
+    priv modules_of_specifiers: core.IdMap // see `remember_module`
+
+    pub globals: ast.TableId = ast.TableId.NONE
+    pub undefined_symbol: ast.SymbolId = ast.SymbolId.NONE
+    pub arguments_symbol: ast.SymbolId = ast.SymbolId.NONE
+    pub require_symbol: ast.SymbolId = ast.SymbolId.NONE
+    pub unknown_symbol: ast.SymbolId = ast.SymbolId.NONE
+    pub global_this_symbol: ast.SymbolId = ast.SymbolId.NONE
+    pub global_types: [Option<TypeId>; 39]
+    pub global_symbols: [Option<ast.SymbolId>; 12]
+    pub any_type: TypeId = NO_TYPE
+    pub auto_type: TypeId = NO_TYPE
+    pub wildcard_type: TypeId = NO_TYPE
+    pub blocked_string_type: TypeId = NO_TYPE
+    pub error_type: TypeId = NO_TYPE
+    pub unresolved_type: TypeId = NO_TYPE
+    pub non_inferrable_any_type: TypeId = NO_TYPE
+    pub intrinsic_marker_type: TypeId = NO_TYPE
+    pub unknown_type: TypeId = NO_TYPE
+    pub undefined_type: TypeId = NO_TYPE
+    pub undefined_widening_type: TypeId = NO_TYPE
+    pub missing_type: TypeId = NO_TYPE
+    pub undefined_or_missing_type: TypeId = NO_TYPE
+    pub optional_type: TypeId = NO_TYPE
+    pub null_type: TypeId = NO_TYPE
+    pub null_widening_type: TypeId = NO_TYPE
+    pub string_type: TypeId = NO_TYPE
+    pub number_type: TypeId = NO_TYPE
+    pub bigint_type: TypeId = NO_TYPE
+    pub regular_false_type: TypeId = NO_TYPE
+    pub false_type: TypeId = NO_TYPE
+    pub regular_true_type: TypeId = NO_TYPE
+    pub true_type: TypeId = NO_TYPE
+    pub boolean_type: TypeId = NO_TYPE
+    pub es_symbol_type: TypeId = NO_TYPE
+    pub void_type: TypeId = NO_TYPE
+    pub never_type: TypeId = NO_TYPE
+    pub silent_never_type: TypeId = NO_TYPE
+    pub implicit_never_type: TypeId = NO_TYPE
+    pub unreachable_never_type: TypeId = NO_TYPE
+    pub non_primitive_type: TypeId = NO_TYPE
+    pub string_or_number_type: TypeId = NO_TYPE
+    pub string_number_symbol_type: TypeId = NO_TYPE
+    pub number_or_big_int_type: TypeId = NO_TYPE
+    pub template_constraint_type: TypeId = NO_TYPE
+    pub numeric_string_type: TypeId = NO_TYPE
+    pub unique_literal_type: TypeId = NO_TYPE
+    pub empty_object_type: TypeId = NO_TYPE
+    pub empty_jsx_object_type: TypeId = NO_TYPE
+    pub empty_fresh_jsx_object_type: TypeId = NO_TYPE
+    pub empty_type_literal_type: TypeId = NO_TYPE
+    pub unknown_empty_object_type: TypeId = NO_TYPE
+    pub unknown_union_type: TypeId = NO_TYPE
+    pub empty_generic_type: TypeId = NO_TYPE
+    pub any_function_type: TypeId = NO_TYPE
+    pub no_constraint_type: TypeId = NO_TYPE
+    pub circular_constraint_type: TypeId = NO_TYPE
+    pub resolving_default_type: TypeId = NO_TYPE
+    pub marker_super_type: TypeId = NO_TYPE
+    pub marker_sub_type: TypeId = NO_TYPE
+    pub marker_other_type: TypeId = NO_TYPE
+    pub marker_super_type_for_check: TypeId = NO_TYPE
+    pub marker_sub_type_for_check: TypeId = NO_TYPE
+    pub global_object_type: TypeId = NO_TYPE
+    pub global_function_type: TypeId = NO_TYPE
+    pub global_callable_function_type: TypeId = NO_TYPE
+    pub global_newable_function_type: TypeId = NO_TYPE
+    pub global_array_type: TypeId = NO_TYPE
+    pub global_readonly_array_type: TypeId = NO_TYPE
+    pub global_string_type: TypeId = NO_TYPE
+    pub global_number_type: TypeId = NO_TYPE
+    pub global_boolean_type: TypeId = NO_TYPE
+    pub global_reg_exp_type: TypeId = NO_TYPE
+    pub global_this_type: TypeId = NO_TYPE
+    pub any_array_type: TypeId = NO_TYPE
+    pub auto_array_type: TypeId = NO_TYPE
+    pub any_readonly_array_type: TypeId = NO_TYPE
+    pub empty_string_type: TypeId = NO_TYPE
+    pub zero_type: TypeId = NO_TYPE
+    pub zero_big_int_type: TypeId = NO_TYPE
+    pub typeof_type: TypeId = NO_TYPE
+    pub no_type_predicate: PredicateId = PredicateId { ix: 0 }
+    pub any_signature: SignatureId = SignatureId { ix: 0 }
+    pub unknown_signature: SignatureId = SignatureId { ix: 0 }
+    pub resolving_signature: SignatureId = SignatureId { ix: 0 }
+    pub silent_never_signature: SignatureId = SignatureId { ix: 0 }
+    pub enum_number_index_info: IndexInfoId = IndexInfoId { ix: 0 }
+    pub any_base_type_index_info: IndexInfoId = IndexInfoId { ix: 0 }
+    pub unique_literal_mapper: MapperId = MapperId.NONE
+    pub report_unreliable_mapper: MapperId = MapperId.NONE
+    pub report_unmeasurable_mapper: MapperId = MapperId.NONE
+    pub restrictive_mapper: MapperId = MapperId.NONE
+    pub permissive_mapper: MapperId = MapperId.NONE
+}
+
+/// The trees of the program and what this checker made, as one.
+@inline(always)
+pub fn Checker.at(c: Checker, p: Program) -> ast.Ast<ast.Both> { c.own.with_forest(p.files) }
+
+/// Makes a checker. Two checkers of a program can work at the same time if each has its own `range` of `Program.ids`.
+pub fn Checker.new(p: Program, range: ast.IdRange) -> Checker {
+    let o = p.options()
+    let own = ast.Ast.new_in(range)
+    own.set_adopts(false)
+    own.reserve_words(FIRST_OWN_WORDS)
+    let c = Checker {
+        own,
+        words: first_words(),
+        zeros: Vec.filled(NEW_WORDS, 0u32),
+        used: FIRST_WORD,
+        cache: Cache.new(1 << 12),
+        string_literals: TextTable.new(1 << 9),
+        names: TextTable.new(1 << 7),
+        big_ints: [],
+        recent_unions: RecentCache.new(),
+        template_spans: TemplateSpans {},
+        name_hashes: Vec.filled(NAME_HASHES, ast.Name { id: ast.NameId { ix: 0xFFFF_FFFF }, hash: 0 }),
+        property_counts: PropertyCounts.new(),
+        widening_cache: Cache.new(),
+        parser: parser.Parser.new(),
+        language_version: o.get_emit_script_target(),
+        module_kind: o.get_emit_module_kind(),
+        module_resolution_kind: o.get_module_resolution_kind(),
+        legacy_decorators: o.experimental_decorators == .True,
+        emit_standard_class_fields: o.get_emit_standard_class_fields(),
+        strict_null_checks: o.get_strict_option_value(o.strict_null_checks),
+        strict_function_types: o.get_strict_option_value(o.strict_function_types),
+        strict_bind_call_apply: o.get_strict_option_value(o.strict_bind_call_apply),
+        strict_property_initialization: o.get_strict_option_value(o.strict_property_initialization),
+        strict_builtin_iterator_return: o.get_strict_option_value(o.strict_builtin_iterator_return),
+        no_implicit_any: o.get_strict_option_value(o.no_implicit_any),
+        no_implicit_this: o.get_strict_option_value(o.no_implicit_this),
+        use_unknown_in_catch_variables: o.get_strict_option_value(o.use_unknown_in_catch_variables),
+        exact_optional_property_types: o.exact_optional_property_types == .True,
+        can_collect_symbol_alias_accessibility_data: o.verbatim_module_syntax != .True,
+        flow_type_cache: std.Map.new(),
+        module_numbers: core.IdMap.new(),
+        resolution_places: core.IdMap.new(),
+        modules_of_specifiers: core.IdMap.new(),
+        file_index_map: core.IdMap.new(),
+        diagnostics: DiagnosticsCollection.new(),
+        suggestion_diagnostics: DiagnosticsCollection.new(),
+        value_symbol_links: core.IdMap.new(),
+        merged_symbols: core.IdMap.new(),
+        late_bound_links: core.IdMap.new(),
+        exports_links: core.IdMap.new(),
+        members_links: core.IdMap.new(),
+        symbol_reference_links: core.IdMap.new(),
+        node_links: core.IdMap.new(),
+        resolved_types: core.IdMap.new(),
+        resolved_symbols: core.IdMap.new(),
+        resolved_signatures: core.IdMap.new(),
+        outer_type_parameters_of_nodes: core.IdMap.new(),
+        pattern_for_type: core.IdMap.new(),
+        merged_exports_checked: core.IdMap.new(),
+        deferred_symbol_links: core.LinkStore.new(DeferredSymbolLinks {}),
+        alias_symbol_links: core.LinkStore.new(AliasSymbolLinks {}),
+        module_symbol_links: core.LinkStore.new(ModuleSymbolLinks {}),
+        export_type_links: core.LinkStore.new(ExportTypeLinks {}),
+        type_alias_links: core.LinkStore.new(TypeAliasLinks {}),
+        declared_type_links: core.LinkStore.new(DeclaredTypeLinks {}),
+        spread_links: core.LinkStore.new(SpreadLinks {}),
+        reverse_mapped_symbol_links: core.LinkStore.new(ReverseMappedSymbolLinks {}),
+        marked_assignment_symbol_links: core.LinkStore.new(MarkedAssignmentSymbolLinks {}),
+        this_expando_links: core.LinkStore.new(ThisExpandoLinks {}),
+        enum_member_links: core.LinkStore.new(.None),
+        global_types: [.None; 39],
+        global_symbols: [.None; 12],
+    }
+    c.initialize_symbols(p)
+    c.initialize_types(p)
+    c.initialize_checker(p)
+    c.remembered_names = Vec.filled(REMEMBERED, NO_NAME)
+    c.resolved_names = Vec.filled(RESOLVED, NO_RESOLVED_NAME)
+    c
+}
+
+/// How many ids a checker needs for its own symbols, tables and nodes. One with more stops with a trap. All checkers of
+/// a program use the same ids, because none of them sees what another one made.
+pub const OWN_IDS: u64 = 1 << 26
+
+// While a list grows there are two copies of it. In most programs these two never do. Memory that was never written is free.
+priv const FIRST_WORDS: u64 = 1 << 24
+priv const FIRST_OWN_WORDS: u64 = 1 << 22
+
+priv fn first_words() -> Vec<u32> {
+    let words: Vec<u32> = Vec.with_capacity(FIRST_WORDS)
+    words.append_copy(Vec.filled(NEW_WORDS, 0u32))
+    words
+}
+
+// The keys of Go's `typeofNEFacts`, sorted.
+priv const TYPEOF_NAMES: [str; 8] = ["bigint", "boolean", "function", "number", "object", "string", "symbol", "undefined"]
+
+priv fn Checker.initialize_symbols(mut c: Checker, p: Program) {
+    let count: u64 = 0
+    for i in 0..p.open.program.files.len() {
+        let root = p.open.program.files[i].root
+        c.file_index_map.set(root.ix, i.to_u32() + 1)
+        if !p.files.as_ast().is_external_or_common_js_module(root) { count += p.files.as_ast().table_len(p.files.as_ast().locals(root)).to_u64() }
+    }
+    c.globals = c.own.new_symbol_table_with_capacity(count)
+    c.undefined_symbol = c.new_symbol_named(ast.SymbolFlags.Property, "undefined")
+    c.arguments_symbol = c.new_symbol_named(ast.SymbolFlags.Property, "arguments")
+    c.require_symbol = c.new_symbol_named(ast.SymbolFlags.Property, "require")
+    c.unknown_symbol = c.new_symbol_named(ast.SymbolFlags.Property, "unknown")
+    let global_this = c.intern("globalThis")
+    c.global_this_symbol = c.new_symbol_ex(ast.SymbolFlags.Module, global_this.id, ast.CheckFlags.Readonly)
+    c.own.set_symbol_exports(c.global_this_symbol, c.globals)
+    c.own.table_set_shared(p.files, c.globals, global_this, c.global_this_symbol)
+}
+
+priv fn Checker.new_symbol_named(mut c: Checker, flags: u32, name: [u8]) -> ast.SymbolId {
+    let interned = c.intern(name)
+    c.new_symbol(flags, interned.id)
+}
+
+priv fn Checker.new_boolean_types(mut c: Checker, value: bool) -> (TypeId, TypeId) {
+    let regular = c.new_literal_type(TypeFlags.BooleanLiteral, .Boolean(value), .None)
+    let fresh = c.new_literal_type(TypeFlags.BooleanLiteral, .Boolean(value), .Some(regular))
+    c.set_fresh_type(regular, fresh)
+    c.set_fresh_type(fresh, fresh)
+    (regular, fresh)
+}
+
+/// Makes the types in the order of Go, because the order of their ids decides the order of the types in a union.
+priv fn Checker.initialize_types(mut c: Checker, p: Program) {
+    c.any_type = c.new_intrinsic_type(TypeFlags.Any, "any")
+    c.auto_type = c.new_intrinsic_type_ex(TypeFlags.Any, "any", ObjectFlags.NonInferrableType)
+    c.wildcard_type = c.new_intrinsic_type(TypeFlags.Any, "any")
+    c.blocked_string_type = c.new_intrinsic_type(TypeFlags.Any, "any")
+    c.error_type = c.new_intrinsic_type(TypeFlags.Any, "error")
+    c.unresolved_type = c.new_intrinsic_type(TypeFlags.Any, "unresolved")
+    c.non_inferrable_any_type = c.new_intrinsic_type_ex(TypeFlags.Any, "any", ObjectFlags.ContainsWideningType)
+    c.intrinsic_marker_type = c.new_intrinsic_type(TypeFlags.Any, "intrinsic")
+    c.unknown_type = c.new_intrinsic_type(TypeFlags.Unknown, "unknown")
+    let undefined_type = c.new_intrinsic_type(TypeFlags.Undefined, "undefined")
+    c.undefined_type = undefined_type
+    c.undefined_widening_type = c.create_widening_type(undefined_type)
+    c.missing_type = c.new_intrinsic_type(TypeFlags.Undefined, "undefined")
+    c.undefined_or_missing_type = if c.exact_optional_property_types { c.missing_type } else { c.undefined_type }
+    c.optional_type = c.new_intrinsic_type(TypeFlags.Undefined, "undefined")
+    let null_type = c.new_intrinsic_type(TypeFlags.Null, "null")
+    c.null_type = null_type
+    c.null_widening_type = c.create_widening_type(null_type)
+    c.string_type = c.new_intrinsic_type(TypeFlags.String, "string")
+    c.number_type = c.new_intrinsic_type(TypeFlags.Number, "number")
+    c.bigint_type = c.new_intrinsic_type(TypeFlags.BigInt, "bigint")
+    let (regular_false, fresh_false) = c.new_boolean_types(false)
+    c.regular_false_type = regular_false
+    c.false_type = fresh_false
+    let (regular_true, fresh_true) = c.new_boolean_types(true)
+    c.regular_true_type = regular_true
+    c.true_type = fresh_true
+    c.boolean_type = c.get_union_type(p, [c.regular_false_type, c.regular_true_type])
+    c.es_symbol_type = c.new_intrinsic_type(TypeFlags.ESSymbol, "symbol")
+    c.void_type = c.new_intrinsic_type(TypeFlags.Void, "void")
+    c.never_type = c.new_intrinsic_type(TypeFlags.Never, "never")
+    c.silent_never_type = c.new_intrinsic_type_ex(TypeFlags.Never, "never", ObjectFlags.NonInferrableType)
+    c.implicit_never_type = c.new_intrinsic_type(TypeFlags.Never, "never")
+    c.unreachable_never_type = c.new_intrinsic_type(TypeFlags.Never, "never")
+    c.non_primitive_type = c.new_intrinsic_type(TypeFlags.NonPrimitive, "object")
+    c.string_or_number_type = c.get_union_type(p, [c.string_type, c.number_type])
+    c.string_number_symbol_type = c.get_union_type(p, [c.string_type, c.number_type, c.es_symbol_type])
+    c.number_or_big_int_type = c.get_union_type(p, [c.number_type, c.bigint_type])
+    c.numeric_string_type = c.get_template_literal_type(p, [ast.NameId.EMPTY, ast.NameId.EMPTY], [c.number_type]) // `${number}`
+    c.template_constraint_type = c.get_union_type(p, [c.string_type, c.number_type, c.boolean_type, c.bigint_type, c.null_type, c.undefined_type])
+    c.unique_literal_type = c.new_intrinsic_type(TypeFlags.Never, "never")
+    c.unique_literal_mapper = c.new_function_type_mapper(.UniqueLiteral)
+    c.report_unreliable_mapper = c.new_function_type_mapper(.ReportUnreliable)
+    c.report_unmeasurable_mapper = c.new_function_type_mapper(.ReportUnmeasurable)
+    c.restrictive_mapper = c.new_function_type_mapper(.Restrictive)
+    c.permissive_mapper = c.new_function_type_mapper(.Permissive)
+    c.empty_object_type = c.new_empty_anonymous_type(ast.SymbolId.NONE)
+    c.empty_jsx_object_type = c.new_empty_anonymous_type(ast.SymbolId.NONE)
+    c.empty_fresh_jsx_object_type = c.new_empty_anonymous_type(ast.SymbolId.NONE)
+    let type_literal = c.new_symbol(ast.SymbolFlags.TypeLiteral, ast.NameId.TYPE)
+    c.empty_type_literal_type = c.new_empty_anonymous_type(type_literal)
+    c.unknown_empty_object_type = c.new_empty_anonymous_type(ast.SymbolId.NONE)
+    c.unknown_union_type = c.create_unknown_union_type(p)
+    c.empty_generic_type = c.new_empty_anonymous_type(ast.SymbolId.NONE)
+    c.any_function_type = c.new_empty_anonymous_type(ast.SymbolId.NONE)
+    c.add_object_flags(c.any_function_type, ObjectFlags.NonInferrableType)
+    c.no_constraint_type = c.new_empty_anonymous_type(ast.SymbolId.NONE)
+    c.circular_constraint_type = c.new_empty_anonymous_type(ast.SymbolId.NONE)
+    c.resolving_default_type = c.new_empty_anonymous_type(ast.SymbolId.NONE)
+    c.marker_super_type = c.new_type_parameter(ast.SymbolId.NONE)
+    c.marker_sub_type = c.new_type_parameter(ast.SymbolId.NONE)
+    c.set_type_parameter_constraint(c.marker_sub_type, c.marker_super_type)
+    c.marker_other_type = c.new_type_parameter(ast.SymbolId.NONE)
+    c.marker_super_type_for_check = c.new_type_parameter(ast.SymbolId.NONE)
+    c.marker_sub_type_for_check = c.new_type_parameter(ast.SymbolId.NONE)
+    c.set_type_parameter_constraint(c.marker_sub_type_for_check, c.marker_super_type_for_check)
+    let unresolved = c.intern("<<unresolved>>").id
+    c.no_type_predicate = c.new_type_predicate(.{ kind: .Identifier, parameter_index: .Some(0), parameter_name: unresolved, type_id: .Some(c.any_type) })
+    c.any_signature = c.new_signature(0, .{ return_type: .Some(c.any_type) })
+    c.unknown_signature = c.new_signature(0, .{ return_type: .Some(c.error_type) })
+    c.resolving_signature = c.new_signature(0, .{ return_type: .Some(c.any_type) })
+    c.silent_never_signature = c.new_signature(0, .{ return_type: .Some(c.silent_never_type) })
+    c.enum_number_index_info = c.new_index_info(.{ key_type: c.number_type, value_type: c.string_type, is_readonly: true })
+    c.any_base_type_index_info = c.new_index_info(.{ key_type: c.string_type, value_type: c.any_type })
+    c.empty_string_type = c.get_string_literal_type(p, c.intern(""))
+    c.zero_type = c.get_number_literal_type(0.0)
+    c.zero_big_int_type = c.get_big_int_literal_type(jsnum.PseudoBigInt { negative: false, base10_value: [] })
+    c.typeof_type = c.get_union_type(p, [c.get_string_literal_type(p, c.intern(name)) for name in TYPEOF_NAMES])
+}
