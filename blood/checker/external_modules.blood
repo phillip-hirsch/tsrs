@@ -10,6 +10,8 @@ pub fn Checker.resolve_external_module_name(
     ignore_errors: bool,
     import_attributes_type: Option<TypeId>,
 ) -> ast.SymbolId {
+    let known = c.modules_of_specifiers.get(module_reference_expression.ix)
+    if known != 0 && (import_attributes_type is .None || import_attributes_type == .Some(c.empty_object_type)) { return c.get_merged_symbol(p, ast.SymbolId { ix: known }) }
     let ignores = ignore_errors || p.options().no_check == .True
     let error_message: Option<diagnostics.Message> = .None
     if !ignores {
@@ -88,9 +90,9 @@ pub fn ResolvedModule.with<R>(m: ResolvedModule, p: Program, body: module.Resolu
 pub fn ResolvedModule.resolved_file_name(m: ResolvedModule, p: Program) -> str { m.with(p, { r => core.display(r.resolved_file_name()) }) ?? "" }
 
 /// Go `GetResolvedModule` of the program.
-pub fn Checker.get_resolved_module(c: Checker, p: Program, file: program.File, module_reference: ast.Name, mode: core.ModuleKind) -> ResolvedModule {
+pub fn Checker.get_resolved_module(mut c: Checker, p: Program, file: program.File, specifier: Option<ast.NodeId>, module_reference: ast.Name, mode: core.ModuleKind) -> ResolvedModule {
+    let entry = c.find_resolution(p, file, specifier, module_reference, mode)
     let a = c.at(p)
-    let entry = p.open.program.get_resolved_module(file, a.bytes(module_reference.id), mode)
     let info: view ast.FileInfo = a.file(file.root)
     let is_declaration_file = info.is_declaration_file
     ResolvedModule { entry }.with(p, { r =>
@@ -108,6 +110,45 @@ pub fn Checker.get_resolved_module(c: Checker, p: Program, file: program.File, m
         }
     }) ?? ResolvedModule {}
 }
+
+/// Each name of an import asks for its module. So a file that was found without an error is kept with the specifier, if that
+/// is part of a declaration: then all places that can ask have the same mode. While the files are merged, a `declare module`
+/// with this name can still come.
+priv fn Checker.remember_module(mut c: Checker, p: Program, specifier: ast.NodeId, symbol: ast.SymbolId, attributes_type: TypeId) {
+    if attributes_type != c.empty_object_type || c.remembered_names.is_empty() || c.serialization_level >= MAX_SERIALIZATION_LEVEL { return }
+    if c.at(p).kind(c.at(p).up(specifier)) is .ImportDeclaration | .JSImportDeclaration | .ExportDeclaration { c.modules_of_specifiers.set(specifier.ix, symbol.ix) }
+}
+
+/// What `module_reference`, the text of `specifier`, resolves to. Go has a map from names. Here a file with many imports
+/// has the place of each specifier in its list.
+priv fn Checker.find_resolution(mut c: Checker, p: Program, file: program.File, specifier: Option<ast.NodeId>, module_reference: ast.Name, mode: core.ModuleKind) -> Option<program.ResolutionEntry> {
+    let entries = p.open.program.resolutions_of(file)
+    let next = c.next_resolution
+    if next < entries.len() && specifier == .Some(entries[next].specifier) && entries[next].mode == mode && c.at(p).same_text(c.at(p).text(entries[next].specifier), module_reference.id) {
+        // Most are asked in their order.
+        c.next_resolution = next + 1
+        return .Some(entries[next])
+    }
+    if entries.len() > FEW_IMPORTS && specifier is .Some(node) {
+        if c.resolution_places.get(file.root.ix) == 0 {
+            c.resolution_places.set(file.root.ix, 1)
+            for i in 0..entries.len() { c.resolution_places.set(entries[i].specifier.ix, i.to_u32() + 1) }
+        }
+        let place = c.resolution_places.get(node.ix)
+        if place != 0 {
+            let entry = entries[place.to_u64() - 1]
+            let a = c.at(p)
+            if entry.mode == mode && a.same_text(a.text(entry.specifier), module_reference.id) {
+                c.next_resolution = place.to_u64()
+                return .Some(entry)
+            }
+        }
+    }
+    c.next_resolution = 1
+    p.open.program.get_resolved_module(file, c.at(p).bytes(module_reference.id), mode)
+}
+
+priv const FEW_IMPORTS: u64 = 16
 
 /// The file of the program with this root.
 pub fn Checker.program_file(c: Checker, p: Program, root: ast.NodeId) -> program.File { p.open.program.files[c.file_index_map.get(root.ix).to_u64() - 1] }
@@ -128,6 +169,7 @@ pub fn Checker.resolve_external_module(
         c.error(p, error_node, diagnostics.CANNOT_IMPORT_TYPE_DECLARATION_FILES_CONSIDER_IMPORTING_0_INSTEAD_OF_1, args)
     }
     let attributes_type = import_attributes_type ?? c.empty_object_type
+    let errors = c.count_of_diagnostics()
     let ambient_module = c.try_find_ambient_module(p, module_reference, true)
     if ambient_module != ast.SymbolId.NONE { return c.try_resolve_pattern_ambient_module(p, ambient_module, module_reference, attributes_type) }
 
@@ -150,7 +192,10 @@ pub fn Checker.resolve_external_module(
     }
     let symbol = c.at(p).symbol(file.root)
     if symbol != ast.SymbolId.NONE {
-        if error_node is .Some(node) { c.check_format_of_import(p, request, node, file) }
+        if error_node is .Some(node) {
+            c.check_format_of_import(p, request, node, file)
+            if c.count_of_diagnostics() == errors && !is_for_augmentation { c.remember_module(p, node, symbol, attributes_type) }
+        }
         return c.try_resolve_pattern_ambient_module(p, c.get_merged_symbol(p, symbol), module_reference, attributes_type)
     }
     if !c.is_empty_object_type(p, attributes_type) {
@@ -163,15 +208,16 @@ pub fn Checker.resolve_external_module(
     ast.SymbolId.NONE
 }
 
-priv fn Checker.new_import_request(c: Checker, p: Program, location: ast.NodeId, module_reference: ast.Name) -> ImportRequest {
+priv fn Checker.new_import_request(mut c: Checker, p: Program, location: ast.NodeId, module_reference: ast.Name) -> ImportRequest {
     let a = c.at(p)
     let file = c.program_file(p, core.unwrap(a.get_source_file_of_node(location)))
-    let mode = if c.context_specifier(p, location) is .Some(specifier) && a.is_string_literal_like(specifier) {
+    let context_specifier = c.context_specifier(p, location)
+    let mode = if context_specifier is .Some(specifier) && a.is_string_literal_like(specifier) {
         p.open.get_mode_for_usage_location(file, specifier)
     } else {
         p.open.get_default_resolution_mode_for_file(file)
     }
-    let resolved = c.get_resolved_module(p, file, module_reference, mode)
+    let resolved = c.get_resolved_module(p, file, context_specifier, module_reference, mode)
     ImportRequest { location, module_reference, file, mode, resolved }
 }
 

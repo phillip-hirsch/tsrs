@@ -1,0 +1,141 @@
+/// The modules that a walk over `export *` met, and the exports that are kept for other walks.
+namespace checker
+
+// Modules that export everything of others in a long chain would be walked again for each of them. So what a walk found
+// for a module with `export *` is kept with the modules below it, if the result depends on nothing else: no cycle left
+// these modules, no `export type *` is there, and no two symbols were compared while an alias was being resolved. Another
+// walk can use it if it saw none of these modules before. Errors were reported the first time.
+//
+// A chain of N modules still looks at N² of them, as in Go. So a walk only marks their numbers.
+pub const KNOWN_EXPORTS: u64 = 0
+priv const KNOWN_MODULES: u64 = 1 // a list of numbers
+priv const KNOWN_COUNT: u64 = 2 // how many modules there are, with those of KNOWN_OTHERS
+priv const KNOWN_OTHERS: u64 = 3 // a list: where the exports of more modules are kept, which count too
+priv const KNOWN_WORDS: u64 = 4
+
+/// For each number of a module `base` and its place in the walk, or less if the walk didn't meet it.
+priv struct ModuleMarks {
+    priv marks: Vec<u64>
+    priv base: u64
+}
+
+priv struct VisitedModules {
+    priv marks: ModuleMarks
+    priv count: u64 = 0
+    priv parts: Vec<VisitedPart> = []
+    priv stack: Vec<u32> = [] // of `each_part`
+}
+
+/// One module, or several whose exports are kept together.
+@derive(Copy)
+priv struct VisitedPart {
+    priv place: u64
+    priv module: u32
+    priv known: u32 = 0 // where they are kept
+}
+
+/// The number of a module, for `ModuleMarks`.
+pub fn Checker.number_of_module(mut c: Checker, symbol: ast.SymbolId) -> u32 {
+    let known = c.module_numbers.get(symbol.ix)
+    if known != 0 { return known - 1 }
+    c.numbered_modules.push(symbol)
+    c.module_numbers.set(symbol.ix, c.numbered_modules.len().to_u32())
+    c.numbered_modules.len().to_u32() - 1
+}
+
+/// The marks stay with the checker, so that a walk over few modules doesn't pay for all of them.
+pub fn VisitedModules.new(mut c: Checker) -> VisitedModules {
+    VisitedModules { marks: c.free_module_marks.pop() ?? ModuleMarks { marks: [], base: 1 } }
+}
+
+pub fn VisitedModules.release(move v: VisitedModules, mut c: Checker) {
+    let VisitedModules { marks, count, .. } = v
+    marks.base += count + 1
+    c.free_module_marks.push(move marks)
+}
+
+/// Where the walk met this module, or the modules that are kept together with it.
+pub fn VisitedModules.find(v: VisitedModules, module: u32) -> Option<u64> {
+    if module.to_u64() >= v.marks.marks.len() { return .None }
+    let mark = v.marks.marks[module.to_u64()]
+    if mark < v.marks.base { .None } else { .Some(mark - v.marks.base) }
+}
+
+pub fn VisitedModules.add(mut v: VisitedModules, c: Checker, module: u32) {
+    v.reserve(c)
+    v.marks.marks[module.to_u64()] = v.marks.base + v.count
+    v.parts.push(VisitedPart { place: v.count, module })
+    v.count += 1
+}
+
+priv fn VisitedModules.reserve(mut v: VisitedModules, c: Checker) {
+    let missing = c.numbered_modules.len() - v.marks.marks.len()
+    if missing > 0 { v.marks.marks.append_copy(Vec.filled(missing, 0u64)) }
+}
+
+/// Adds the modules whose exports are kept at `known`, if the walk met none of them.
+pub fn VisitedModules.add_known(mut v: VisitedModules, c: Checker, known: u32) -> bool {
+    v.reserve(c)
+    let mark = v.marks.base + v.count
+    if !v.replace_marks(c, known, 0..v.marks.base, mark) {
+        v.replace_marks(c, known, mark..mark + 1, 0)
+        return false
+    }
+    v.parts.push(VisitedPart { place: v.count, module: 0, known })
+    v.count += c.word(known, KNOWN_COUNT).to_u64()
+    true
+}
+
+/// Gives the modules that are kept at `known` another mark, up to the first one whose mark isn't in `old`.
+priv fn VisitedModules.replace_marks(mut v: VisitedModules, c: Checker, known: u32, old: std.Range, mark: u64) -> bool {
+    v.stack.clear()
+    let part = known
+    loop {
+        for module in c.stored_run(c.word(part, KNOWN_MODULES)) {
+            let before = v.marks.marks[module.to_u64()]
+            if before < old.cur || before >= old.end { return false }
+            v.marks.marks[module.to_u64()] = mark
+        }
+        let others = c.stored_run(c.word(part, KNOWN_OTHERS))
+        if others.len() > 0 {
+            for other in others[1..] { v.stack.push(other) }
+            part = others[0]
+        } else { part = v.stack.pop() ?? return true }
+    }
+}
+
+/// Keeps the exports of the module at `place` and of all that the walk met after it. In a long chain each module would
+/// list all of those below it, so it only says where the ones that are kept already are.
+pub fn VisitedModules.keep(mut v: VisitedModules, mut c: Checker, key: CacheKey, exports: ast.TableId, place: u64) {
+    let (modules, others): (Vec<u32>, Vec<u32>) = ([], [])
+    while v.parts.len() > 0 && v.parts[v.parts.len() - 1].place >= place {
+        let part = v.parts.pop() ?? return
+        if part.known == 0 { modules.push(part.module) } else { others.push(part.known) }
+    }
+    let (modules_list, others_list) = (c.new_word_list(modules), c.new_word_list(others))
+    let known = c.take(KNOWN_WORDS).to_u32()
+    c.set_word(known, KNOWN_COUNT, (v.count - place).to_u32())
+    c.set_word(known, KNOWN_MODULES, modules_list)
+    c.set_word(known, KNOWN_OTHERS, others_list)
+    c.set_word(known, KNOWN_EXPORTS, exports.ix)
+    c.cache.set(key, known)
+    v.parts.push(VisitedPart { place, module: 0, known })
+}
+
+priv fn Checker.new_word_list(mut c: Checker, words: [u32]) -> u32 {
+    if words.is_empty() { return 0 }
+    let start = c.new_list(words.len())
+    for i in 0..words.len() { c.words[start + i] = words[i] }
+    start.to_u32()
+}
+
+/// Adds the modules that are kept at `known` to `modules`.
+pub fn Checker.known_modules(c: Checker, known: u32, mut modules: Vec<ast.SymbolId>) {
+    let parts: Vec<u32> = [known]
+    let next: u64 = 0
+    while next < parts.len() {
+        for module in c.stored_run(c.word(parts[next], KNOWN_MODULES)) { modules.push(c.numbered_modules[module.to_u64()]) }
+        for other in c.stored_run(c.word(parts[next], KNOWN_OTHERS)) { parts.push(other) }
+        next += 1
+    }
+}

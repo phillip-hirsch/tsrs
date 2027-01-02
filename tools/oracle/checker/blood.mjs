@@ -125,12 +125,13 @@ async function compare(go, blood, name, scenarios, shown) {
     for (const line of list(totals.silent)) console.log(`  runs without any answer, since a new checker needs ${line}`);
     for (const line of list(totals.refused)) console.log(`  Go stops: ${line}`);
     for (const line of list(totals.stopped).slice(0, 40)) console.log(`  Blood stops: ${line}`);
-    const panics = [...totals.refused].reduce((sum, [key, n]) => (key.startsWith("panic: ") ? sum + n : sum), 0);
-    if (!different.length) return panics;
+    // Only programs that no Go checker can answer may go without an answer.
+    const unanswered = [...totals.refused].reduce((sum, [key, n]) => (/^(panic: |too many rounds)/.test(key) ? sum + n : sum), 0);
+    if (!different.length) return unanswered;
     write(path.join(OUT, `${name}.different.jsonl`), lines([...new Set(different.map(({ run }) => run.scenario))]));
     for (const { run } of different.filter((d) => !d.stopped).slice(0, shown)) await show(go, blood, name, run);
     for (const { run } of different.filter((d) => d.stopped).slice(0, shown)) await show(go, blood, name, run);
-    return different.length + panics;
+    return different.length + unanswered;
 }
 
 /// Prints the first line that differs.
@@ -169,5 +170,5 @@ if (isMain(import.meta.url))
         }
         let different = 0;
         for (const [name, scenarios] of Object.entries(groups)) if (!options.group.length || options.group.includes(name)) different += await compare(go, blood, name, scenarios, +options.shown);
-        requireValue(different === 0, `${different} runs differ from Go, or Go panics; the scenarios are in ${OUT}`);
+        requireValue(different === 0, `${different} runs differ from Go, or Go has no answer; the scenarios are in ${OUT}`);
     });

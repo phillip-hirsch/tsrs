@@ -67,10 +67,12 @@ priv fn Checker.get_intersection_type_worker(
         return c.cached_type(key) ?? c.new_intersection(from, from, ObjectFlags.None, key, alias)
     }
     let includes = 0u32
+    let (sets, type_set) = (c.id_sets.len(), StackSet.new(set))
     for i in from..set {
         let regular = c.get_regular_type_of_literal_type(p, c.stacked_type(i))
-        includes = c.add_type_to_intersection(p, set, includes, regular)
+        includes = c.add_type_to_intersection(p, mut type_set, includes, regular)
     }
+    if c.id_sets.len() > sets { c.id_sets.truncate(sets) }
     let object_flags = ObjectFlags.None
     // An intersection is empty if it has
     // - the type never, or
@@ -268,23 +270,23 @@ pub fn Checker.is_not_undefined_type(c: Checker, t: TypeId) -> bool { c.flags(t)
 @inline(always)
 pub fn Checker.is_not_null_type(c: Checker, t: TypeId) -> bool { c.flags(t) & TypeFlags.Null == 0 }
 
-/// Adds a type to the set from `set`. The order stays, a type is added once, and the types of an intersection are added
+/// Adds a type to `set`. The order stays, a type is added once, and the types of an intersection are added
 /// one by one. Returns `known_includes` with the flags of what it saw.
-priv fn Checker.add_type_to_intersection(mut c: Checker, p: Program, set: u64, known_includes: u32, t: TypeId) -> u32 {
+priv fn Checker.add_type_to_intersection(mut c: Checker, p: Program, mut set: StackSet, known_includes: u32, t: TypeId) -> u32 {
     let includes = known_includes
     let flags = c.flags(t)
     if flags & TypeFlags.Intersection != 0 {
         let types = c.types(t)
         for i in 0..types.count {
             let regular = c.get_regular_type_of_literal_type(p, types.at(c, i))
-            includes = c.add_type_to_intersection(p, set, includes, regular)
+            includes = c.add_type_to_intersection(p, mut set, includes, regular)
         }
         return includes
     }
     if c.is_empty_anonymous_object_type(p, t) {
         if includes & TypeFlags.IncludesEmptyObject == 0 {
             includes |= TypeFlags.IncludesEmptyObject
-            c.push_type(t)
+            c.push_to_set(mut set, t.ix)
         }
         return includes
     }
@@ -297,26 +299,27 @@ priv fn Checker.add_type_to_intersection(mut c: Checker, p: Program, set: u64, k
             includes |= TypeFlags.IncludesMissingType
             added = c.undefined_type
         }
-        let end = c.scratch.len()
-        if !c.stack_has(set, end, added) {
+        if !c.is_in_set(mut set, added.ix) {
+            let end = c.scratch.len()
             if c.flags(added) & TypeFlags.Unit != 0 && includes & TypeFlags.Unit != 0 {
                 // A member of an enum is a subtype of the plain literal with the same value.
                 if flags & TypeFlags.EnumLiteral != 0 {
                     if c.get_matching_non_enum_literal(p, added) is .Some(literal) {
-                        for i in set..end {
+                        for i in set.start..end {
                             if c.stacked_type(i) == literal {
                                 c.scratch[i] = added.ix
+                                set = StackSet { start: set.start, highest: std.num.max(set.highest, added.ix) }
                                 return includes | flags & TypeFlags.IncludesMask
                             }
                         }
                     }
                 } else if flags & TypeFlags.StringOrNumberLiteral != 0 && includes & TypeFlags.EnumLiteral != 0 {
-                    for i in set..end { if c.get_matching_non_enum_literal(p, c.stacked_type(i)) == .Some(added) { return includes } }
+                    for i in set.start..end { if c.get_matching_non_enum_literal(p, c.stacked_type(i)) == .Some(added) { return includes } }
                 }
                 // Two different unit types have nothing in common. `NonPrimitive` makes the intersection empty.
                 includes |= TypeFlags.NonPrimitive
             }
-            c.push_type(added)
+            c.push_to_set(mut set, added.ix)
         }
     }
     includes | flags & TypeFlags.IncludesMask

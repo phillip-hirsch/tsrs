@@ -23,38 +23,17 @@ priv fn Checker.resolve_exports_of_module(mut c: Checker, p: Program, module_sym
 
 /// What a walk over modules and their `export *` found.
 priv struct ExportWalk {
-    priv visited: VisitedModules = VisitedModules {}
-    priv first_met: u64 = NEVER_MET // the first of `visited` that was met again
+    priv visited: VisitedModules
+    priv first_met: u64 = NEVER_MET // the place of the first module that was met again
     priv same_names: u64 = 0 // of all `ExportCollisions`
     /// Exports that can be used as values if they are values. Go has a set of their names.
     priv non_type_only: Vec<ast.TableId> = []
+    priv known_non_type_only: Vec<u32> = [] // the same for modules whose exports were kept
     /// The exports that came through an `export type *`, with that declaration. Go has a map of their names.
     priv type_only: Vec<(ast.TableId, ast.NodeId)> = []
 }
 
 priv const NEVER_MET: u64 = ~0
-
-priv struct VisitedModules {
-    priv list: Vec<ast.SymbolId> = []
-    priv places: core.IdMap = core.IdMap.new() // one more than the place in `list`, for the first `known` modules
-    priv known: u64 = 0
-}
-
-/// A walk over a few modules needs no map.
-priv const FEW_MODULES: u64 = 16
-
-priv fn VisitedModules.find(mut v: VisitedModules, symbol: ast.SymbolId) -> Option<u64> {
-    if v.list.len() <= FEW_MODULES {
-        for i in 0..v.list.len() { if v.list[i] == symbol { return .Some(i) } }
-        return .None
-    }
-    while v.known < v.list.len() {
-        v.known += 1
-        v.places.set(v.list[v.known - 1].ix, v.known.to_u32())
-    }
-    let place = v.places.get(symbol.ix)
-    if place == 0 { .None } else { .Some(place.to_u64() - 1) }
-}
 
 /// The `export *` of one module that export the same name. Go has a map from the name.
 priv struct ExportCollisions {
@@ -70,7 +49,7 @@ pub fn Checker.get_exports_of_module_worker(mut c: Checker, p: Program, original
     let has_export_equals = c.resolve_symbol(p, a.table_get(original_exports, ast.Name.EXPORT_EQUALS)) != ast.SymbolId.NONE
     // A module defined by an 'export=' consists of one export that needs to be resolved
     let module_symbol = c.resolve_external_module_symbol(p, original_module, false)
-    let walk = ExportWalk {}
+    let walk = ExportWalk { visited: VisitedModules.new(mut c) }
     let exports = walk.visit(mut c, p, module_symbol, .None, false)
     if exports == ast.TableId.NONE { exports = c.own.new_symbol_table() }
     // A CommonJS module defined by an 'export=' might also export typedefs, stored on the original module
@@ -89,7 +68,9 @@ pub fn Checker.get_exports_of_module_worker(mut c: Checker, p: Program, original
             c.own.table_set_shared(p.files, exports, name, symbol)
         }
     }
-    (exports, walk.type_only_export_star_map(c.at(p)))
+    let type_only_export_star_map = walk.type_only_export_star_map(c, p)
+    walk.visited.release(mut c)
+    (exports, type_only_export_star_map)
 }
 
 /// The exports of `symbol`, a module that `export_star` names. `TableId.NONE` if there are none or if the module was
@@ -104,24 +85,26 @@ priv fn ExportWalk.visit(mut w: ExportWalk, mut c: Checker, p: Program, symbol: 
     // Add non-type-only names before checking if we've visited this module, because we might have visited it via an
     // 'export type *', and visiting again with 'export *' will override the type-onlyness of its exports.
     if !is_type_only { w.non_type_only.push(symbols) }
-    if w.visited.find(symbol) is .Some(place) {
+    let module = c.number_of_module(symbol)
+    if w.visited.find(module) is .Some(place) {
         w.first_met = std.num.min(w.first_met, place)
         return ast.TableId.NONE
     }
     // All export * declarations are collected in an __export symbol by the binder
-    let export_stars = a.table_get(symbols, ast.Name.EXPORT_STAR)
+    let export_stars = c.at(p).table_get(symbols, ast.Name.EXPORT_STAR)
     let key = CacheKey.of(.ModuleExports, symbol.ix)
     if export_stars != ast.SymbolId.NONE {
         let known = c.cache.get(key)
-        if known != 0 && w.take_known(c, p, known, is_type_only) {
+        if known != 0 && w.visited.add_known(c, known) {
+            if !is_type_only { w.known_non_type_only.push(known) }
             let exports = ast.TableId { ix: c.word(known, KNOWN_EXPORTS) }
             w.note_type_only(c, p, export_star, exports)
             return exports
         }
     }
-    let (place, met_before, type_only_count, same_names) = (w.visited.list.len(), w.first_met, w.type_only.len(), w.same_names)
+    let (place, met_before, type_only_count, same_names) = (w.visited.count, w.first_met, w.type_only.len(), w.same_names)
     w.first_met = NEVER_MET
-    w.visited.list.push(symbol)
+    w.visited.add(c, module)
     // Go always makes a copy. The table of a file never changes, so most modules can share theirs.
     if export_stars == ast.SymbolId.NONE && c.own.owns(symbols.ix) { symbols = c.own.clone_table_shared(p.files, symbols) }
     if export_stars != ast.SymbolId.NONE {
@@ -150,7 +133,7 @@ priv fn ExportWalk.visit(mut w: ExportWalk, mut c: Checker, p: Program, symbol: 
         // While the files are merged, the exports of a module can still change.
         let is_whole = w.first_met >= place && w.type_only.len() == type_only_count
             && (w.same_names == same_names || c.type_resolutions.is_empty())
-        if is_whole && !c.remembered_names.is_empty() { c.keep_module_exports(key, symbols, w.visited.list[place..]) }
+        if is_whole && !c.remembered_names.is_empty() { w.visited.keep(mut c, key, symbols, place) }
     }
     w.first_met = std.num.min(w.first_met, met_before)
     w.note_type_only(c, p, export_star, symbols)
@@ -161,57 +144,17 @@ priv fn ExportWalk.note_type_only(mut w: ExportWalk, c: Checker, p: Program, exp
     if export_star is .Some(node) && c.at(p).is_type_only(node) { w.type_only.push((exports, node)) }
 }
 
-// Modules that export everything of others in a long chain would be walked again for each of them. So what a walk found
-// for a module with `export *` is kept with the modules below it, if the result depends on nothing else: no cycle left
-// these modules, no `export type *` is there, and no two symbols were compared while an alias was being resolved. Another
-// walk can use it if it saw none of these modules before. Errors were reported the first time.
-priv const KNOWN_EXPORTS: u64 = 0
-priv const KNOWN_MODULES: u64 = 1
-priv const KNOWN_COUNT: u64 = 2 // how many modules there are, with those of KNOWN_REST
-priv const KNOWN_REST: u64 = 3 // where the exports of the second module are kept, if the other modules are the ones of it
-priv const KNOWN_WORDS: u64 = 4
-
-priv fn Checker.keep_module_exports(mut c: Checker, key: CacheKey, exports: ast.TableId, modules: [ast.SymbolId]) {
-    // In a long chain, each module would list all of those below it.
-    let rest = if modules.len() > 1 { c.cache.get(CacheKey.of(.ModuleExports, modules[1].ix)) } else { 0 }
-    if rest != 0 && c.word(rest, KNOWN_COUNT).to_u64() != modules.len() - 1 { rest = 0 }
-    let list = c.new_symbols(if rest == 0 { modules } else { modules[..1] })
-    let known = c.take(KNOWN_WORDS).to_u32()
-    c.set_word(known, KNOWN_COUNT, modules.len().to_u32())
-    c.set_word(known, KNOWN_REST, rest)
-    c.set_word(known, KNOWN_EXPORTS, exports.ix)
-    c.set_symbols_word(known, KNOWN_MODULES, list)
-    c.cache.set(key, known)
-}
-
-/// Whether the exports that are kept at `known` are right for this walk. Then all their modules count as visited.
-priv fn ExportWalk.take_known(mut w: ExportWalk, c: Checker, p: Program, known: u32, is_type_only: bool) -> bool {
-    let part = known
-    while part != 0 {
-        let modules = c.symbols_word(part, KNOWN_MODULES)
-        for i in 0..modules.count { if w.visited.find(modules.at(c, i)).is_some() { return false } }
-        part = c.word(part, KNOWN_REST)
-    }
-    part = known
-    while part != 0 {
-        let modules = c.symbols_word(part, KNOWN_MODULES)
-        for i in 0..modules.count {
-            let module = modules.at(c, i)
-            w.visited.list.push(module)
-            // Those of the first module are in the list already.
-            if (i > 0 || part != known) && !is_type_only { w.non_type_only.push(c.at(p).symbol_exports(module)) }
-        }
-        part = c.word(part, KNOWN_REST)
-    }
-    true
-}
-
 /// The names that only came through an `export type *`.
-priv fn ExportWalk.type_only_export_star_map(w: ExportWalk, a: ast.Ast<ast.Both>) -> core.ByteMap<ast.NodeId> {
+priv fn ExportWalk.type_only_export_star_map(w: ExportWalk, c: Checker, p: Program) -> core.ByteMap<ast.NodeId> {
     let map: core.ByteMap<ast.NodeId> = core.ByteMap.new()
     if w.type_only.is_empty() { return map }
     let non_type_only_names: core.ByteMap<()> = core.ByteMap.new()
-    for table in w.non_type_only { for i in 0..a.table_len(table) { non_type_only_names.insert(a.bytes(a.table_name(table, i)), ()) } }
+    let known_modules: Vec<ast.SymbolId> = []
+    for known in w.known_non_type_only { c.known_modules(known, mut known_modules) }
+    let a = c.at(p)
+    let tables = [a.symbol_exports(module) for module in known_modules]
+    tables.append_copy(w.non_type_only)
+    for table in tables { for i in 0..a.table_len(table) { non_type_only_names.insert(a.bytes(a.table_name(table, i)), ()) } }
     for (table, export_star) in w.type_only {
         for i in 0..a.table_len(table) {
             let name = a.bytes(a.table_name(table, i))
