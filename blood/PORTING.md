@@ -17,7 +17,7 @@ diagnostics. This file covers what is different in Blood.
 
 ## Commands
 
-`package.blood` pins Blood 0.0.29. A computer with a newer default needs `BLOOD_TOOLCHAIN=0.0.29` in front of each command. Run these in `blood/`:
+`package.blood` pins Blood 0.0.30. A computer with a newer default needs `BLOOD_TOOLCHAIN=0.0.30` in front of each command. On arm64, except on Windows, Blood needs clang 18, or 17 from Apple. Run these in `blood/`:
 
 ```sh
 blood check --all-errors
@@ -160,7 +160,7 @@ speed, then style. Before you write a helper, search the standard library: `bloo
 Each was tried and measured in instructions, and `Loaded.redirect` in memory. Leave the longer form, or measure again with a newer Blood. A small change in one file can also change what the compiler puts inline in another
 file. So look at the machine code of the slower function before you blame a line. And the time of a short loop can change by up to a third with about the same instructions when other
 code in the program changes. In the one case that we followed, the processor read a value back right after storing it. It guesses by the address of the code whether it has to wait, and a wrong guess
-throws the work away ([Speed](#speed)). That is why instructions decide, and not time. The numbers are from 0.0.29, if a row says nothing else.
+throws the work away ([Speed](#speed)). That is why instructions decide, and not time. The numbers are from 0.0.29. 0.0.30 makes the same programs from the code that is here ([Speed](#speed)).
 
 | Where | The form that would be usual | Cost |
 | --- | --- | --- |
@@ -200,7 +200,7 @@ throws the work away ([Speed](#speed)). That is why instructions decide, and not
 
 - Go's scanner calls the parser back on an error. Here it queues errors, and the parser calls `report_scan_errors`
   after each scan, which keeps Go's order.
-- The parser passes itself as `mut` to function values, as Go does. Blood 0.0.29 rejects that for a struct with a `[u8]`
+- The parser passes itself as `mut` to function values, as Go does. Blood 0.0.30 rejects that for a struct with a `[u8]`
   field, whose bytes the function could write. It also rejects a read-only `view [u8]` field, which is a bug
   (anomalyco/blood issue 244). So the scanner has no text: each of its functions that reads one gets it as the argument `src`.
   The parser passes `p.ast.padded_source(p.file_text)`, the text in the tree and `core.PADDING` after it. A text is in memory once.
@@ -958,12 +958,14 @@ the process with the trees of all programs. Nothing was tuned on these inputs, e
 ## Speed
 
 - Compare with `blood build oracle.binder.main --release --lto full` and `cargo build --release --example binder_oracle -p tsrs_binder`.
-- For PGO build with `--pgo generate=DIR`, run it, merge with `xcrun llvm-profdata merge`, and build with `--pgo use=FILE`. Blood 0.0.29 writes the
+- For PGO build with `--pgo generate=DIR`, run it, merge with `xcrun llvm-profdata merge`, and build with `--pgo use=FILE`. Blood 0.0.30 writes the
   format of Apple's `llvm-profdata`; the Rust toolchain needs that of LLVM 23.
 - A small function that is called for each node pays for its frame and its checks. What helped: `@inline(always)` on accessors, `@cold` on the rare
   branch, one slice for several words of a node, and `@overflow(wrap)` where a bounds check follows anyway.
 - A new version of Blood can choose other functions to put inline. With 0.0.29, `MappingsDecoder.decode_long` and `Parser.with_jsdoc` were no longer inline, and that cost 7% to 9% and 0.8% until each said so itself. Compare the
   functions of two builds with `--symbols` to find such a case.
+- After a move to a new version, compare the files of the programs first, because the same file needs no measuring. 0.0.30 makes the same files as 0.0.29 for 11 of the 12 programs in `oracle/`, also with PGO (`oracle.contentmapper` was built only without). In the release build of
+  `oracle.modulespecifiers` only the function `answer` differs, which reads the questions and isn't part of the port. So the numbers in this guide hold for 0.0.30.
 - Several `push` in a row to a list in a field each wait for the length that the one before stored. `sourcemap.Generator` collects the characters of a mapping in a number and pushes them together, which takes 28%
   less time on a file with one line.
 - A large value that is stored and read back at once, such as an `Option` that a function returns and the caller takes apart, can cost a wrong guess of the processor each time. `evaluate` of plain expressions took a third more
@@ -982,7 +984,7 @@ the process with the trees of all programs. Nothing was tuned on these inputs, e
 - `load` with one round is what a user gets: each thread reads its files into its tree. All other modes read the files first and keep them,
   so the text is in memory twice.
 
-## Limits of Blood 0.0.29
+## Limits of Blood 0.0.30
 
 - A method that takes `mut p` can get a view of a field of `p` only if it never writes that field, also not through another method. Else use a loop over indexes.
 - A function with `@inline` can call its callback in one place only, and `@overflow(wrap)` on it must match the caller. `for_each_child` is
@@ -996,7 +998,7 @@ the process with the trees of all programs. Nothing was tuned on these inputs, e
 - There is no lock for many readers and no cell that is written once. A thread that reads shared things often keeps its own handles, as `ResultReader` does.
 - `std.hash.wyhash` reads 8 bytes in each step. `core.hash_bytes` reads 48 in three lanes and takes half the time on a path.
 - A struct with a slice field, such as `[u8]` or `view [u8]`, can't be passed as `mut` to a function value, a closure or a method of a trait ("Where the shape differs from Go"). A plain function takes it.
-- A node that was read from a `std.json.DocNode` borrows the local it was read from. So a helper can return the children of its argument, but nothing from further down.
+- A loop can't go down in a `std.json.DocNode` with `node = child`, because `child` borrows the local `node`. Write a function that calls itself with the child. A helper can return a node from any depth below its argument.
 - `std.sys.spawn_io` gives no descriptors, so a thread can't wait for the output of a child and for a pipe of its own at the same time. `contentmapper/process.blood` calls `std.sys.ProcSys` for that reason.
 - `let x = if c { a.big } else { b.big }` and a `match` whose arms are lists copy the whole list, also deep in a tree, and so does such an `if` as an argument. Give `x` the type of a view, return a view from a function
   (`made_by` in `program/files_parser.blood`), or index inside each arm. Find such copies with `blood profile NAMESPACE.main --release --alloc -- ARGS`.
