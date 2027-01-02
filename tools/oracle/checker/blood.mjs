@@ -168,6 +168,8 @@ if (isMain(import.meta.url))
             groups.circles = circleScenarios(+options.seed, Math.ceil(+options.count / 2)); // Go needs many rounds for them
             groups.libs = LIBS.map((lib) => ({ name: `library ${lib}`, cwd: "/.src", caseSensitive: true, smallLibs: false, libs: true, files: { "/.src/a.ts": "" }, args: ["--lib", lib, "--strict", "true", "/.src/a.ts"] }));
         }
+        const unknown = options.group.filter((name) => !groups[name]);
+        requireValue(!unknown.length, `no such groups: ${unknown.join(", ")}; there are ${Object.keys(groups).join(", ")}`);
         let different = 0;
         for (const [name, scenarios] of Object.entries(groups)) if (!options.group.length || options.group.includes(name)) different += await compare(go, blood, name, scenarios, +options.shown);
         requireValue(different === 0, `${different} runs differ from Go, or Go has no answer; the scenarios are in ${OUT}`);
