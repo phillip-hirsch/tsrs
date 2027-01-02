@@ -85,6 +85,23 @@ pub fn Ast.new_shared_data_symbol(mut a: Ast, files: ForestReader, symbol: Symbo
     s
 }
 
+/// A new symbol with links and everything that `symbol` has, which may be in `files`, and `more_flags`. It can be changed.
+pub fn Ast.copy_symbol_shared(mut a: Ast, files: ForestReader, symbol: SymbolId, more_flags: u32) -> SymbolId {
+    let both = a.with_forest(files)
+    let from = both.view_symbol(symbol)
+    let declarations = from.declarations()
+    let (members, exports) = both.tables_of(from)
+    let s = a.new_shared_data_symbol(files, symbol, more_flags, 0, [0; 4])
+    if declarations.count > 1 {
+        a.remove_declarations(s)
+        a.add_declarations_shared(files, s, declarations)
+    }
+    a.store.words[a.word_at(s.ix) + EXTRA] = 0
+    if members != TableId.NONE { a.set_symbol_members(s, a.clone_table_shared(files, members)) }
+    if exports != TableId.NONE { a.set_symbol_exports(s, a.clone_table_shared(files, exports)) }
+    s
+}
+
 /// A word of the links of a symbol that `new_linked_symbol` made.
 @inline(always)
 pub fn Ast.symbol_link(a: Ast, s: SymbolId, link: u64) -> u32 { a.store.words[a.word_at(s.ix) + SYMBOL_WORDS + link] }
@@ -455,6 +472,7 @@ pub struct TableEntry {
     pub symbol: SymbolId
     pub flags: u32 // of the symbol
     pub name: Name // of the entry
+    pub is_own_name: bool // whether that is also the name of the symbol
 }
 
 /// The entry with these two words of `table_entries`.
@@ -462,8 +480,22 @@ pub struct TableEntry {
 pub fn Ast.table_entry_at<S: TreeStore>(a: Ast<S>, hash: u32, entry: u32) -> TableEntry {
     let s = a.view_symbol(SymbolId { ix: entry })
     let name = Name { id: s.name(), hash }
-    if s.flags() == SymbolFlags.NameProxy { return TableEntry { symbol: s.parent(), flags: a.symbol_flags(s.parent()), name } }
-    TableEntry { symbol: SymbolId { ix: entry }, flags: s.flags(), name }
+    if s.flags() == SymbolFlags.NameProxy { return a.proxy_entry(s.parent(), name) }
+    TableEntry { symbol: SymbolId { ix: entry }, flags: s.flags(), name, is_own_name: true }
+}
+
+/// A cold call, because the processor then goes on with the id of the entry while it still waits for the symbol.
+@cold
+priv fn Ast.proxy_entry<S: TreeStore>(a: Ast<S>, symbol: SymbolId, name: Name) -> TableEntry {
+    TableEntry { symbol, flags: a.symbol_flags(symbol), name, is_own_name: false }
+}
+
+/// Entry `i` of a table that may change before the next one is read.
+@overflow(wrap)
+pub fn Ast.entry_of_table<S: TreeStore>(a: Ast<S>, t: TableId, i: u32) -> TableEntry {
+    let at = i.to_u64() * ENTRY_WORDS
+    let entry = a.table_entries(t)[at..at + ENTRY_WORDS]
+    a.table_entry_at(entry[0], entry[1])
 }
 
 /// The two words of entry `i` of a table that this `Ast` has.
@@ -483,9 +515,40 @@ pub fn Ast.table_entry_name<S: TreeStore>(a: Ast<S>, t: TableId, i: u32) -> Name
 
 priv fn Ast.entries_at(a: Ast, t: TableId) -> u64 { a.word_at(a.word(t.ix, TABLE_ENTRIES)) }
 
-/// The position of the entry for `name`.
+/// The position of the entry for `name`. Like `table_get`, it leaves the text to another function.
+@inline(never)
+@overflow(wrap)
 pub fn Ast.table_find<S: TreeStore>(a: Ast<S>, t: TableId, name: Name) -> Option<u32> {
-    if a.find_entry(t, name).at is .Some(at) { .Some(at) } else { .None }
+    let table = a.words_from(t.ix)
+    let start = (table[TABLE_ENTRIES] - t.ix).to_u64()
+    let entries = table[start..start + table[TABLE_COUNT].to_u64() * ENTRY_WORDS]
+    let capacity = table[TABLE_CAPACITY]
+    if capacity <= LINEAR_MAX {
+        let i: u64 = 0
+        while i + 1 < entries.len() {
+            if entries[i] == name.hash { return a.table_find_checked(t, name, (i / ENTRY_WORDS).to_u32(), entries[i + 1]) }
+            i += ENTRY_WORDS
+        }
+        return .None
+    }
+    let index_start = (table[TABLE_INDEX] - t.ix).to_u64()
+    let index = table[index_start..index_start + capacity.to_u64() * 2]
+    let mask = capacity * 2 - 1
+    let slot = name.hash & mask
+    loop {
+        let i = index[slot.to_u64()]
+        if i == 0 { return .None }
+        let entry = (i - 1).to_u64() * ENTRY_WORDS
+        if entries[entry] == name.hash { return a.table_find_checked(t, name, i - 1, entries[entry + 1]) }
+        slot = slot + 1 & mask
+    }
+}
+
+/// The rest of `table_find` for the first entry, `at`, whose name has the hash of `name`.
+@inline(never)
+priv fn Ast.table_find_checked<S: TreeStore>(a: Ast<S>, t: TableId, name: Name, at: u32, entry: u32) -> Option<u32> {
+    if a.same_text(a.symbol_name(SymbolId { ix: entry }), name.id) { return .Some(at) }
+    if a.find_entry(t, name).at is .Some(other) { .Some(other) } else { .None }
 }
 
 /// Where a search ended.
@@ -529,6 +592,101 @@ pub fn Ast.table_place(a: Ast, files: ForestReader, t: TableId, name: Name) -> T
         if entries[entry] == name.hash && a.entry_has_name(files, entries[entry + 1], name) { return a.found_place(files, i - 1, entries[entry + 1]) }
         slot = slot + 1 & mask
     }
+}
+
+/// `table_place` for a caller that wants to add `symbol` under its own `name` if the table doesn't have it. Then this does
+/// that too, with the same search.
+@overflow(wrap)
+pub fn Ast.table_place_or_add(mut a: Ast, files: ForestReader, t: TableId, name: Name, symbol: SymbolId) -> TablePlace {
+    let at = a.word_at(t.ix)
+    let table = a.store.words[at..at + TABLE_WORDS]
+    let (count, capacity, entries_id, index_id) = (table[TABLE_COUNT], table[TABLE_CAPACITY], table[TABLE_ENTRIES], table[TABLE_INDEX])
+    let start = a.word_at(entries_id)
+    let end = start + count.to_u64() * ENTRY_WORDS
+    let entries = a.store.words[start..end]
+    let slot: u64 = 0
+    if capacity <= LINEAR_MAX {
+        let i: u64 = 0
+        while i + 1 < entries.len() {
+            if entries[i] == name.hash && a.entry_has_name(files, entries[i + 1], name) { return a.found_place(files, (i / ENTRY_WORDS).to_u32(), entries[i + 1]) }
+            i += ENTRY_WORDS
+        }
+    } else {
+        let index_start = a.word_at(index_id)
+        let mask = capacity * 2 - 1
+        let index = a.store.words[index_start..index_start + mask.to_u64() + 1]
+        let at_slot = name.hash & mask
+        loop {
+            let i = index[at_slot.to_u64()]
+            if i == 0 { break }
+            let entry = (i - 1).to_u64() * ENTRY_WORDS
+            if entries[entry] == name.hash && a.entry_has_name(files, entries[entry + 1], name) { return a.found_place(files, i - 1, entries[entry + 1]) }
+            at_slot = at_slot + 1 & mask
+        }
+        slot = index_start + at_slot.to_u64()
+    }
+    let none = TablePlace { at: .None, slot: 0, symbol: SymbolId.NONE }
+    if count == capacity {
+        a.table_add(t, name.hash, symbol)
+        return none
+    }
+    let entry = a.store.words.slice_mut(end, end + ENTRY_WORDS)
+    entry[0] = name.hash
+    entry[1] = symbol.ix
+    if capacity <= LINEAR_MAX { a.store.words[at + TABLE_FILTER] |= filter_bit(name.hash) } else { a.store.words[slot] = count + 1 }
+    a.store.words[at + TABLE_COUNT] = count + 1
+    none
+}
+
+/// Adds the entries of `source`, a table of `files`, from entry `from` on to a table that a checker made. It stops at the
+/// first one that the caller has to look at: when `t` may have its name, when its symbol has a flag of `stops` or a
+/// number in `merged`, and when `t` has no room. Returns which entry that is, or how many `source` has.
+/// The entries of a proxy have another name than its symbol, so `stops` mostly has `SymbolFlags.NameProxy`.
+@overflow(wrap)
+pub fn Ast.add_new_entries(mut a: Ast, files: ForestReader, t: TableId, source: TableId, from: u32, stops: u32, merged: core.IdMap) -> u32 {
+    if a.owns(source.ix) { return from }
+    let incoming = files.as_ast().table_entries(source)
+    let at = a.word_at(t.ix)
+    let table = a.store.words[at..at + TABLE_WORDS]
+    let (known_count, capacity) = (table[TABLE_COUNT].to_u64(), table[TABLE_CAPACITY].to_u64())
+    let has_index = capacity > LINEAR_MAX.to_u64()
+    let (entries, index) = (a.word_at(table[TABLE_ENTRIES]), a.word_at(table[TABLE_INDEX]))
+    let mask = capacity * 2 - 1
+    let filter = table[TABLE_FILTER]
+    let words = a.store.words.slice_mut(0, a.store.words.len())
+    let count = known_count
+    let i = from.to_u64() * ENTRY_WORDS
+    while i + 1 < incoming.len() && count < capacity {
+        let (hash, symbol) = (incoming[i], incoming[i + 1])
+        let slot = hash.to_u64() & mask
+        let is_known = false
+        if has_index {
+            loop {
+                let place = words[index + slot]
+                if place == 0 { break }
+                if words[entries + (place - 1).to_u64() * ENTRY_WORDS] == hash {
+                    is_known = true
+                    break
+                }
+                slot = slot + 1 & mask
+            }
+        } else if filter & filter_bit(hash) != 0 {
+            let j = entries
+            let end = entries + count * ENTRY_WORDS
+            while j < end && words[j] != hash { j += ENTRY_WORDS }
+            is_known = j < end
+        }
+        if is_known || files.as_ast().symbol_flags(SymbolId { ix: symbol }) & stops != 0 || merged.get(symbol) != 0 { break }
+        let to = entries + count * ENTRY_WORDS
+        words[to] = hash
+        words[to + 1] = symbol
+        count += 1
+        if has_index { words[index + slot] = count.to_u32() } else { filter |= filter_bit(hash) }
+        i += ENTRY_WORDS
+    }
+    words[at + TABLE_COUNT] = count.to_u32()
+    if !has_index { words[at + TABLE_FILTER] = filter }
+    (i / ENTRY_WORDS).to_u32()
 }
 
 @inline(never)
