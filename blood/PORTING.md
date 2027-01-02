@@ -986,7 +986,7 @@ the process with the trees of all programs. Nothing was tuned on these inputs, e
 
 ## Limits of Blood 0.0.30
 
-- A method that takes `mut p` can get a view of a field of `p` only if it never writes that field, also not through another method. Else use a loop over indexes.
+- A view of a field of `mut p` can be used only until something writes that field, also if another method does it. A loop over the field that also writes it must go over indexes.
 - A function with `@inline` can call its callback in one place only, and `@overflow(wrap)` on it must match the caller. `for_each_child` is
   therefore no `@inline` function.
 - The length of an array must be written as a number, in the type and in `[x; n]`.
